@@ -346,12 +346,15 @@ export function talkOf(items, homes, name) {
   return items.filter((item) => homeOf(item) === name);
 }
 
-/** When each agent wrote last in its channel. A thread has one time, so it counts only for its newest agent. */
+/**
+ * When each agent wrote last in its channel. A thread has one time, so it counts only for its newest agent. When a
+ * person wrote after that agent, the time of the agent is not known, and the start of the thread stands for it.
+ */
 function postTimes(threads, homes, directory) {
   const times = new Map();
   for (const thread of threads) {
     const writer = (thread.contributors ?? []).find(isAgent) ?? thread.artifact_author;
-    if (isAgent(writer) && homes.get(writer.handle) === channelOf(thread, directory)) times.set(writer.handle, Math.max(times.get(writer.handle) ?? 0, lastAt(thread)));
+    if (isAgent(writer) && homes.get(writer.handle) === channelOf(thread, directory)) times.set(writer.handle, Math.max(times.get(writer.handle) ?? 0, !thread.contributors?.length || isAgent(thread.contributors[0]) ? lastAt(thread) : thread.created_at));
   }
   return times;
 }

@@ -11,12 +11,12 @@ const PARTS = Object.freeze(['threads', 'directory', 'peers', 'talk']);
 const TALK_KINDS = new Set(['send', 'ask', 'reply', 'peer_send', 'peer_ask', 'peer_reply']);
 
 /** Which parts one event can change. An unknown event reloads everything. */
-export function partsOf(type) {
+export function partsOf(type, threadId = null) {
   switch (type) {
     case 'channel_updated': return ['directory', 'threads'];
     case 'peer_updated': return ['peers', 'directory'];
     case 'peer_message': case 'peer_send': case 'peer_ask': case 'peer_reply': case 'ask_replied': case 'ask_failed': return ['talk'];
-    case 'peer_activity': return ['peers', 'talk'];
+    case 'peer_activity': return threadId ? ['peers', 'talk', 'threads'] : ['peers', 'talk']; // With a thread, an agent put a file in it.
     case 'thread_created': case 'thread_updated': case 'thread_state_changed': case 'thread_reply': case 'thread_read':
     case 'message_reaction': case 'form_answered': case 'delivery_updated': case 'artifact_updated': case 'artifact_reviewed': return ['threads'];
     default: return [...PARTS];
@@ -44,7 +44,7 @@ export function transitionLink(link, event) {
  */
 export async function sendPost(api, draft, { title, channel, deliver }) {
   if (draft.thread && draft.thread.title !== title) {
-    await api.trashThread(draft.thread.id).catch((error) => { if (error?.status !== 404) throw error; });
+    await api.trashThread(draft.thread.id).catch((error) => { if (error?.status !== 404 && error?.status !== 409) throw error; }); // It is gone, or it is in the trash.
     draft.thread = null;
   }
   draft.thread ??= { id: (await api.createThread({ title })).id, title, placed: channel === GENERAL };
@@ -193,7 +193,7 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
         onEvent: (event, type) => {
           const id = event?.thread_id;
           if (id) stamps.set(id, (stamps.get(id) ?? 0) + 1); // A reaction changes no count and no time.
-          refresh(partsOf(type));
+          refresh(partsOf(type, id));
         },
       });
     },

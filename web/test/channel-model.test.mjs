@@ -240,6 +240,16 @@ test('only the newest writer of a thread in the channel counts as the agent that
   assert.equal(recipientFor({ agents: rows, home: 'postbox' }).handle, 'otto');
 });
 
+test('my answer to an older question does not make its agent the one that wrote last', () => {
+  const peers = ['alpha', 'zeta'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
+  const threads = [
+    thread('old', { created_at: NOW - 900, updated_at: NOW - 5, contributors: [owner, bot('alpha')], artifact_author: bot('alpha') }),
+    thread('new', { created_at: NOW - 300, updated_at: NOW - 300, contributors: [bot('zeta')], artifact_author: bot('zeta') }),
+  ];
+  const rows = agentRows({ peers, directory: directory({ old: 'postbox', new: 'postbox' }), threads, now: NOW });
+  assert.equal(recipientFor({ agents: rows, home: 'postbox' }).handle, 'zeta');
+});
+
 test('a thread without a text and without a file is a post that did not finish', () => {
   assert.equal(isPosted(thread('t', { message_count: 0 })), false);
   assert.equal(isPosted(thread('t')), true);

@@ -63,6 +63,9 @@ test('an unfinished post keeps its thread until that thread is in the trash, and
   trash = gone;
   await assert.rejects(sendPost(api, draft, { title: 'two', channel: 'infra', deliver: async () => { throw gone; } }));
   assert.equal(draft.thread, null, 'another page took the thread away, so the next try makes a new one');
+  draft.thread = { id: 'trashed', title: 'one', placed: true };
+  trash = Object.assign(new Error('in the trash'), { status: 409 });
+  assert.equal(await sendPost(api, draft, { title: 'three', channel: 'infra', deliver: async () => {} }), 't' + made, 'a thread that is in the trash is no obstacle');
 });
 
 test('a file that did not load loads again, and the page never takes the failure for the file', async () => {
@@ -98,6 +101,8 @@ test('the lists load again when the event stream starts, so an event before it i
 test('an event reloads only the parts that it can change, and an unknown one reloads all', () => {
   assert.deepEqual(partsOf('peer_updated'), ['peers', 'directory']);
   assert.deepEqual(partsOf('thread_reply'), ['threads']);
+  assert.deepEqual(partsOf('peer_activity'), ['peers', 'talk']);
+  assert.ok(partsOf('peer_activity', 't').includes('threads'), 'an agent put a file in a thread');
   assert.equal(partsOf('resync').length, 4);
 });
 

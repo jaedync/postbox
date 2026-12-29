@@ -304,13 +304,13 @@ export function startChannels(api) {
       return;
     }
     const limit = ui.limits.get(place.name) ?? PAGE;
-    const { rows, loading, more, total } = flowRows(ctx, place.name, { limit, firstNew: ui.marks.get(place.name) });
+    const { rows, loading, whole, more, total } = flowRows(ctx, place.name, { limit, firstNew: ui.marks.get(place.name) });
     const all = [...(more ? [{ key: '~older', sig: String(more), build: () => button('fold', 'Show older posts', () => { ui.limits.set(place.name, limit + PAGE); draw(); }, `Show older posts (${more})`) }] : []), ...rows];
     if (!total && !rows.length) all.push({ key: '~empty', sig: '', build: () => emptyChannel(ctx, place.name) });
     keepPlace(() => reconcile(list, all, (row) => row.build()));
     if (shown.opening && !loading) { shown.opening = false; shown.pinned &&= !shown.long; }
     if (shown.goal && !loading) shown.goal = null;
-    shown.loaded = !loading;
+    shown.loaded = whole;
     drawNews(place.name);
     drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
       context: () => ({ agents: ctx.agents, lead: ctx.channels.find((row) => row.name === place.name)?.lead ?? null, home: place.name, near: (agent) => agent.channel === place.name }),
@@ -474,7 +474,7 @@ export function startChannels(api) {
     const thread = store.thread(id);
     if (!thread || marking.has(id)) return;
     const messages = store.messages(thread).value;
-    const reads = tab === 'file' && !file && thread.artifact_unread === true && store.file(thread).value ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
+    const reads = tab === 'file' && !file && thread.artifact_unread === true && store.file(thread).value?.artifact_rev === thread.artifact_rev ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
       : tab === 'replies' && thread.unread_for_human && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => store.patchThread(id, { unread_for_human: false })) : null;
     if (!reads) return;
     marking.add(id);
@@ -532,7 +532,11 @@ export function startChannels(api) {
       if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
       else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead: ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => { await deliver(thread.id, text, to); paneToEnd = true; } });
+      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead: ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => {
+        await deliver(thread.id, text, to);
+        // From the end, the pane follows to the new reply. The reader can be in another thread by now.
+        if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
+      } });
     }
   }
 

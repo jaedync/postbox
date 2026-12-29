@@ -73,7 +73,11 @@ export function flowRows(ctx, name, { limit, firstNew }) {
   }).flatMap((row) => (row.earlier?.length ? [row, noticeRow(ctx, row)] : [row]));
   const waits = (entry) => !entry.value && !entry.error;
   const loading = threads.some((thread) => waits(ctx.store.messages(thread)) || (thread.artifact_id && waits(ctx.store.file(thread))));
-  return { rows, loading, more: all.length - threads.length, total: all.length };
+  // A new post is seen only with its words and its file. One that is gone from the hub has none.
+  const here = (entry) => Boolean(entry.value) || entry.error?.status === 404;
+  const seenAt = seenAtOf(name, ctx.data.directory);
+  const whole = !loading && threads.every((thread) => thread.created_at <= seenAt || (here(ctx.store.messages(thread)) && (!thread.artifact_id || here(ctx.store.file(thread)))));
+  return { rows, loading, whole, more: all.length - threads.length, total: all.length };
 }
 
 /** The earlier notices of the same kind, under the newest one. */

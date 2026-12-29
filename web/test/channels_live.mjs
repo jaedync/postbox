@@ -287,6 +287,86 @@ test('iPad Pro 11: an address of an older file shows that file, and Back goes to
   assert.deepEqual(faults, []);
 });
 
+test('iPhone 15: with a slow hub, my reply comes into view, and a late one moves and marks no other thread', async (t) => {
+  const h = await hub(t);
+  const builder = await h.agent('builder');
+  await h.person('POST', '/api/channels', { name: 'infra', purpose: '' });
+  const thread = async (title) => {
+    const id = await builder.post(title, 'Start', 'infra');
+    await h.person('POST', `/api/threads/${id}/messages`, { kind: 'comment', body: 'Tell me all.' });
+    await builder.say(id, 'A long answer.\n\n'.repeat(60));
+    return id;
+  };
+  const here = await thread('Here');
+  const other = await thread('Other');
+  const { page, faults } = await open(t, h, 'iPhone 15');
+  let hold = 0;
+  await page.route('**/api/**', async (route) => {
+    const post = route.request().method() === 'POST' && route.request().url().endsWith('/messages');
+    await new Promise((resolve) => setTimeout(resolve, post ? hold || 150 : 150));
+    await route.continue();
+  });
+  const body = page.locator('.pane-body');
+  const show = async (id) => {
+    await page.evaluate((hash) => { location.hash = hash; }, `#/c/infra/t/${id}`);
+    await page.locator('.pane').getByText('Show more').tap();
+    await page.waitForTimeout(500);
+  };
+  const send = async (words) => { await page.locator('.pane .composer-input').fill(words); await page.locator('.pane .composer-send').tap(); };
+  await show(here);
+  await body.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  await send('Thank you.');
+  await page.locator('.pane').getByText('Thank you.').waitFor();
+  await page.waitForTimeout(900);
+  assert.ok(await body.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight) < 5, 'my reply is in view');
+
+  hold = 4000;
+  await send('One more question.');
+  await show(other);
+  await body.evaluate((node) => { node.scrollTop = 300; });
+  await builder.say(other, 'News in the other thread.');
+  await assertSoon(() => body.evaluate((node) => node.textContent.includes('News in the other thread.')), 'the news is in the pane');
+  await assertSoon(async () => (await h.person('GET', `/api/threads/${here}/timeline`)).messages.some((message) => message.body === 'One more question.'), 'the late reply is on the hub');
+  await page.waitForTimeout(1200);
+  assert.ok(Math.abs(await body.evaluate((node) => node.scrollTop) - 300) < 5, 'the other thread stays where the reader left it');
+  const all = await h.person('GET', '/api/threads');
+  assert.equal((all.threads ?? all).find((entry) => entry.id === other).unread_for_human, true);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a post or a version that did not load stays new', async (t) => {
+  const h = await hub(t);
+  const builder = await h.agent('builder');
+  for (const name of ['infra', 'site']) await h.person('POST', '/api/channels', { name, purpose: '' });
+  const report = await builder.run('POST', '/api/artifacts', { title: 'The report', kind: 'markdown', create_thread: true, body: 'First version' });
+  const [file, thread] = [report.id ?? report.artifact.id, report.thread_id ?? report.artifact.thread_id];
+  await builder.run('PUT', `/api/threads/${thread}/channel`, { channel: 'infra' });
+  await new Promise((resolve) => setTimeout(resolve, 1100)); // Times are whole seconds, and only a post after the start of its channel is new.
+  const words = await builder.post('Read me', 'The words of the post', 'site');
+  const { page } = await open(t, h, 'iPhone 15');
+  const seen = async () => (await h.person('GET', '/api/channels')).views.find((view) => view.channel === 'site')?.seen_at ?? 0;
+  const unread = async () => { const all = await h.person('GET', '/api/threads'); return (all.threads ?? all).find((entry) => entry.id === thread).artifact_unread; };
+  let broken = true;
+  const fail = (route) => (broken ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"down"}' }) : route.continue());
+  await page.goto(h.origin + `/channels#/c/infra/t/${thread}/file`);
+  await page.locator('.pane').getByText('First version').waitFor();
+  await assertSoon(async () => (await unread()) === false, 'the version in view is read');
+  await page.route(`**/api/artifacts/${file}*`, fail);
+  await builder.run('POST', '/api/artifacts', { artifact_id: file, title: 'The report', kind: 'markdown', body: 'Second version' });
+  await assertSoon(unread, 'the hub has a new version');
+  await page.waitForTimeout(1500);
+  assert.equal(await unread(), true, 'the pane still shows the first version');
+  await page.route(`**/api/threads/${words}/timeline`, fail);
+  await page.goto(h.origin + '/channels#/c/site');
+  await page.reload();
+  await page.getByText('Read me').first().waitFor();
+  await page.waitForTimeout(1500);
+  assert.equal(await seen(), 0, 'the reader did not see the words');
+  broken = false;
+  await page.getByText('The words of the post').first().waitFor();
+  await assertSoon(async () => (await seen()) > 0, 'the channel is seen after its words are there');
+});
+
 test('iPhone 15: a slow post goes out one time, also when the reader leaves its channel and comes back', async (t) => {
   const h = await hub(t);
   await h.agent('builder');
