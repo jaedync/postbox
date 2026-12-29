@@ -1,7 +1,7 @@
 //! Universal zero-polling `postbox watch` subcommand backed by `/api/wait`.
 //!
 //! Loops cleanly across reverse-proxy-safe server wait slices while preserving
-//! a monotonic `since` cursor so zero replies are lost between slices.
+//! the last confirmed cursor, including a lower cursor after a journal reset.
 
 use std::io::Write;
 use std::process::Stdio;
@@ -161,21 +161,17 @@ pub fn transition_watch_loop(
             WatchLoopState::WaitingSlice { cursor, .. },
             WatchLoopEvent::SliceTimedOut {
                 last_seq,
-                cursor_reset,
                 deadline_expired,
+                ..
             },
         ) => {
             if deadline_expired {
                 WatchLoopState::TimedOut
             } else {
-                let next_cursor = match (cursor, last_seq) {
-                    (Some(_), Some(last)) if cursor_reset => Some(last),
-                    (Some(cur), Some(last)) => Some(cur.max(last)),
-                    (None, Some(last)) => Some(last),
-                    (cur, None) => cur,
-                };
+                // A validated timeout confirms the scanned position. Older hubs can
+                // omit cursor_reset even when a restart put the journal behind us.
                 WatchLoopState::Idle {
-                    cursor: next_cursor,
+                    cursor: last_seq.or(cursor),
                     consecutive_errors: 0,
                 }
             }
@@ -657,6 +653,8 @@ pub fn validate_herdr_target(target: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+const MAX_NUDGE_SUMMARY_BYTES: usize = 16 * 1024;
+
 /// Build the exact argv list for `herdr agent prompt <target> <clean summary>` without shell interpolation.
 ///
 /// `herdr agent prompt <TARGET> <TEXT> [OPTIONS]` parses `<TARGET>` and `<TEXT>` strictly by
@@ -664,11 +662,21 @@ pub fn validate_herdr_target(target: &str) -> Result<String, String> {
 /// both `<TARGET>` and `<TEXT>` are guarded against a leading `-`.
 pub fn build_herdr_nudge_args(target: &str, event: &Value) -> Vec<String> {
     let summary = summarize_event_text(event);
-    let safe_summary = if summary.starts_with('-') {
-        format!("[Postbox] {summary}")
-    } else {
-        summary
-    };
+    let mut safe_summary = String::with_capacity(summary.len().min(MAX_NUDGE_SUMMARY_BYTES));
+    for ch in summary.chars() {
+        let ch = match ch {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if safe_summary.is_empty() && ch == '-' {
+            safe_summary.push_str("[Postbox] ");
+        }
+        if safe_summary.len() + ch.len_utf8() > MAX_NUDGE_SUMMARY_BYTES {
+            break;
+        }
+        safe_summary.push(ch);
+    }
     vec![
         "agent".to_string(),
         "prompt".to_string(),
@@ -748,21 +756,25 @@ async fn send_delivery_ack(
 }
 
 async fn run_herdr_nudge(target: &str, event: &Value) {
-    let Ok(clean_target) = validate_herdr_target(target) else {
-        return;
-    };
-    let args = build_herdr_nudge_args(&clean_target, event);
+    let args = build_herdr_nudge_args(target, event);
     let mut cmd = TokioCommand::new("herdr");
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(mut child) = cmd.spawn()
-        && tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .is_err()
-    {
-        let _ = child.kill().await;
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("postbox watch: could not spawn herdr: {err}");
+            return;
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(status)) => eprintln!("postbox watch: herdr failed: {status}"),
+        Ok(Err(err)) => eprintln!("postbox watch: could not wait for herdr: {err}"),
+        Err(_) => eprintln!("postbox watch: herdr timed out after 5 seconds"),
     }
 }
 
@@ -794,6 +806,7 @@ async fn run_exec_hook(cmd_str: &str, event: &Value) -> Result<(), String> {
     let mut cmd = TokioCommand::new("sh");
     cmd.arg("-c")
         .arg(cmd_str)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -824,21 +837,23 @@ async fn run_exec_hook(cmd_str: &str, event: &Value) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("failed to spawn --exec command: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&event_json)
-            .await
-            .map_err(|e| format!("failed to write event to --exec stdin: {e}"))?;
-        stdin
-            .shutdown()
-            .await
-            .map_err(|e| format!("failed to close --exec stdin: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("missing --exec stdin")?;
+    let write_event = async move {
+        stdin.write_all(&event_json).await?;
+        stdin.shutdown().await
+    };
+    // A descendant may inherit the read end after the hook exits. Do not wait for it.
+    let status = tokio::select! {
+        status = child.wait() => status,
+        written = write_event => {
+            // Hooks that use only environment variables can close stdin immediately.
+            if let Err(err) = written && err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(format!("failed to send event to --exec stdin: {err}"));
+            }
+            child.wait().await
+        }
     }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("failed to wait on --exec command: {e}"))?;
+    .map_err(|e| format!("failed to wait on --exec command: {e}"))?;
     if !status.success() {
         return Err(format!(
             "--exec command exited with status {:?}",
@@ -1026,14 +1041,14 @@ async fn deliver_matched_response(
         .flush()
         .map_err(|e| format!("failed to flush stdout: {e}"))?;
 
+    if let Some(ref exec_cmd) = opts.exec {
+        run_exec_hook(exec_cmd, event).await?;
+    }
     if opts.should_ack(event) {
         send_delivery_ack(server, bearer, peer_header, name_header, event).await;
     }
     if let Some(nudge_target) = nudge_target_clean {
         run_herdr_nudge(nudge_target, event).await;
-    }
-    if let Some(ref exec_cmd) = opts.exec {
-        run_exec_hook(exec_cmd, event).await?;
     }
 
     if is_ask_failed && (opts.once || opts.ask.is_some()) {
@@ -1149,7 +1164,7 @@ async fn anchor_head_cursor(
                     Err(reason) => reason,
                 }
             }
-            Ok(resp) if is_transient_http_status(resp.status) => {
+            Ok(resp) if (use_replay && resp.status == 408) || is_transient_http_status(resp.status) => {
                 format_http_error_summary(resp.status, &resp.body)
             }
             Ok(resp) => {
@@ -1673,7 +1688,7 @@ mod tests {
         let s4 = transition_watch_loop(s3, WatchLoopEvent::Matched { seq: 6 }, true);
         assert_eq!(s4, WatchLoopState::Done);
 
-        // When server signals cursor_reset (e.g., DB restore/reset), watch rebases to server head.
+        // A valid lower last_seq also reports a reset when an older hub omits cursor_reset.
         let r1 = transition_watch_loop(
             WatchLoopState::WaitingSlice {
                 cursor: Some(500),
@@ -1689,7 +1704,7 @@ mod tests {
         assert_eq!(
             r1,
             WatchLoopState::Idle {
-                cursor: Some(500),
+                cursor: Some(10),
                 consecutive_errors: 0,
             }
         );
@@ -1734,6 +1749,91 @@ mod tests {
 
         let f1 = transition_watch_loop(c2, WatchLoopEvent::AskFailed { seq: 7 }, true);
         assert_eq!(f1, WatchLoopState::Failed { seq: 7 });
+    }
+
+    #[test]
+    fn watch_cursor_tracks_each_valid_slice_across_restarts_and_retries() {
+        use WatchLoopEvent::*;
+        let mut state = WatchLoopState::Idle {
+            cursor: Some(MAX_SAFE_SEQ),
+            consecutive_errors: 0,
+        };
+        let mut seed = 42_u64;
+        let mut expected = MAX_SAFE_SEQ;
+        for _ in 0..1024 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state = transition_watch_loop(state, StartSlice, false);
+            let WatchLoopState::WaitingSlice { cursor, .. } = state else {
+                panic!("expected another slice, got {state:?}");
+            };
+            assert_eq!(cursor, Some(expected));
+            match (seed >> 32) % 4 {
+                0 => {
+                    let retry = TransientError {
+                        remaining_ms: None,
+                        backoff: WatchBackoffConfig::default(),
+                    };
+                    state = transition_watch_loop(state, retry, false);
+                    state = transition_watch_loop(state, BackoffElapsed { deadline_expired: false }, false);
+                }
+                1 => {
+                    expected = (seed % 100) + 1;
+                    state = transition_watch_loop(state, Matched { seq: expected }, false);
+                }
+                _ => {
+                    expected = seed % 100;
+                    let timeout = SliceTimedOut {
+                        last_seq: Some(expected),
+                        cursor_reset: seed & 1 == 1,
+                        deadline_expired: false,
+                    };
+                    state = transition_watch_loop(state, timeout, false);
+                    assert_eq!(state, WatchLoopState::Idle {
+                        cursor: Some(expected),
+                        consecutive_errors: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nudge_summary_strips_controls_and_fits_one_utf8_argument() {
+        let event = serde_json::json!({
+            "kind": "peer_message", "from": "peer", "seq": 42,
+            "text": format!("a\0b\u{1b}c\r\n{}", "🦀".repeat(40_000)),
+        });
+        let args = build_herdr_nudge_args("target", &event);
+        let summary = &args[3];
+        assert!(!summary.contains(char::is_control));
+        assert!(summary.starts_with("Message from peer: ab"));
+        assert!((16_381..=16_384).contains(&summary.len()));
+        assert!(summary.ends_with('🦀'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_early_close_uses_child_status_for_large_events() {
+        let event = serde_json::json!({"body": "x".repeat(256 * 1024)});
+        run_exec_hook("exec <&-; true", &event).await.unwrap();
+        let error = run_exec_hook("exec <&-; exit 9", &event).await.unwrap_err();
+        assert!(error.contains("status") && error.contains('9'), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_returns_when_a_descendant_keeps_stdin_open() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("release");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let release = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+        let event = serde_json::json!({"thread_id": fifo, "body": "x".repeat(256 * 1024)});
+        // The shell exits. Its descendant holds the pipe on fd 3 until the test closes the FIFO.
+        let hook = r#"exec 3<&0 4<"$POSTBOX_THREAD_ID"; read -r line <&4 &"#;
+        let result = tokio::time::timeout(Duration::from_secs(3), run_exec_hook(hook, &event)).await;
+        drop(release);
+        result.expect("blocked writing to an inherited pipe").unwrap();
     }
 
     #[test]
