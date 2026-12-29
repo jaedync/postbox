@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   homesOf, talkOf,
   ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  openingOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, talkSummary, threadFiles, threadRows, titleFrom,
+  openingOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -78,6 +78,15 @@ test('a file that comes later does not take the place of the text that opened th
   assert.equal(openingOf(together, [words, later]), null, 'the file opened this thread');
   assert.deepEqual(authorOf(together, [words, later]), bot('builder'));
   assert.equal(openingOf(asked, [later]), null, 'the first text came long after the thread');
+});
+
+test('the list of channels shows the newest words, and an answer says what it answers', () => {
+  const file = form('f', { title: 'Which color?', artifact_author: bot('builder') });
+  assert.deepEqual(lastWordOf(file), { author: bot('builder'), text: 'Which color?' });
+  const talked = { ...file, message_count: 2, last_message_preview: 'It is **blue** now.', contributors: [bot('checker'), owner] };
+  assert.deepEqual(lastWordOf(talked), { author: bot('checker'), text: 'It is **blue** now.' });
+  const answered = { ...file, message_count: 1, last_message_preview: 'Submitted answers for "Which color?":\n- Color: blue', contributors: [owner] };
+  assert.deepEqual(lastWordOf(answered), { author: owner, text: 'answered “Which color?”' });
 });
 
 test('each file of a thread stands where it came, and the file that opened the thread is the post', () => {

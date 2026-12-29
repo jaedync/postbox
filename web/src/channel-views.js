@@ -2,7 +2,7 @@
 // (channels.js) owns the state and gives it here as `ctx`.
 
 import { stripMarkdownPreview } from './agents-view.js';
-import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadRows } from './channel-model.js';
+import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, lastWordOf, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadRows } from './channel-model.js';
 import {
   ART, button, face, iconButton, kindOf, liveLine, nameOf, postSig, reconcile, renderDay, renderNew, renderPost, renderProgress, renderReply, renderTalk, stepsBar, stepsText, textBody, wakeText,
 } from './channel-parts.js';
@@ -22,10 +22,10 @@ const count = (value) => (value ? el('span', 'count', String(value)) : null);
 
 export function channelRow(ctx, row, { detail = false } = {}) {
   const here = ctx.view.place.tag === 'Channel' && ctx.view.place.name === row.name;
-  const last = detail && row.last;
+  const last = detail && row.last && lastWordOf(row.last);
   const node = link({ place: { tag: 'Channel', name: row.name } }, 'side-row' + (here ? ' is-here' : '') + (row.news || row.needs ? ' is-news' : '') + (row.muted ? ' is-muted' : ''),
     el('span', 'side-mark', icon(...ART.hash)),
-    el('span', 'side-text', el('span', 'side-name', row.name), last ? el('span', 'side-last', `${nameOf(ctx, authorOf(last))}: ${last.title}`) : null),
+    el('span', 'side-text', el('span', 'side-name', row.name), last ? el('span', 'side-last', `${nameOf(ctx, last.author)}: ${stripMarkdownPreview(last.text)}`) : null),
     row.working && !row.needs ? el('span', 'side-work', icon(...ART.pulse), String(row.working)) : null, count(row.needs));
   if (here) node.setAttribute('aria-current', 'page');
   const facts = [row.needs ? `${row.needs} for you` : null, row.news ? 'new posts' : null, row.working ? `${row.working} at work` : null].filter(Boolean);
@@ -34,7 +34,7 @@ export function channelRow(ctx, row, { detail = false } = {}) {
 }
 
 export function sideRows(ctx, { detail = false } = {}) {
-  const at = (row) => JSON.stringify([row.needs, row.news, row.working, row.muted, ctx.view.place.name === row.name, detail && row.last?.id, detail]);
+  const at = (row) => JSON.stringify([row.needs, row.news, row.working, row.muted, ctx.view.place.name === row.name, detail && [row.last?.id, row.last?.updated_at], detail]);
   const [loud, quiet] = [ctx.channels.filter((row) => !row.quiet || row.name === ctx.view.place.name), ctx.channels.filter((row) => row.quiet && row.name !== ctx.view.place.name)];
   const rows = loud.map((row) => ({ key: row.name, sig: at(row), build: () => channelRow(ctx, row, { detail }) }));
   if (!quiet.length) return rows;

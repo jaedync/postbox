@@ -150,6 +150,15 @@ export function formAnswerOf(message) {
   return title ? { title, body: rest } : null;
 }
 
+/** The newest words of a thread, for one line in a list. The hub can cut a long preview before the answers. */
+export function lastWordOf(thread) {
+  const [writer] = thread.contributors ?? [];
+  const words = thread.message_count ? thread.last_message_preview?.trim() : '';
+  if (!writer || !words) return { author: authorOf(thread), text: thread.title };
+  const asked = /^Submitted answers for "([\s\S]*?)(?:":|$)/.exec(words)?.[1];
+  return { author: writer, text: asked ? `answered “${asked}”` : words };
+}
+
 export function titleFrom(text) {
   const line = String(text).trim().split('\n')[0].trim();
   if (line.length <= TITLE_CHARS) return line;
