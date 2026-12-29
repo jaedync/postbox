@@ -2664,54 +2664,76 @@ pub async fn wait_handler(
         ));
     }
 
-    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
-    tokio::pin!(deadline);
-    let expiry = wait_for_lease_expiry(lease.expires_at);
-    tokio::pin!(expiry);
-    let outcome = loop {
-        tokio::select! {
-            biased;
-            changed = gen_rx.changed() => {
-                if changed.is_err()
-                    || !matches!(
-                        evaluate_stream_lease(&state, &lease, crate::now_secs()).await,
-                        crate::federation::StreamAuth::Live(_)
-                    )
-                {
-                    return Err(EventHttpError::json(
-                        StatusCode::UNAUTHORIZED,
-                        serde_json::json!({ "error": "token revoked or expired" }),
-                    ));
-                }
-            }
-            _ = &mut expiry => {
+    // Drain any buffered matching replay before arming `deadline`, so jitter past `timeout_ms=1`
+    // never drops an already-queued match while keeping `deadline` ahead of live broadcast traffic.
+    let mut buffered_match = None;
+    while let Some(ev) = sub.replayed.pop_front() {
+        if ev.seq > sub.last_seq {
+            if !lease_still_live(&state, &lease, &mut gen_rx).await {
                 return Err(EventHttpError::json(
                     StatusCode::UNAUTHORIZED,
-                    serde_json::json!({ "error": "token expired" }),
+                    serde_json::json!({ "error": "token revoked or expired" }),
                 ));
             }
-            _ = &mut deadline => {
-                sub.arm_ask_watcher_grace();
-                break WaitOutcome::TimedOut {
-                    last_seq: sub.last_seq(),
-                    cursor_reset: sub.cursor_reset(),
-                };
-            }
-            maybe_ev = sub.next_event() => {
-                if !lease_still_live(&state, &lease, &mut gen_rx).await {
+            sub.last_seq = ev.seq;
+            buffered_match = Some(Arc::unwrap_or_clone(ev));
+            break;
+        }
+    }
+
+    let outcome = if let Some(ev) = buffered_match {
+        WaitOutcome::Matched(ev)
+    } else {
+        sub.last_seq = sub.last_seq.max(sub.replay_through);
+        let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+        tokio::pin!(deadline);
+        let expiry = wait_for_lease_expiry(lease.expires_at);
+        tokio::pin!(expiry);
+        loop {
+            tokio::select! {
+                biased;
+                changed = gen_rx.changed() => {
+                    if changed.is_err()
+                        || !matches!(
+                            evaluate_stream_lease(&state, &lease, crate::now_secs()).await,
+                            crate::federation::StreamAuth::Live(_)
+                        )
+                    {
+                        return Err(EventHttpError::json(
+                            StatusCode::UNAUTHORIZED,
+                            serde_json::json!({ "error": "token revoked or expired" }),
+                        ));
+                    }
+                }
+                _ = &mut expiry => {
                     return Err(EventHttpError::json(
                         StatusCode::UNAUTHORIZED,
-                        serde_json::json!({ "error": "token revoked or expired" }),
+                        serde_json::json!({ "error": "token expired" }),
                     ));
                 }
-                match maybe_ev {
-                    Some(ev) => break WaitOutcome::Matched(ev),
-                    None => {
-                        sub.arm_ask_watcher_grace();
-                        break WaitOutcome::TimedOut {
-                            last_seq: sub.last_seq(),
-                            cursor_reset: sub.cursor_reset(),
-                        };
+                _ = &mut deadline => {
+                    sub.arm_ask_watcher_grace();
+                    break WaitOutcome::TimedOut {
+                        last_seq: sub.last_seq(),
+                        cursor_reset: sub.cursor_reset(),
+                    };
+                }
+                maybe_ev = sub.next_event() => {
+                    if !lease_still_live(&state, &lease, &mut gen_rx).await {
+                        return Err(EventHttpError::json(
+                            StatusCode::UNAUTHORIZED,
+                            serde_json::json!({ "error": "token revoked or expired" }),
+                        ));
+                    }
+                    match maybe_ev {
+                        Some(ev) => break WaitOutcome::Matched(ev),
+                        None => {
+                            sub.arm_ask_watcher_grace();
+                            break WaitOutcome::TimedOut {
+                                last_seq: sub.last_seq(),
+                                cursor_reset: sub.cursor_reset(),
+                            };
+                        }
                     }
                 }
             }
@@ -3929,5 +3951,450 @@ mod tests {
             futures::poll!(&mut fut).is_pending(),
             "u64::MAX expiry must pend cleanly instead of panicking on SystemTime overflow"
         );
+    }
+
+    struct WatchWaker(tokio::sync::watch::Sender<bool>);
+
+    impl std::task::Wake for WatchWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.send_replace(true);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.send_replace(true);
+        }
+    }
+
+    fn thread_wait_query(thread_id: &str, since: Option<u64>, timeout_ms: u64) -> EventsQuery {
+        EventsQuery {
+            replies_only: false,
+            thread_id: Some(thread_id.to_string()),
+            artifact_id: None,
+            ask_id: None,
+            peer: None,
+            since,
+            timeout_ms: Some(timeout_ms),
+            limit: None,
+            ticket: None,
+            heartbeat: false,
+        }
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn pb_cli_04_wait_handler_returns_buffered_replay_when_deadline_already_elapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            postbox_store::Store::open(dir.path().join("pb-cli-04.db"), Default::default()).unwrap();
+        let now = crate::now_secs();
+        let owner_tok = store
+            .issue_token(
+                &postbox_core::Principal::Human {
+                    id: "owner".into(),
+                },
+                "owner",
+                now,
+            )
+            .unwrap();
+        let other_tok = store
+            .issue_token(
+                &postbox_core::Principal::Agent {
+                    id: "other".into(),
+                },
+                "other",
+                now,
+            )
+            .unwrap();
+        let tid = store
+            .create_thread(
+                "pb-cli-04-thread",
+                "PB-CLI-04",
+                postbox_store::Store::target_any(),
+                [],
+                now,
+            )
+            .unwrap()
+            .id;
+        let state = AppState::new(store);
+        let pool = state
+            .read_pool
+            .as_ref()
+            .expect("file-backed store must open WAL read pool");
+
+        let published = state.event_journal.publish(
+            ResponseEventKind::ThreadReply {
+                thread_id: tid.clone(),
+                message_id: "pb-cli-04-msg".into(),
+                actor: "bob".into(),
+                actor_handle: None,
+                via: Box::from("agent"),
+                body: "buffered-before-wait".into(),
+                message_kind: Box::from("comment"),
+                notify_peer: None,
+                delivery_id: None,
+                rerouted: false,
+            },
+            now,
+        );
+        assert_eq!(published.seq, 1);
+
+        let mut fut = std::pin::pin!(wait_handler(
+            State(Arc::clone(&state)),
+            crate::federation::CachedAuth(None),
+            bearer_headers(&owner_tok),
+            Query(thread_wait_query(&tid, Some(0), 1)),
+        ));
+
+        // Hold all WAL read-pool slots so the first `evaluate_stream_lease` blocks deterministically
+        // right after `subscribe_with_limit` buffers seq 1 and `gen_rx.borrow_and_update()` runs.
+        let mut guards: Vec<_> = (0..postbox_store::DEFAULT_READ_POOL_SIZE)
+            .map(|_| pool.checkout())
+            .collect();
+        let (woken_tx, mut woken_rx) = tokio::sync::watch::channel(false);
+        let waker = std::task::Waker::from(Arc::new(WatchWaker(woken_tx)));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first evaluate_stream_lease must block while WAL read pool is saturated"
+        );
+
+        // Revoke an unrelated token to bump `gen_rx` without invalidating owner's token.
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .revoke_token_by_secret(&other_tok, now)
+            .unwrap());
+
+        // Let the first lease check finish, then re-saturate the read pool before polling again.
+        drop(guards.pop());
+        tokio::time::timeout(Duration::from_secs(2), woken_rx.wait_for(|woken| *woken))
+            .await
+            .expect("timed out waiting for first evaluate_stream_lease waker")
+            .expect("first evaluate_stream_lease must wake the task");
+        guards.push(pool.checkout());
+
+        // Second poll drains `sub.replayed`, sees `gen_rx.has_changed()` inside `lease_still_live`,
+        // and suspends on the second `evaluate_stream_lease` before returning seq 1.
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "second evaluate_stream_lease must block while read pool is saturated"
+        );
+
+        // Wait past `timeout_ms=1` while the read pool holds `fut` paused, confirming buffered
+        // replay still returns 200 OK even after >1ms of scheduling delay.
+        let past_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        tokio::time::sleep_until(past_deadline).await;
+        drop(guards);
+
+        let (status, Json(body)) = match tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("timed out waiting for wait_handler fut")
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!(
+                "expected 200 OK for live token with buffered replay, got {}: {}",
+                err.status, err.body
+            ),
+        };
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "buffered replay must win over an already-elapsed timeout_ms=1 deadline: {body}"
+        );
+        assert_eq!(body["matched"], true);
+        assert_eq!(body["event"]["seq"], 1);
+    }
+
+    #[tokio::test]
+    async fn pb_cli_04_wait_handler_empty_replay_still_times_out_when_deadline_elapses() {
+        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
+        let now = crate::now_secs();
+        let owner_tok = store
+            .issue_token(
+                &postbox_core::Principal::Human {
+                    id: "owner".into(),
+                },
+                "owner",
+                now,
+            )
+            .unwrap();
+        let tid = store
+            .create_thread(
+                "pb-cli-04-empty",
+                "PB-CLI-04 Empty",
+                postbox_store::Store::target_any(),
+                [],
+                now,
+            )
+            .unwrap()
+            .id;
+        let state = AppState::new(store);
+
+        let (status, Json(body)) = match wait_handler(
+            State(Arc::clone(&state)),
+            crate::federation::CachedAuth(None),
+            bearer_headers(&owner_tok),
+            Query(thread_wait_query(&tid, Some(0), 1)),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("expected 408 timeout, got {}: {}", err.status, err.body),
+        };
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(body["matched"], false);
+        assert_eq!(body["timeout"], true);
+        assert_eq!(body["last_seq"], 0);
+    }
+
+    #[tokio::test]
+    async fn pb_cli_04_wait_handler_revoked_and_expired_tokens_return_401_with_buffered_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = postbox_store::Store::open(
+            dir.path().join("pb-cli-04-auth.db"),
+            Default::default(),
+        )
+        .unwrap();
+        let now = crate::now_secs();
+        let owner_tok = store
+            .issue_token(
+                &postbox_core::Principal::Human {
+                    id: "owner".into(),
+                },
+                "owner",
+                now,
+            )
+            .unwrap();
+        let (expired_meta, expired_tok) = store
+            .issue_scoped_token_with_expiry(
+                "human",
+                "owner",
+                "owner-expired",
+                now.saturating_sub(10),
+                Some(now.saturating_sub(1)),
+            )
+            .unwrap();
+        let tid = store
+            .create_thread(
+                "pb-cli-04-auth",
+                "PB-CLI-04 Auth",
+                postbox_store::Store::target_any(),
+                [],
+                now,
+            )
+            .unwrap()
+            .id;
+        let state = AppState::new(store);
+        let pool = state
+            .read_pool
+            .as_ref()
+            .expect("file-backed store must open WAL read pool");
+
+        let published = state.event_journal.publish(
+            ResponseEventKind::ThreadReply {
+                thread_id: tid.clone(),
+                message_id: "pb-cli-04-secret".into(),
+                actor: "bob".into(),
+                actor_handle: None,
+                via: Box::from("agent"),
+                body: "must-not-leak-after-revoke-or-expiry".into(),
+                message_kind: Box::from("comment"),
+                notify_peer: None,
+                delivery_id: None,
+                rerouted: false,
+            },
+            now,
+        );
+        assert_eq!(published.seq, 1);
+
+        // 1. Revoke owner's token AFTER the pre-select lease check completes, right before
+        // `select!` polls with seq 1 buffered in `sub.replayed`. Auth revocation MUST win (401).
+        let mut revoked_fut = std::pin::pin!(wait_handler(
+            State(Arc::clone(&state)),
+            crate::federation::CachedAuth(None),
+            bearer_headers(&owner_tok),
+            Query(thread_wait_query(&tid, Some(0), 1)),
+        ));
+        let mut guards: Vec<_> = (0..postbox_store::DEFAULT_READ_POOL_SIZE)
+            .map(|_| pool.checkout())
+            .collect();
+        let (woken_tx, mut woken_rx) = tokio::sync::watch::channel(false);
+        let waker = std::task::Waker::from(Arc::new(WatchWaker(woken_tx)));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(revoked_fut.as_mut().poll(&mut cx).is_pending());
+
+        drop(guards.pop());
+        tokio::time::timeout(Duration::from_secs(2), woken_rx.wait_for(|woken| *woken))
+            .await
+            .expect("timed out waiting for pre-select lease check waker")
+            .expect("pre-select lease check must wake the task");
+        // Now the pre-select lease check returned Live, and owner's token is revoked right before
+        // `select!` runs.
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .revoke_token_by_secret(&owner_tok, now)
+            .unwrap());
+        drop(guards);
+
+        match tokio::time::timeout(Duration::from_secs(2), revoked_fut)
+            .await
+            .expect("timed out waiting for revoked_fut")
+        {
+            Ok((status, Json(body))) => panic!(
+                "revoked token must return 401 even with buffered replay, got {status}: {body}"
+            ),
+            Err(err) => assert_eq!(err.status, StatusCode::UNAUTHORIZED),
+        }
+
+        // 2. Expired token (both direct lookup and stale CachedAuth) MUST return 401 even when
+        // seq 1 is buffered in the journal.
+        match wait_handler(
+            State(Arc::clone(&state)),
+            crate::federation::CachedAuth(None),
+            bearer_headers(&expired_tok),
+            Query(thread_wait_query(&tid, Some(0), 1)),
+        )
+        .await
+        {
+            Ok((status, Json(body))) => panic!(
+                "expired token must return 401 even with buffered replay, got {status}: {body}"
+            ),
+            Err(err) => assert_eq!(err.status, StatusCode::UNAUTHORIZED),
+        }
+
+        let stale_cached = crate::federation::AuthContext::Scoped {
+            scope: crate::federation::TokenScope::Human,
+            principal_id: "owner".into(),
+            lease: crate::federation::SessionLease {
+                token_id: expired_meta.id,
+                expires_at: Some(now.saturating_sub(1)),
+            },
+        };
+        match wait_handler(
+            State(Arc::clone(&state)),
+            crate::federation::CachedAuth(Some(stale_cached)),
+            HeaderMap::new(),
+            Query(thread_wait_query(&tid, Some(0), 1)),
+        )
+        .await
+        {
+            Ok((status, Json(body))) => panic!(
+                "expired cached lease must return 401 even with buffered replay, got {status}: {body}"
+            ),
+            Err(err) => assert_eq!(err.status, StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pb_cli_04_wait_handler_deadline_not_starved_by_unrelated_broadcast_flood() {
+        struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
+        let now = crate::now_secs();
+        let alice_tok = store
+            .issue_token(
+                &postbox_core::Principal::Agent {
+                    id: "alice".into(),
+                },
+                "alice",
+                now,
+            )
+            .unwrap();
+        let state = AppState::new(store);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
+        let flood_state = Arc::clone(&state);
+        let flood_stop = Arc::clone(&stop);
+        let flood = tokio::task::spawn_blocking(move || {
+            let owners = PeerEventOwners::default();
+            let mut n: u64 = 0;
+            started_tx.send_replace(true);
+            while !flood_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Keep the 32-slot broadcast queue stocked below capacity so the agent waiter
+                // continuously drains unrelated peer traffic without hitting RecvError::Lagged,
+                // exhausting Tokio's 128-op cooperative budget if `next_event` precedes `deadline`.
+                if flood_state.event_journal.tx.0.len() >= 24 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                for _ in 0..4 {
+                    n = n.wrapping_add(1);
+                    let _ = flood_state.event_journal.tx.send_with_owners(
+                        Arc::new(SequencedEvent {
+                            seq: n,
+                            at: now,
+                            event: ResponseEventKind::AskReplied {
+                                ask_id: "unrelated-ask".into(),
+                                from: "charlie".into(),
+                                from_handle: None,
+                                from_label: None,
+                                reply: String::new(),
+                            },
+                        }),
+                        owners.clone(),
+                    );
+                }
+            }
+        });
+        started_rx
+            .wait_for(|started| *started)
+            .await
+            .expect("flood publisher must start");
+
+        // Spawn `wait_handler` onto a Tokio worker task (matching Axum/Hyper) so Tokio's
+        // 128-op cooperative task budget is active (top-level `block_on` is unconstrained).
+        let wait_query = EventsQuery {
+            replies_only: false,
+            thread_id: None,
+            artifact_id: None,
+            ask_id: None,
+            peer: Some("alice".into()),
+            since: None,
+            timeout_ms: Some(20),
+            limit: None,
+            ticket: None,
+            heartbeat: false,
+        };
+        let wait_task = tokio::spawn(wait_handler(
+            State(Arc::clone(&state)),
+            crate::federation::CachedAuth(None),
+            bearer_headers(&alice_tok),
+            Query(wait_query),
+        ));
+        let wait_result = tokio::time::timeout(Duration::from_millis(500), wait_task).await;
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        flood.await.expect("flood publisher must exit cleanly");
+
+        let (status, Json(body)) = match wait_result
+            .expect(
+                "wait_handler with timeout_ms=20 must not be starved past 500ms by unrelated broadcast traffic",
+            )
+            .expect("wait_handler task must not panic")
+        {
+            Ok(resp) => resp,
+            Err(err) => panic!("expected 408 timeout, got {}: {}", err.status, err.body),
+        };
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(body["matched"], false);
+        assert_eq!(body["timeout"], true);
     }
 }

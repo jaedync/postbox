@@ -32,11 +32,11 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "5c8f0e0471190a378d309be5de120c2be5871e7a",
+  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "28-147,188-213,254-494,499-640,670-818,821-920,956-1002,1052-1171,1270-1306,1370-1537,1578-1597,1738-1805,1807-2014,2044-2133,2180-2188,2204-2380,2384-2419,2516-2528,2601-2723,2799-2829,2847-2923,2936-2995,3037-3085: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
+      "what": "28-147,188-213,254-494,499-640,670-818,821-920,956-1002,1052-1171,1270-1306,1370-1537,1578-1597,1738-1805,1807-2014,2044-2133,2180-2188,2204-2380,2384-2419,2516-2528,2601-2745,2821-2851,2869-2945,2958-3017,3059-3107: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -256,7 +256,7 @@
     {
       "name": "mutant-timeout-zero",
       "base": "at-sync",
-      "mirrors": "events.rs:2696: timeout zero",
+      "mirrors": "events.rs:2717: timeout zero",
       "replace": [
         {
           "from": "phase: TimedOut, pool: release(s.pool, 2)",
@@ -270,7 +270,7 @@
     {
       "name": "mutant-wait-continues",
       "base": "at-sync",
-      "mirrors": "events.rs:2708: wait continues",
+      "mirrors": "events.rs:2729: wait continues",
       "replace": [
         {
           "from": "val once = s.fixture == Poll and batch.length() > 0",
@@ -452,7 +452,7 @@
     {
       "name": "mutant-skip-grace",
       "base": "at-sync",
-      "mirrors": "events.rs:2694: skip grace",
+      "mirrors": "events.rs:2715: skip grace",
       "replace": [
         {
           "from": "grace: true, phase: TimedOut",
@@ -704,7 +704,7 @@
     {
       "name": "mutant-short-sse",
       "base": "at-sync",
-      "mirrors": "events.rs:2893: short sse",
+      "mirrors": "events.rs:2915: short sse",
       "replace": [
         {
           "from": "pending: if (immediate) [] else matches",

@@ -38,7 +38,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
    See `password_auth.rs:716-732,864-907` and `auth_settings.rs:289-321,452-475`.
 6. **Live streams (D1).** Open SSE streams and `/api/wait` requests subscribe to the token generation watch channel and re-verify the token right after journal subscription.
    Token revocation, password rotation and token expiry close the stream before another event is sent.
-   See `federation/state.rs:24-110,385-388` and `events.rs:2532-2829,2847-3044`.
+   See `federation/state.rs:24-110,385-388` and `events.rs:2601-2851,2869-3076`.
 
 ## Scope and bounds
 
