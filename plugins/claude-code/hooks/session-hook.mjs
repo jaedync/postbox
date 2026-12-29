@@ -74,11 +74,9 @@ async function main() {
     };
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } else if (EVENT === "stop" && inboxCount > 0) {
+    // systemMessage reaches the user only. additionalContext on Stop makes Claude continue, which loops.
     const out = {
-      hookSpecificOutput: {
-        hookEventName: "Stop",
-        additionalContext: `Postbox note: ${inboxCount} thread(s) remain in the human inbox at ${serverUrl}.`,
-      },
+      systemMessage: `Postbox note: ${inboxCount} thread(s) remain in the human inbox at ${serverUrl}.`,
     };
     process.stdout.write(`${JSON.stringify(out)}\n`);
   }
