@@ -15,6 +15,9 @@ import {
   bucketOfThread,
   clampListWidth,
   createInitialState,
+  createLiveRefresh,
+  timelineOf,
+  transitionLiveRefresh,
   formatDeliveryStatus,
   heldThreadId,
   isBulkSelecting,
@@ -2038,4 +2041,87 @@ test('after an answered request leaves the list, j opens the row that took its p
   };
   assert.deepEqual([press(0, 1), press(1, 1), press(3, 1)], [1, 2, 2]);
   assert.deepEqual([press(1, -1), press(3, -1)], [0, 2]);
+});
+
+test('a timeline stays stale until a request that started after the last change answers', () => {
+  const thread = { id: 't', message_count: 1, updated_at: 7 };
+  const messages = [{ id: 'm', reactions: [] }];
+  const load = (state) => ({ type: 'THREAD_MESSAGES_LOADED', threadId: 't', expected: state.threads[0], asked: timelineOf(state, 't') });
+  let state = reduce(createInitialState(), { type: 'THREADS_LOADED', threads: [thread, { ...thread, id: 'other' }] });
+  assert.equal(timelineOf(state, 't').tag, 'Current');
+  state = reduce(state, { type: 'TIMELINES_CHANGED', threadId: 't' });
+  assert.deepEqual([timelineOf(state, 't').tag, timelineOf(state, 'other').tag], ['Stale', 'Current']);
+  const first = load(state);
+  state = reduce(state, { type: 'TIMELINES_CHANGED', threadId: 't' });
+  state = reduce(state, { ...first, messages, reads: [{ handle: 'qa', last_read_message_id: 'm' }] });
+  assert.deepEqual([state.threads[0].messages, state.threads[0].reads.length], [messages, 1], 'its posts are still newer than those on screen');
+  assert.equal(timelineOf(state, 't').tag, 'Stale');
+  const second = load(state);
+  // A list of the topics says nothing about reactions.
+  state = reduce(state, { type: 'THREADS_LOADED', threads: [thread] });
+  assert.equal(timelineOf(state, 't').tag, 'Stale');
+  state = reduce(state, { ...second, expected: state.threads[0], messages });
+  assert.equal(timelineOf(state, 't').tag, 'Current');
+  assert.equal(state.threads[0].reads.length, 1, 'an answer without read marks keeps the known ones');
+  // The stream lost events, so each topic can have changed.
+  state = reduce(state, { type: 'TIMELINES_CHANGED' });
+  assert.equal(timelineOf(state, 't').tag, 'Stale');
+  assert.deepEqual(reduce(state, { type: 'SYNC_AUTH_REQUIRED' }).timelines, {});
+});
+
+test('live events in each order lead to one refresh that covers them, and none runs during a submit', () => {
+  let seed = 31;
+  const next = (limit) => { seed = (seed * 48271) % 2147483647; return seed % limit; };
+  for (let round = 0; round < 500; round += 1) {
+    const timers = new Map();
+    let made = 0, submits = 0;
+    // What changed since the last refresh that started.
+    let open = { lists: false, activity: false };
+    const refreshed = (scope) => {
+      assert.equal(submits, 0, 'a new list would take the form of the reader away');
+      if (open.activity) assert.equal(scope.activity, true, 'the agents changed too');
+      open = { lists: false, activity: false };
+    };
+    const live = createLiveRefresh({
+      isSubmitting: () => submits > 0, run: refreshed,
+      setTimer: (fn) => { timers.set(made += 1, fn); return made; },
+      clearTimer: (id) => assert.ok(timers.delete(id)),
+    });
+    const expire = () => { const [[id, fn]] = timers; timers.delete(id); fn(); };
+    const endSubmit = () => { submits -= 1; if (!submits) { const held = live.submitsEnded(); if (held) refreshed(held); } };
+    for (let step = 0; step < 40; step += 1) {
+      const event = next(7);
+      if (event <= 1) {
+        live.changed(event === 1);
+        open = { lists: true, activity: open.activity || event === 1 };
+      } else if (event === 2) submits += 1;
+      else if (event === 3 && submits) endSubmit();
+      else if (event === 4 && timers.size) expire();
+      else if (event === 5 && !submits) {
+        const covered = live.listStarted();
+        if (covered) refreshed(covered);
+      } else if (event === 6 && submits) {
+        live.listDropped(true);
+        open = { lists: true, activity: true };
+      }
+      assert.ok(timers.size <= 1, 'one timer');
+      assert.ok(!open.lists || timers.size || submits, 'each change has a refresh to come');
+    }
+    while (submits) endSubmit();
+    if (timers.size) expire();
+    assert.deepEqual([open.lists, timers.size], [false, 0]);
+  }
+});
+
+test('the live refresh has three states, and the end of the session clears it', () => {
+  const idle = { tag: 'Idle' }, scope = { activity: true };
+  const scheduled = transitionLiveRefresh(idle, { type: 'CHANGED', activity: true });
+  assert.deepEqual(scheduled, { tag: 'Scheduled', scope });
+  assert.deepEqual(transitionLiveRefresh(scheduled, { type: 'CHANGED', activity: false }), { tag: 'Scheduled', scope }, 'a smaller change keeps the scope');
+  const held = transitionLiveRefresh(scheduled, { type: 'DUE', submitting: true });
+  assert.deepEqual(held, { tag: 'HeldBySubmit', scope });
+  assert.equal(transitionLiveRefresh(held, { type: 'LIST_STARTED' }), held, 'the page drops that list too');
+  assert.deepEqual(transitionLiveRefresh(held, { type: 'SUBMITS_ENDED' }), idle);
+  for (const refresh of [idle, scheduled, held]) assert.deepEqual(transitionLiveRefresh(refresh, { type: 'STOPPED' }), idle);
+  assert.throws(() => transitionLiveRefresh(idle, { type: 'OTHER' }));
 });

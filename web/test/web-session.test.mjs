@@ -240,7 +240,46 @@ test("a check that began before a sign-in decides nothing after it", async () =>
   await old;
 });
 
-test("a command that gets no answer ends after a time limit", async () => {
+test("a refused command ends at its own time limit, also while the check of the session gets no answer", async () => {
+  const clocks = [];
+  const timeout = AbortSignal.timeout;
+  AbortSignal.timeout = () => { const clock = new AbortController(); clocks.push(clock); return clock.signal; };
+  try {
+    const hub = heldHub();
+    const command = outcome(hub.api.approveDevice("ABCD-1234", { scope: "agent" }));
+    const [limit] = clocks;
+    const later = outcome(hub.api.getMe());
+    await hub.take("/api/me").answer(200, {});
+    assert.equal(await later, "ok");
+    await hub.take("/api/auth/device/approve").answer(401);
+    await tick();
+    const check = hub.held.find((request) => request.url === "/api/threads");
+    assert.ok(check.options.signal, "the check has a time limit of its own");
+    limit.abort(new DOMException("late", "TimeoutError"));
+    assert.match((await command).message, /did not answer/);
+    assert.equal(hub.ended.length, 0, "no answer decides nothing");
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+});
+
+test("a refused command ends at its own time limit, also while the LAN session gets no answer", async () => {
+  const limits = [];
+  const timeout = AbortSignal.timeout;
+  AbortSignal.timeout = () => { const limit = new AbortController(); limits.push(limit); return limit.signal; };
+  try {
+    const api = createApiClient({ fetchImpl: (url) => url === LAN_SESSION ? new Promise(() => {}) : Promise.resolve(json(401)) });
+    const command = outcome(api.followTopic("t-1", true));
+    await tick();
+    assert.equal(limits.length, 2, "the command and the LAN session");
+    limits[0].abort(new DOMException("late", "TimeoutError"));
+    assert.match((await command).message, /did not answer/);
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+});
+
+test("a command, a library page or a discussion that gets no answer ends after a time limit", async () => {
   const limits = [];
   const timeout = AbortSignal.timeout;
   AbortSignal.timeout = (ms) => { limits.push(ms); return AbortSignal.abort(new DOMException("late", "TimeoutError")); };
@@ -252,6 +291,11 @@ test("a command that gets no answer ends after a time limit", async () => {
       answers: () => api.submitArtifactAnswers("a-1", { answers: {} }),
       artifactRead: () => api.markArtifactRead("a-1", 1), threadRead: () => api.markThreadRead("t-1"),
       token: () => api.createToken({ scope: "agent", label: "ci" }), signOut: () => api.logout(),
+      reaction: () => api.toggleReaction("t-1", "m-1", "👍"), follow: () => api.followTopic("t-1", true),
+      approve: () => api.approveDevice("ABCD-1234", { scope: "agent" }), deny: () => api.denyDevice("ABCD-1234"),
+      revoke: () => api.revokeToken("tok-1"), comment: () => api.addArtifactComment("a-1", "block", "b-1", "Good."),
+      hunk: () => api.reviewHunk("a-1", "h-1", "accept", 1), gallery: () => api.decideGalleryItem("a-1", "i-1", "pick", 1),
+      library: () => api.listLibrary({ type: "page" }), discussion: () => api.getThreadTimeline("t-1"), posts: () => api.listMessages("t-1"),
     };
     for (const [name, call] of Object.entries(calls)) {
       limits.length = 0;

@@ -2001,21 +2001,21 @@ function messageEntry(key, kind, data, at, readers = []) {
   };
 }
 
-function buildForumTopicTimeline(topic, { threadMessagesById, onLoadThread, container }) {
+function buildForumTopicTimeline(topic, { threadMessagesById, timelines, onLoadThread, container }) {
   const timeline = [];
   const auditEventKinds = new Set();
   let needsLoad = false;
   if (topic.source === "thread" && topic.thread) {
     const { messages, events, reads } = resolveThreadTimeline(topic.thread, threadMessagesById);
-    needsLoad =
-      messages.length < Number(topic.thread.message_count || 0) &&
-      typeof onLoadThread === "function";
+    needsLoad = typeof onLoadThread === "function" &&
+      (messages.length < Number(topic.thread.message_count || 0) || timelines[topic.threadId]?.tag === "Stale");
 
     if (needsLoad) {
       const loads = container._loadedForumThreads ??= new Map();
       const key = [topic.thread.updated_at, topic.thread.message_count, messages.length].join(':');
       // A local reaction replaces the array without changing the post count.
       // It invalidates the earlier response, so start a replacement now.
+      // A change on the hub waits for the running load, whose answer replaces the array too.
       const pending = loads.get(topic.threadId);
       if (pending?.key !== key || pending.messages !== topic.thread.messages) {
         const request = { key, messages: topic.thread.messages };
@@ -2086,11 +2086,13 @@ function buildForumTopicTimeline(topic, { threadMessagesById, onLoadThread, cont
 function reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
   peerIndex,
   threadMessagesById,
+  timelines,
   callbacks,
   container,
 }) {
   const { timeline, needsLoad } = buildForumTopicTimeline(topic, {
     threadMessagesById,
+    timelines,
     onLoadThread: callbacks.onLoadThread,
     container,
   });
@@ -2267,6 +2269,7 @@ function renderForumTopicStage(
     wide,
     peerIndex,
     threadMessagesById,
+    timelines,
     callbacks,
     container,
   },
@@ -2326,6 +2329,7 @@ function renderForumTopicStage(
   reconcileForumStreamNodes(stream, streamMap, emptyRef, topic, {
     peerIndex,
     threadMessagesById,
+    timelines,
     callbacks,
     container,
   });
@@ -2522,6 +2526,7 @@ export function renderAgentsWorkspace(
     linkHold = { tag: 'None' },
     highlightedAgent = null,
     threadMessagesById = null,
+    timelines = {},
     wide = true,
     onToggleAgent,
     onSetMode,
@@ -2801,7 +2806,7 @@ export function renderAgentsWorkspace(
     return;
   }
   const ctrl = fs.stageCtrl;
-  const options = { wide, peerIndex, threadMessagesById, callbacks: st.callbacks, container };
+  const options = { wide, peerIndex, threadMessagesById, timelines, callbacks: st.callbacks, container };
   if (ctrl?.topicKey !== activeTopic.key || Boolean(ctrl.composer) !== canReplyToTopic(activeTopic, st.callbacks)) {
     if (!fs.stage) {
       fs.stage = el("section", "agents-stage");

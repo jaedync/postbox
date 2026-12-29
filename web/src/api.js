@@ -26,7 +26,7 @@ const SSE_EVENT_NAMES = [
 
 const LAN_SESSION_TIMEOUT_MS = 10_000;
 // An update of the page and the next press on the same button wait for a command.
-const COMMAND_TIMEOUT_MS = 60_000;
+export const COMMAND_TIMEOUT_MS = 60_000;
 
 /**
  * The sign-in of this page. SigningIn: the page has credentials, and no answer proved them yet. SignedIn: the hub
@@ -1067,6 +1067,16 @@ export function isTransientError(err) {
 const NO_ANSWER = "The hub did not answer. Try again.";
 
 // Each browser has its own text for a lost connection ("Load failed" in Safari), and the page shows it.
+/** Waits for `answer`, but not after `signal` aborts: another request can own that answer, with a later time limit. */
+export function untilAborted(answer, signal) {
+  if (!signal) return answer;
+  return Promise.race([answer, new Promise((_, reject) => {
+    const stop = () => reject(namedNetworkError(signal.reason));
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  })]);
+}
+
 function namedNetworkError(err) {
   if (!(err instanceof TypeError) && err?.name !== "TimeoutError") return err;
   return Object.assign(new TypeError(NO_ANSWER), { cause: err });
@@ -1750,7 +1760,8 @@ export function createApiClient({
     // A check that began before this sign-in says nothing about it.
     if (listCheck?.epoch === epoch) return listCheck.answer;
     const check = { epoch };
-    check.answer = requestJson("/api/threads", {}, { decides: true })
+    // Each refused request waits for this answer.
+    check.answer = requestJson("/api/threads", { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) }, { decides: true })
       .catch((err) => {
         if (!err?.sessionEnded) console.warn("Could not check the session.", err?.status || err?.name);
       })
@@ -1763,7 +1774,7 @@ export function createApiClient({
    * The one place that reads a refused session. `decides` marks the list and the event ticket: each signed-in page
    * may read them, so a 403 also asks for another sign-in.
    */
-  async function readSession(res, { epoch, order, decides }) {
+  async function readSession(res, { epoch, order, decides, signal }) {
     if (res.ok && session.epoch === epoch) {
       newestAccepted = Math.max(newestAccepted, order);
       moveSession("Accepted", epoch);
@@ -1773,7 +1784,7 @@ export function createApiClient({
       return res;
     }
     // The hub accepted a newer request, so this answer can be from before a new cookie.
-    if (!decides && session.epoch === epoch && order < newestAccepted) await checkWithList();
+    if (!decides && session.epoch === epoch && order < newestAccepted) await untilAborted(checkWithList(), signal);
     else if (moveSession("Refused", epoch)) onSessionEnded?.();
     if (session.epoch !== epoch || session.tag === "SignedOut") endedAnswers.add(res);
     return res;
@@ -1831,10 +1842,10 @@ export function createApiClient({
       order = ++sentCount;
       return send();
     };
-    const read = (res) => readSession(res, { epoch, order, decides });
+    const read = (res) => readSession(res, { epoch, order, decides, signal });
     if (!token && (lan.tag === "Missing" || lan.before === "Missing")) {
       // Do not ask while the scripts still load. Their answers vary by cookie, so WebKit then gets app.js twice.
-      const opened = await sharedLanSession();
+      const opened = await untilAborted(sharedLanSession(), signal);
       signal?.throwIfAborted();
       if (session.epoch !== epoch) throw Object.assign(new Error("The sign-in changed."), { sessionEnded: true });
       // After a refusal the 401 of the request itself opens the sign-in screen.
@@ -1844,7 +1855,7 @@ export function createApiClient({
     const res = await attempt();
     // A request of an older sign-in must not run again for the person who signed in after it.
     if (res.status !== 401 || session.epoch !== epoch) return read(res);
-    if (lan.grants === grantsAtStart && !(await sharedLanSession())) return read(res);
+    if (lan.grants === grantsAtStart && !(await untilAborted(sharedLanSession(), signal))) return read(res);
     signal?.throwIfAborted();
     if (session.epoch !== epoch) return read(res);
     // The server reads a bearer token before the session cookie, so a refused token must go.
@@ -1939,9 +1950,7 @@ export function createApiClient({
       });
     },
     async followTopic(threadId, following) {
-      return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/follow', {
-        method:'POST', body:JSON.stringify({following}),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/follow`, 'POST', { following });
     },
     async getThread(threadId) {
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}`);
@@ -2001,16 +2010,10 @@ export function createApiClient({
       if (opts?.scope) payload.scope = opts.scope;
       if (opts?.label) payload.label = opts.label;
       if (opts?.principal_id) payload.principal_id = opts.principal_id;
-      return requestJson("/api/auth/device/approve", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
+      return requestCommand("/api/auth/device/approve", "POST", payload);
     },
     async denyDevice(userCode) {
-      return requestJson("/api/auth/device/deny", {
-        method: "POST",
-        body: JSON.stringify({ user_code: String(userCode || "").trim().toUpperCase() }),
-      });
+      return requestCommand("/api/auth/device/deny", "POST", { user_code: String(userCode || "").trim().toUpperCase() });
     },
     async listTokens() {
       const data = await requestJson("/api/tokens");
@@ -2026,9 +2029,7 @@ export function createApiClient({
       return requestCommand("/api/tokens", "POST", payload);
     },
     async revokeToken(tokenId) {
-      return requestJson(`/api/tokens/${encodeURIComponent(tokenId)}`, {
-        method: "DELETE",
-      });
+      return requestCommand(`/api/tokens/${encodeURIComponent(tokenId)}`, "DELETE");
     },
     async getAdminStatus() {
       try {
@@ -2050,7 +2051,8 @@ export function createApiClient({
     },
     async listLibrary({ type, q, before } = {}) {
       const query = new URLSearchParams(Object.entries({ type, q, before }).filter(([, value]) => value));
-      return requestJson(`/api/library${query.size ? `?${query}` : ''}`);
+      // The library sends its next request after this one, so this one must end.
+      return requestJson(`/api/library${query.size ? `?${query}` : ''}`, { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) });
     },
     async getArtifact(artifactId, rev) {
       return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}${rev ? `?rev=${Number(rev)}` : ''}`);
@@ -2183,7 +2185,7 @@ export function createApiClient({
     },
     async listMessages(threadId) {
       try {
-        const data = await requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`);
+        const data = await requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) });
         return Array.isArray(data) ? data : [];
       } catch (err) {
         if (err?.status === 404 || err?.status === 405) return [];
@@ -2192,7 +2194,8 @@ export function createApiClient({
     },
     async getThreadTimeline(threadId) {
       try {
-        return await requestJson(`/api/threads/${encodeURIComponent(threadId)}/timeline`);
+        // A change that comes now waits for this answer, so this request must end.
+        return await requestJson(`/api/threads/${encodeURIComponent(threadId)}/timeline`, { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) });
       } catch (err) {
         if (err?.status === 404 || err?.status === 405) {
           const messages = await this.listMessages(threadId);
@@ -2202,13 +2205,8 @@ export function createApiClient({
       }
     },
     async toggleReaction(threadId, messageId, emoji) {
-      return requestJson(
-        `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/reactions`,
-        {
-          method: "POST",
-          body: JSON.stringify({ emoji }),
-        },
-      );
+      return requestCommand(
+        `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/reactions`, "POST", { emoji });
     },
     async markArtifactRead(artifactId, rev) {
       return requestCommand(`/api/artifacts/${encodeURIComponent(artifactId)}/read`, 'POST', { artifact_rev: rev });
@@ -2228,35 +2226,22 @@ export function createApiClient({
       if (artifactRev != null) {
         body.artifact_rev = artifactRev;
       }
-      return requestJson(
-        `/api/artifacts/${encodeURIComponent(artifactId)}/hunks/${encodeURIComponent(hunkId)}/review`,
-        {
-          method: "POST",
-          body: JSON.stringify(body),
-        },
-      );
+      return requestCommand(
+        `/api/artifacts/${encodeURIComponent(artifactId)}/hunks/${encodeURIComponent(hunkId)}/review`, "POST", body);
     },
     async decideGalleryItem(artifactId, itemId, action, artifactRev) {
       const body = { action: normalizeGalleryAction(action) };
       if (artifactRev != null) {
         body.artifact_rev = artifactRev;
       }
-      return requestJson(
-        `/api/artifacts/${encodeURIComponent(artifactId)}/gallery/${encodeURIComponent(itemId)}/decide`,
-        {
-          method: "POST",
-          body: JSON.stringify(body),
-        },
-      );
+      return requestCommand(
+        `/api/artifacts/${encodeURIComponent(artifactId)}/gallery/${encodeURIComponent(itemId)}/decide`, "POST", body);
     },
     async addArtifactComment(artifactId, anchorKind, anchorTarget, body) {
-      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/comments`, {
-        method: "POST",
-        body: JSON.stringify({
-          anchor_kind: anchorKind,
-          anchor_target: anchorTarget,
-          body,
-        }),
+      return requestCommand(`/api/artifacts/${encodeURIComponent(artifactId)}/comments`, "POST", {
+        anchor_kind: anchorKind,
+        anchor_target: anchorTarget,
+        body,
       });
     },
     async submitArtifactAnswers(artifactId, payload) {

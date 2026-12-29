@@ -1,132 +1,10 @@
 // The end of a session, Sign out, a failed list and an update of the UI, with touch at the iPhone and iPad sizes.
-// Use the Playwright and WebKit overrides from touch_gate.mjs.
 // Run: node --test web/test/session_webkit.mjs
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { loadPlaywright, startUxMockServer } from './ux_stability_gate.mjs';
-import { makeTouchData } from './touch_gate.mjs';
-import { cancelledFetch } from './webkit-errors.mjs';
+import { NEWER, gate, json, now, profiles, row, scenarios } from './session_hub.mjs';
 
-const { webkit, devices } = await loadPlaywright();
-const root = process.env.TOUCH_WEB_ROOT || fileURLToPath(new URL('../', import.meta.url));
-const shots = process.env.SESSION_SHOTS;
-if (shots) mkdirSync(shots, { recursive: true });
-const browser = await webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER, headless: true });
-after(() => browser.close());
-
-const BOOTED = 'aaaaaaaa11111111';
-const NEWER = 'bbbbbbbb22222222';
-const gate = '#auth-password-input';
-const row = (id) => `.thread-row[data-thread-id="${id}"]`;
-const json = (status, body = {}) => ({ status, json: body });
-const now = () => Math.floor(Date.now() / 1000);
-
-function fixture() {
-  const data = makeTouchData();
-  // Four short topics fit one screen, so a tap needs no scroll.
-  data.threads = data.threads.slice(2, 6).map((thread) => ({ ...thread, summary: 'Short note.' }));
-  data.threads.unshift({
-    id: 'ask', title: 'Approve the release', summary: 'One question.', updated_at: now(), message_count: 0,
-    artifact_id: 'ask-form', artifact_kind: 'form', artifact_rev: 1, artifact_server_rev: 1, participants: [],
-    record: { state: { phase: 'inbox' }, approval: { pending: true } }, delivery: { stage: 'waiting_human', artifact_id: 'ask-form' },
-  });
-  data.timelines.ask = { messages: [], participants: [], events: [], reads: [] };
-  data.artifacts['ask-form'] = {
-    artifact: { id: 'ask-form', title: 'Approve the release', thread_id: 'ask', kind: 'form', current_rev: 1, server_rev: 1 },
-    revision: { rev: 1, payload: { fields: [{ id: 'notes', kind: 'text', label: 'Notes' }] } },
-  };
-  return data;
-}
-
-/** The mock hub, with a session that the test can end and a UI version that it can change. */
-async function openHub(profile) {
-  const data = fixture();
-  const mock = await startUxMockServer(root, data);
-  const page = await browser.newPage({ ...devices[profile], serviceWorkers: 'block' });
-  page.setDefaultTimeout(5000);
-  const hub = { data, mock, page, ended: false, endsAt: null, version: null, answers: new Map(), sent: [], errors: [] };
-  page.on('pageerror', (error) => { if (!cancelledFetch(error)) hub.errors.push(error.message); });
-  await page.route((url) => url.pathname === '/', async (route) => {
-    const res = await route.fetch();
-    await route.fulfill({ response: res, body: (await res.text()).replaceAll('__POSTBOX_UI_VERSION__', BOOTED) });
-  });
-  await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
-    const request = route.request();
-    const { pathname } = new URL(request.url());
-    if (request.method() !== 'GET') hub.sent.push(pathname);
-    if (request.method() !== 'GET' && hub.endsAt?.test(`${request.method()} ${pathname}`)) hub.ended = true;
-    const answer = await hub.answers.get(pathname)?.(route);
-    if (answer) return route.fulfill(answer);
-    if (pathname === '/api/auth/lan-session') return route.fulfill(json(403, { error: 'sign in with the password' }));
-    if (pathname === '/api/auth/login') hub.ended = false;
-    else if (hub.ended) return route.fulfill(json(401, { error: 'unauthorized' }));
-    if (pathname === '/api/events' || !hub.version) return route.fallback();
-    const res = await route.fetch();
-    return route.fulfill({ response: res, headers: { ...res.headers(), 'x-postbox-ui-version': hub.version } });
-  });
-  await page.goto(`${mock.url}/`);
-  await page.locator(row('review-2')).waitFor();
-  await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
-  await page.evaluate(() => { window.firstDocument = true; });
-  hub.notice = page.locator('#notice-bar');
-  hub.sentTo = (part) => hub.sent.filter((path) => path.endsWith(part));
-  hub.reloaded = () => page.waitForFunction(() => !window.firstDocument && document.documentElement.dataset.startup === 'ready');
-  hub.sameDocument = () => page.evaluate(() => window.firstDocument === true);
-  hub.openTopic = async (id) => {
-    await page.evaluate((to) => { location.hash = to; }, `#/thread/${id}`);
-    await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
-  };
-  hub.tapTopic = async (id) => {
-    await page.locator(`${row(id)} .thread-row-main`).tap();
-    await page.locator(`.thread-detail[data-thread-id="${id}"]`).waitFor();
-  };
-  hub.select = async (...ids) => {
-    await page.locator('.mail-select-toggle-btn').filter({ visible: true }).first().tap();
-    for (const id of ids) await page.locator(`${row(id)} .row-check-btn`).tap();
-  };
-  hub.bulk = (name) => page.locator('.bulk-command').filter({ hasText: name }).tap();
-  hub.signIn = async () => {
-    await page.locator(gate).fill('secret');
-    await page.locator('.auth-submit-btn').tap();
-    await page.locator(gate).waitFor({ state: 'detached' });
-  };
-  hub.settings = async () => {
-    await page.evaluate(() => { location.hash = '#/settings'; });
-    await page.locator('#settings-signout-btn').waitFor();
-  };
-  /** The page reads a newer version from another answer of the hub. */
-  hub.announce = async () => {
-    hub.version = NEWER;
-    const read = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/threads');
-    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
-    await (await read).finished();
-    await page.waitForTimeout(300);
-  };
-  hub.shot = async (name) => {
-    if (!shots) return;
-    // A notice or a screen that still moves in is not what the reader sees.
-    await page.waitForTimeout(500);
-    await page.screenshot({ path: join(shots, `${profile.replaceAll(' ', '-')}-${name}.png`) });
-  };
-  return hub;
-}
-
-for (const profile of ['iPhone 15', 'iPad Pro 11']) {
-  const scenario = (name, run) => test(`${profile}: ${name}`, async () => {
-    const hub = await openHub(profile);
-    try {
-      await run(hub);
-      assert.deepEqual(hub.errors, []);
-    } finally {
-      // A request that still runs has no page to answer.
-      await hub.page.unrouteAll({ behavior: 'ignoreErrors' });
-      await hub.page.close();
-      hub.mock.closeAll();
-    }
-  });
+for (const profile of profiles) {
+  const scenario = scenarios(profile);
 
   for (const [name, act] of [
     ['Snooze', async (hub) => { await hub.openTopic('review-2'); await hub.page.locator('.thread-snooze-btn').tap(); }],
@@ -328,6 +206,37 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
     await hub.reloaded();
   });
+
+  for (const [name, open, press] of [
+    // A tap opens the topic, because an update waits while the page shows an opened link.
+    ['a reaction', async (hub) => { await hub.tapTopic('review-2'); await hub.page.locator('.reaction-trigger-btn').first().tap(); }, '.reaction-picker button'],
+    ['a reaction in Agents', async (hub) => { await hub.openConversation('review-2'); await hub.page.locator('.reaction-trigger-btn').first().tap(); }, '.reaction-picker button'],
+    ['Follow', (hub) => hub.openConversation('review-2'), '.follow-topic'],
+    ['a device approval', (hub) => hub.settings(), '.device-approve-btn'],
+    ['a device denial', (hub) => hub.settings(), '.device-deny-btn'],
+    ['a token revoke', (hub) => hub.settings(), '.token-revoke-btn'],
+    ['a review of a change', (hub) => hub.openArtifact('diff', { files: [{ new_path: 'limits.toml', hunks: [{ id: 'h-1', header: '@@ -1 +1 @@', lines: [{ kind: 'add', text: 'timeout = 5' }] }] }] }), '.diff-hunk-actions .btn'],
+    ['a choice in a gallery', (hub) => hub.openArtifact('gallery', { items: [{ id: 'g-1', title: 'Study', swatch: '#faf6f1' }] }), '.gallery-pick'],
+  ]) {
+    scenario(`the error of ${name} stays on the page before an update`, async (hub) => {
+      const { page } = hub;
+      hub.answers.set('/api/auth/devices', () => json(200, { devices: [{ user_code: 'ABCD-1234', label: 'laptop', scope: 'agent' }] }));
+      hub.answers.set('/api/tokens', () => json(200, [{ id: 'tok-1', label: 'build-agent', scope: 'agent', principal_id: 'ci', status: 'active' }]));
+      await open(hub);
+      hub.refuses = /\/(reactions|follow|approve|deny|review|decide)$|\/api\/tokens\/tok-1$/;
+      const button = page.locator(press).first();
+      await button.tap();
+      await hub.notice.getByText('disk full').waitFor();
+      // The reader can press the same button again.
+      if (!name.includes('reaction')) assert.equal(await button.isEnabled(), true);
+      hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+      await page.waitForResponse('**/api/activity');
+      assert.match(await hub.notice.innerText(), /disk full/);
+      assert.ok(await hub.sameDocument());
+      await hub.notice.getByRole('button', { name: 'Dismiss' }).tap();
+      await hub.reloaded();
+    });
+  }
 
   scenario('the error of a token that the hub did not make stays before an update', async (hub) => {
     const { page } = hub;

@@ -47,6 +47,91 @@ export function acceptsTimeline(expected, latest, messages) {
     messages.length >= (latest.messages?.length ?? 0);
 }
 
+const CURRENT_TIMELINE = Object.freeze({ tag: 'Current' });
+
+/**
+ * The loaded posts of a thread against the hub: Current, or Stale after a change that the post count does not show,
+ * such as a reaction or a read mark. Each change makes a new Stale object. So the answer to a request ends it only when
+ * the request started after the last change (`asked` is the state at that start).
+ */
+export function transitionTimeline(timeline, event) {
+  switch (event.type) {
+    case 'CHANGED':
+      return { tag: 'Stale' };
+    case 'LOADED':
+      return timeline === event.asked ? CURRENT_TIMELINE : timeline;
+    default:
+      throw new Error(`Unknown timeline event: ${event.type}`);
+  }
+}
+
+export const timelineOf = (state, threadId) => state.timelines[threadId] ?? CURRENT_TIMELINE;
+
+const NO_REFRESH = Object.freeze({ tag: 'Idle' });
+
+/**
+ * The refresh that follows live events: Idle, Scheduled (its timer runs) or HeldBySubmit (a form answer is on its way,
+ * and a new list would take its form away). `scope.activity`: the agents and their activity change too.
+ */
+export function transitionLiveRefresh(refresh, event) {
+  const scope = { activity: Boolean(refresh.scope?.activity || event.activity) };
+  switch (event.type) {
+    case 'CHANGED':
+      return { tag: event.submitting ? 'HeldBySubmit' : 'Scheduled', scope };
+    case 'DUE':
+      if (refresh.tag !== 'Scheduled') return refresh;
+      return event.submitting ? { tag: 'HeldBySubmit', scope } : NO_REFRESH;
+    // A new list covers the events before it.
+    case 'LIST_STARTED':
+      return refresh.tag === 'Scheduled' ? NO_REFRESH : refresh;
+    // The answer to a list came during a submit, so the page dropped it.
+    case 'LIST_DROPPED':
+      return { tag: 'HeldBySubmit', scope };
+    case 'SUBMITS_ENDED':
+      return refresh.tag === 'HeldBySubmit' ? NO_REFRESH : refresh;
+    case 'STOPPED':
+      return NO_REFRESH;
+    default:
+      throw new Error(`Unknown live refresh event: ${event.type}`);
+  }
+}
+
+const LIVE_REFRESH_MS = 120;
+
+/** One timer collects the live events of a moment. `run` gets the scope of all of them. */
+export function createLiveRefresh({
+  isSubmitting,
+  run,
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+}) {
+  let refresh = NO_REFRESH;
+  let timer = null;
+  /** Returns the scope that the caller must refresh now, or null. */
+  function move(event) {
+    const before = refresh;
+    refresh = transitionLiveRefresh(before, event);
+    if (refresh.tag === 'Scheduled') timer ??= setTimer(due, LIVE_REFRESH_MS);
+    else if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+    return refresh.tag === 'Idle' && before.tag !== 'Idle' ? before.scope : null;
+  }
+  function due() {
+    timer = null;
+    const scope = move({ type: 'DUE', submitting: isSubmitting() });
+    if (scope) run(scope);
+  }
+  return {
+    changed: (activity) => void move({ type: 'CHANGED', activity, submitting: isSubmitting() }),
+    listStarted: () => move({ type: 'LIST_STARTED' }),
+    listDropped: (activity) => void move({ type: 'LIST_DROPPED', activity }),
+    submitsEnded: () => move({ type: 'SUBMITS_ENDED' }),
+    stop: () => void move({ type: 'STOPPED' }),
+  };
+}
+
 export function viewportForWidth(width = 768) {
   return width >= 1024 ? "split" : width >= 768 ? "tablet" : "phone";
 }
@@ -170,6 +255,7 @@ export function createInitialState(overrides = {}) {
     activity: [],
     threads: [],
     trashedThreads: [],
+    timelines: {},
     selectedIndex: 0,
     activeThreadId: null,
     selectedIds: [],
@@ -1423,11 +1509,21 @@ function reduceWorkspace(state, action) {
     }
 
     case "THREAD_MESSAGES_LOADED": {
-      const { threadId, expected, messages } = action;
+      const { threadId, expected, asked, messages, reads } = action;
       const latest = state.threads.find(t => t.id === threadId);
       if (state.sync.tag === 'AuthRequired' || !acceptsTimeline(expected, latest, messages)) return state;
-      const threads = updateThreadById(state.threads, threadId, t => ({ ...t, messages: [...messages] }));
-      return { ...state, threads };
+      const threads = updateThreadById(state.threads, threadId, t => ({ ...t, messages: [...messages], reads: Array.isArray(reads) ? reads : t.reads }));
+      const timeline = transitionTimeline(timelineOf(state, threadId), { type: 'LOADED', asked });
+      return { ...state, threads, timelines: { ...state.timelines, [threadId]: timeline } };
+    }
+
+    // Without a thread, the page missed events, so the posts of each thread can be old.
+    case "TIMELINES_CHANGED": {
+      const timelines = { ...state.timelines };
+      for (const { id } of state.threads) {
+        if (action.threadId == null || action.threadId === id) timelines[id] = transitionTimeline(timelineOf(state, id), { type: 'CHANGED' });
+      }
+      return { ...state, timelines };
     }
 
     case "CALM_LOADING":
@@ -1475,6 +1571,7 @@ function reduceWorkspace(state, action) {
         // The next reader can be another person, or nobody.
         threads: [],
         trashedThreads: [],
+        timelines: {},
         peers: [],
         activity: [],
         selectedIds: [],
