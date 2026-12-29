@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after } from 'node:test';
 import { loadPlaywright } from './ux_stability_gate.mjs';
+import { webFromDisk } from './web_dir.mjs';
 import { cancelledFetch } from './webkit-errors.mjs';
 
 const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
@@ -64,6 +65,7 @@ export const devicesUnderTest = {
 
 export async function signedIn(t, profile) {
   const page = await browser.newPage({ ...devicesUnderTest[profile], serviceWorkers: 'block' });
+  await webFromDisk(page.context());
   page.setDefaultTimeout(12_000);
   const errors = [];
   // `serviceWorkers: 'block'` runs a script in each frame, and that script fails in a sandboxed frame.

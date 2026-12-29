@@ -17,23 +17,48 @@ async function hub(t, profile, options) {
   return { server, page };
 }
 
-test('desktop: the chosen plate moves to the new row and rests on the row itself', async (t) => {
-  const { page } = await hub(t, 'desktop');
+/** Records each movement of the page and each forced layout, from the first script on. */
+const watch = async (page) => page.addInitScript(() => {
+  window.moves = new Map();
+  window.layouts = 0;
+  const { get } = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { get() { window.layouts += 1; return get.call(this); } });
+  const look = () => {
+    for (const { effect, transitionProperty, animationName } of document.getAnimations()) {
+      // The cold-start wordmark reveal precedes user input and is not an interactive press motion.
+      if (effect.target?.closest?.('#startup')) continue;
+      const { duration, delay, iterations } = effect.getComputedTiming();
+      const what = effect.target?.className + ' ' + (effect.pseudoElement ?? '') + ' ' + (transitionProperty ?? animationName ?? 'animate');
+      if (iterations === 1) window.moves.set(what, duration + delay);
+    }
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+});
+const longMoves = (page) => page.evaluate(() => [...window.moves].filter(([, ms]) => ms > 150));
+
+test('desktop: the new row has its plate in the first frame, and no late work follows a choice', async (t) => {
+  const { page } = await hub(t, 'desktop', { prepare: watch });
   await rowOf(page, 'First topic').locator('.thread-row-main').click();
+  // Move the pointer off First topic so :hover does not tint its plate after programmatic selection.
+  await page.mouse.move(0, 0);
   await atRest(page);
   const places = () => page.locator('.thread-row').evaluateAll((rows) => rows.map((n) => n.offsetTop));
   const before = await places();
-  await page.evaluate(() => {
-    window.glides = 0;
-    new MutationObserver((changes) => {
-      for (const { target } of changes) if (target.classList.contains('is-gliding')) window.glides += 1;
-    }).observe(document.querySelector('.thread-list'), { subtree: true, attributes: true, attributeFilter: ['class'] });
+  const first = await page.evaluate(async () => {
+    const row = [...document.querySelectorAll('.thread-row')].find((n) => n.textContent.includes('Third topic'));
+    window.layouts = 0;
+    row.querySelector('.thread-row-main').click();
+    const chosen = row.classList.contains('is-selected');
+    await new Promise((done) => requestAnimationFrame(done));
+    return { chosen, title: document.querySelector('.thread-detail-title')?.textContent };
   });
-  await rowOf(page, 'Third topic').locator('.thread-row-main').click();
-  await page.waitForFunction(() => window.glides > 0);
+  assert.equal(first.chosen, true, 'the choice shows with the press');
+  assert.match(first.title, /Third topic/, 'and its topic in the first frame');
   assert.deepEqual(await places(), before, 'no row changes its place');
+  await page.waitForTimeout(500);
   await atRest(page);
-  await page.waitForFunction(() => !document.querySelector('.is-gliding'));
+  assert.equal(await page.evaluate(() => window.layouts), 0, 'no forced layout after the choice');
   const color = (title) => plate(page, title).evaluate((n) => getComputedStyle(n).backgroundColor);
   assert.equal(await color('Third topic'), await page.evaluate(() => {
     const probe = document.body.appendChild(document.createElement('i'));
@@ -43,36 +68,55 @@ test('desktop: the chosen plate moves to the new row and rests on the row itself
     return backgroundColor;
   }));
   assert.equal(await color('First topic'), 'rgba(0, 0, 0, 0)');
+  assert.deepEqual(await longMoves(page), []);
 });
 
-for (const profile of ['iPhone 15', 'desktop']) {
-  test(`${profile}: a topic leaves with the press, and a refused request brings it back`, async (t) => {
-    const { page } = await hub(t, profile);
-    let answer;
-    const asked = new Promise((resolve) => { answer = resolve; });
-    let refuse;
-    const refused = new Promise((resolve) => { refuse = resolve; });
-    await page.route('**/api/threads/*/trash', async (route) => {
-      answer();
-      await refused;
-      await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"The hub is busy."}' });
-    }, { times: 1 });
-    if (profile === 'desktop') {
-      await rowOf(page, 'Second topic').locator('.thread-row-main').click();
-      await page.keyboard.press('#');
-    } else {
-      await page.locator('.mail-select-toggle-btn').filter({ visible: true }).first().tap();
-      await rowOf(page, 'Second topic').locator('.row-check-btn').tap();
-      await page.locator('.bulk-command').filter({ hasText: /trash/i }).tap();
-    }
-    await asked;
-    const opacity = () => rowOf(page, 'Second topic').evaluate((n) => Number(getComputedStyle(n).opacity));
-    await page.waitForFunction(() => [...document.querySelectorAll('.thread-row')].some((n) => Number(getComputedStyle(n).opacity) < 0.1));
-    assert.ok(await opacity() < 0.1, 'the row left before the answer of the hub');
-    refuse();
-    await page.getByText('The hub is busy.').waitFor();
-    assert.equal(await opacity(), 1);
-  });
+for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
+  for (const command of ['Snooze', 'Trash']) {
+    test(`${profile}: ${command} acts in the frame of the press, and a refused request brings the topic back`, async (t) => {
+      const { page } = await hub(t, profile, { prepare: watch });
+      let refuse;
+      const refused = new Promise((resolve) => { refuse = resolve; });
+      const asked = [];
+      await page.route(/\/api\/threads\/[^/]+\/(?:trash|command)$/, async (route) => {
+        asked.push(route.request().url());
+        await refused;
+        await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"The hub is busy."}' });
+      });
+      const titles = () => page.locator('.thread-row').evaluateAll((rows) => rows.map((n) => n.querySelector('.thread-row-title, .thread-title, strong')?.textContent ?? n.textContent));
+      const before = await titles();
+      const desktop = profile === 'desktop';
+      if (desktop) await rowOf(page, 'Second topic').locator('.thread-row-main').click();
+      else {
+        await page.locator('.mail-select-toggle-btn').filter({ visible: true }).first().tap();
+        await rowOf(page, 'Second topic').locator('.row-check-btn').tap();
+      }
+      await atRest(page);
+      // The press and its first frame, in the page itself: no timer of the test adds time.
+      const frame = await page.evaluate(async ([command, desktop]) => {
+        window.moves.clear();
+        const { fetch } = window;
+        let sent = 0;
+        window.fetch = (...args) => { sent += /\/api\/threads\/[^/]+\/(?:trash|command)$/.test(String(args[0]?.url ?? args[0])) ? 1 : 0; return fetch.apply(window, args); };
+        if (desktop) document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: command === 'Trash' ? '#' : 's', bubbles: true, cancelable: true }));
+        else [...document.querySelectorAll('.bulk-command')].find((n) => n.textContent.includes(command)).click();
+        await new Promise((done) => requestAnimationFrame(done));
+        window.fetch = fetch;
+        return { sent, listed: [...document.querySelectorAll('.thread-row')].some((n) => n.textContent.includes('Second topic')) };
+      }, [command, desktop]);
+      assert.deepEqual(frame, { sent: 1, listed: false }, 'the request is on its way and the row is gone');
+      if (desktop) assert.doesNotMatch(await page.locator('.thread-detail-title').first().textContent(), /Second topic/, 'the next topic is open');
+      refuse();
+      await page.getByText('The hub is busy.').first().waitFor();
+      await rowOf(page, 'Second topic').waitFor();
+      assert.deepEqual(await titles(), before, 'the topic is back in its place');
+      await atRest(page);
+      assert.equal(await rowOf(page, 'Second topic').evaluate((n) => Number(getComputedStyle(n).opacity)), 1);
+      assert.equal(new Set(asked).size, 1);
+      assert.deepEqual(await longMoves(page), []);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    });
+  }
 }
 
 test('iPhone 15: a topic comes in as a screen, and Back returns the list', async (t) => {
@@ -88,7 +132,7 @@ test('iPhone 15: a topic comes in as a screen, and Back returns the list', async
 });
 
 test('iPhone 15: a sheet that closes is out of reach at once and then gone', async (t) => {
-  const { page } = await hub(t, 'iPhone 15');
+  const { page } = await hub(t, 'iPhone 15', { prepare: watch });
   await rowOf(page, 'Second topic').locator('.thread-row-main').tap();
   const more = page.locator('[aria-haspopup="menu"]').filter({ visible: true }).first();
   await more.tap();
@@ -97,6 +141,7 @@ test('iPhone 15: a sheet that closes is out of reach at once and then gone', asy
   await page.touchscreen.tap(100, 60);
   await page.waitForFunction(() => document.querySelectorAll('.overlay:not([inert])').length === 0);
   await page.locator('.overlay').waitFor({ state: 'detached' });
+  assert.deepEqual(await longMoves(page), []);
 });
 
 test('reduced motion: a choice changes the screen at once', async (t) => {
@@ -104,7 +149,6 @@ test('reduced motion: a choice changes the screen at once', async (t) => {
   await rowOf(page, 'First topic').locator('.thread-row-main').click();
   await rowOf(page, 'Third topic').locator('.thread-row-main').click();
   assert.equal(await moving(page), 0);
-  assert.equal(await page.locator('.is-gliding').count(), 0);
 });
 
 test('desktop: a press at the edge of a control and a press on what is in it both arrive', async (t) => {

@@ -125,3 +125,95 @@ export function guardScrollTaps(node, now = () => performance.now()) {
     true,
   );
 }
+
+/** Work for the next frame. It runs one time, also after many calls in one frame. */
+export function createFrameTask(run, {
+  request = (fn) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(fn) : setTimeout(fn, 0)),
+} = {}) {
+  let waits = false;
+  return {
+    ask() {
+      if (waits) return;
+      waits = true;
+      request(() => {
+        waits = false;
+        run();
+      });
+    },
+  };
+}
+
+/**
+ * Work that a scroll asks for, such as the read mark of a post. It runs when the scroll rests, or after
+ * `maxMs` of a long scroll, so the frames of the scroll do not measure the page. One timer serves all events.
+ */
+export function createScrollRest(run, {
+  restMs = 90,
+  maxMs = 500,
+  now = () => performance.now(),
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+} = {}) {
+  let timer = null;
+  let first = 0;
+  let last = 0;
+  const check = () => {
+    timer = null;
+    const wait = Math.min(last + restMs, first + maxMs) - now();
+    if (wait > 0) timer = setTimer(check, wait);
+    else run();
+  };
+  return {
+    scrolled() {
+      last = now();
+      if (timer !== null) return;
+      first = last;
+      timer = setTimer(check, restMs);
+    },
+    stop() {
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+    },
+  };
+}
+
+/**
+ * Work that follows each key in a field, such as a search in a long document. Fast work runs with the key.
+ * When it takes longer than `limitMs`, or `isLarge` says so before, it waits until the typing pauses.
+ */
+export function createTypingTask(run, {
+  limitMs = 6,
+  waitMs = 120,
+  isLarge = () => false,
+  now = () => performance.now(),
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+} = {}) {
+  let timer = null;
+  let slow = false;
+  const go = () => {
+    timer = null;
+    const start = now();
+    run();
+    slow = now() - start > limitMs;
+  };
+  const stop = () => {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+  };
+  return {
+    typed() {
+      stop();
+      if (slow || isLarge()) timer = setTimer(go, waitMs);
+      else go();
+    },
+    /** Runs the work that waits. Returns false when none waits. */
+    flush() {
+      if (timer === null) return false;
+      stop();
+      go();
+      return true;
+    },
+    stop,
+  };
+}

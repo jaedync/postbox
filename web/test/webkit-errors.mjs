@@ -5,6 +5,6 @@
 // Playwright splits the text at its first colon (splitErrorMessage): the name is
 // "Fetch API cannot load http" and the message is the rest of the address.
 export function cancelledFetch(error) {
-  return /^Fetch API cannot load https?$/.test(String(error?.name || '')) &&
+  return /^(?:Fetch API|EventSource) cannot load https?$/.test(String(error?.name || '')) &&
     /^\/[^\s]+ due to access control checks\.$/.test(String(error?.message || ''));
 }

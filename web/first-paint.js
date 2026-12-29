@@ -124,13 +124,16 @@
       document.head.append(link);
     });
   }
-  // WebKit can use a sheet some milliseconds after its media change.
+  // WebKit can use a sheet some milliseconds after its media change. The first question comes at
+  // once and the next ones follow with the shortest timer, because the app waits for the answer.
+  // A timer and not a frame: a tab in the background draws no frames.
   async function stylesApply() {
     const styles = getComputedStyle(root);
     const applied = key => styles.getPropertyValue(key).trim() === '1';
-    for (let asked = 0; asked < 40; asked++) {
+    const end = Date.now() + 1000;
+    for (let asked = 0; asked < 40 || Date.now() < end; asked++) {
       if (['--postbox-styles','--postbox-agents'].every(applied)) return true;
-      await new Promise(done => setTimeout(done, 25));
+      await new Promise(done => setTimeout(done, 4));
     }
     return false;
   }

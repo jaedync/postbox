@@ -29,8 +29,8 @@ import { createReceiptTracker } from './forum-receipts.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
 import { isPostAddress, leavesPost, nextPostLink, parsePostHash, permitsRead, postHref, revealPost, validLinkId } from './post-links.js';
 import { createCalmController } from "./calm.js";
-import { animateEnter, animateRowExit } from "./motion.js";
-import { enterScreen, trackPlates, trackRows } from "./glide.js";
+import { animateEnter } from "./motion.js";
+import { enterScreen, trackRows } from "./glide.js";
 import { createPaletteController } from "./palette.js";
 import { createProfilePopoverController } from "./profile-popover.js";
 import {
@@ -45,6 +45,7 @@ import {
 } from "./renderers.js";
 import {
   isRequest,
+  listedThreads,
   nextRequest,
   DEFAULT_LIST_WIDTH,
   MAIL_FILTERS,
@@ -88,7 +89,7 @@ import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
 import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
-import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
+import { createKeyGuard, createScrollRest, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
   DEFAULT_FAMILY,
@@ -255,6 +256,14 @@ function el(tag, cls, text) {
   if (cls) node.className = cls;
   if (text != null) node.textContent = text;
   return node;
+}
+
+// Every render sets these on each row and control. A write of the same value still marks the node as changed.
+function setAttr(node, name, value) {
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+function setHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
 }
 
 function setText(node, text) {
@@ -959,7 +968,6 @@ const dom = {
   agentsNavBtn: document.getElementById("nav-agents-btn"),
   agentsNavBadge: document.getElementById("nav-agents-badge"),
   settingsNavBtn: document.getElementById("nav-settings-btn"),
-  settingsDefaultPwDot: document.getElementById("settings-default-pw-dot"),
   mobileTabBar: document.getElementById("mobile-tab-bar"),
   mobileTabMailBadge: document.getElementById("mobile-tab-mail-badge"),
   mobileTabArtifactsBadge: document.getElementById("mobile-tab-artifacts-badge"),
@@ -967,7 +975,6 @@ const dom = {
   sidebarSearch: document.getElementById("sidebar-search"),
   topbarRight: document.getElementById("topbar-right"),
   mobileTabAgentsBadge: document.getElementById("mobile-tab-agents-badge"),
-  mobileTabSettingsDot: document.getElementById("mobile-tab-settings-dot"),
 
   markArtifactsRead: document.getElementById('mark-artifacts-read'),
   headerPaletteBtn: document.getElementById("header-palette-btn"),
@@ -1065,7 +1072,7 @@ const profilePopover = createProfilePopoverController({
       (p) => p && (p.handle === handle || p.address === handle || (!p.handle && p.name === handle)),
     ) || null,
   getOwnerSummary: () => {
-    const counts = mailFilterCounts(state.threads, state.trashedThreads);
+    const counts = mailFilterCounts(listedThreads(state), state.trashedThreads);
     const connectedAgents = (state.peers || []).filter(
       (p) => p && String(p.status || "").toLowerCase() === "online",
     ).length;
@@ -1304,7 +1311,16 @@ let heldRow = null;
 function holdOpenRow() {
   const id = isWideViewport() && !dom.listPane.hidden ? activeThreadOf(state)?.id : null;
   const row = threadRowMap.get(id)?.li;
-  heldRow = row ? { id, offset: rowOffset(row) } : null;
+  heldRow = row ? { id, offset: rowOffset(row), top: dom.listContent.scrollTop } : null;
+  rowsMoved = false;
+}
+let rowsMoved = false; // Rows came, left or got a new size since the last measure.
+/** A scroll moves the row by the way of the scroll, so its frames measure no box. */
+function scrollHeldRow() {
+  if (rowsMoved) return holdOpenRow();
+  if (!heldRow) return;
+  const top = dom.listContent.scrollTop;
+  heldRow = { ...heldRow, offset: heldRow.offset + heldRow.top - top, top };
 }
 const rowOffset = row => row.getBoundingClientRect().top - dom.listContent.getBoundingClientRect().top;
 
@@ -1368,6 +1384,16 @@ function noticeFailure(error, fallback) {
   dispatch({ type: "NOTICE_ERROR", text: error?.message || fallback });
 }
 
+const NOOP_RENDER_ACTIONS = new Set([
+  "READER_ACTING", "READER_ACTED", "READER_ADVANCED",
+  "VIEWER_LOADED", "PASSWORD_STATUS_UPDATED", "TRASH_LOADED",
+]);
+
+/** A key in the search field changes nothing else on the page, as long as no results and no address of a search show. */
+const typesInSearch = (prev, next) =>
+  prev.view.tag === "Search" && next.view.tag === "Search" && prev.view.phase === "Idle" &&
+  postLink.tag === "Idle" && !isSignedOut(next) && searchIsMounted();
+
 function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
@@ -1391,9 +1417,18 @@ function dispatch(action) {
     return;
   }
 
-  // Only the Agents view reads the posts of a stale timeline by itself. Mail reads them after each list.
-  if (action.type === "TIMELINES_CHANGED" && next.view.tag !== "Agents") {
+  // Only the Agents view reads stale timelines, shows agent highlights, or renders the activity feed.
+  if (["TIMELINES_CHANGED", "HIGHLIGHT_AGENT", "ACTIVITY_LOADED"].includes(action.type) && next.view.tag !== "Agents") {
     state = next;
+    return;
+  }
+
+  // A step or refresh that changes nothing in state needs no new render.
+  if (next === prev && !leftPost && NOOP_RENDER_ACTIONS.has(action.type)) return;
+
+  if (action.type === "SEARCH_QUERY_CHANGED" && typesInSearch(prev, next)) {
+    state = next;
+    patchSearchView(next.view);
     return;
   }
 
@@ -1520,8 +1555,6 @@ function dispatch(action) {
 
   const focused = document.activeElement;
   const reading = viewChanged ? null : captureReading(dom.detailPane, postLink.tag === 'Linked');
-  const chosenMoved = viewChanged || prev.activeThreadId !== state.activeThreadId;
-  const settlePlates = chosenMoved ? trackPlates() : null;
   render();
   // Authentication and newer list responses can finish before the first request.
   if (action.type === 'THREADS_LOADED' || state.sync.tag === 'AuthRequired' || state.view.tag === 'Artifact') {
@@ -1538,7 +1571,6 @@ function dispatch(action) {
     for (const done of listWaiters.splice(0)) done();
   }
   syncAttention(action.type === 'THREADS_LOADED' || action.type === 'SYNC_AUTH_REQUIRED');
-  settlePlates?.();
   if (viewChanged) moveScreen(prev, action);
 
   if (pendingScrollRestore) {
@@ -1597,7 +1629,7 @@ function dispatch(action) {
 }
 
 function syncCalm() {
-  const counts = mailFilterCounts(state.threads, state.trashedThreads);
+  const counts = mailFilterCounts(listedThreads(state), state.trashedThreads);
   const filter = activeMailFilter(state);
   const hasHeldThread = Boolean(heldThreadId(state) && activeThreadOf(state));
   const shouldShow =
@@ -1840,6 +1872,7 @@ async function ensureThreadArtifact(threadId) {
   if (!needsArtifact && !needsMessages) return;
 
   artifactLoadsInFlight.add(threadId);
+  if (needsMessages) staleTimelines.delete(threadId);
   let retryCurrent = false;
   // A failure belongs to the visit that started this request, not to a newer one.
   const visitAtStart = postLink.target;
@@ -1874,7 +1907,11 @@ async function ensureThreadArtifact(threadId) {
     if (!needsArtifact || (latest.artifact && latest.artifact !== current.artifact)) loaded = latest.artifact;
     const timeline = (response?.thread_id == null || response.thread_id === threadId) &&
       acceptsTimeline(current, latest, response?.messages) ? response : null;
-    if (timeline) { messagesLoadedFor.add(threadId); messagesFailedFor.delete(threadId); }
+    if (timeline) {
+      // An event that came during the request asks for the posts again at the next list.
+      if (!staleTimelines.has(threadId)) messagesLoadedFor.add(threadId);
+      messagesFailedFor.delete(threadId);
+    }
     else if (response && current !== latest) retryCurrent = activeThreadOf(state)?.id === threadId;
     const hydratedMessages = timeline?.messages ?? null;
     const hydratedEvents = Array.isArray(timeline?.events) ? timeline.events : null;
@@ -2013,15 +2050,20 @@ function moveScreen(prev, action) {
   }
 }
 
-/** The row leaves at once, during the request. A refused request brings it back. */
-function rowLeaving(threadId, direction) {
-  const row = dom.listContent?.querySelector(`.thread-row[data-thread-id="${CSS.escape(threadId)}"]`);
-  const left = row ? animateRowExit(row, { direction, durationMs: 180 }) : Promise.resolve();
-  return {
-    left: () => left.then(() => { closeRowGap = true; }),
-    // A row that this list still shows must not stay invisible.
-    show: () => { if (row?.isConnected) row.getAnimations().forEach((move) => move.cancel()); },
-  };
+/**
+ * The lists show the result of a command with the press, and the hub answers later. A topic that is open in
+ * its own screen closes too. An opened link keeps its topic on the screen until the hub accepts the command.
+ */
+function sendAway(ids, effect, { endsSelection = false } = {}) {
+  const closes = state.view.tag === 'Thread' && ids.includes(state.view.id) &&
+    state.linkHold.tag === 'None' && postLink.tag === 'Idle';
+  closeRowGap = true;
+  dispatch({ type: 'THREADS_LEAVING', ids, effect, endsSelection });
+  closeRowGap = false;
+  const entries = state.leaving;
+  if (closes) dispatch({ type: 'CLOSE_OR_BACK' });
+  // The hub refused: the topic comes back to its place.
+  return { stay: (id) => dispatch({ type: 'THREAD_STAYED', id, entry: entries[id] }) };
 }
 
 let commandsRunning = new Set();
@@ -2110,18 +2152,17 @@ async function sendThreadCommand(threadId, action) {
   const visit = readerActing(threadId, action === 'snooze' ? 'snooze' : null);
   const route = routeSeq;
   const session = commandSession();
-  const row = action === 'snooze' ? rowLeaving(threadId, 'right') : null;
+  const away = action === 'snooze' ? sendAway([threadId], 'snooze') : null;
   try {
     let res;
     try {
       res = await api.sendCommand(threadId, action);
     } catch (err) {
-      row?.show();
+      away?.stay(threadId);
       readerActed(threadId, false, visit);
       throw err;
     }
     readerActed(threadId, true, visit);
-    await row?.left();
     if (session.left()) return;
     const nextState =
       res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
@@ -2133,13 +2174,12 @@ async function sendThreadCommand(threadId, action) {
       // A newer visit (Back, Forward, a link) owns the view now; do not leave it.
       keepVisit: route !== routeSeq,
     });
-    row?.show();
     keepNewerPostVisit(threadId);
     if (route === routeSeq && state.view.tag === "Thread" && state.view.id === threadId && action === "snooze") {
       dispatch({ type: "CLOSE_OR_BACK" });
     }
     readerAdvanced(token, route);
-    const counts = mailFilterCounts(state.threads, state.trashedThreads);
+    const counts = mailFilterCounts(listedThreads(state), state.trashedThreads);
     if (state.view.tag === "Mail" && state.view.filter === "inbox" && counts.inbox === 0) {
       dispatch({ type: "NOTICE_CLEAR" });
     } else {
@@ -2158,10 +2198,12 @@ async function sendBulkCommand(targets, action) {
   const tokens = new Map(action === 'snooze' ? targets.map(id =>
     [id, advanceToken(state, id, { type: 'THREAD_PHASE_CHANGED', id, state: { phase: 'snoozed' } })]) : []);
   const visits = new Map(targets.map(id => [id, readerActing(id, action === 'snooze' ? 'snooze' : null)]));
+  const away = action === 'snooze' ? sendAway(targets, 'snooze', { endsSelection: true }) : null;
   for (const id of targets) {
     // The rest must not run for the next person who signs in.
     const stopped = session.stopped();
     if (stopped) {
+      away?.stay(id);
       readerActed(id, false, visits.get(id));
       lastError ??= stopped;
       continue;
@@ -2183,12 +2225,14 @@ async function sendBulkCommand(targets, action) {
       readerAdvanced(tokens.get(id), route);
       okCount += 1;
     } catch (err) {
+      away?.stay(id);
       readerActed(id, false, visits.get(id));
       lastError = err;
     }
   }
   if (session.left()) return;
-  dispatch({ type: "BULK_CLEAR" });
+  // The reader can already choose other topics while a Snooze runs.
+  if (!away) dispatch({ type: "BULK_CLEAR" });
   if (lastError && okCount === 0) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
   } else if (okCount > 0) {
@@ -2208,26 +2252,26 @@ async function trashThreads(targets) {
   const session = commandSession();
   const trashedIds = [];
   let lastError = null;
+  const away = sendAway(targets, 'trash', { endsSelection: true });
 
   for (const id of targets) {
     const stopped = session.stopped();
     if (stopped) {
+      away.stay(id);
       readerActed(id, false, visits.get(id));
       lastError ??= stopped;
       continue;
     }
-    const row = targets.length === 1 ? rowLeaving(id, 'left') : null;
     try {
       let res;
       try {
         res = await api.trashThread(id);
       } catch (err) {
-        row?.show();
+        away.stay(id);
         readerActed(id, false, visits.get(id));
         throw err;
       }
       readerActed(id, true, visits.get(id));
-      await row?.left();
       if (session.left()) continue;
       dispatch({
         type: "THREAD_TRASHED",
@@ -2237,7 +2281,6 @@ async function trashThreads(targets) {
         // A newer visit (Back to a post, a link) keeps its address and state.
         keepVisit: route !== routeSeq,
       });
-      row?.show();
       readerAdvanced(tokens.get(id), route);
       trashedIds.push(id);
     } catch (err) {
@@ -2246,7 +2289,6 @@ async function trashThreads(targets) {
   }
 
   if (session.left()) return;
-  dispatch({ type: "BULK_CLEAR" });
   if (trashedIds.length === 0 && lastError) {
     // "Post unavailable" explains a rejected Trash of a lost post better than its error.
     if (state.notice.text !== POST_UNAVAILABLE) dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Failed to move to Trash." });
@@ -2393,6 +2435,43 @@ async function refreshActivity() {
 }
 
 /** `live`: an event asked for this list. It does not cancel a slow list that still runs. */
+// The topics that a live event named since the page last asked for their posts.
+const staleTimelines = new Set();
+let allTimelinesStale = false;
+function noteTimelineEvent(name, threadId) {
+  if (threadId) staleTimelines.add(threadId);
+  // An event of an agent says nothing about a topic. Any other event without a topic can be about all of them.
+  else if (!PEER_EVENTS.has(name)) allTimelinesStale = true;
+}
+/** Keeps the posts of the topics that no event named and whose row is the same. A list of the reader keeps none. */
+function forgetOldTimelines(rows, live) {
+  if (!live || allTimelinesStale) {
+    messagesLoadedFor.clear();
+    // The answers that are on their way can be older than the event.
+    for (const id of artifactLoadsInFlight) staleTimelines.add(id);
+    allTimelinesStale = false;
+    return;
+  }
+  const shown = new Map(state.threads.map(t => [t.id, t]));
+  const next = new Map(rows.map(t => [t.id, t]));
+  for (const id of messagesLoadedFor) {
+    const [before, after] = [shown.get(id), next.get(id)];
+    const same = before && after && before.updated_at === after.updated_at && before.message_count === after.message_count;
+    if (staleTimelines.has(id) || !same) messagesLoadedFor.delete(id);
+  }
+}
+
+// Password status renders only in Settings, so live bursts elsewhere skip it.
+// Viewer profile still checks on live refreshes so a principal switch clears drafts at once.
+const PASSWORD_FRESH_MS = 10_000;
+let passwordReadAt = -Infinity;
+function refreshProfile(live) {
+  void refreshViewer();
+  if (live && state.view.tag !== 'Settings' && performance.now() - passwordReadAt < PASSWORD_FRESH_MS) return;
+  passwordReadAt = performance.now();
+  void refreshPasswordStatus();
+}
+
 async function refreshThreads({ withFleet = true, live = false } = {}) {
   if (state.sync.tag === 'AuthRequired') return;
   if (!live) listReads.discard();
@@ -2437,7 +2516,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     const snoozeWaits = snoozedHere && !acceptedExplains(target, 'snooze') && pendingExplains(target, 'snooze');
     if (snoozedHere && acceptedExplains(target, 'snooze')) leavePost(true, true);
     if (snoozeWaits) deferredPostEffects.set(target, { effect: 'snooze', serial: state.chosenSerial ?? 0 });
-    messagesLoadedFor.clear();
+    forgetOldTimelines(threads, live);
     dispatch({ type: "THREADS_LOADED", threads });
     if (postLink.tag === 'Waiting' && !target) missingPost(null);
     if (target && postLink.target === target) {
@@ -2474,8 +2553,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
       void refreshPeers();
       void refreshActivity();
     }
-    void refreshViewer();
-    void refreshPasswordStatus();
+    refreshProfile(live);
     void applyPendingDeepLink();
   } catch (err) {
     // The API client ended a refused session before this, and its lists with it.
@@ -2547,13 +2625,28 @@ function scheduleSseRefresh(needsActivity) {
 
 function runLiveRefresh({ activity }) {
   // Coalesce peer updates with the thread burst. The fleet stays independent of a slow thread fetch.
-  const includeActivity = activity || state.view.tag === "Agents";
-  void refreshThreads({ withFleet: !includeActivity, live: true });
+  void refreshThreads({ withFleet: false, live: true });
   refreshOpenContent();
-  if (includeActivity) {
-    void refreshPeers();
-    void refreshActivity();
+  if (activity || state.view.tag === "Agents") refreshFleet();
+}
+
+const PEER_EVENTS = new Set(["peer_activity", "peer_message", "peer_updated"]);
+// Outside Agents only the number of agents shows, so a busy fleet is read at the first event and then at this pace.
+const FLEET_PACE_MS = 400;
+let fleetReadAt = -Infinity;
+let fleetTimer = null;
+function refreshFleet() {
+  const wait = state.view.tag === "Agents" ? 0 : fleetReadAt + FLEET_PACE_MS - performance.now();
+  if (wait > 0) {
+    fleetTimer ??= window.setTimeout(refreshFleet, wait);
+    return;
   }
+  window.clearTimeout(fleetTimer);
+  fleetTimer = null;
+  if (state.sync.tag === "AuthRequired") return;
+  fleetReadAt = performance.now();
+  void refreshPeers();
+  void refreshActivity();
 }
 
 /** The list of topics does not refresh the library, nor a file that is open without its thread. */
@@ -2609,6 +2702,7 @@ function reconnectEvents() {
       // A new subscription starts at the hub's current head. Even the first open
       // can miss changes since the initial HTTP read. Fold the gap into the first burst.
       if (meta?.opened && !demoMode) {
+        allTimelinesStale = true;
         dispatch({ type: "TIMELINES_CHANGED" });
         scheduleSseRefresh(meta.reconnected);
       }
@@ -2630,6 +2724,7 @@ function reconnectEvents() {
       if (_payload?.thread_id && (eventName === 'thread_updated' || eventName === 'thread_reply' && _payload.notify_peer)) {
         void forumReceipts?.refresh(_payload.thread_id);
       }
+      noteTimelineEvent(eventName, _payload?.thread_id);
       // The post count stays the same, so an open conversation cannot see these in the list.
       if (eventName === "message_reaction" || eventName === "thread_read") dispatch({ type: "TIMELINES_CHANGED", threadId: _payload?.thread_id });
       if (eventName === "resync") dispatch({ type: "TIMELINES_CHANGED" });
@@ -2668,9 +2763,9 @@ function startSession() {
 
 function showCount(badge, count, context) {
   if (!badge) return;
-  badge.hidden = count === 0;
+  setHidden(badge, count === 0);
   setText(badge, count ? String(count) : '');
-  badge.title = count ? count + ' ' + context : '';
+  setAttr(badge, 'title', count ? count + ' ' + context : '');
 }
 
 /** The library, or one artifact that has no thread. Both belong to Artifacts in the navigation. */
@@ -2683,7 +2778,7 @@ function renderSidebar(counts) {
   const agentsActive = state.view.tag === 'Agents';
   for (const [button, active] of [[dom.mailNavBtn, mailActive], [dom.agentsNavBtn, agentsActive]]) {
     button.classList.toggle('is-active', active);
-    button.setAttribute('aria-current', active ? 'page' : 'false');
+    setAttr(button, 'aria-current', active ? 'page' : 'false');
   }
   for (const badge of [dom.mailNavBadge, dom.mobileTabMailBadge]) {
     showCount(badge, counts.inbox, counts.inbox === 1 ? 'Inbox item' : 'Inbox items');
@@ -2696,10 +2791,7 @@ function renderSidebar(counts) {
   const settingsActive = state.view.tag === "Settings";
   const searchActive = state.view.tag === "Search";
   dom.settingsNavBtn.classList.toggle("is-active", settingsActive);
-  dom.settingsNavBtn.setAttribute("aria-current", settingsActive ? "page" : "false");
-  if (dom.settingsDefaultPwDot) {
-    dom.settingsDefaultPwDot.hidden = !state.isDefaultPassword;
-  }
+  setAttr(dom.settingsNavBtn, "aria-current", settingsActive ? "page" : "false");
 
   // Mobile 1-thumb bottom tab bar sync
   if (dom.mobileTabBar) {
@@ -2717,11 +2809,7 @@ function renderSidebar(counts) {
     for (const btn of dom.mobileTabBar.querySelectorAll("[data-mobile-tab]")) {
       const isCur = btn.dataset.mobileTab === activeTab;
       btn.classList.toggle("is-active", isCur);
-      btn.setAttribute("aria-current", isCur ? "page" : "false");
-    }
-
-    if (dom.mobileTabSettingsDot) {
-      dom.mobileTabSettingsDot.hidden = !state.isDefaultPassword;
+      setAttr(btn, "aria-current", isCur ? "page" : "false");
     }
   }
 
@@ -2730,17 +2818,13 @@ function renderSidebar(counts) {
   const syncDisplay = syncDisplayOf(state.sync);
   // The sign-in page says it already. In Settings, this is the way back to that page.
   if (state.sync.tag === "AuthRequired" && state.view.tag !== "Settings") syncDisplay.visible = false;
-  dom.syncBadge.dataset.sync = syncDisplay.attr;
-  setText(dom.syncBadge, syncDisplay.text);
-  dom.syncBadge.hidden = !syncDisplay.visible;
-  if (dom.sidebarFoot) {
-    dom.sidebarFoot.hidden = !syncDisplay.visible;
+  for (const badge of [dom.syncBadge, dom.mobileSyncPill]) {
+    if (!badge) continue;
+    setAttr(badge, "data-sync", syncDisplay.attr);
+    setText(badge, syncDisplay.text);
+    setHidden(badge, !syncDisplay.visible);
   }
-  if (dom.mobileSyncPill) {
-    dom.mobileSyncPill.dataset.sync = syncDisplay.attr;
-    setText(dom.mobileSyncPill, syncDisplay.text);
-    dom.mobileSyncPill.hidden = !syncDisplay.visible;
-  }
+  if (dom.sidebarFoot) setHidden(dom.sidebarFoot, !syncDisplay.visible);
 
   dom.mainColumn.inert = state.drawerOpen;
   dom.sidebar.inert = !isWideViewport() && !state.drawerOpen;
@@ -2874,8 +2958,7 @@ function renderMailFilterBar(counts) {
     const active = showsOnlyArtifacts() ? filter === "artifacts" : inMail && current === filter;
     const count = filter === 'all' || filter === 'trash' ? 0 : counts[filter];
     entry.btn.classList.toggle("is-active", active);
-    if (isWideViewport()) entry.btn.setAttribute("aria-current", active ? "page" : "false");
-    else entry.btn.setAttribute("aria-selected", active ? "true" : "false");
+    setAttr(entry.btn, isWideViewport() ? "aria-current" : "aria-selected", active ? (isWideViewport() ? "page" : "true") : "false");
     showCount(entry.countSpan, count, filter === 'artifacts' ? 'unread' : MAIL_FILTER_LABELS[filter]);
   }
 
@@ -3315,6 +3398,8 @@ function renderThreadList(filter) {
   if (!threadListUl) {
     threadListUl = el("ul", "thread-list");
     threadListUl.setAttribute("role", "list");
+    // A new width of the pane gives the rows new heights.
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => { rowsMoved = true; }).observe(threadListUl);
   }
   if (!threadListEmptyEl) {
     threadListEmptyEl = el("div", "empty-state");
@@ -3351,11 +3436,11 @@ function renderThreadList(filter) {
   const nextIds = new Set(list.map((t) => t.id));
   const anchors = mailInsertAnchors(list, nextIds);
   const settleRows = closeRowGap ? trackRows([...threadListUl.children], dom.listContent) : null;
-  closeRowGap = false;
   for (const [id, entry] of threadRowMap) {
     if (!nextIds.has(id)) {
       entry.li.remove();
       threadRowMap.delete(id);
+      rowsMoved = true;
     }
   }
 
@@ -3373,15 +3458,16 @@ function renderThreadList(filter) {
       entry.heading.dataset.section = group.join(":");
       entry.heading.replaceChildren(el("span", null, group[0]), el("span", "section-count", String(group[1])));
     }
-    entry.heading.hidden = !group;
+    setHidden(entry.heading, !group);
     entry.li.classList.toggle("request-row", isRequest(thread));
-    entry.mainBtn.setAttribute("aria-current", isSelected ? "true" : "false");
+    setAttr(entry.mainBtn, "aria-current", isSelected ? "true" : "false");
     patchThreadRowEntry(entry, thread, { filter, isSelected, isChecked, isSelecting });
 
     // Reorder only when position actually differs (0 DOM ops when order is unchanged!)
     const currentAtIdx = threadListUl.children[idx];
     if (currentAtIdx !== entry.li) {
       threadListUl.insertBefore(entry.li, currentAtIdx || null);
+      rowsMoved = true;
     }
   });
 
@@ -3432,7 +3518,7 @@ async function submitDecision(thread, artifact, payload) {
       dom.detailPane.scrollTop = 0;
       const receipt = dom.mainContent.querySelector(".answer-receipt");
       receipt?.focus({ preventScroll: true });
-      void animateEnter(receipt, { variant: "fade-up", durationMs: 240 });
+      void animateEnter(receipt, { variant: "fade-up", durationMs: 120 });
     }
   } catch (err) {
     // The answers stay in the form. After a refused session they wait for the next sign-in.
@@ -3563,9 +3649,12 @@ function iconButton(label, art, run, cls = "") {
   button.type = "button";
   button.title = label;
   button.append(icon(...art), el("span", "sr-only", label));
-  button.addEventListener("click", () => run(button));
+  button.addEventListener("click", (event) => run(button, event));
   return button;
 }
+
+// The next topic is on the screen with the press, so the second click of a double-click would act on it.
+const isSecondClick = event => event.detail > 1;
 
 async function copyText(text, done, otherWay = "Copy the address from the address bar.") {
   try {
@@ -4202,8 +4291,8 @@ function buildThreadCommandsContent(cmdGroup, thread, isTrashed) {
     }
   } else {
     btns.push(
-      iconButton("Snooze", MAIL_FILTER_ICONS.snoozed, () => void runThreadCommand(thread.id, "snooze"), "thread-snooze-btn"),
-      iconButton("Trash", MAIL_FILTER_ICONS.trash, () => void runTrashThreads([thread.id]), "thread-trash-btn"),
+      iconButton("Snooze", MAIL_FILTER_ICONS.snoozed, (_, event) => { if (!isSecondClick(event)) void runThreadCommand(thread.id, "snooze"); }, "thread-snooze-btn"),
+      iconButton("Trash", MAIL_FILTER_ICONS.trash, (_, event) => { if (!isSecondClick(event)) void runTrashThreads([thread.id]); }, "thread-trash-btn"),
     );
   }
   if (isStageThread(thread)) btns.unshift(iconButton("Full screen", STAGE_ICONS.full, () => activeStage?.stage.enter(), "stage-full-btn"));
@@ -5027,6 +5116,18 @@ function patchSearchResults(resultsBox, view) {
   resultsBox.replaceChildren(...nodes);
 }
 
+const searchIsMounted = () =>
+  lastDetailSig === "search" && mountedSearch?.wrap.isConnected && mountedSearch.wrap.parentNode === dom.mainContent;
+
+function patchSearchView(view) {
+  const shown = mountedSearch.view;
+  if (shown === view) return;
+  mountedSearch.view = view;
+  if (mountedSearch.input.value !== view.query) mountedSearch.input.value = view.query;
+  // Without results before and after, there is nothing to draw.
+  if (shown.phase !== "Idle" || view.phase !== "Idle") patchSearchResults(mountedSearch.resultsBox, view);
+}
+
 function renderSearchView() {
   dom.workspacePane.classList.remove("is-split", "is-calm");
   dom.listPane.hidden = true;
@@ -5036,17 +5137,8 @@ function renderSearchView() {
   dom.mainContent.hidden = false;
   mountedDetail = null;
 
-  if (
-    lastDetailSig === "search" &&
-    mountedSearch &&
-    mountedSearch.wrap.isConnected &&
-    mountedSearch.wrap.parentNode === dom.mainContent
-  ) {
-    if (mountedSearch.view !== state.view) {
-      mountedSearch.view = state.view;
-      if (mountedSearch.input.value !== state.view.query) mountedSearch.input.value = state.view.query;
-      patchSearchResults(mountedSearch.resultsBox, state.view);
-    }
+  if (searchIsMounted()) {
+    patchSearchView(state.view);
     return;
   }
 
@@ -5274,9 +5366,19 @@ function renderSettingsAdminSlots() {
   const devSlot = document.getElementById("settings-devices-slot");
   const tokSlot = document.getElementById("settings-tokens-slot");
   const stSlot = document.getElementById("settings-status-slot");
-  if (devSlot) renderDevicesSlot(devSlot);
-  if (tokSlot) renderTokensSlot(tokSlot);
-  if (stSlot) renderStatusSlot(stSlot);
+  if (devSlot) drawAdminSlot(devSlot, renderDevicesSlot);
+  if (tokSlot) drawAdminSlot(tokSlot, renderTokensSlot);
+  if (stSlot) drawAdminSlot(stSlot, renderStatusSlot);
+}
+
+// A live event renders Settings again. A part whose data are the same objects stays as it is, so a
+// press on one of its buttons cannot lose the button. adminButton keeps the state of a running command.
+const adminSlotData = new WeakMap();
+function drawAdminSlot(slot, draw) {
+  const data = [adminState, mintedSecret, adminCommands, isSignedOut(state)];
+  if (adminSlotData.get(slot)?.every((value, i) => value === data[i])) return;
+  adminSlotData.set(slot, data);
+  draw(slot);
 }
 
 const featuredThemes = [DEFAULT_FAMILY, 'letterpress', 'cassis', 'postmark'];
@@ -5291,6 +5393,13 @@ function themeFamily(id) {
   return Object.keys(THEME_PAIRS).find(key => Object.values(THEME_PAIRS[key]).includes(id));
 }
 
+const sampleTokens = new Map(); // The colors of a built-in scheme never change.
+function tokensOfSample(scheme) {
+  let tokens = sampleTokens.get(scheme.id);
+  if (!tokens) sampleTokens.set(scheme.id, tokens = compileTerminalTheme(scheme));
+  return tokens;
+}
+
 function updateColorSample(button, resolved) {
   const family = button.dataset.family;
   const appearance = resolved.mode === "system" ? (darkMedia.matches ? "dark" : "light") : resolved.mode;
@@ -5299,7 +5408,7 @@ function updateColorSample(button, resolved) {
   const selected = resolved.source === "builtin" && id === resolved.presetId;
   button.dataset.themePreset = id;
   button.setAttribute("aria-pressed", String(selected));
-  const tokens = compileTerminalTheme(scheme);
+  const tokens = tokensOfSample(scheme);
   button.style.setProperty('--sample-rail', family === 'postmark' ? (appearance === 'light' ? '#222440' : '#0e0f1a') : tokens['--rail']);
   button.style.setProperty('--sample-tray', tokens['--stock']);
   button.style.setProperty('--sample-signal', family === 'postmark' ? '#ffbf46' : tokens['--signal']);
@@ -5756,7 +5865,7 @@ function renderLibraryView() {
 }
 
 function render() {
-  const counts = mailFilterCounts(state.threads, state.trashedThreads, state.artifactReads);
+  const counts = mailFilterCounts(listedThreads(state), state.trashedThreads, state.artifactReads);
   renderSidebar(counts);
   renderHeader();
   renderMailFilterBar(counts);
@@ -5784,6 +5893,8 @@ function render() {
   } else if (state.view.tag === "Library") {
     renderLibraryView();
   }
+  // On a phone the notice makes room for Submit (styles.css).
+  document.body.classList.toggle("has-form-actions", dom.mainContent.querySelector(".form-actions") !== null);
   placeThreadCommands();
   dropHiddenStage();
   if (olderRevision && olderRevision.threadId !== activeThreadOf(state)?.id) olderRevision = null;
@@ -6183,18 +6294,26 @@ for (const type of ['pointerdown', 'input']) {
   }, true);
 }
 
-dom.detailPane.addEventListener('scroll', event => {
+// The stream that scrolled since the last rest, for the link to one of its posts.
+let scrolledStream = null;
+const readingRest = createScrollRest(() => {
   const stream = mountedDetail?.stream;
-  if (postLink.tag === 'Linked' && event.target === stream &&
+  if (postLink.tag === 'Linked' && scrolledStream === stream &&
       stream.scrollHeight - stream.clientHeight - stream.scrollTop <= 2) {
     const article = stream.querySelector('.linked-post');
     if (article && article.getBoundingClientRect().bottom <= stream.getBoundingClientRect().top) leavePost();
   }
+  scrolledStream = null;
   resumeAtLatest(dom.detailPane);
   markVisibleDiscussionRead();
-}, {passive:true,capture:true});
+});
+function noteReading({ target }) {
+  if (target === mountedDetail?.stream) scrolledStream = target;
+  readingRest.scrolled();
+}
+dom.detailPane.addEventListener('scroll', noteReading, { passive: true, capture: true });
 guardScrollTaps(dom.listContent);
-dom.listContent.addEventListener("scroll", holdOpenRow, { passive: true });
+dom.listContent.addEventListener("scroll", scrollHeldRow, { passive: true });
 attachPaneResizer();
 
 

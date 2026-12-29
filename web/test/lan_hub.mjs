@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { after } from 'node:test';
 import { loadPlaywright } from './ux_stability_gate.mjs';
+import { webFromDisk } from './web_dir.mjs';
 import { cancelledFetch } from './webkit-errors.mjs';
 
 const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
@@ -62,6 +63,7 @@ export async function startServer(t, ...flags) {
 /** Opens the server in a new browser that has no cookie. The page records each sign-in screen that it draws. */
 export async function freshBrowser(t, server, profile, { path = '/', prepare, ...options } = {}) {
   const context = await browser.newContext({ ...profiles[profile], serviceWorkers: 'block', ...options });
+  await webFromDisk(context);
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   const errors = [];

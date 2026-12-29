@@ -4,6 +4,7 @@
 
 import { colorLines, formatSize, guessDelimiter, numberOf, parseDelimited } from './file-text.js';
 import { closeOverlay } from './overlay.js';
+import { createTypingTask } from './tap-guard.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const TEXT_LIMIT = 4_000_000;
@@ -276,20 +277,29 @@ function audioViewer(href, file, context) {
   const now = el('span', null, clock(0)); const total = el('span', null, '');
   const node = el('div', 'viewer viewer-audio-box', el('div', 'audio-card', play, el('div', 'audio-track', canvas, el('div', 'audio-times', now, total)), audio));
   const stop = new AbortController();
-  let peaks = null; let frame = 0;
+  let peaks = null; let frame = 0; let drawn = '';
   const draw = () => {
     frame = 0;
+    if (!audio.paused) later();
     const width = canvas.clientWidth; const height = canvas.clientHeight;
     if (!width) return;
     const ratio = devicePixelRatio || 1;
-    canvas.width = width * ratio; canvas.height = height * ratio;
-    const pen = canvas.getContext('2d'); const style = getComputedStyle(canvas);
-    pen.scale(ratio, ratio);
     const bars = Math.floor(width / 5); const played = audio.duration ? audio.currentTime / audio.duration : 0;
+    const style = getComputedStyle(canvas);
+    const [done, rest] = ['--accent-ink', '--fg-3'].map((name) => style.getPropertyValue(name));
+    // Most frames of the sound color no new bar.
+    const key = [width, height, ratio, Math.ceil(played * bars), Boolean(peaks), done, rest, Math.floor(audio.currentTime), audio.duration].join();
+    if (key === drawn) return;
+    drawn = key;
+    if (canvas.width !== Math.floor(width * ratio)) canvas.width = width * ratio;
+    if (canvas.height !== Math.floor(height * ratio)) canvas.height = height * ratio;
+    const pen = canvas.getContext('2d');
+    pen.setTransform(ratio, 0, 0, ratio, 0, 0);
+    pen.clearRect(0, 0, width, height);
     for (let bar = 0; bar < bars; bar += 1) {
       const peak = peaks ? peaks[Math.floor((bar / bars) * peaks.length)] : 0;
       const tall = Math.max(3, peak * height);
-      pen.fillStyle = style.getPropertyValue(bar / bars < played ? '--accent-ink' : '--fg-3');
+      pen.fillStyle = bar / bars < played ? done : rest;
       pen.beginPath(); pen.roundRect(bar * 5 + 1, (height - tall) / 2, 3, tall, 1.5); pen.fill();
     }
     now.textContent = clock(audio.currentTime);
@@ -297,12 +307,11 @@ function audioViewer(href, file, context) {
     canvas.setAttribute('aria-valuetext', `${clock(audio.currentTime)} of ${clock(audio.duration)}`);
   };
   const later = () => { frame ||= requestAnimationFrame(draw); };
-  const tick = () => { later(); if (!audio.paused) requestAnimationFrame(tick); };
   const sync = () => {
     play.replaceChildren(icon(...(audio.paused ? PLAY : PAUSE)));
     play.classList.toggle('is-playing', !audio.paused);
     play.setAttribute('aria-label', audio.paused ? 'Play' : 'Pause');
-    tick();
+    later();
   };
   const seek = (time) => { if (audio.duration) { audio.currentTime = Math.min(audio.duration, Math.max(0, time)); later(); } };
   const toggle = () => { if (audio.paused) audio.play().catch((error) => { if (error.name === 'NotAllowedError') console.warn('The browser did not start the sound.'); }); else audio.pause(); };
@@ -331,7 +340,7 @@ function audioViewer(href, file, context) {
       later();
     })().catch((error) => { if (error.name !== 'AbortError') console.warn('This sound has no waveform.', error.name); });
   }
-  return { node, dispose: () => { stop.abort(); observer.disconnect(); audio.pause(); audio.removeAttribute('src'); audio.load(); } };
+  return { node, dispose: () => { stop.abort(); observer.disconnect(); audio.pause(); cancelAnimationFrame(frame); audio.removeAttribute('src'); audio.load(); } };
 }
 
 // ---------------------------------------------------------------- table
@@ -415,12 +424,13 @@ function tableViewer(href, file, context) {
     arrange();
   })().catch((error) => failure(node, error, href, context));
   scroller.addEventListener('scroll', draw, { passive: true });
-  filter.addEventListener('input', () => { scroller.scrollTop = 0; arrange(); });
+  const filtering = createTypingTask(() => { scroller.scrollTop = 0; arrange(); }, { isLarge: () => rows.length * head.length > 50_000 });
+  filter.addEventListener('input', filtering.typed);
   // A letter stays in the field. A command such as the search goes on to the app.
   filter.addEventListener('keydown', (event) => { if (!event.metaKey && !event.ctrlKey) event.stopPropagation(); });
   const observer = new ResizeObserver(() => { if (head.length) { fitColumns(); drawn = ''; draw(); } });
   observer.observe(scroller);
-  return { node, tools: [filter, count], dispose: () => { stop.abort(); observer.disconnect(); } };
+  return { node, tools: [filter, count], dispose: () => { stop.abort(); filtering.stop(); observer.disconnect(); } };
 }
 
 // ---------------------------------------------------------------- text and code

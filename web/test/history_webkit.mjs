@@ -1,21 +1,13 @@
 // Back, Forward and a reload, as in any web app: each view has an address and an entry in the history.
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import test from 'node:test';
 import { browser, devicesUnderTest, hub, password, publish } from './stage_hub.mjs';
+import { webFromDisk } from './web_dir.mjs';
 
 const long = Array.from({ length: 120 }, (_, i) => `Paragraph ${i + 1} of the plan.`).join('\n\n');
 const made = {};
 for (const name of ['Alpha plan', 'Beta plan', 'Gamma plan']) made[name] = publish(name, { 'report.md': `# ${name}\n\n${long}\n` });
 const page3 = publish('Delta page', { 'index.html': '<!doctype html><title>Delta</title><p>Delta</p>' });
-
-// POSTBOX_WEB_DIR tests the scripts of a folder without a new build of the hub.
-async function scriptsFromDisk(page) {
-  const folder = process.env.POSTBOX_WEB_DIR;
-  if (!folder) return;
-  await page.route(/\/src\/[a-z-]+\.js(?:\?|$)/, (route) => route.fulfill({
-    path: join(folder, 'src', new URL(route.request().url()).pathname.split('/').pop()), contentType: 'text/javascript' }));
-}
 
 const sizes = { ...devicesUnderTest, Mac: { viewport: { width: 1440, height: 900 } } };
 async function app(t, size, address = '', prepare = null) {
@@ -25,7 +17,7 @@ async function app(t, size, address = '', prepare = null) {
   const errors = [];
   page.on('pageerror', (error) => { if (!/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
-  await scriptsFromDisk(page);
+  await webFromDisk(page.context());
   await page.goto(hub.origin);
   await page.locator('#password-input').fill(password);
   await page.getByRole('button', { name: 'Sign in' }).click();

@@ -5,6 +5,15 @@ let held = null;
 const revisionOf = form => form.artifact_rev ?? form.rev ?? 1;
 const kindOf = field => field.kind ?? field.type;
 
+// The text of each question, to find the ones that a new revision keeps. The fields of a form never
+// change in place, so one list of fields needs this one time, and not at each key.
+const signatures = new WeakMap();
+function signatureOf(fields) {
+  let signature = signatures.get(fields);
+  if (!signature) signatures.set(fields, signature = new Map(fields.map(field => [field.id, JSON.stringify(field)])));
+  return signature;
+}
+
 export function dropDrafts(id) {
   if (id != null) return drafts.delete(id);
   drafts.clear();
@@ -75,11 +84,13 @@ export function hasDrafts(workspace = null) {
     [...replies].some(([id, reply]) => reply.state.tag === 'Sending' || !topicGone(id, workspace));
 }
 
-/** `boxOpen` says that the form shows its own box for feedback, also when the reader emptied it. */
+/**
+ * Each key saves the draft at once, so no text can be lost: with the saved signature this only copies the values.
+ * `boxOpen` says that the form shows its own box for feedback, also when the reader emptied it.
+ */
 export function saveDraft(form, values, feedback = '', boxOpen = false) {
   if (!form.id) return;
-  const fields = new Map(form.fields.map(field => [field.id, JSON.stringify(field)]));
-  drafts.set(form.id, { threadId: form.thread_id ?? null, editing: form.editing === true, fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
+  drafts.set(form.id, { threadId: form.thread_id ?? null, editing: form.editing === true, fields: signatureOf(form.fields), revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
 }
 
 export function draftFor(form) {
@@ -88,9 +99,10 @@ export function draftFor(form) {
   const changed = saved.revision !== revisionOf(form) || saved.version !== form.server_rev;
   const { feedback, boxOpen } = saved;
   if (!changed) return { changed, values: { ...saved.values }, feedback, boxOpen };
+  const signature = signatureOf(form.fields);
   const retained = form.fields.filter(field =>
     kindOf(field) !== 'confirm' && Object.hasOwn(saved.values, field.id) &&
-    saved.fields.get(field.id) === JSON.stringify(field));
+    saved.fields.get(field.id) === signature.get(field.id));
   return { changed, values: Object.fromEntries(retained.map(field => [field.id, saved.values[field.id]])), feedback, boxOpen };
 }
 
