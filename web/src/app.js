@@ -1,6 +1,7 @@
 // Postbox Web PWA application bootstrap, split-pane workspace, and reactive view renderer.
 
 import {
+  COMMAND_TIMEOUT_MS,
   createApiClient,
   hunkStateFromAction,
   isTransientError,
@@ -8,6 +9,7 @@ import {
   normalizeArtifact,
   normalizePasswordStatus,
   saveStoredToken,
+  untilAborted,
 } from "./api.js";
 import {
   buildPostAuthor,
@@ -478,7 +480,7 @@ let pendingDeepLink = parseDeepLink();
 let deepLinkInFlight = null;
 let artifactLoadSeq = 0;
 let unsubscribeEvents = null;
-const standaloneFormSubmitsInFlight = new Set();
+let standaloneFormSubmitsInFlight = new Set();
 
 const USER_NAV_ACTIONS = new Set([
   "NAVIGATE_MAIL",
@@ -938,6 +940,8 @@ const NO_ADMIN_DATA = Object.freeze({
 });
 let adminState = NO_ADMIN_DATA;
 let adminReadSequence = 0;
+// The devices and tokens with a command that runs. Each session has its own set.
+let adminCommands = new Set();
 
 let readMarkedFor = new Set();
 
@@ -1440,10 +1444,12 @@ function dispatch(action) {
     closeActiveReactionPicker();
     mintedSecret = null;
     adminState = NO_ADMIN_DATA;
+    adminCommands = new Set();
     adminReadSequence++;
     clearThreadRows();
     threadsLoadedOnce = false;
     formSubmitsInFlight = new Set();
+    standaloneFormSubmitsInFlight = new Set();
     commandsRunning = new Set();
     topicChanges.clear();
     for (const reads of [listReads, trashReads, activityReads, viewerReads, passwordReads]) reads.discard();
@@ -2056,6 +2062,43 @@ function commandSession() {
     left: () => running !== commandsRunning,
     stopped: () => (signedIn() ? null : new Error("The sign-in changed.")),
   };
+}
+
+/**
+ * A command that shows its answer on the page. An update waits for it and for its error. After a sign-out or a new
+ * token the answer is not for this reader, so `show` does not get it. Returns the result of `show`, or false.
+ */
+const runPageCommand = (send, show, failed) => commandHold.run(async () => {
+  const signedIn = api.trackSession();
+  const noticeBefore = state.notice;
+  // The error of another command that ended first stays.
+  const notify = (action) => {
+    if (state.notice === noticeBefore || state.notice.tag !== "Error") dispatch(action);
+  };
+  try {
+    const answer = await send();
+    return signedIn() ? show(answer, notify) : false;
+  } catch (error) {
+    noticeFailure(error, failed);
+    return false;
+  }
+});
+
+/** The answer has the reactions of its own moment. Posts that changed after the press can be newer, so read them again. */
+function toggleReaction(threadId, msgId, emoji) {
+  const find = () => state.threads.find((t) => t.id === threadId);
+  const before = find()?.messages;
+  return runPageCommand(() => api.toggleReaction(threadId, msgId, emoji), (answer) => {
+    const latest = find();
+    if (!latest) return;
+    if (latest.messages !== before) {
+      dispatch({ type: "TIMELINES_CHANGED", threadId });
+      scheduleSseRefresh(false);
+      return;
+    }
+    const messages = (latest.messages || []).map((m) => m.id === msgId ? { ...m, reactions: answer.reactions || [] } : m);
+    dispatch({ type: "THREAD_UPSERT", thread: { ...latest, messages } });
+  }, "Reaction failed.");
 }
 
 async function sendThreadCommand(threadId, action) {
@@ -3356,11 +3399,13 @@ async function submitDecision(thread, artifact, payload) {
   if (formSubmitsInFlight.has(thread.id)) return;
   const id = artifact.id;
   const inFlight = formSubmitsInFlight;
+  const signedIn = api.trackSession();
   inFlight.add(thread.id);
   try {
     const result = await api.submitArtifactAnswers(id, payload);
     const latest = state.threads.find(t => t.id === thread.id);
-    if (!latest || latest.artifact_id !== id || state.sync.tag === "AuthRequired") return;
+    // The next reader can have a draft of their own in this form.
+    if (!latest || latest.artifact_id !== id || !signedIn()) return;
     if (result.conflict) {
       const conflict = { server_rev: result.server_rev };
       dispatch({ type: "THREAD_UPSERT", thread: { ...latest, artifact: { ...artifact, conflict } } });
@@ -3609,25 +3654,19 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
   if (art.kind === "markdown") {
     return renderMarkdownArtifact(art, {
       shownTitle,
-      onAddComment: async (anchor, body, anchorKind = "selection") => {
-        try {
-          const added = await api.addArtifactComment(id, anchorKind, anchor, body);
-          if (!added) return false;
-          const normalized = {
-            ...added,
-            anchor: added.anchor ?? added.anchor_target ?? anchor,
-          };
-          onUpdateArtifact((latestArt) => ({
-            ...latestArt,
-            comments: [...(latestArt.comments || []), normalized],
-          }));
-          dispatch({ type: "NOTICE_CLEAR" });
-          return true;
-        } catch (err) {
-          noticeFailure(err, "Failed to post comment.");
-          return false;
-        }
-      },
+      onAddComment: (anchor, body, anchorKind = "selection") => runPageCommand(() => api.addArtifactComment(id, anchorKind, anchor, body), (added, notify) => {
+        if (!added) return false;
+        const normalized = {
+          ...added,
+          anchor: added.anchor ?? added.anchor_target ?? anchor,
+        };
+        onUpdateArtifact((latestArt) => ({
+          ...latestArt,
+          comments: [...(latestArt.comments || []), normalized],
+        }));
+        notify({ type: "NOTICE_CLEAR" });
+        return true;
+      }, "Failed to post comment."),
     });
   }
 
@@ -3639,47 +3678,35 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
 
   if (art.kind === "diff") {
     return renderDiffArtifact(art, {
-      onHunkDecision: async (hunkId, decision) => {
-        try {
-          const res = await api.reviewHunk(id, hunkId, decision, artifactRev);
-          const persistedState = res?.state ?? hunkStateFromAction(decision);
-          onUpdateArtifact((latestArt) => ({
-            ...latestArt,
-            decisions: { ...(latestArt.decisions || {}), [hunkId]: persistedState },
-          }));
-          dispatch({ type: "NOTICE_CLEAR" });
-          return persistedState;
-        } catch (err) {
-          noticeFailure(err, "Hunk review failed.");
-          return false;
-        }
-      },
+      onHunkDecision: (hunkId, decision) => runPageCommand(() => api.reviewHunk(id, hunkId, decision, artifactRev), (res, notify) => {
+        const persistedState = res?.state ?? hunkStateFromAction(decision);
+        onUpdateArtifact((latestArt) => ({
+          ...latestArt,
+          decisions: { ...(latestArt.decisions || {}), [hunkId]: persistedState },
+        }));
+        notify({ type: "NOTICE_CLEAR" });
+        return persistedState;
+      }, "Hunk review failed."),
     });
   }
 
   if (art.kind === "gallery") {
     return renderGalleryArtifact(art, {
-      onGalleryDecide: async (itemId, action) => {
-        try {
-          const res = await api.decideGalleryItem(id, itemId, action, artifactRev);
-          const decision =
-            res?.decision || (action === "pick" ? "picked" : action === "remove" ? "removed" : "unreviewed");
-          onUpdateArtifact((latestArt) => ({
-            ...latestArt,
-            items: (latestArt.items || []).map((it) => {
-              if (it.id !== itemId) return it;
-              if (decision === "picked") return { ...it, picked: true, removed: false, decision };
-              if (decision === "removed") return { ...it, picked: false, removed: true, decision };
-              return { ...it, picked: false, removed: false, decision };
-            }),
-          }));
-          dispatch({ type: "NOTICE_CLEAR" });
-          return true;
-        } catch (err) {
-          noticeFailure(err, "Gallery decision failed.");
-          return false;
-        }
-      },
+      onGalleryDecide: (itemId, action) => runPageCommand(() => api.decideGalleryItem(id, itemId, action, artifactRev), (res, notify) => {
+        const decision =
+          res?.decision || (action === "pick" ? "picked" : action === "remove" ? "removed" : "unreviewed");
+        onUpdateArtifact((latestArt) => ({
+          ...latestArt,
+          items: (latestArt.items || []).map((it) => {
+            if (it.id !== itemId) return it;
+            if (decision === "picked") return { ...it, picked: true, removed: false, decision };
+            if (decision === "removed") return { ...it, picked: false, removed: true, decision };
+            return { ...it, picked: false, removed: false, decision };
+          }),
+        }));
+        notify({ type: "NOTICE_CLEAR" });
+        return true;
+      }, "Gallery decision failed."),
     });
   }
 
@@ -3725,7 +3752,8 @@ function renderArtifactForThread(thread) {
 // When the answer of the hub is lost, a person sends the form again. The conflict is then with their own
 // saved answer, so the page shows that receipt.
 async function savedAnswer(artifact, payload) {
-  const fresh = await loadNormalizedArtifact(artifact.id).catch((err) => {
+  // An update of the page waits for this answer too.
+  const fresh = await untilAborted(loadNormalizedArtifact(artifact.id), AbortSignal.timeout(COMMAND_TIMEOUT_MS)).catch((err) => {
     console.warn("Could not compare with the saved answer; showing the conflict.", err?.status || err?.name);
     return null;
   });
@@ -3736,11 +3764,13 @@ async function savedAnswer(artifact, payload) {
 
 async function submitStandaloneDecision(artifact, payload) {
   const id = artifact.id;
-  if (standaloneFormSubmitsInFlight.has(id)) return;
-  standaloneFormSubmitsInFlight.add(id);
+  const inFlight = standaloneFormSubmitsInFlight;
+  if (inFlight.has(id)) return;
+  const signedIn = api.trackSession();
+  inFlight.add(id);
   try {
     const result = await api.submitArtifactAnswers(id, payload);
-    const left = () => state.view.tag !== "Artifact" || state.view.id !== id || state.sync.tag === "AuthRequired";
+    const left = () => state.view.tag !== "Artifact" || state.view.id !== id || !signedIn();
     if (left()) return;
     if (result.conflict) {
       const saved = await savedAnswer(artifact, payload);
@@ -3769,7 +3799,7 @@ async function submitStandaloneDecision(artifact, payload) {
   } catch (err) {
     noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
-    standaloneFormSubmitsInFlight.delete(id);
+    inFlight.delete(id);
   }
 }
 
@@ -4563,22 +4593,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
   emptyPlaceholder.hidden = true;
   stream.append(emptyPlaceholder);
 
-  const handleToggleReaction = async (msgId, emoji) => {
-    try {
-      const res = await api.toggleReaction(thread.id, msgId, emoji);
-      closeActiveReactionPicker();
-      const latest = state.threads.find((t) => t.id === thread.id) || thread;
-      const nextMsgs = (latest.messages || []).map((m) =>
-        m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
-      );
-      dispatch({
-        type: "THREAD_UPSERT",
-        thread: { ...latest, messages: nextMsgs },
-      });
-    } catch (err) {
-      noticeFailure(err, "Reaction failed.");
-    }
-  };
+  const handleToggleReaction = (msgId, emoji) => toggleReaction(thread.id, msgId, emoji);
 
   const streamItemMap = new Map();
   reconcileThreadStream(stream, emptyPlaceholder, streamItemMap, thread, isTrashed, handleToggleReaction);
@@ -4717,18 +4732,12 @@ function renderAgentsView() {
     mode: state.agentsMode,
     topicFilter: state.topicFilter,
     onFilterTopics: filter => dispatch({type:'FILTER_TOPICS',filter}),
-    onFollowTopic: async (id,following) => {
-      const viewer = state.viewer?.handle;
-      try {
-        const result = await api.followTopic(id,following);
-        const thread = state.threads.find(t => t.id === id);
-        if (!thread || state.sync.tag === 'AuthRequired' || viewer !== state.viewer?.handle) return;
-        dispatch({type:'THREAD_UPSERT',thread:{...thread,following:result.following}});
-        void refreshThreads({withFleet:false});
-      } catch (error) {
-        noticeFailure(error, 'Could not update Following.');
-      }
-    },
+    onFollowTopic: (id,following) => runPageCommand(() => api.followTopic(id,following), result => {
+      const thread = state.threads.find(t => t.id === id);
+      if (!thread) return;
+      dispatch({type:'THREAD_UPSERT',thread:{...thread,following:result.following}});
+      void refreshThreads({withFleet:false});
+    }, 'Could not update Following.'),
     selectedAgent: state.agentsFilterHandle,
     selectedConversation: state.agentsSelectedConversation,
     linkHold: state.linkHold,
@@ -4755,23 +4764,7 @@ function renderAgentsView() {
       }
     },
     onPostForumReply: postThreadReply,
-    onToggleReaction: async (threadId, msgId, emoji) => {
-      try {
-        const res = await api.toggleReaction(threadId, msgId, emoji);
-        const latest = state.threads.find((t) => t.id === threadId);
-        if (latest) {
-          const nextMsgs = (latest.messages || []).map((m) =>
-            m.id === msgId ? { ...m, reactions: res.reactions || [] } : m,
-          );
-          dispatch({
-            type: "THREAD_UPSERT",
-            thread: { ...latest, messages: nextMsgs },
-          });
-        }
-      } catch (err) {
-        noticeFailure(err, "Reaction failed.");
-      }
-    },
+    onToggleReaction: toggleReaction,
     onOpenThread: (threadId) => {
       const thread = state.threads.find((t) => t.id === threadId);
       if (thread) dispatch({ type: "OPEN_THREAD", id: threadId });
@@ -5106,6 +5099,33 @@ function renderSignedOutSlot(slot) {
   return true;
 }
 
+const adminButtons = (key) => [...document.querySelectorAll("[data-admin-key]")].filter((button) => button.dataset.adminKey === key);
+
+/** A button of one device or one token. New lists draw it again while a command runs, and it then stays disabled. */
+function adminButton(key, className, label, send, texts) {
+  const button = el("button", `btn ${className}`, label);
+  button.type = "button";
+  button.dataset.adminKey = key;
+  button.disabled = adminCommands.has(key);
+  button.addEventListener("click", () => void runAdminCommand(key, send, texts));
+  return button;
+}
+
+/** The new lists have no time limit, so they load after the command, when an update can go on. */
+async function runAdminCommand(key, send, { done, failed }) {
+  const running = adminCommands;
+  if (running.has(key)) return;
+  running.add(key);
+  for (const button of adminButtons(key)) button.disabled = true;
+  const accepted = await runPageCommand(send, (_answer, notify) => {
+    notify({ type: "NOTICE_INFO", text: done });
+    return true;
+  }, failed);
+  running.delete(key);
+  if (accepted) await loadAdminConsoleData();
+  else if (running === adminCommands) for (const button of adminButtons(key)) button.disabled = false;
+}
+
 function renderDevicesSlot(slot) {
   slot.replaceChildren();
   if (renderSignedOutSlot(slot)) return;
@@ -5137,35 +5157,13 @@ function renderDevicesSlot(slot) {
     );
     const actions = el("div", "admin-row-actions");
 
-    const approveBtn = el("button", "btn btn-primary device-approve-btn", "Approve");
-    approveBtn.type = "button";
-    approveBtn.addEventListener("click", async () => {
-      approveBtn.disabled = true;
-      try {
-        await api.approveDevice(dev.user_code, { scope: dev.scope });
-        dispatch({ type: "NOTICE_INFO", text: `Approved device ${dev.user_code}.` });
-        await loadAdminConsoleData();
-      } catch (err) {
-        noticeFailure(err, "Device approval failed.");
-        approveBtn.disabled = false;
-      }
-    });
-
-    const denyBtn = el("button", "btn btn-secondary device-deny-btn", "Deny");
-    denyBtn.type = "button";
-    denyBtn.addEventListener("click", async () => {
-      denyBtn.disabled = true;
-      try {
-        await api.denyDevice(dev.user_code);
-        dispatch({ type: "NOTICE_INFO", text: `Denied device ${dev.user_code}.` });
-        await loadAdminConsoleData();
-      } catch (err) {
-        noticeFailure(err, "Device denial failed.");
-        denyBtn.disabled = false;
-      }
-    });
-
-    actions.append(approveBtn, denyBtn);
+    const key = `device:${dev.user_code}`;
+    actions.append(
+      adminButton(key, "btn-primary device-approve-btn", "Approve", () => api.approveDevice(dev.user_code, { scope: dev.scope }),
+        { done: `Approved device ${dev.user_code}.`, failed: "Device approval failed." }),
+      adminButton(key, "btn-secondary device-deny-btn", "Deny", () => api.denyDevice(dev.user_code),
+        { done: `Denied device ${dev.user_code}.`, failed: "Device denial failed." }),
+    );
     row.append(info, actions);
     list.append(row);
   }
@@ -5230,20 +5228,8 @@ function renderTokensSlot(slot) {
 
     const actions = el("div", "admin-row-actions");
     if (!isRevoked) {
-      const revokeBtn = el("button", "btn btn-secondary token-revoke-btn", "Revoke");
-      revokeBtn.type = "button";
-      revokeBtn.addEventListener("click", async () => {
-        revokeBtn.disabled = true;
-        try {
-          await api.revokeToken(tok.id);
-          dispatch({ type: "NOTICE_INFO", text: `Revoked token ${tok.label || tok.id}.` });
-          await loadAdminConsoleData();
-        } catch (err) {
-          noticeFailure(err, "Token revoke failed.");
-          revokeBtn.disabled = false;
-        }
-      });
-      actions.append(revokeBtn);
+      actions.append(adminButton(`token:${tok.id}`, "btn-secondary token-revoke-btn", "Revoke", () => api.revokeToken(tok.id),
+        { done: `Revoked token ${tok.label || tok.id}.`, failed: "Token revoke failed." }));
     }
     row.append(info, actions);
     list.append(row);
