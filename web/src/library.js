@@ -52,6 +52,40 @@ export function mergeFirstPage(items, first, more) {
   return [...first, ...items.filter((item) => !known.has(item.id) && isBefore(item, first.at(-1)))];
 }
 
+/**
+ * The list of the library. Only one request of a query runs at a time.
+ * - Idle: the view is new or closed.
+ * - Loading: `request` runs for the page at `before`, or for the newest items when that is null. `next` is the place
+ *   that the older items go on from. `again`: the newest items changed meanwhile, so another request follows.
+ *   `retry`: the last request failed, so the reader sees that this one runs.
+ * - Ready: `next` is null at the end of the list.
+ * - Failed: Try again asks for the page at `before` again.
+ */
+export function transitionLibrary(list, event) {
+  const loading = (before, next) => ({ tag: 'Loading', request: event.request, before, next, again: false, retry: list.tag === 'Failed' });
+  const isAnswer = list.tag === 'Loading' && list.request === event.request;
+  switch (event.type) {
+    // Another type or other words: an answer to the last query is of no use.
+    case 'OPEN':
+      return loading(null, null);
+    case 'REFRESH':
+      if (list.tag !== 'Loading') return loading(null, list.next ?? null);
+      return list.again ? list : { ...list, again: true };
+    case 'MORE':
+      return list.tag === 'Ready' && list.next ? loading(list.next, list.next) : list;
+    case 'RETRY':
+      return list.tag === 'Failed' ? loading(list.before, list.next) : list;
+    case 'ANSWERED':
+      return isAnswer ? { tag: 'Ready', next: event.next } : list;
+    case 'FAILED':
+      return isAnswer ? { tag: 'Failed', before: list.before, next: list.next } : list;
+    case 'CLOSED':
+      return { tag: 'Idle' };
+    default:
+      throw new Error(`Unknown library event: ${event.type}`);
+  }
+}
+
 export const itemHref = (item) => (item.thread_id ? `#/thread/${item.thread_id}` : `#/artifact/${item.id}`);
 
 // ---- the picture of a card
@@ -169,12 +203,13 @@ export function createLibrary({ load, onType, age, pane }) {
   status.setAttribute('role', 'status');
   const statusText = el('span'), again = el('button', 'btn btn-secondary', 'Try again');
   again.type = 'button';
-  again.addEventListener('click', () => void ask(failed));
+  again.addEventListener('click', () => void send('RETRY'));
   status.append(statusText, again);
   bar.append(chips, find);
   node.append(bar, results, status, end);
 
-  let type = null, items = [], counts = {}, next = null, phase = 'idle', asked = 0, failed = null, unread = new Set(), typing = null;
+  let list = { tag: 'Idle' }, requests = 0;
+  let type = null, items = [], counts = {}, unread = new Set(), typing = null;
   // `linkedAt` is the time of the oldest links in the items.
   let linkedAt = 0, renewed = false, renewal = null;
   results.tabIndex = -1;
@@ -182,7 +217,7 @@ export function createLibrary({ load, onType, age, pane }) {
   const nearby = new IntersectionObserver((entries) => {
     for (const { target, isIntersecting } of entries) cards.get(target.dataset.artifact)?.near(isIntersecting);
   }, { root: pane, rootMargin: '300px' });
-  const last = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) void more(); }, { root: pane, rootMargin: '800px' });
+  const last = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) void send('MORE'); }, { root: pane, rootMargin: '800px' });
   // A style that changes in the callback itself makes WebKit report a loop.
   const sizes = new ResizeObserver(() => requestAnimationFrame(() => {
     const width = results.querySelector('.card-view')?.clientWidth;
@@ -223,55 +258,62 @@ export function createLibrary({ load, onType, age, pane }) {
     arrange(chips, ['all', ...LIBRARY_TYPES.filter((key) => counts[key] || key === type)].map(chip));
     const keep = new Set(items.map(({ id }) => id));
     for (const [id, card] of cards) if (!keep.has(id)) { nearby.unobserve(card.node); cards.delete(id); }
-    const sections = groupItems(items).map(({ name, items: list }, index) => {
+    const sections = groupItems(items).map(({ name, items: found }, index) => {
       const section = results.children[index] || el('section', 'library-group');
       if (!section.firstChild) section.append(el('h2', 'library-day'), el('div', 'library-grid'));
       section.firstChild.textContent = name;
-      arrange(section.lastChild, list.map(cardOf));
+      arrange(section.lastChild, found.map(cardOf));
       return section;
     });
     arrange(results, sections);
-    node.setAttribute('aria-busy', String(phase === 'loading'));
+    node.setAttribute('aria-busy', String(list.tag === 'Loading'));
     const empty = words() ? `Nothing matches “${words()}”.` : EMPTY_TEXT[type] || 'No artifacts yet.';
-    const says = phase === 'failed' ? 'The artifacts did not load.' : phase === 'ready' && !items.length ? empty : '';
+    const says = list.tag === 'Failed' ? 'The artifacts did not load.' : list.retry ? 'Loading…' : list.tag === 'Ready' && !items.length ? empty : '';
     if (statusText.textContent !== says) statusText.textContent = says;
-    again.hidden = phase !== 'failed';
+    again.hidden = list.tag !== 'Failed';
     status.hidden = !says;
     // A node that moves, hides or goes away loses the focus.
     const lost = !node.contains(focused) || focused === again && again.hidden;
     if (hadFocus && (lost || document.activeElement !== focused)) (lost ? results : focused).focus({ preventScroll: true });
   }
 
-  async function ask(before) {
-    const order = asked += 1;
-    phase = 'loading';
-    if (!items.length) render();
+  /** Moves the list, and asks the hub when that starts a request. */
+  async function send(event) {
+    const request = requests += 1;
+    list = transitionLibrary(list, { type: event, request });
+    if (list.tag !== 'Loading' || list.request !== request) return;
+    const { before } = list;
+    const isCurrent = () => list.tag === 'Loading' && list.request === request;
+    if (!items.length || list.retry) render();
+    let changed = false;
     try {
       const answer = await load({ type, q: words(), before });
-      if (order !== asked) return;
+      if (!isCurrent()) return;
+      if (!Array.isArray(answer?.items) || !answer.items.every((item) => item?.id)) throw new TypeError('This page of the library has no valid items.');
       // When the links end, all items start again from the first page.
       renewed = !before && Date.now() - linkedAt >= LINK_MS;
       const kept = !before && !renewed ? mergeFirstPage(items, answer.items, answer.next) : answer.items;
+      const all = before ? [...items, ...answer.items.filter((item) => !cards.has(item.id))] : kept;
       if (!before && (renewed || !items.length)) startLinks();
+      changed = list.again;
       // Older items that stayed keep their own place to go on from.
-      if (before || kept.length === answer.items.length) next = answer.next;
-      items = before ? [...items, ...answer.items.filter((item) => !cards.has(item.id))] : kept;
-      counts = answer.counts;
-      phase = 'ready';
+      list = transitionLibrary(list, { type: 'ANSWERED', request, next: before || kept.length === answer.items.length ? answer.next : list.next });
+      items = all;
+      counts = answer.counts ?? {};
     } catch (error) {
-      if (order !== asked) return;
+      if (!isCurrent()) return;
       console.warn('Could not load the library.', error?.name);
-      phase = 'failed';
-      failed = before;
+      changed = list.again;
+      list = transitionLibrary(list, { type: 'FAILED', request });
     }
     render();
     renewed = false;
     // The end can still be on screen after a short page.
     last.unobserve(end);
-    if (phase === 'ready' && next) last.observe(end);
+    if (list.tag === 'Ready' && list.next) last.observe(end);
+    if (changed) void refresh();
   }
-  const more = () => (next && phase !== 'loading' ? ask(next) : null);
-  const refresh = () => ask(null);
+  const refresh = () => send('REFRESH');
   function startLinks() {
     linkedAt = Date.now();
     window.clearTimeout(renewal);
@@ -280,8 +322,7 @@ export function createLibrary({ load, onType, age, pane }) {
   }
   function restart() {
     items = [];
-    next = null;
-    void refresh();
+    void send('OPEN');
   }
   find.addEventListener('input', () => {
     window.clearTimeout(typing);
@@ -301,7 +342,7 @@ export function createLibrary({ load, onType, age, pane }) {
     node,
     refresh,
     destroy() {
-      asked += 1;
+      void send('CLOSED');
       window.clearTimeout(typing);
       window.clearTimeout(renewal);
       for (const observer of [nearby, last, sizes]) observer.disconnect();
@@ -309,7 +350,7 @@ export function createLibrary({ load, onType, age, pane }) {
     /** `opened`: the view was not on the screen, so its items can be old. */
     show(wanted, unreadThreads, opened) {
       unread = unreadThreads;
-      if (wanted !== type || phase === 'idle') { type = wanted; restart(); return; }
+      if (wanted !== type || list.tag === 'Idle') { type = wanted; restart(); return; }
       render();
       if (opened) void refresh();
     }
