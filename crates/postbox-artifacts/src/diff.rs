@@ -151,9 +151,15 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     });
     let caps = re.captures(line)?;
     let old_start = caps[1].parse().ok()?;
-    let old_count = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+    let old_count = match caps.get(2) {
+        Some(m) => m.as_str().parse().ok()?,
+        None => 1,
+    };
     let new_start = caps[3].parse().ok()?;
-    let new_count = caps.get(4).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+    let new_count = match caps.get(4) {
+        Some(m) => m.as_str().parse().ok()?,
+        None => 1,
+    };
     Some((old_start, old_count, new_start, new_count))
 }
 
@@ -251,30 +257,42 @@ fn parse_single_hunk(
             continue;
         }
         if let Some(rest) = cur.strip_prefix('+') {
+            let next_new = new_ln.checked_add(1).ok_or_else(|| {
+                ArtifactError::Validation("diff hunk new line number overflow".into())
+            })?;
             diff_lines.push(DiffLine {
                 kind: DiffLineKind::Added,
                 old_line: None,
                 new_line: Some(new_ln),
                 text: rest.to_string(),
             });
-            new_ln += 1;
+            new_ln = next_new;
         } else if let Some(rest) = cur.strip_prefix('-') {
+            let next_old = old_ln.checked_add(1).ok_or_else(|| {
+                ArtifactError::Validation("diff hunk old line number overflow".into())
+            })?;
             diff_lines.push(DiffLine {
                 kind: DiffLineKind::Removed,
                 old_line: Some(old_ln),
                 new_line: None,
                 text: rest.to_string(),
             });
-            old_ln += 1;
+            old_ln = next_old;
         } else if let Some(rest) = cur.strip_prefix(' ') {
+            let next_old = old_ln.checked_add(1).ok_or_else(|| {
+                ArtifactError::Validation("diff hunk old line number overflow".into())
+            })?;
+            let next_new = new_ln.checked_add(1).ok_or_else(|| {
+                ArtifactError::Validation("diff hunk new line number overflow".into())
+            })?;
             diff_lines.push(DiffLine {
                 kind: DiffLineKind::Context,
                 old_line: Some(old_ln),
                 new_line: Some(new_ln),
                 text: rest.to_string(),
             });
-            old_ln += 1;
-            new_ln += 1;
+            old_ln = next_old;
+            new_ln = next_new;
         } else {
             break;
         }
@@ -401,5 +419,53 @@ mod tests {
         assert_eq!(rej, HunkReviewState::Rejected);
         let rst = transition_hunk_review(rej, HunkReviewAction::Reset, &human).unwrap();
         assert_eq!(rst, HunkReviewState::Pending);
+    }
+
+    #[test]
+    fn pb_aud_12_hunk_line_number_overflow_returns_validation_error() {
+        let max = usize::MAX;
+        for diff in [
+            format!("--- a/x\n+++ b/x\n@@ -{max},1 +{max},1 @@\n-old\n+new\n"),
+            format!("--- a/x\n+++ b/x\n@@ -{max},1 +1,1 @@\n-old\n"),
+            format!("--- a/x\n+++ b/x\n@@ -1,1 +{max},1 @@\n+new\n"),
+            format!("--- a/x\n+++ b/x\n@@ -{max},1 +1,1 @@\n ctx\n"),
+            format!("--- a/x\n+++ b/x\n@@ -1,1 +{max},1 @@\n ctx\n"),
+        ] {
+            let res = parse_unified_diff(&diff);
+            assert!(
+                matches!(res, Err(ArtifactError::Validation(_))),
+                "expected Validation error on overflow for `{diff}`, got: {res:?}"
+            );
+            assert!(
+                first_hunk(&diff).is_none(),
+                "first_hunk must return None on overflow for `{diff}`"
+            );
+        }
+
+        // One line starting at usize::MAX - 1 fits; a second line overflows cleanly.
+        let near = usize::MAX - 1;
+        let fits = format!("--- a/x\n+++ b/x\n@@ -{near},1 +{near},1 @@\n-old\n+new\n");
+        let parsed = parse_unified_diff(&fits).unwrap();
+        assert_eq!(parsed.files[0].hunks[0].lines[0].old_line, Some(near));
+        assert_eq!(parsed.files[0].hunks[0].lines[1].new_line, Some(near));
+
+        let two_lines = format!("--- a/x\n+++ b/x\n@@ -{near},2 +{near},2 @@\n-a\n-b\n");
+        assert!(matches!(
+            parse_unified_diff(&two_lines),
+            Err(ArtifactError::Validation(_))
+        ));
+
+        // Overflowing hunk header counts are rejected instead of defaulting to 1.
+        let huge_count = "--- a/x\n+++ b/x\n@@ -1,99999999999999999999999999999 +1,1 @@\n-a\n+b\n";
+        assert!(matches!(
+            parse_unified_diff(huge_count),
+            Err(ArtifactError::Validation(_))
+        ));
+
+        // Omitted counts default to 1 as required by unified diff syntax.
+        let omitted = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let omitted_doc = parse_unified_diff(omitted).unwrap();
+        assert_eq!(omitted_doc.files[0].hunks[0].old_count, 1);
+        assert_eq!(omitted_doc.files[0].hunks[0].new_count, 1);
     }
 }

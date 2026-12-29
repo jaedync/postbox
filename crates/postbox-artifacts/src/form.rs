@@ -448,7 +448,13 @@ fn validate_field_value(field: &FormField, val: &serde_json::Value) -> Result<()
                 )));
             }
             let st = step.unwrap_or(1);
-            if (n - *min) % st != 0 {
+            if st <= 0 {
+                return Err(ArtifactError::Validation(format!(
+                    "scale field `{id}` requires positive step"
+                )));
+            }
+            // Use unsigned distance so full-range i64 bounds cannot overflow subtraction.
+            if !n.abs_diff(*min).is_multiple_of(st as u64) {
                 return Err(ArtifactError::Validation(format!(
                     "scale field `{id}` value {n} does not match step {st}"
                 )));
@@ -714,5 +720,149 @@ mod tests {
         }))
         .unwrap();
         assert!(empty_diag.validate().is_err());
+    }
+
+    #[test]
+    fn pb_aud_06_scale_step_validation_handles_full_i64_range_without_overflow() {
+        let schema = FormSchema {
+            description: None,
+            media: Vec::new(),
+            fields: vec![FormField::Scale {
+                id: "s".into(),
+                label: "S".into(),
+                description: None,
+                media: Vec::new(),
+                required: true,
+                min: i64::MIN,
+                max: 100,
+                step: Some(10),
+            }],
+        };
+        schema.validate().unwrap();
+
+        // 2 - i64::MIN == 2^63 + 2 == 9223372036854775810 (divisible by 10).
+        let aligned = BTreeMap::from([("s".into(), serde_json::json!(2))]);
+        schema.validate_answers(&aligned).unwrap();
+
+        // 8 - i64::MIN == 2^63 + 8 == 9223372036854775816 (remainder 6 mod 10).
+        let off_step = BTreeMap::from([("s".into(), serde_json::json!(8))]);
+        assert!(schema.validate_answers(&off_step).is_err());
+
+        // Full i64 span: i64::MAX - i64::MIN == u64::MAX (divisible by 3, not by 2).
+        let span3 = FormSchema {
+            description: None,
+            media: Vec::new(),
+            fields: vec![FormField::Scale {
+                id: "s".into(),
+                label: "S".into(),
+                description: None,
+                media: Vec::new(),
+                required: true,
+                min: i64::MIN,
+                max: i64::MAX,
+                step: Some(3),
+            }],
+        };
+        span3
+            .validate_answers(&BTreeMap::from([("s".into(), serde_json::json!(i64::MAX))]))
+            .unwrap();
+
+        let span2 = FormSchema {
+            description: None,
+            media: Vec::new(),
+            fields: vec![FormField::Scale {
+                id: "s".into(),
+                label: "S".into(),
+                description: None,
+                media: Vec::new(),
+                required: true,
+                min: i64::MIN,
+                max: i64::MAX,
+                step: Some(2),
+            }],
+        };
+        assert!(span2
+            .validate_answers(&BTreeMap::from([("s".into(), serde_json::json!(i64::MAX))]))
+            .is_err());
+
+        // Non-positive steps must return Err cleanly even if validate() was not called first.
+        for bad_step in [0, -1, i64::MIN] {
+            let bad = FormSchema {
+                description: None,
+                media: Vec::new(),
+                fields: vec![FormField::Scale {
+                    id: "s".into(),
+                    label: "S".into(),
+                    description: None,
+                    media: Vec::new(),
+                    required: true,
+                    min: 0,
+                    max: 10,
+                    step: Some(bad_step),
+                }],
+            };
+            assert!(bad
+                .validate_answers(&BTreeMap::from([("s".into(), serde_json::json!(0))]))
+                .is_err());
+        }
+
+        // Property check: full-range i64 scale step validation matches exact i128 arithmetic.
+        let mut seed: u64 = 0x1319_8a2e_0370_7344;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let anchors = [i64::MIN, i64::MIN + 1, -1_000_000, -1, 0, 1, 1_000_000, i64::MAX - 1, i64::MAX];
+        for i in 0..256 {
+            let a = if i < 64 {
+                anchors[i % anchors.len()]
+            } else {
+                next_u64() as i64
+            };
+            let b = if i < 64 {
+                anchors[(i / anchors.len()) % anchors.len()]
+            } else {
+                next_u64() as i64
+            };
+            if a == b {
+                continue;
+            }
+            let (min, max) = if a < b { (a, b) } else { (b, a) };
+            let step = match i % 5 {
+                0 => 1,
+                1 => 2,
+                2 => 10,
+                3 => i64::MAX,
+                _ => ((next_u64() % 1_000_000) as i64).max(1),
+            };
+            let span = max.abs_diff(min);
+            let offset = if span == u64::MAX {
+                next_u64()
+            } else {
+                next_u64() % (span + 1)
+            };
+            let n = min.wrapping_add_unsigned(offset);
+            let expected_ok = (i128::from(n) - i128::from(min)) % i128::from(step) == 0;
+            let s = FormSchema {
+                description: None,
+                media: Vec::new(),
+                fields: vec![FormField::Scale {
+                    id: "s".into(),
+                    label: "S".into(),
+                    description: None,
+                    media: Vec::new(),
+                    required: true,
+                    min,
+                    max,
+                    step: Some(step),
+                }],
+            };
+            let res = s.validate_answers(&BTreeMap::from([("s".into(), serde_json::json!(n))]));
+            assert_eq!(
+                res.is_ok(),
+                expected_ok,
+                "min={min} max={max} step={step} n={n}"
+            );
+        }
     }
 }

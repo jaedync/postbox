@@ -1,5 +1,6 @@
 use postbox_artifacts::form::{FormSchema, is_safe_media_url};
 use postbox_artifacts::gallery::GalleryPayload;
+use postbox_artifacts::html::sanitize_document;
 use postbox_artifacts::markdown::{render_markdown_safe, sanitize_html};
 use serde_json::json;
 
@@ -35,6 +36,12 @@ fn image_sources_match_the_web_client() {
             assert_eq!(markdown.contains("<img src="), allowed, "markdown: {src:?}");
             let html = sanitize_html(&format!(r#"<img src="{src}">"#));
             assert_eq!(html.contains("src="), allowed, "html: {src:?}");
+            let doc_img = sanitize_document(&format!(r#"<img src="{src}">"#));
+            assert_eq!(doc_img.contains("src="), allowed, "doc img: {src:?}");
+            let doc_svg = sanitize_document(&format!(r#"<svg><image href="{src}"/></svg>"#));
+            assert_eq!(doc_svg.contains("href="), allowed, "doc svg image: {src:?}");
+            let doc_css = sanitize_document(&format!(r#"<style>p{{background:url("{src}")}}</style>"#));
+            assert_eq!(doc_css.contains("url("), allowed, "doc css url: {src:?}");
         }
     }
 }

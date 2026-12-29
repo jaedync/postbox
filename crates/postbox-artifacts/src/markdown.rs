@@ -31,15 +31,19 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+fn is_protocol_relative_prefix(trimmed: &str) -> bool {
+    trimmed.starts_with("//") || trimmed.starts_with("/\\") || trimmed.starts_with('\\')
+}
+
 fn is_safe_link_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || is_protocol_relative_prefix(trimmed)
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("//") || lower.starts_with("/\\") {
-        return false;
-    }
     if lower.starts_with("https://")
         || lower.starts_with("http://")
         || lower.starts_with("mailto:")
@@ -781,13 +785,13 @@ fn parse_entity_at(slice: &str) -> Option<(char, usize)> {
 
 fn is_safe_sanitized_link_url(decoded: &str) -> bool {
     let trimmed = decoded.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || is_protocol_relative_prefix(trimmed)
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("//") || lower.starts_with("/\\") {
-        return false;
-    }
     if lower.starts_with("https://")
         || lower.starts_with("http://")
         || lower.starts_with("mailto:")
@@ -1254,29 +1258,19 @@ pub fn bundle_relative_images(markdown: &str, base_dir: &Path) -> Result<String,
     Ok(out)
 }
 
-/// Strip an outer full-document HTML wrapper (`<!DOCTYPE html>...<body>...</body></html>`)
-/// so `export_offline_html` never emits nested `<!DOCTYPE html>` tags (PB-W04).
-fn unwrap_full_html_body(raw: &str) -> &str {
-    let lower = raw.to_ascii_lowercase();
-    if !lower.contains("<!doctype html") && !lower.contains("<html") {
-        return raw;
-    }
-    if let Some(body_open) = lower.find("<body")
-        && let Some(rel_end) = lower[body_open..].find('>')
-    {
-        let content_start = body_open + rel_end + 1;
-        if let Some(rel_close) = lower[content_start..].rfind("</body>") {
-            return raw[content_start..content_start + rel_close].trim();
-        }
-        return raw[content_start..].trim();
-    }
-    // Fallback: strip a leading `<!DOCTYPE ...>` declaration if no `<body>` wrapper exists.
-    if let Some(dt_start) = lower.find("<!doctype")
-        && let Some(rel_end) = lower[dt_start..].find('>')
-    {
-        return raw[dt_start + rel_end + 1..].trim();
-    }
-    raw
+/// Extract the real `<body>` inner HTML with an HTML5 parser so `export_offline_html`
+/// never emits nested `<!DOCTYPE html>` tags (PB-W04) and cannot break out via `<body >`
+/// inside `<style>`, `<title>`, or comments (PB-AUD-01).
+fn unwrap_full_html_body(raw: &str) -> String {
+    let doc = scraper::Html::parse_document(raw);
+    let Some(body) = doc
+        .root_element()
+        .child_elements()
+        .find(|el| el.value().name() == "body")
+    else {
+        return String::new();
+    };
+    body.inner_html().trim().to_string()
 }
 
 /// Wrap rendered HTML body into a standalone offline HTML5 file with strict CSP.
@@ -1809,5 +1803,168 @@ Hello **world** and `code`.
         let mailto_img = render_markdown_safe("![m](mailto:a@b.example) ![M](MAILTO:a@b.example)");
         assert!(!mailto_img.contains("<img"), "mailto image must be blocked: {mailto_img}");
         assert!(!mailto_img.to_ascii_lowercase().contains("mailto:"), "mailto leaked: {mailto_img}");
+    }
+
+    #[test]
+    fn pb_aud_01_export_offline_html_blocks_style_body_tag_breakout() {
+        let malicious = r#"<style>/* <body > */ <meta http-equiv="refresh" content="0;url=https://example.invalid"> <a href="https://example.invalid">x</a> <script>/* raw */</script></style><p>ok</p>"#;
+        let sanitized = crate::html::sanitize_document(malicious);
+        let exported = export_offline_html("T", ArtifactKind::Html, &sanitized);
+        let lower = exported.to_ascii_lowercase();
+        assert!(exported.contains("<p>ok</p>"), "missing body content: {exported}");
+        assert!(!lower.contains("http-equiv=\"refresh\""), "meta refresh breakout: {exported}");
+        assert!(!lower.contains("example.invalid"), "injected style text broke into DOM: {exported}");
+        assert!(!lower.contains("<script"), "script tag broke into DOM: {exported}");
+        assert_eq!(lower.matches("<!doctype html>").count(), 1, "nested doctype: {exported}");
+        assert_eq!(lower.matches("<body>").count(), 1, "nested body open: {exported}");
+        assert_eq!(lower.matches("</body>").count(), 1, "nested body close: {exported}");
+
+        let title_trick = "<!DOCTYPE html><html><head><title><body ><meta http-equiv=\"refresh\" content=\"0;url=https://example.invalid\"></title></head><body><p>safe</p></body></html>";
+        let title_exported = export_offline_html("T", ArtifactKind::Html, title_trick);
+        assert!(title_exported.contains("<p>safe</p>"), "title_exported: {title_exported}");
+        assert!(!title_exported.contains("example.invalid"), "title breakout: {title_exported}");
+
+        let comment_trick = "<!DOCTYPE html><html><!-- <body><script>evil()</script> --><head></head><body><p>clean</p></body></html>";
+        let comment_exported = export_offline_html("T", ArtifactKind::Html, comment_trick);
+        assert!(comment_exported.contains("<p>clean</p>"), "comment_exported: {comment_exported}");
+        assert!(!comment_exported.contains("<script>"), "comment breakout: {comment_exported}");
+
+        let frameset = "<!DOCTYPE html><html><frameset></frameset></html>";
+        let frameset_exported = export_offline_html("T", ArtifactKind::Html, frameset);
+        assert_eq!(frameset_exported.to_ascii_lowercase().matches("<!doctype html>").count(), 1);
+        assert!(!frameset_exported.to_ascii_lowercase().contains("<frameset"));
+    }
+
+    #[test]
+    fn pb_aud_10_blocks_backslash_protocol_relative_urls_in_markdown_and_html() {
+        for bad in [
+            r"\\evil.example/x",
+            r"\/evil.example/y",
+            r"\evil.example/z",
+            r"/\evil.example/w",
+            "//evil.example/v",
+            r"\\\evil.example/a",
+            r"\/\evil.example/b",
+        ] {
+            let md = render_markdown_safe(&format!("[link]({bad}) ![img]({bad})"));
+            assert!(!md.contains("href="), "markdown link allowed {bad:?}: {md}");
+            assert!(!md.contains("<img"), "markdown img allowed {bad:?}: {md}");
+
+            let html = sanitize_html(&format!(r#"<a href="{bad}">x</a><img src="{bad}">"#));
+            assert!(!html.contains("href="), "sanitize_html href allowed {bad:?}: {html}");
+            assert!(!html.contains("src="), "sanitize_html src allowed {bad:?}: {html}");
+        }
+
+        for encoded in [
+            r#"<a href="&#92;&#92;evil.example/x">x</a>"#,
+            r#"<a href="&bsol;&sol;evil.example/y">x</a>"#,
+            r#"<a href="&#x5c;&#x2f;evil.example/z">x</a>"#,
+            r#"<a href="&#x09;\\evil.example/t">x</a>"#,
+            r#"<img src="&bsol;&bsol;evil.example/img.png">"#,
+        ] {
+            let html = sanitize_html(encoded);
+            assert!(!html.contains("href="), "encoded href allowed {encoded}: {html}");
+            assert!(!html.contains("src="), "encoded src allowed {encoded}: {html}");
+        }
+    }
+
+    #[test]
+    fn pb_aud_10_property_fuzz_url_filters_reject_whitespace_control_and_slash_bypasses() {
+        let prefixes = [
+            "",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            "\x0b",
+            "\x0c",
+            "\u{00a0}",
+            "\x00",
+            "\x01",
+            "\x1f",
+            "\x7f",
+        ];
+        let bad_cores = [
+            "//evil.example/x",
+            r"/\evil.example/x",
+            r"\/evil.example/x",
+            r"\\evil.example/x",
+            r"\evil.example/x",
+            "///evil.example/x",
+            r"\\\evil.example/x",
+            r"/\/evil.example/x",
+            r"\/\evil.example/x",
+            "/\t/evil.example/x",
+            "/\n/evil.example/x",
+            "/\r/evil.example/x",
+            "\\\t\\evil.example/x",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "jav\tascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/svg+xml;base64,PHN2Zy8+",
+            "file:///etc/passwd",
+            r"http:\\evil.example/x",
+            r"https:/\evil.example/x",
+        ];
+        let suffixes = ["", " ", "\t", "\n", "\x00", "\x07"];
+
+        for pre in prefixes {
+            for core in bad_cores {
+                for suf in suffixes {
+                    let candidate = format!("{pre}{core}{suf}");
+                    assert!(
+                        !is_safe_link_url(&candidate),
+                        "is_safe_link_url accepted {candidate:?}"
+                    );
+                    assert!(
+                        !is_safe_image_url(&candidate),
+                        "is_safe_image_url accepted {candidate:?}"
+                    );
+                    assert!(
+                        !is_safe_sanitized_link_url(&candidate),
+                        "is_safe_sanitized_link_url accepted {candidate:?}"
+                    );
+                    assert!(
+                        !is_safe_sanitized_image_url(&candidate),
+                        "is_safe_sanitized_image_url accepted {candidate:?}"
+                    );
+                }
+            }
+        }
+
+        // Entity-encoded backslash/slash/control combinations in sanitize_html.
+        let slash_tokens = [
+            "/", "\\", "&#47;", "&#x2f;", "&sol;", "&#92;", "&#x5c;", "&bsol;",
+        ];
+        let lead_tokens = ["", " ", "&#x09;", "&#10;", "&#13;", "&#x00;", "&#x0b;"];
+        let mut seed: u64 = 0x243f_6a88_85a3_08d3;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let lead = lead_tokens[(seed as usize) % lead_tokens.len()];
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let s1 = slash_tokens[(seed as usize) % slash_tokens.len()];
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let s2 = slash_tokens[(seed as usize) % slash_tokens.len()];
+            let raw = format!("{lead}{s1}{s2}evil.example/p");
+            let html = sanitize_html(&format!(r#"<a href="{raw}">x</a><img src="{raw}">"#));
+            assert!(!html.contains("href="), "entity href bypass `{raw}`: {html}");
+            assert!(!html.contains("src="), "entity src bypass `{raw}`: {html}");
+        }
+
+        // Confirm valid URLs continue to pass.
+        for good in [
+            "https://example.org/docs",
+            "http://example.org/docs",
+            "/assets/diagram.png",
+            "docs/page.html",
+            "./rel/page.html",
+            "../parent/page.html",
+            "#section-1",
+        ] {
+            assert!(is_safe_link_url(good), "safe link rejected: {good}");
+            assert!(is_safe_sanitized_link_url(good), "safe sanitized link rejected: {good}");
+        }
     }
 }
