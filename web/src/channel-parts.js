@@ -3,7 +3,7 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, parseProgress, replyCount, repliesOf, splitPost, talkSummary,
+  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
@@ -210,7 +210,7 @@ export function fileCard(ctx, thread) {
   const facts = [label, readingTime(artifact), thread.artifact_view?.file_count > 1 ? thread.artifact_view.file_count + ' files' : null,
     thread.artifact_rev > 1 ? 'version ' + thread.artifact_rev : null].filter(Boolean).join(' · ');
   const excerpt = excerptOf(artifact);
-  const text = el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', facts), excerpt ? el('span', 'file-excerpt', excerpt) : null);
+  const text = el('span', 'file-text', el('span', 'file-title', artifact?.title ?? thread.title), el('span', 'file-facts', facts), excerpt ? el('span', 'file-excerpt', excerpt) : null);
   const open = button('doc-card' + (poster ? ' has-poster' : ''), `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), poster ? null : el('span', 'file-tile', icon(...art)), text);
   if (poster) {
     const image = el('img', 'file-poster');
@@ -247,7 +247,7 @@ export function wholeForm(ctx, thread, artifact) {
 function answerLine(ctx, thread, artifact) {
   const rows = answerRows(artifact.fields, artifact.answers);
   const shown = rows.slice(0, 2);
-  const lines = shown.map((row) => el('span', 'answer-value', row.values.join(', ').replace(/\s*\(recommended\)\s*/i, ' ').trim()));
+  const lines = shown.map((row) => el('span', 'answer-value', row.values.join(', ').replace(/\s*\(recommended[^)]*\)\s*/i, ' ').trim()));
   const rest = rows.length - shown.length;
   const status = formatDeliveryStatus(thread.delivery);
   const facts = [rest > 0 ? `${rest} more` : null, artifact.feedback ? 'with a note' : null, status?.label ?? null].filter(Boolean).join(' · ');
@@ -368,11 +368,22 @@ export function postSig(ctx, thread, options) {
     replyCount(thread) ? ago(ctx.now() - thread.updated_at) : null, options, ctx.data.directory.placements[thread.id]]);
 }
 
+/** The form or the file of a post. Under the words of another writer, the card names the agent that brought it. */
+function attachment(ctx, thread, { inPane, under }) {
+  const isForm = thread.artifact_kind === 'form';
+  const sender = thread.artifact_author;
+  const from = under && sender?.handle && sender.handle !== under.handle
+    ? [el('p', 'post-from', face(sender, 20), el('strong', null, sender.handle), isForm ? 'asks' : 'added a file')] : [];
+  if (!isForm) return [...from, fileCard(ctx, thread)];
+  const title = under ? ctx.store.file(thread).value?.title : thread.title;
+  return [...from, ...(title ? [el('h3', 'post-title', title)] : []), formCard(ctx, thread, { inPane })];
+}
+
 /** One post of a channel. `inPane` is the same post at the top of its thread. */
 export function renderPost(ctx, thread, { compact = false, showChannel = false, inPane = false, unread = false } = {}) {
   const { value: messages } = ctx.store.messages(thread);
   const author = authorOf(thread, messages);
-  const first = thread.artifact_id ? null : messages?.[0] ?? null;
+  const first = openingOf(thread, messages);
   const node = el('article', 'post' + (compact ? ' is-compact' : '') + (isRequest(thread) ? ' is-request' : '') + (thread.record?.state?.phase === 'settled' ? ' is-done' : ''));
   node.dataset.thread = thread.id;
   const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at));
@@ -380,19 +391,16 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   const tag = showChannel ? null : stateTag(ctx, thread);
   if (tag) head.append(tag);
   const main = el('div', 'post-main', head);
-  if (thread.artifact_kind === 'form') {
-    main.append(el('h3', 'post-title', thread.title), formCard(ctx, thread, { inPane }));
-  } else if (thread.artifact_id) {
-    main.append(fileCard(ctx, thread));
-  } else {
+  if (first || !thread.artifact_id) {
     const text = splitPost(thread.title, first?.body);
     if (text.title) main.append(el('h3', 'post-title', text.title));
     if (text.body) main.append(...textBody(ctx, thread.id, text.body, { full: inPane }));
   }
-  const reactions = pills(ctx, thread, first);
-  if (reactions) main.append(reactions);
   const receipt = first && receiptLine(ctx, thread, first);
   if (receipt) main.append(receipt);
+  if (thread.artifact_id) main.append(...attachment(ctx, thread, { inPane, under: first && author }));
+  const reactions = pills(ctx, thread, first);
+  if (reactions) main.append(reactions);
   const live = liveOf(ctx, thread, messages);
   if (live) main.append(liveLine(ctx, live));
   const bar = inPane ? null : replyBar(ctx, thread, messages, unread);
@@ -407,14 +415,15 @@ export function renderReply(ctx, thread, message, { compact = false } = {}) {
   node.dataset.message = message.id;
   const main = el('div', 'post-main');
   if (!compact) main.append(el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(message.created_at)));
+  if (message.kind === 'file') main.append(...attachment(ctx, message.thread, { inPane: true }));
   const answer = formAnswerOf(message);
   if (answer) main.append(el('p', 'answer-to', icon(...ART.check), 'Answered “' + answer.title + '”'));
-  main.append(...textBody(ctx, message.id, answer?.body ?? message.body));
+  if (message.body) main.append(...textBody(ctx, message.id, answer?.body ?? message.body));
   const receipt = receiptLine(ctx, thread, message);
   if (receipt) main.append(receipt);
   const reactions = pills(ctx, thread, message);
   if (reactions) main.append(reactions);
-  node.append(el('div', 'post-gutter', compact ? timeNode(message.created_at, 'gutter-time') : face(author, 32)), main, tools(ctx, thread, message, { reply: false }));
+  node.append(el('div', 'post-gutter', compact ? timeNode(message.created_at, 'gutter-time') : face(author, 32)), main, ...(message.kind === 'file' ? [] : [tools(ctx, thread, message, { reply: false })]));
   return node;
 }
 

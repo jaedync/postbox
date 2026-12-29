@@ -57,11 +57,11 @@ export function createFilePane(ctx, api) {
       const facts = [label, authorOf(thread).handle, ago(ctx.now() - (thread.updated_at ?? 0)), artifact.artifact_rev > 1 ? 'version ' + artifact.artifact_rev : null].filter(Boolean).join(' · ');
       const sig = [artifact.artifact_rev, artifact.server_rev, artifact.editing === true, artifact.submittedAt ?? 0, thread.delivery?.stage, Boolean(artifact.conflict), JSON.stringify(artifact.decisions ?? null)].join(':');
       const staged = isStageArtifact(artifact);
-      reconcile(host, [{ key: 'title', sig: facts + thread.title }, { key: 'file-' + artifact.id, sig: staged ? String(artifact.artifact_rev) : sig }], (row) => {
+      reconcile(host, [{ key: 'title', sig: facts + artifact.title }, { key: 'file-' + artifact.id, sig: staged ? String(artifact.artifact_rev) : sig }], (row) => {
         if (row.key === 'title') {
           const mail = el('a', 'mail-link', icon(...ART.link), 'Open in Mail');
           mail.href = '/#/thread/' + encodeURIComponent(thread.id);
-          return el('header', 'file-head' + (staged ? ' is-stage' : ''), el('h2', null, thread.title), el('p', 'file-facts', facts, ' · ', mail));
+          return el('header', 'file-head' + (staged ? ' is-stage' : ''), el('h2', null, artifact.title || thread.title), el('p', 'file-facts', facts, ' · ', mail));
         }
         close();
         return el('div', 'file-body is-' + artifact.kind, content(thread, artifact));

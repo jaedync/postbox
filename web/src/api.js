@@ -2084,6 +2084,7 @@ export function createApiClient({
       if (params?.kind) qs.set("kind", String(params.kind));
       if (params?.q) qs.set("q", String(params.q));
       if (params?.limit != null) qs.set("limit", String(params.limit));
+      if (params?.thread_id) qs.set("thread_id", String(params.thread_id));
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       return requestJson(`/api/artifacts${suffix}`);
     },

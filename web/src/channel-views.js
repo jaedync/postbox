@@ -2,7 +2,7 @@
 // (channels.js) owns the state and gives it here as `ctx`.
 
 import { stripMarkdownPreview } from './agents-view.js';
-import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, replyCount, repliesOf, seenAtOf, talkOf, threadRows } from './channel-model.js';
+import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadRows } from './channel-model.js';
 import {
   ART, button, face, iconButton, kindOf, liveLine, nameOf, postSig, reconcile, renderDay, renderNew, renderPost, renderProgress, renderReply, renderTalk, stepsBar, stepsText, textBody, wakeText,
 } from './channel-parts.js';
@@ -160,12 +160,14 @@ export function agentListRows(ctx, agents) {
 
 export function repliesRows(ctx, thread) {
   const { value: messages, sig, error } = ctx.store.messages(thread);
-  const rows = [{ key: 'root', sig: postSig(ctx, thread, 'pane'), build: () => renderPost(ctx, thread, { inPane: true }) }];
+  const { post, rows: files } = threadFiles(thread, messages, ctx.store.files(thread));
+  const rows = [{ key: 'root', sig: postSig(ctx, post, 'pane'), build: () => renderPost(ctx, post, { inPane: true }) }];
   if (error) return [...rows, { key: 'error', sig: '', build: () => el('p', 'pane-note', 'The replies did not load. Close the thread and open it again.') }];
   const replies = repliesOf(thread, messages ?? []);
-  if (replies.length) rows.push({ key: 'line', sig: String(replies.length), build: () => el('div', 'reply-line', el('span', null, replies.length === 1 ? '1 reply' : replies.length + ' replies')) });
+  const count = replyCount(thread, messages);
+  if (replies.length || files.length) rows.push({ key: 'line', sig: String(count), build: () => el('div', 'reply-line', el('span', null, count === 1 ? '1 reply' : count ? count + ' replies' : files.length ? 'Files' : 'Work')) });
   let day = null;
-  for (const row of threadRows(replies, { viewer: ctx.viewer })) {
+  for (const row of threadRows([...replies, ...files].sort((a, b) => a.created_at - b.created_at), { viewer: ctx.viewer })) {
     const at = (row.message ?? row.messages[0]).created_at;
     const label = dayLabel(at, ctx.now());
     if (day !== label && (day !== null || label !== dayLabel(thread.created_at, ctx.now()))) rows.push({ key: 'day-' + label, sig: label, build: () => renderDay(label) });
@@ -184,6 +186,7 @@ export function repliesRows(ctx, thread) {
 function replyRow(ctx, thread, message, compact) {
   const notice = ctx.store.messages(thread).notices.find((entry) => entry.message_id === message.id);
   const late = notice?.status === 'waiting' && ctx.now() - notice.requested_at > 45;
+  if (message.kind === 'file') return { key: message.id, sig: compact + postSig(ctx, message.thread, 'row'), build: () => renderReply(ctx, thread, message, { compact }) };
   return { key: message.id, sig: JSON.stringify([compact, message.reactions, notice?.status, late, ctx.ui.expanded.has(message.id)]), build: () => renderReply(ctx, thread, message, { compact }) };
 }
 

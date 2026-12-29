@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   homesOf, talkOf,
   ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  recipientFor, replyCount, repliesOf, splitPost, switchTargets, talkSummary, threadRows, titleFrom,
+  openingOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, talkSummary, threadFiles, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -64,6 +64,41 @@ test('a form shows its newest answer, so that answer is not a reply too, and an 
   assert.equal(replyCount(answered, [...messages, say('step', 'progress')]), 2, 'a step of the work is not a reply');
   const again = form('f', { message_count: 4 });
   assert.deepEqual(repliesOf(again, messages).map((message) => message.id), ['one', 'text', 'two'], 'the form asks again, so its card shows no answer');
+});
+
+test('a file that comes later does not take the place of the text that opened the thread', () => {
+  const words = { id: 'm1', kind: 'comment', via: 'human', author_handle: 'owner', body: 'Ask me first', created_at: NOW - 100 };
+  const later = { id: 'm2', kind: 'message', via: 'agent', author_handle: 'builder', body: 'See the form', created_at: NOW - 60 };
+  const id = '01a2c324-00d3-77af-9fe4-38f61a764f86';
+  const asked = form('f', { id, artifact_id: '01a2c324-450f-7502-bb4e-394a6cec5752', artifact_author: bot('builder'), message_count: 2 });
+  assert.equal(openingOf(asked, [words, later]), words);
+  assert.deepEqual(authorOf(asked, [words, later]), owner);
+  assert.deepEqual(repliesOf(asked, [words, later]), [later]);
+  const together = { ...asked, artifact_id: '01a2c324-00d2-7502-bb4e-394a6cec5752' };
+  assert.equal(openingOf(together, [words, later]), null, 'the file opened this thread');
+  assert.deepEqual(authorOf(together, [words, later]), bot('builder'));
+  assert.equal(openingOf(asked, [later]), null, 'the first text came long after the thread');
+});
+
+test('each file of a thread stands where it came, and the file that opened the thread is the post', () => {
+  const id = '01a2c324-00d3-77af-9fe4-38f61a764f86';
+  const asked = { id: '01a2c324-450f-7502-bb4e-394a6cec5752', kind: 'form', title: 'Which time?', author_handle: 'builder', via: 'agent', current_rev: 1, server_rev: 2, created_at: NOW - 80 };
+  const report = { id: '01a2c32a-63ab-71b9-bac3-bfe61d1a541d', kind: 'markdown', title: 'Review', author_handle: 'checker', via: 'agent', current_rev: 1, server_rev: 0, created_at: NOW - 20 };
+  const words = { id: 'm1', kind: 'comment', via: 'human', author_handle: 'owner', body: 'Ask me first', created_at: NOW - 100 };
+  const answer = { id: 'm2', kind: 'form_answer', via: 'human', author_handle: 'owner', body: 'Submitted answers for "Which time?":\n- Time: 3:30', created_at: NOW - 60 };
+  const now = thread('t', { id, created_at: NOW - 100, artifact_id: report.id, artifact_kind: 'markdown', artifact_author: bot('checker'), delivery: { stage: 'sent', artifact_id: asked.id } });
+
+  const { post, rows } = threadFiles(now, [words, answer], [report, asked]);
+  assert.equal(post.artifact_id, null, 'the text is the post');
+  assert.deepEqual(rows.map((row) => [row.kind, row.author_handle, row.created_at]), [['file', 'builder', NOW - 80], ['file', 'checker', NOW - 20]]);
+  assert.deepEqual([rows[0].thread.id, rows[0].thread.title, rows[0].thread.artifact_kind, rows[0].thread.delivery], [id, 'Which time?', 'form', null], 'an older file has no delivery of its own');
+  assert.equal(repliesOf(now, [words, answer]).length, 0, 'the card of the form shows its answer');
+
+  const opened = { ...now, id: '01a2c324-450e-77af-9fe4-38f61a764f86', created_at: NOW - 80 };
+  const own = threadFiles(opened, [answer], [report, asked]);
+  assert.equal(own.post.artifact_id, asked.id);
+  assert.deepEqual(own.rows.map((row) => row.thread.artifact_id), [report.id]);
+  assert.deepEqual(threadFiles(opened, [answer], null), { post: opened, rows: [] }, 'before the list came, the post shows the newest file');
 });
 
 test('the first message of a text thread is the post, and a file has only replies', () => {

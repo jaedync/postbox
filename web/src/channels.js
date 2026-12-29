@@ -5,7 +5,7 @@ import { createApiClient } from './api.js';
 import { createAttention } from './attention.js';
 import { createChannelData } from './channel-data.js';
 import { createComposer } from './channel-composer.js';
-import { GENERAL, agentRows, authorOf, channelOf, channelRows, homesOf, isAgent, replyCount, repliesOf, seenAtOf, titleFrom } from './channel-model.js';
+import { GENERAL, agentRows, authorOf, channelOf, channelRows, homesOf, isAgent, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
@@ -48,7 +48,7 @@ export function startChannels(api) {
     redraw: draw,
     closeMenu: () => closeOverlay(),
     open,
-    openThread: (thread, tab) => open({ place: ctx.view.place, pane: { tag: 'Thread', id: thread.id, tab } }),
+    openThread: (thread, tab) => open({ place: ctx.view.place, pane: { tag: 'Thread', id: thread.id, tab, ...(tab === 'file' && store.thread(thread.id)?.artifact_id !== thread.artifact_id ? { file: thread.artifact_id } : {}) } }),
   };
 
   function notice(text, isError = false) {
@@ -293,7 +293,7 @@ export function startChannels(api) {
     const all = [...(more ? [{ key: '~older', sig: String(more), build: () => button('fold', 'Show older posts', () => { ui.limits.set(place.name, limit + PAGE); draw(); }, `Show older posts (${more})`) }] : []), ...rows];
     if (!total && !rows.length) all.push({ key: '~empty', sig: '', build: () => emptyChannel(ctx, place.name) });
     keepPlace(() => reconcile(list, all, (row) => row.build()));
-    if (shown.opening && !loading) shown.opening = false;
+    if (shown.opening && !loading) { shown.opening = false; shown.pinned &&= !shown.long; }
     drawNews(place.name);
     drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
       context: () => ({ agents: ctx.agents, lead: ctx.channels.find((row) => row.name === place.name)?.lead ?? null, near: (agent) => agent.channel === place.name }),
@@ -329,11 +329,23 @@ export function startChannels(api) {
     } else if (shown.opening && shown.back !== null) {
       flow.scrollTop = shown.back;
       shown.pinned = false;
-    } else if (shown.pinned) flow.scrollTop = flow.scrollHeight;
+    } else if (shown.pinned) {
+      flow.scrollTop = flow.scrollHeight;
+      // A long form at the end opens at its first line, not at its last button.
+      const over = dom['flow-list'].lastElementChild?.getBoundingClientRect().top - flow.getBoundingClientRect().top;
+      if (shown.opening && over < 0) { flow.scrollTop += over - 12; shown.long = true; }
+    }
+  }
+
+  /** A post shows its own mark for new replies, so the bar is only for posts that are out of view. */
+  function onScreen(id) {
+    const bar = [...dom['flow-list'].querySelectorAll('.post[data-thread]')].find((node) => node.dataset.thread === id)?.querySelector('.reply-bar')?.getBoundingClientRect();
+    const box = dom.flow.getBoundingClientRect();
+    return Boolean(bar) && bar.bottom > box.top && bar.top < box.bottom;
   }
 
   function drawNews(name) {
-    const threads = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name && thread.unread_for_human && replyCount(thread) > 0 && levelOf(ctx, thread) === 'News' && thread.id !== view.pane.id);
+    const threads = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name && thread.unread_for_human && replyCount(thread) > 0 && levelOf(ctx, thread) === 'News' && thread.id !== view.pane.id && !onScreen(thread.id));
     dom['news-bar'].hidden = !threads.length;
     if (!threads.length) return;
     const text = threads.length === 1 ? 'New reply: ' + threads[0].title : `New replies in ${threads.length} threads`;
@@ -388,11 +400,11 @@ export function startChannels(api) {
   }
 
   const marking = new Set();
-  function markThread({ id, tab }) {
+  function markThread({ id, tab, file }) {
     const thread = store.thread(id);
     if (!thread || marking.has(id)) return;
     const messages = store.messages(thread).value;
-    const reads = tab === 'file' && thread.artifact_unread === true ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
+    const reads = tab === 'file' && !file && thread.artifact_unread === true ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
       : tab === 'replies' && thread.unread_for_human && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => store.patchThread(id, { unread_for_human: false })) : null;
     if (!reads) return;
     marking.add(id);
@@ -410,13 +422,19 @@ export function startChannels(api) {
   const filePane = createFilePane(ctx, api);
   let paneKey = null;
 
+  /** The thread of the pane, seen with the file that the address names. */
+  function threadOf(pane) {
+    const thread = pane.tag === 'Thread' ? store.thread(pane.id) : null;
+    return thread && pane.file ? withFile(thread, store.files(thread)?.find((file) => file.id === pane.file)) : thread;
+  }
+
   function drawPane() {
     const { pane, place } = view;
     dom.pane.hidden = pane.tag === 'None';
     if (pane.tag === 'None') { paneKey = null; filePane.close(); dom['pane-list'].replaceChildren(); dom['pane-dock'].hidden = true; docks.pane = null; return; }
-    const key = JSON.stringify([pane.tag, pane.id, pane.tab, place.name]);
+    const key = JSON.stringify([pane.tag, pane.id, pane.tab, pane.file, place.name]);
     const fresh = key !== paneKey;
-    const thread = pane.tag === 'Thread' ? store.thread(pane.id) : null;
+    const thread = threadOf(pane);
     const atEnd = !fresh && dom['pane-body'].scrollHeight - dom['pane-body'].scrollTop - dom['pane-body'].clientHeight < NEAR_END;
     if (fresh) { paneKey = key; filePane.close(); dom['pane-list'].replaceChildren(); dom['pane-body'].scrollTop = 0; }
     drawPaneHead(thread);
@@ -451,7 +469,7 @@ export function startChannels(api) {
     reconcile(dom['pane-head'], [{ key: 'pane-head', sig }], () => {
       const title = { Members: 'Agents', Files: 'Files', Talk: 'Between agents', Thread: 'Thread' }[pane.tag];
       const tab = (name, text) => {
-        const node = button('tab', text, () => open({ place, pane: { ...pane, tab: name } }, { replace: true }));
+        const node = button('tab', text, () => open({ place, pane: { ...pane, tab: name, ...(name === 'file' ? {} : { file: undefined }) } }, { replace: true }));
         node.setAttribute('aria-pressed', String(pane.tab === name));
         return node;
       };

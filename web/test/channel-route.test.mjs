@@ -3,7 +3,7 @@ import test from 'node:test';
 import { START, hashOf, parentOf, viewOf } from '../src/channel-route.js';
 
 const PLACES = [{ tag: 'You' }, { tag: 'Channels' }, { tag: 'Agents' }, { tag: 'Search' }, { tag: 'Channel', name: 'jaedyn.site_2' }];
-const PANES = [{ tag: 'None' }, { tag: 'Members' }, { tag: 'Files' }, { tag: 'Talk', id: 'x-1' }, { tag: 'Thread', id: 'abc-1', tab: 'replies' }, { tag: 'Thread', id: 'abc-1', tab: 'file' }];
+const PANES = [{ tag: 'None' }, { tag: 'Members' }, { tag: 'Files' }, { tag: 'Talk', id: 'x-1' }, { tag: 'Thread', id: 'abc-1', tab: 'replies' }, { tag: 'Thread', id: 'abc-1', tab: 'file' }, { tag: 'Thread', id: 'abc-1', tab: 'file', file: 'f-1' }];
 
 test('each screen has one address, and the address gives the same screen', () => {
   const seen = new Set();

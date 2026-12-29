@@ -8,6 +8,7 @@ export const STALL_SECS = 20 * 60;
 export const QUIET_SECS = 7 * 24 * 3600;
 const RECENT_MEMBER_SECS = 3 * 24 * 3600;
 const COMPACT_SECS = 5 * 60;
+const OPENING_SECS = 5;
 const FOLD_FROM = 5;
 const FOLD_TAIL = 2;
 const TITLE_CHARS = 80;
@@ -81,10 +82,23 @@ export function channelRows({ directory, threads, viewer, now, agents = [] }) {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** The hub makes its ids from the time, in milliseconds. */
+const madeAt = (id) => (/^[0-9a-f]{8}-[0-9a-f]{4}-7/.test(id ?? '') ? parseInt(id.slice(0, 8) + id.slice(9, 13), 16) : null);
+
+/** The text that opened a thread. A file or a form that came to the thread later does not take its place. */
+export function openingOf(thread, messages) {
+  const first = messages?.[0];
+  if (!first || !thread.artifact_id) return first ?? null;
+  const [made, filed] = [madeAt(thread.id), madeAt(thread.artifact_id)];
+  if (made === null || filed === null || filed - made <= OPENING_SECS * 1000) return null;
+  const opens = first.created_at - thread.created_at <= OPENING_SECS && !['form', 'form_answer', 'progress'].includes(first.kind);
+  return opens ? first : null;
+}
+
 /** The writer of a post. The first message names it, and before that comes the file and the newest writer. */
 export function authorOf(thread, messages = null) {
-  const first = messages?.[0];
-  if (thread.artifact_author?.handle) return thread.artifact_author;
+  const first = openingOf(thread, messages);
+  if (thread.artifact_author?.handle && !first) return thread.artifact_author;
   if (first?.author_handle) return { handle: first.author_handle, via: first.via };
   const [writer] = thread.contributors ?? [];
   if (writer) return writer;
@@ -93,13 +107,33 @@ export function authorOf(thread, messages = null) {
 }
 
 /**
- * The first message of a thread without a file is the post itself, so it is not a reply. The card of a form shows
+ * The text that opened a thread is the post itself, so it is not a reply. The card of a form shows
  * its questions and its newest answer, so the messages with the same words are not replies.
  */
 export function repliesOf(thread, messages) {
-  if (!thread.artifact_id) return messages.slice(1);
-  const shown = thread.artifact_kind === 'form' && !isRequest(thread) ? messages.findLast((message) => message.kind === 'form_answer') : null;
-  return messages.filter((message) => message.kind !== 'form' && message !== shown);
+  const opening = openingOf(thread, messages);
+  if (!thread.artifact_id) return messages.filter((message) => message !== opening);
+  const answers = messages.filter((message) => message.kind === 'form_answer');
+  const shown = new Set(new Map(answers.map((message) => [formAnswerOf(message)?.title, message])).values());
+  if (isRequest(thread)) shown.delete(answers.at(-1));
+  return messages.filter((message) => message !== opening && message.kind !== 'form' && !shown.has(message));
+}
+
+/** The same thread, seen with one of its files. Only the newest file of a thread can wait for an answer. */
+export function withFile(thread, file) {
+  if (!file || file.id === thread.artifact_id) return thread;
+  return { ...thread, title: file.title, artifact_id: file.id, artifact_kind: file.kind, artifact_rev: file.current_rev, artifact_server_rev: file.server_rev,
+    artifact_author: { handle: file.author_handle, via: file.via }, artifact_view: null, artifact_unread: false, delivery: null, record: { ...thread.record, approval: null } };
+}
+
+/** The files of a thread at the place where each one came. The file that opened the thread belongs to its post. */
+export function threadFiles(thread, messages, files) {
+  if (!files) return { post: thread, rows: [] };
+  const sorted = [...files].sort((a, b) => a.created_at - b.created_at);
+  const first = openingOf(thread, messages) ? null : sorted.shift();
+  const post = first ? withFile(thread, first) : { ...thread, artifact_id: null, artifact_kind: null, artifact_author: null };
+  const rows = sorted.map((file) => ({ id: 'file-' + file.id, kind: 'file', author_handle: file.author_handle, via: file.via, body: '', created_at: file.created_at, thread: withFile(thread, file) }));
+  return { post, rows };
 }
 
 /** A step of the work is not a reply. Without the messages, the count of the hub is the best answer. */

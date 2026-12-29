@@ -42,6 +42,7 @@ export function createChannelData(api, { onChange, onError }) {
   };
   const details = new Map(); // thread id -> { sig, messages, promise }
   const files = new Map(); // artifact id -> { sig, artifact, promise }
+  const lists = new Map();
   const dirty = new Set();
   let timer = null;
   let running = false;
@@ -154,6 +155,12 @@ export function createChannelData(api, { onChange, onError }) {
       if (!thread.message_count) return { value: [], notices: [], error: null, sig: 'empty' };
       const entry = cached(details, thread.id, threadSig(thread, stamps.get(thread.id) ?? 0), () => loadMessages(thread.id));
       return { value: entry.value?.messages ?? null, notices: entry.value?.notices ?? [], error: entry.error ?? null, sig: entry.sig };
+    },
+    /** All files of a thread, or null before they load. The list of threads has only the newest one. */
+    files(thread) {
+      if (!thread.artifact_id) return [];
+      const sig = [thread.artifact_id, thread.artifact_rev, thread.artifact_server_rev].join(':');
+      return cached(lists, thread.id, sig, async () => (await api.listArtifacts({ thread_id: thread.id })).artifacts ?? []).value;
     },
     file(thread) {
       const sig = [thread.artifact_rev, thread.artifact_server_rev, thread.delivery?.stage === 'waiting_human'].join(':');
