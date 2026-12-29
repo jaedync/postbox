@@ -137,7 +137,8 @@ fn pb_aud_05_bounded_thread_message_audit_queries() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let human = Principal::Human { id: "owner".into() };
 
-    // 1. `list_threads` must enforce an upper bound instead of returning unbounded rows.
+    // 1. Unpaginated `list_threads` stays unbounded (>500 threads) while `list_threads_paginated`
+    //    paginates cleanly across all rows with exact order parity.
     let mut first_tid = String::new();
     for i in 0..550u64 {
         let t = store
@@ -154,10 +155,39 @@ fn pb_aud_05_bounded_thread_message_audit_queries() {
         }
     }
     let listed = store.list_threads(None).unwrap();
-    assert!(
-        listed.len() <= 500,
-        "PB-AUD-05: list_threads must be bounded (got {})",
+    assert_eq!(
+        listed.len(),
+        550,
+        "PB-AUD-05: unpaginated list_threads must return all >500 live threads (got {})",
         listed.len()
+    );
+    let inbox_listed = store.list_threads(Some("inbox")).unwrap();
+    assert_eq!(inbox_listed.len(), 550);
+
+    let mut paged_ids = Vec::new();
+    let mut before: Option<(u64, String)> = None;
+    let mut page_sizes = Vec::new();
+    loop {
+        let page = store
+            .list_threads_paginated(
+                None,
+                200,
+                before.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+            )
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        page_sizes.push(page.len());
+        let last = page.last().unwrap();
+        before = Some((last.updated_at, last.id.clone()));
+        paged_ids.extend(page.into_iter().map(|t| t.id));
+    }
+    assert_eq!(page_sizes, vec![200, 200, 150]);
+    let listed_ids: Vec<String> = listed.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(
+        paged_ids, listed_ids,
+        "PB-AUD-05: list_threads_paginated must walk all >500 threads in exact list_threads order"
     );
 
     // 2. `list_messages` and `list_messages_enriched` must enforce an upper bound.

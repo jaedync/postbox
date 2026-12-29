@@ -65,7 +65,7 @@ pub use trash::{
 
 /// Default lifetime (30 days) for browser session tokens (password login and LAN sessions).
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
-/// Default page limit for [`Store::list_threads`].
+/// Default page limit for [`Store::list_threads_paginated`].
 pub const DEFAULT_LIST_THREADS_LIMIT: usize = 500;
 /// Maximum page limit for [`Store::list_threads_paginated`].
 pub const MAX_LIST_THREADS_LIMIT: usize = 1_000;
@@ -1962,13 +1962,16 @@ impl Store {
         Ok(out)
     }
 
-    /// List live threads with linked artifact metadata, participants and contributors
-    /// (bounded to [`DEFAULT_LIST_THREADS_LIMIT`]).
+    /// List all live threads with linked artifact metadata, participants and contributors.
     ///
-    /// One bounded summary query, one scoped people query (`json_each`), one batched handle query
+    /// One summary query, one scoped people query (`json_each`), one batched handle query
     /// (`json_each`), one batched delivery query (`json_each`), and one artifact-view query.
+    /// Use [`Store::list_threads_paginated`] when callers need a bounded page.
     pub fn list_threads(&self, phase_filter: Option<&str>) -> Result<Vec<ThreadSummary>, StoreError> {
-        self.list_threads_paginated(phase_filter, DEFAULT_LIST_THREADS_LIMIT, None)
+        match phase_filter {
+            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p), None, None),
+            None => self.load_thread_summaries(SummaryScope::All, None, None),
+        }
     }
 
     /// List live threads with explicit `limit` and `(updated_at, id)` descending cursor.
@@ -1980,8 +1983,8 @@ impl Store {
     ) -> Result<Vec<ThreadSummary>, StoreError> {
         let lim = limit.clamp(1, MAX_LIST_THREADS_LIMIT);
         match phase_filter {
-            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p), lim, before),
-            None => self.load_thread_summaries(SummaryScope::All, lim, before),
+            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p), Some(lim), before),
+            None => self.load_thread_summaries(SummaryScope::All, Some(lim), before),
         }
     }
 
@@ -2015,7 +2018,7 @@ impl Store {
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
-        self.load_thread_summaries(SummaryScope::Thread(thread_id), 1, None)?
+        self.load_thread_summaries(SummaryScope::Thread(thread_id), Some(1), None)?
             .pop()
             .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))
     }
@@ -2047,7 +2050,7 @@ impl Store {
     fn load_thread_summaries(
         &self,
         scope: SummaryScope<'_>,
-        limit: usize,
+        limit: Option<usize>,
         before: Option<(u64, &str)>,
     ) -> Result<Vec<ThreadSummary>, StoreError> {
         use rusqlite::types::Value as SqlValue;
@@ -2078,8 +2081,13 @@ impl Store {
                 ));
             }
         }
-        let lim_param = binds.len() + 1;
-        binds.push(SqlValue::Integer(limit.max(1) as i64));
+        let limit_clause = if let Some(lim) = limit {
+            let lim_param = binds.len() + 1;
+            binds.push(SqlValue::Integer(lim.max(1) as i64));
+            format!("\n             LIMIT ?{lim_param}")
+        } else {
+            String::new()
+        };
         let filter = conditions.join(" AND ");
         let current_artifact = current_artifact_id_sql();
         let artifact_kind = artifacts::effective_kind_sql("a");
@@ -2101,8 +2109,7 @@ impl Store {
                  SELECT m2.rowid FROM messages m2 WHERE m2.thread_id = t.id
                  ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1)
              WHERE {filter}
-             ORDER BY t.updated_at DESC, t.id DESC
-             LIMIT ?{lim_param}"
+             ORDER BY t.updated_at DESC, t.id DESC{limit_clause}"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SummaryRow> {
