@@ -1026,6 +1026,30 @@ pub(super) fn record_thread_read_on_tx(
     Ok(handle)
 }
 
+fn map_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadAuditEvent> {
+    let via: String = r.get(2)?;
+    let actor: String = r.get(3)?;
+    let mapped: String = r.get(4)?;
+    let actor_handle = if mapped.is_empty() {
+        if via == "agent" {
+            candidate_agent_handle(&actor, 0)
+        } else {
+            sanitize_human_handle(&actor)
+        }
+    } else {
+        mapped
+    };
+    Ok(ThreadAuditEvent {
+        id: r.get(0)?,
+        at: r.get::<_, i64>(1)?.max(0) as u64,
+        via,
+        actor,
+        actor_handle,
+        action: r.get(5)?,
+        detail: r.get(6)?,
+    })
+}
+
 fn load_reactions_for_message(
     conn: &Connection,
     message_id: &str,
@@ -1518,10 +1542,34 @@ impl Store {
         Ok(out)
     }
 
-    /// List chronological state/command audit events for a thread with server-assigned handles
-    /// (bounded to [`DEFAULT_LIST_AUDIT_LIMIT`]).
+    /// List the newest bounded chronological state/command audit events for a thread with
+    /// server-assigned handles (oldest-to-newest within the latest [`DEFAULT_LIST_AUDIT_LIMIT`]).
     pub fn list_thread_audit(&self, thread_id: &str) -> Result<Vec<ThreadAuditEvent>, StoreError> {
-        self.list_thread_audit_paginated(thread_id, DEFAULT_LIST_AUDIT_LIMIT, None)
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::ThreadNotFound(thread_id.to_string()));
+        }
+        let lim = DEFAULT_LIST_AUDIT_LIMIT as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.id, a.at, a.via, a.actor, COALESCE(h.handle, ''), a.action, a.detail
+             FROM audit a
+             LEFT JOIN handles h ON h.principal_id = a.actor
+             WHERE a.thread_id = ?1
+             ORDER BY a.at DESC, a.id DESC
+             LIMIT ?2",
+        )?;
+        let mut out: Vec<ThreadAuditEvent> = stmt
+            .query_map(params![thread_id, lim], map_audit_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     /// List chronological audit events for a thread with explicit `limit` and `after_id` cursor.
@@ -1543,29 +1591,6 @@ impl Store {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
         let lim = limit.clamp(1, MAX_LIST_AUDIT_LIMIT) as i64;
-        let map_audit_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ThreadAuditEvent> {
-            let via: String = r.get(2)?;
-            let actor: String = r.get(3)?;
-            let mapped: String = r.get(4)?;
-            let actor_handle = if mapped.is_empty() {
-                if via == "agent" {
-                    candidate_agent_handle(&actor, 0)
-                } else {
-                    sanitize_human_handle(&actor)
-                }
-            } else {
-                mapped
-            };
-            Ok(ThreadAuditEvent {
-                id: r.get(0)?,
-                at: r.get::<_, i64>(1)?.max(0) as u64,
-                via,
-                actor,
-                actor_handle,
-                action: r.get(5)?,
-                detail: r.get(6)?,
-            })
-        };
 
         let mut out = Vec::new();
         if let Some(cursor_id) = after_id {
@@ -1622,19 +1647,15 @@ impl Store {
         Ok(out)
     }
 
-    /// Enrich thread messages with server-assigned handles, emoji reactions, and read receipts
-    /// (bounded to [`crate::DEFAULT_LIST_MESSAGES_LIMIT`]).
+    /// Enrich the newest bounded thread messages with server-assigned handles, emoji reactions,
+    /// and read receipts (oldest-to-newest within [`crate::DEFAULT_LIST_MESSAGES_LIMIT`]).
     pub fn list_messages_enriched(
         &self,
         thread_id: &str,
         viewer_principal_id: Option<&str>,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        self.list_messages_enriched_paginated(
-            thread_id,
-            viewer_principal_id,
-            crate::DEFAULT_LIST_MESSAGES_LIMIT,
-            None,
-        )
+        let messages = self.list_messages(thread_id)?;
+        self.enrich_messages(thread_id, messages, viewer_principal_id)
     }
 
     /// Enrich one bounded page of thread messages with handles, reactions, and read receipts.
@@ -1645,7 +1666,16 @@ impl Store {
         limit: usize,
         after_id: Option<&str>,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut messages = self.list_messages_paginated(thread_id, limit, after_id)?;
+        let messages = self.list_messages_paginated(thread_id, limit, after_id)?;
+        self.enrich_messages(thread_id, messages, viewer_principal_id)
+    }
+
+    fn enrich_messages(
+        &self,
+        thread_id: &str,
+        mut messages: Vec<StoredMessage>,
+        viewer_principal_id: Option<&str>,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
         let reads = self.list_thread_reads(thread_id)?;
 
         // Map each message_id to the readers whose cursor sits on that message.

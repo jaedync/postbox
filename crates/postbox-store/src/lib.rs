@@ -1169,8 +1169,10 @@ impl Store {
         let raw_secret = generate_token_secret();
         let id = Uuid::now_v7().to_string();
         let hash = hash_secret(&raw_secret);
-        let exp_sql = expires_at.map(|v| v.min(i64::MAX as u64) as i64);
-        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let clamped_now = now.min(i64::MAX as u64);
+        let clamped_expires_at = expires_at.map(|v| v.min(i64::MAX as u64));
+        let exp_sql = clamped_expires_at.map(|v| v as i64);
+        let now_i64 = clamped_now as i64;
         let tx = self.begin_write()?;
         tx.execute(
             "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at)
@@ -1186,7 +1188,7 @@ impl Store {
                 exp_sql
             ],
         )?;
-        let handle = forum::ensure_handle_on_conn(&tx, principal_id, via, now)?;
+        let handle = forum::ensure_handle_on_conn(&tx, principal_id, via, clamped_now)?;
         tx.commit()?;
         Ok((
             StoredToken {
@@ -1195,9 +1197,9 @@ impl Store {
                 principal_id: principal_id.to_string(),
                 handle: Some(handle),
                 label: label.to_string(),
-                created_at: now,
+                created_at: clamped_now,
                 revoked_at: None,
-                expires_at,
+                expires_at: clamped_expires_at,
             },
             raw_secret,
         ))
@@ -1245,8 +1247,8 @@ impl Store {
                     principal_id: r.get(2)?,
                     handle: r.get(3)?,
                     label: r.get(4)?,
-                    created_at: r.get::<_, i64>(5)? as u64,
-                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                     expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 })
             })
@@ -1302,8 +1304,38 @@ impl Store {
     }
 
     /// List bounded token metadata stored in SQLite (never returns hashes or plaintext secrets).
+    ///
+    /// Prioritizes active (non-revoked, unexpired) tokens ahead of revoked/expired history so
+    /// Day-1 bootstrap tokens and newly issued active tokens stay visible even after 1,000+
+    /// revoked/expired rows, then orders the selected rows chronologically by `(created_at ASC, id ASC)`.
     pub fn list_tokens(&self) -> Result<Vec<StoredToken>, StoreError> {
-        self.list_tokens_paginated(DEFAULT_LIST_TOKENS_LIMIT, None)
+        let now_i64 = current_unix_secs().min(i64::MAX as u64) as i64;
+        let lim = DEFAULT_LIST_TOKENS_LIMIT as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
+             FROM tokens t
+             LEFT JOIN handles h ON h.principal_id = t.principal_id
+             ORDER BY (t.revoked_at IS NOT NULL OR (t.expires_at IS NOT NULL AND t.expires_at <= ?1)) ASC,
+                      t.created_at DESC,
+                      t.id DESC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![now_i64, lim], |r| {
+                Ok(StoredToken {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    principal_id: r.get(2)?,
+                    handle: r.get(3)?,
+                    label: r.get(4)?,
+                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+                    expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(rows)
     }
 
     /// List token metadata with explicit `limit` and `after_id` cursor.
@@ -1365,6 +1397,8 @@ impl Store {
 
     /// Revoke an active token by ID in SQLite.
     pub fn revoke_token(&mut self, id: &str, now: u64) -> Result<StoredToken, StoreError> {
+        let clamped_now = now.min(i64::MAX as u64);
+        let now_i64 = clamped_now as i64;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1382,8 +1416,8 @@ impl Store {
                         principal_id: r.get(2)?,
                         handle: r.get(3)?,
                         label: r.get(4)?,
-                        created_at: r.get::<_, i64>(5)? as u64,
-                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                         expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                     })
                 },
@@ -1395,11 +1429,11 @@ impl Store {
         }
         tx.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![now as i64, id],
+            params![now_i64, id],
         )?;
         tx.commit()?;
         self.notify_token_revoked(&[id.to_string()]);
-        tok.revoked_at = Some(now);
+        tok.revoked_at = Some(clamped_now);
         Ok(tok)
     }
 
@@ -1410,6 +1444,7 @@ impl Store {
         keep_raw_token: Option<&str>,
         now: u64,
     ) -> Result<usize, StoreError> {
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         let keep_hash = keep_raw_token.map(hash_secret);
         let tx = self
             .conn
@@ -1448,14 +1483,14 @@ impl Store {
                  WHERE (scope = 'human' OR via = 'human')
                    AND revoked_at IS NULL
                    AND hash != ?2",
-                params![now as i64, kh],
+                params![now_i64, kh],
             )?,
             None => tx.execute(
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
                    AND revoked_at IS NULL",
-                params![now as i64],
+                params![now_i64],
             )?,
         };
         tx.commit()?;
@@ -1475,6 +1510,7 @@ impl Store {
         if trimmed.is_empty() {
             return Ok(false);
         }
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         let hash = hash_secret(trimmed);
         let tx = self
             .conn
@@ -1488,7 +1524,7 @@ impl Store {
             .optional()?;
         let changed = tx.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE hash = ?2 AND revoked_at IS NULL",
-            params![now as i64, hash],
+            params![now_i64, hash],
         )?;
         tx.commit()?;
         if changed > 0 {
@@ -1567,7 +1603,8 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let clamped_now = now.min(i64::MAX as u64);
+        let now_i64 = clamped_now as i64;
         if !force {
             let exists: i64 = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tokens
@@ -1589,7 +1626,7 @@ impl Store {
             "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at) VALUES(?1,?2,'human',?3,'human',?4,?5,NULL)",
             params![id, hash, principal_id, label, now_i64],
         )?;
-        let handle = forum::ensure_handle_on_conn(&tx, principal_id, "human", now)?;
+        let handle = forum::ensure_handle_on_conn(&tx, principal_id, "human", clamped_now)?;
         tx.commit()?;
         Ok((
             StoredToken {
@@ -1598,7 +1635,7 @@ impl Store {
                 principal_id: principal_id.to_string(),
                 handle: Some(handle),
                 label: label.to_string(),
-                created_at: now,
+                created_at: clamped_now,
                 revoked_at: None,
                 expires_at: None,
             },
@@ -1809,8 +1846,46 @@ impl Store {
         })
     }
 
+    /// List the newest bounded chronological messages for a thread (oldest-to-newest within
+    /// the latest [`DEFAULT_LIST_MESSAGES_LIMIT`] messages).
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<StoredMessage>, StoreError> {
-        self.list_messages_paginated(thread_id, DEFAULT_LIST_MESSAGES_LIMIT, None)
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::ThreadNotFound(thread_id.to_string()));
+        }
+        let lim = DEFAULT_LIST_MESSAGES_LIMIT as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, thread_id, via, author, kind, body, created_at
+             FROM messages
+             WHERE thread_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let mut out: Vec<StoredMessage> = stmt
+            .query_map(params![thread_id, lim], |r| {
+                Ok(StoredMessage {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    via: r.get(2)?,
+                    author: r.get(3)?,
+                    author_handle: String::new(),
+                    kind: r.get(4)?,
+                    body: r.get(5)?,
+                    created_at: r.get::<_, i64>(6)?.max(0) as u64,
+                    reactions: Vec::new(),
+                    read_by: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     /// List chronological messages for a thread with explicit `limit` and `after_id` cursor.

@@ -1165,3 +1165,512 @@ fn pb_aud_11_ring_eviction_property_test_never_evicts_pending_asks_and_stays_bou
     );
 }
 
+#[test]
+fn r1_h1_list_tokens_keeps_day1_bootstrap_and_newest_active_above_revoked_history() {
+    use postbox_store::DEFAULT_LIST_TOKENS_LIMIT;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+
+    // Day-1 active bootstrap token (created_at = 0, never expires).
+    let (bootstrap_tok, _) = store
+        .bootstrap_human_token("owner", "day1-bootstrap", false, 0)
+        .unwrap();
+
+    // 1,000 historical revoked tokens (created_at = 1..=1000) + 1 expired token.
+    let mut to_revoke = Vec::with_capacity(DEFAULT_LIST_TOKENS_LIMIT);
+    store
+        .with_immediate_tx(|s| -> Result<(), StoreError> {
+            for i in 1..=(DEFAULT_LIST_TOKENS_LIMIT as u64) {
+                let (tok, _) = s.issue_scoped_token(
+                    "agent",
+                    &format!("hist-worker-{i}"),
+                    &format!("hist-{i}"),
+                    i,
+                )?;
+                to_revoke.push(tok.id);
+            }
+            let _ = s.issue_scoped_token_with_expiry(
+                "agent",
+                "expired-worker",
+                "expired",
+                1000,
+                Some(1),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for id in &to_revoke {
+        store.revoke_token(id, 2000).unwrap();
+    }
+
+    // Newest active token #1001.
+    let (newest_tok, _) = store
+        .issue_scoped_token("agent", "active-newest", "newest-active", 1001)
+        .unwrap();
+
+    let listed = store.list_tokens().unwrap();
+    assert_eq!(
+        listed.len(),
+        DEFAULT_LIST_TOKENS_LIMIT,
+        "R1-H1: list_tokens must remain capped at DEFAULT_LIST_TOKENS_LIMIT"
+    );
+    assert!(
+        listed.iter().any(|t| t.id == bootstrap_tok.id),
+        "R1-H1: Day-1 active bootstrap token must stay visible in list_tokens()"
+    );
+    assert!(
+        listed.iter().any(|t| t.id == newest_tok.id),
+        "R1-H1: newest active token #1001 must not be hidden behind 1,000 revoked tokens"
+    );
+    // Chronological (created_at ASC, id ASC) ordering preserved.
+    for pair in listed.windows(2) {
+        assert!(
+            (pair[0].created_at, pair[0].id.as_str()) <= (pair[1].created_at, pair[1].id.as_str()),
+            "R1-H1: list_tokens must stay ordered (created_at ASC, id ASC)"
+        );
+    }
+    // Forward pagination still walks ASC from created_at = 0.
+    let first_tok_page = store.list_tokens_paginated(2, None).unwrap();
+    assert_eq!(first_tok_page.len(), 2);
+    assert_eq!(first_tok_page[0].id, bootstrap_tok.id);
+    assert_eq!(first_tok_page[1].created_at, 1);
+}
+
+#[test]
+fn r1_h1_list_messages_enriched_and_audit_return_newest_window_in_asc_order() {
+    use postbox_store::{DEFAULT_LIST_AUDIT_LIMIT, DEFAULT_LIST_MESSAGES_LIMIT};
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let human = Principal::Human { id: "owner".into() };
+    let agent = Principal::Agent {
+        id: "auditor".into(),
+    };
+    let tid = store
+        .create_thread("h1-window", "Newest Window", Store::target_any(), Vec::new(), 100)
+        .unwrap()
+        .id;
+
+    // Insert 2,005 messages (bodies msg-0001..msg-2005).
+    let mut last_mid = String::new();
+    let mut first_mid = String::new();
+    store
+        .with_immediate_tx(|s| -> Result<(), StoreError> {
+            for i in 1..=2_005u64 {
+                let m = s.append_message(
+                    &tid,
+                    &human,
+                    "comment",
+                    &format!("msg-{i:04}"),
+                    1000 + (i / 3), // include timestamp ties to verify tie-break order
+                )?;
+                if i == 1 {
+                    first_mid = m.id;
+                } else if i == 2_005 {
+                    last_mid = m.id;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+        .toggle_reaction(&tid, &last_mid, "owner", "human", "🎉", 5000)
+        .unwrap();
+    store
+        .mark_thread_read(&tid, "owner", "human", Some(&last_mid), 5001)
+        .unwrap();
+
+    // Unpaginated `list_messages` returns the newest 2,000 messages (msg-0006..msg-2005) in ASC order.
+    let msgs = store.list_messages(&tid).unwrap();
+    assert_eq!(msgs.len(), DEFAULT_LIST_MESSAGES_LIMIT);
+    assert_eq!(
+        msgs.first().unwrap().body,
+        "msg-0006",
+        "R1-H1: list_messages must return the newest 2,000 messages"
+    );
+    assert_eq!(
+        msgs.last().unwrap().body,
+        "msg-2005",
+        "R1-H1: newest message #2005 must be visible in list_messages()"
+    );
+    for (idx, m) in msgs.iter().enumerate() {
+        assert_eq!(m.body, format!("msg-{:04}", idx + 6));
+    }
+
+    // Unpaginated `list_messages_enriched` returns the same newest 2,000 with reactions and read receipts.
+    let enriched = store.list_messages_enriched(&tid, Some("owner")).unwrap();
+    assert_eq!(enriched.len(), DEFAULT_LIST_MESSAGES_LIMIT);
+    assert_eq!(enriched.first().unwrap().body, "msg-0006");
+    let newest = enriched.last().unwrap();
+    assert_eq!(newest.id, last_mid);
+    assert_eq!(newest.body, "msg-2005");
+    assert_eq!(newest.reactions.len(), 1);
+    assert_eq!(newest.reactions[0].emoji, "🎉");
+    assert!(newest.reactions[0].reacted_by_me);
+    assert!(
+        newest.read_by.iter().any(|r| r.principal_id == "owner"),
+        "R1-H1: read receipt on newest message #2005 must remain attached"
+    );
+
+    // Forward pagination still walks ASC from msg-0001.
+    let first_page = store.list_messages_paginated(&tid, 5, None).unwrap();
+    assert_eq!(first_page.len(), 5);
+    assert_eq!(first_page[0].id, first_mid);
+    assert_eq!(first_page[0].body, "msg-0001");
+    assert_eq!(first_page[4].body, "msg-0005");
+
+    // Insert 2,005 audit events (1 AgentClaim + 2,004 AgentRenew).
+    store
+        .apply_command(
+            &tid,
+            &Command::AgentClaim {
+                agent: "auditor".into(),
+            },
+            &agent,
+            6000,
+        )
+        .unwrap();
+    store
+        .with_immediate_tx(|s| -> Result<(), StoreError> {
+            for i in 1..=2_004u64 {
+                s.apply_command(
+                    &tid,
+                    &Command::AgentRenew {
+                        agent: "auditor".into(),
+                    },
+                    &agent,
+                    6000 + i,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let audit = store.list_thread_audit(&tid).unwrap();
+    assert_eq!(audit.len(), DEFAULT_LIST_AUDIT_LIMIT);
+    assert_eq!(
+        audit.first().unwrap().at,
+        6005,
+        "R1-H1: list_thread_audit must return newest 2,000 events (at=6005..=8004)"
+    );
+    assert_eq!(
+        audit.last().unwrap().at,
+        8004,
+        "R1-H1: newest audit event #2005 must be visible in list_thread_audit()"
+    );
+    for pair in audit.windows(2) {
+        assert!((pair[0].at, pair[0].id) < (pair[1].at, pair[1].id));
+    }
+
+    // Forward audit pagination still starts from event #1 (AgentClaim at 6000).
+    let first_audit_page = store.list_thread_audit_paginated(&tid, 3, None).unwrap();
+    assert_eq!(first_audit_page.len(), 3);
+    assert_eq!(first_audit_page[0].at, 6000);
+    assert_eq!(first_audit_page[2].at, 6002);
+}
+
+#[test]
+fn r1_m1_claim_peer_ownership_normalizes_and_deduplicates_spaced_addresses() {
+    use postbox_store::ClaimPeerOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("r1_m1_peer_ownership.db");
+    let mut store = Store::open(&db_path, Config::default()).unwrap();
+    let inspect = postbox_store::rusqlite::Connection::open(&db_path).unwrap();
+
+    // Direction (a): claim canonical `alice@hub1`, then human override using spaced `alice @ hub1`.
+    assert_eq!(
+        store
+            .claim_peer_ownership("alice@hub1", "agent-a", false, 100)
+            .unwrap(),
+        ClaimPeerOutcome::Claimed
+    );
+    assert_eq!(
+        store
+            .claim_peer_ownership("alice @ hub1", "agent-b", true, 101)
+            .unwrap(),
+        ClaimPeerOutcome::Claimed
+    );
+    assert_eq!(
+        store.lookup_peer_owner("alice@hub1").unwrap().as_deref(),
+        Some("agent-b"),
+        "R1-M1: override via spaced `alice @ hub1` must update owner to agent-b"
+    );
+    assert_eq!(
+        store.lookup_peer_owner("alice @ hub1").unwrap().as_deref(),
+        Some("agent-b")
+    );
+    let alice_rows: i64 = inspect
+        .query_row(
+            "SELECT COUNT(*) FROM peer_ownership WHERE address LIKE '%alice%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        alice_rows, 1,
+        "R1-M1: spaced override must keep exactly 1 canonical row"
+    );
+
+    // Direction (b): pre-insert legacy spaced row `bob @ hub2` owned by `agent-a`.
+    inspect
+        .execute(
+            "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+             VALUES('bob @ hub2', 'agent-a', 100)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .claim_peer_ownership("bob@hub2", "agent-b", false, 101)
+            .unwrap(),
+        ClaimPeerOutcome::OwnedByOther {
+            owner_principal_id: "agent-a".into()
+        },
+        "R1-M1: claiming canonical `bob@hub2` without override must reject conflict with legacy spaced row"
+    );
+    assert_eq!(
+        store
+            .claim_peer_ownership("bob@hub2", "agent-b", true, 102)
+            .unwrap(),
+        ClaimPeerOutcome::Claimed
+    );
+    assert_eq!(
+        store.lookup_peer_owner("bob@hub2").unwrap().as_deref(),
+        Some("agent-b")
+    );
+    assert_eq!(
+        store.lookup_peer_owner("bob @ hub2").unwrap().as_deref(),
+        Some("agent-b")
+    );
+    let bob_rows: Vec<(String, String)> = {
+        let mut stmt = inspect
+            .prepare("SELECT address, owner_principal_id FROM peer_ownership WHERE address LIKE '%bob%'")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        bob_rows,
+        vec![("bob@hub2".to_string(), "agent-b".to_string())],
+        "R1-M1: override must deduplicate legacy spaced row into 1 canonical row"
+    );
+}
+
+#[test]
+fn r1_l1_l2_clamped_u64_timestamps_match_sqlite_on_tokens_activity_trash_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("r1_l1_l2_clamps.db");
+    let mut store = Store::open(&db_path, Config::default()).unwrap();
+    let inspect = postbox_store::rusqlite::Connection::open(&db_path).unwrap();
+    let human = Principal::Human { id: "owner".into() };
+    let max_i64_u64 = i64::MAX as u64;
+
+    // L1a: `issue_scoped_token_with_expiry` returns clamped `created_at` and `expires_at` matching SQLite.
+    let (tok1, _sec1) = store
+        .issue_scoped_token_with_expiry("agent", "clamp-1", "c1", u64::MAX, Some(u64::MAX))
+        .unwrap();
+    assert_eq!(
+        tok1.created_at, max_i64_u64,
+        "R1-L1: issue_scoped_token_with_expiry must return clamped created_at"
+    );
+    assert_eq!(
+        tok1.expires_at,
+        Some(max_i64_u64),
+        "R1-L1: issue_scoped_token_with_expiry must return clamped expires_at"
+    );
+    let listed = store.list_tokens().unwrap();
+    let stored_tok1 = listed.iter().find(|t| t.id == tok1.id).unwrap();
+    assert_eq!(stored_tok1.created_at, tok1.created_at);
+    assert_eq!(stored_tok1.expires_at, tok1.expires_at);
+
+    // L1b: `record_activity` returns clamped `created_at` and `latency_ms` matching SQLite.
+    let item = store
+        .record_activity(NewActivity {
+            kind: ActivityKind::Reply,
+            correlation_id: Some("clamp-corr".into()),
+            from_peer: "a@h".into(),
+            from_handle: "a".into(),
+            to_peer: Some("b@h".into()),
+            to_handle: Some("b".into()),
+            thread_id: None,
+            thread_title: None,
+            body: "clamped".into(),
+            status: ActivityStatus::Replied,
+            latency_ms: Some(u64::MAX),
+            created_at: u64::MAX,
+        })
+        .unwrap();
+    assert_eq!(
+        item.created_at, max_i64_u64,
+        "R1-L1: insert_activity_row must return clamped created_at"
+    );
+    assert_eq!(
+        item.latency_ms,
+        Some(max_i64_u64),
+        "R1-L1: insert_activity_row must return clamped latency_ms"
+    );
+    let feed = store.query_activity(ActivityFilter::default()).unwrap();
+    assert_eq!(feed.items[0].created_at, item.created_at);
+    assert_eq!(feed.items[0].latency_ms, item.latency_ms);
+
+    // L2a: `revoke_token`, `revoke_token_by_secret`, and `revoke_other_human_tokens` clamp `now`.
+    let revoked1 = store.revoke_token(&tok1.id, u64::MAX).unwrap();
+    assert_eq!(revoked1.revoked_at, Some(max_i64_u64));
+    let (tok2, sec2) = store.issue_scoped_token("agent", "clamp-2", "c2", 10).unwrap();
+    assert!(store.revoke_token_by_secret(&sec2, u64::MAX).unwrap());
+    let (h1, h1_sec) = store.issue_scoped_token("human", "owner", "h1", 10).unwrap();
+    let (h2, _) = store.issue_scoped_token("human", "owner", "h2", 11).unwrap();
+    assert_eq!(
+        store
+            .revoke_other_human_tokens("owner", Some(&h1_sec), u64::MAX)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .revoke_other_human_tokens("owner", None, u64::MAX)
+            .unwrap(),
+        1
+    );
+    for id in [&tok1.id, &tok2.id, &h1.id, &h2.id] {
+        let rev_at: i64 = inspect
+            .query_row("SELECT revoked_at FROM tokens WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            rev_at,
+            i64::MAX,
+            "R1-L2: revoked_at for {id} wrapped negative (got {rev_at})"
+        );
+    }
+
+    // L2b: `restore_thread`, `restore_artifact`, `purge_thread`, `purge_artifact` clamp `now`.
+    let t = store
+        .create_thread("l2-t", "L2 Thread", ThreadState::Inbox, Vec::new(), 100)
+        .unwrap();
+    let art = store
+        .publish_artifact(
+            postbox_store::artifacts::PublishArtifactInput {
+                artifact_id: None,
+                slug: "l2-a".into(),
+                title: "L2 Art".into(),
+                kind: postbox_artifacts::ArtifactKind::Markdown,
+                body: Some("l2".into()),
+                payload: None,
+                thread_id: Some(t.id.clone()),
+                create_thread: false,
+                thread_slug: None,
+                initial_phase: Default::default(),
+                policy: postbox_artifacts::scanner::PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &human,
+            100,
+        )
+        .unwrap();
+
+    store.trash_thread(&t.id, "owner", 101, 60).unwrap();
+    store.restore_thread(&t.id, "owner", u64::MAX).unwrap();
+    let t_upd: i64 = inspect
+        .query_row("SELECT updated_at FROM threads WHERE id = ?1", [&t.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(t_upd, i64::MAX, "R1-L2: restore_thread updated_at wrapped negative");
+
+    store.trash_artifact(&art.artifact.id, "owner", 101, 60).unwrap();
+    store
+        .restore_artifact(&art.artifact.id, "owner", u64::MAX)
+        .unwrap();
+    let a_upd: i64 = inspect
+        .query_row(
+            "SELECT updated_at FROM artifacts WHERE id = ?1",
+            [&art.artifact.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(a_upd, i64::MAX, "R1-L2: restore_artifact updated_at wrapped negative");
+
+    store
+        .purge_artifact(&art.artifact.id, true, "owner", u64::MAX)
+        .unwrap();
+    store.purge_thread(&t.id, true, "owner", u64::MAX).unwrap();
+
+    let min_neg_audit: i64 = inspect
+        .query_row(
+            "SELECT COUNT(*) FROM audit
+             WHERE action IN ('restore_thread', 'restore_artifact', 'purge_thread', 'purge_artifact')
+               AND at < 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        min_neg_audit, 0,
+        "R1-L2: restore/purge audit timestamps must never wrap negative"
+    );
+}
+
+#[test]
+fn r1_l3_activity_graph_nodes_prioritize_most_recent_peers_within_500_cap() {
+    use postbox_store::MAX_ACTIVITY_GRAPH_NODES;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+
+    // Seed 260 older distinct peer pairs -> 520 distinct nodes (`a-000@h`..`b-259@h`) at ts 1..=260.
+    store
+        .with_immediate_tx(|s| -> Result<(), StoreError> {
+            for i in 0..260u64 {
+                s.record_activity(NewActivity {
+                    kind: ActivityKind::Send,
+                    correlation_id: None,
+                    from_peer: format!("a-{i:03}@h"),
+                    from_handle: format!("a-{i:03}"),
+                    to_peer: Some(format!("b-{i:03}@h")),
+                    to_handle: Some(format!("b-{i:03}")),
+                    thread_id: None,
+                    thread_title: None,
+                    body: format!("old-{i}"),
+                    status: ActivityStatus::Sent,
+                    latency_ms: None,
+                    created_at: 1 + i,
+                })?;
+            }
+            // Newest edge with lexicographically late peer names (`z-latest-*@h`).
+            s.record_activity(NewActivity {
+                kind: ActivityKind::Send,
+                correlation_id: None,
+                from_peer: "z-latest-src@h".into(),
+                from_handle: "z-latest-src".into(),
+                to_peer: Some("z-latest-dst@h".into()),
+                to_handle: Some("z-latest-dst".into()),
+                thread_id: None,
+                thread_title: None,
+                body: "newest-edge".into(),
+                status: ActivityStatus::Sent,
+                latency_ms: None,
+                created_at: 10_000,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let feed = store.query_activity(ActivityFilter::default()).unwrap();
+    assert_eq!(feed.graph.nodes.len(), MAX_ACTIVITY_GRAPH_NODES);
+    let node_ids: HashSet<&str> = feed.graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(
+        node_ids.contains("z-latest-src@h") && node_ids.contains("z-latest-dst@h"),
+        "R1-L3: newest edge endpoints must appear in capped graph.nodes"
+    );
+    let newest_edge = feed
+        .graph
+        .edges
+        .first()
+        .expect("newest edge must be present");
+    assert_eq!(newest_edge.from, "z-latest-src@h");
+    assert_eq!(newest_edge.to, "z-latest-dst@h");
+    // Output remains deterministically sorted by peer ID.
+    for pair in feed.graph.nodes.windows(2) {
+        assert!(pair[0].id < pair[1].id);
+    }
+}
+

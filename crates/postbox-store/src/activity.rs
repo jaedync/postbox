@@ -385,12 +385,25 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+/// SQL expression matching [`normalize_peer_lookup_key`] on `peer_ownership.address`,
+/// collapsing ASCII whitespace (` `, `\t`, `\n`, `\r`) around `@` and at the ends.
+const SQL_NORMALIZED_PEER_ADDRESS: &str = "CASE \
+    WHEN instr(TRIM(address, ' ' || char(9) || char(10) || char(13)), '@') > 0 THEN \
+        TRIM(substr(TRIM(address, ' ' || char(9) || char(10) || char(13)), 1, \
+             instr(TRIM(address, ' ' || char(9) || char(10) || char(13)), '@') - 1), \
+             ' ' || char(9) || char(10) || char(13)) \
+        || '@' || \
+        TRIM(substr(TRIM(address, ' ' || char(9) || char(10) || char(13)), \
+             instr(TRIM(address, ' ' || char(9) || char(10) || char(13)), '@') + 1), \
+             ' ' || char(9) || char(10) || char(13)) \
+    ELSE TRIM(address, ' ' || char(9) || char(10) || char(13)) \
+END";
+
 fn lookup_peer_owner_on_conn(conn: &Connection, address: &str) -> Result<Option<String>, StoreError> {
-    let trimmed = address.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_peer_lookup_key(address);
+    if normalized.is_empty() {
         return Ok(None);
     }
-    let normalized = normalize_peer_lookup_key(trimmed);
     let exact = conn
         .query_row(
             "SELECT owner_principal_id FROM peer_ownership WHERE address = ?1",
@@ -398,15 +411,18 @@ fn lookup_peer_owner_on_conn(conn: &Connection, address: &str) -> Result<Option<
             |r| r.get::<_, String>(0),
         )
         .optional()?;
-    if exact.is_some() || normalized == trimmed {
+    if exact.is_some() {
         return Ok(exact);
     }
+    let sql = format!(
+        "SELECT owner_principal_id
+         FROM peer_ownership
+         WHERE {SQL_NORMALIZED_PEER_ADDRESS} = ?1
+         ORDER BY claimed_at ASC, address ASC
+         LIMIT 1"
+    );
     Ok(conn
-        .query_row(
-            "SELECT owner_principal_id FROM peer_ownership WHERE address = ?1",
-            params![trimmed],
-            |r| r.get::<_, String>(0),
-        )
+        .query_row(&sql, params![normalized], |r| r.get::<_, String>(0))
         .optional()?)
 }
 
@@ -430,9 +446,9 @@ fn resolve_peer_owner_for_activity(
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT owner_principal_id
          FROM peer_ownership
-         WHERE address = ?1
-            OR (instr(address, '@') > 0
-                AND substr(address, 1, instr(address, '@') - 1) = ?1)
+         WHERE TRIM(address) = ?1
+            OR (instr(TRIM(address), '@') > 0
+                AND TRIM(substr(TRIM(address), 1, instr(TRIM(address), '@') - 1)) = ?1)
          LIMIT 2",
     )?;
     let owners = stmt
@@ -576,8 +592,10 @@ fn insert_activity_row(
     };
     let from_owner_sql = from_owner.as_deref().unwrap_or(UNOWNED_PEER_OWNER_SENTINEL);
     let to_owner_sql = to_owner.as_deref().unwrap_or(UNOWNED_PEER_OWNER_SENTINEL);
-    let latency_sql = input.latency_ms.map(|v| v.min(i64::MAX as u64) as i64);
-    let created_sql = input.created_at.min(i64::MAX as u64) as i64;
+    let clamped_latency = input.latency_ms.map(|v| v.min(i64::MAX as u64));
+    let clamped_created = input.created_at.min(i64::MAX as u64);
+    let latency_sql = clamped_latency.map(|v| v as i64);
+    let created_sql = clamped_created as i64;
     conn.execute(
         "INSERT INTO peer_traffic(
             id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
@@ -615,8 +633,8 @@ fn insert_activity_row(
         thread_title: input.thread_title.clone(),
         body: input.body.clone(),
         status: input.status,
-        latency_ms: input.latency_ms,
-        created_at: input.created_at,
+        latency_ms: clamped_latency,
+        created_at: clamped_created,
         from_owner_principal_id: from_owner,
         to_owner_principal_id: to_owner,
     })
@@ -911,9 +929,9 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT address, owner_principal_id
              FROM peer_ownership
-             WHERE address = ?1
-                OR (instr(address, '@') > 0
-                    AND substr(address, 1, instr(address, '@') - 1) = ?1)
+             WHERE TRIM(address) = ?1
+                OR (instr(TRIM(address), '@') > 0
+                    AND TRIM(substr(TRIM(address), 1, instr(TRIM(address), '@') - 1)) = ?1)
              ORDER BY address ASC",
         )?;
         let rows = stmt
@@ -938,9 +956,9 @@ impl Store {
             "SELECT EXISTS(
                 SELECT 1 FROM peer_ownership
                 WHERE owner_principal_id != ?2
-                  AND (address = ?1
-                       OR (instr(address, '@') > 0
-                           AND substr(address, 1, instr(address, '@') - 1) = ?1))
+                  AND (TRIM(address) = ?1
+                       OR (instr(TRIM(address), '@') > 0
+                           AND TRIM(substr(TRIM(address), 1, instr(TRIM(address), '@') - 1)) = ?1))
              )",
             params![name, caller],
             |r| r.get(0),
@@ -949,6 +967,8 @@ impl Store {
     }
 
     /// Atomically claim durable ownership of `address` for `owner_principal_id` inside `BEGIN IMMEDIATE`.
+    /// Normalizes `name @ machine` to `name@machine` and deduplicates any matching legacy spaced
+    /// rows inside the transaction so overrides never silently miss or leave duplicate rows.
     /// When `allow_override` is false (ordinary `Agent`), refuses takeover of any address owned by
     /// another principal. When `allow_override` is true (`Human`), updates the recorded owner.
     pub fn claim_peer_ownership(
@@ -958,7 +978,7 @@ impl Store {
         allow_override: bool,
         now: u64,
     ) -> Result<ClaimPeerOutcome, StoreError> {
-        let addr = address.trim();
+        let addr = normalize_peer_lookup_key(address);
         let owner = owner_principal_id.trim();
         if addr.is_empty() || owner.is_empty() {
             return Err(StoreError::InvalidInput(
@@ -967,26 +987,71 @@ impl Store {
         }
         let tx = self.begin_write()?;
         let now_i64 = now.min(i64::MAX as u64) as i64;
-        let existing = lookup_peer_owner_on_conn(&tx, addr)?;
-        let outcome = match existing {
-            Some(cur) if cur == owner => ClaimPeerOutcome::AlreadyOwned,
-            Some(_) if allow_override => {
+        let match_sql = format!(
+            "SELECT address, owner_principal_id
+             FROM peer_ownership
+             WHERE address = ?1 OR {SQL_NORMALIZED_PEER_ADDRESS} = ?1
+             ORDER BY (address = ?1) DESC, claimed_at ASC, address ASC"
+        );
+        let matches: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&match_sql)?;
+            stmt.query_map(params![addr], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let foreign_owner = matches
+            .iter()
+            .find(|(_, existing_owner)| existing_owner != owner)
+            .map(|(_, existing_owner)| existing_owner.clone());
+
+        let outcome = if matches.is_empty() {
+            tx.execute(
+                "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at) VALUES(?1, ?2, ?3)",
+                params![addr, owner, now_i64],
+            )?;
+            ClaimPeerOutcome::Claimed
+        } else if let Some(cur) = foreign_owner {
+            if allow_override {
+                for (matched_addr, _) in &matches {
+                    if matched_addr != &addr {
+                        tx.execute(
+                            "DELETE FROM peer_ownership WHERE address = ?1",
+                            params![matched_addr],
+                        )?;
+                    }
+                }
                 tx.execute(
-                    "UPDATE peer_ownership SET owner_principal_id = ?2, claimed_at = ?3 WHERE address = ?1",
+                    "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(address) DO UPDATE SET
+                       owner_principal_id = excluded.owner_principal_id,
+                       claimed_at = excluded.claimed_at",
                     params![addr, owner, now_i64],
                 )?;
                 ClaimPeerOutcome::Claimed
+            } else {
+                ClaimPeerOutcome::OwnedByOther {
+                    owner_principal_id: cur,
+                }
             }
-            Some(cur) => ClaimPeerOutcome::OwnedByOther {
-                owner_principal_id: cur,
-            },
-            None => {
+        } else {
+            let has_non_canonical = matches.iter().any(|(matched_addr, _)| matched_addr != &addr);
+            if has_non_canonical {
+                for (matched_addr, _) in &matches {
+                    if matched_addr != &addr {
+                        tx.execute(
+                            "DELETE FROM peer_ownership WHERE address = ?1",
+                            params![matched_addr],
+                        )?;
+                    }
+                }
                 tx.execute(
-                    "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at) VALUES(?1, ?2, ?3)",
+                    "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(address) DO NOTHING",
                     params![addr, owner, now_i64],
                 )?;
-                ClaimPeerOutcome::Claimed
             }
+            ClaimPeerOutcome::AlreadyOwned
         };
         tx.commit()?;
         Ok(outcome)
@@ -1535,12 +1600,12 @@ impl Store {
                  FROM peer_traffic{to_node_where_sql}
              )
              GROUP BY peer
-             ORDER BY peer ASC
+             ORDER BY last_seen_at DESC, peer ASC
              LIMIT ?{node_limit_param}"
         );
         let mut node_binds = bind_values;
         node_binds.push(SqlValue::Integer(MAX_ACTIVITY_GRAPH_NODES as i64));
-        let nodes: Vec<ActivityGraphNode> = {
+        let mut nodes: Vec<ActivityGraphNode> = {
             let mut stmt = self.conn.prepare(&nodes_sql)?;
             stmt.query_map(params_from_iter(node_binds), |r| {
                 Ok(ActivityGraphNode {
@@ -1558,6 +1623,7 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
 
         Ok(ActivityFeed {
             items,
