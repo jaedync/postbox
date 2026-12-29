@@ -2,17 +2,17 @@
 //! - Local Unix domain socket (`local.sock`) for `<5 ms` agent-to-agent RPC (`send`, `ask`, `reply`, `list`)
 //! - HTTP + SSE (`axum`) for durable threads, human approvals (`via: human`), FTS5 search, and real-time push.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use postbox_core::rpc::{PeerInfo, PeerMessage, RpcRequest, RpcResponse};
+use postbox_core::rpc::{PeerMessage, RpcRequest, RpcResponse};
 use postbox_core::{Command, DeliveryEvent, Principal, SubMode, Target, ThreadState};
 use postbox_store::{
     candidate_agent_handle, ActivityKind, ActivityStatus, NewActivity, SearchHit, Store,
@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
-use uuid::Uuid;
 
 pub mod activity_api;
 pub mod artifact_files;
@@ -89,104 +88,11 @@ pub struct HubEvent {
 pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 256;
 pub const MAX_TOTAL_PEERS: usize = 1024;
 
-pub(crate) fn broker_peer_status(raw: &str) -> federation::PeerStatus {
-    match raw {
-        "offline" => federation::PeerStatus::Offline,
-        "stale" => federation::PeerStatus::Stale,
-        _ => federation::PeerStatus::Online,
-    }
-}
-
-pub(crate) struct LocalBroker {
-    pub(crate) peers: HashMap<String, PeerInfo>,
-    pub(crate) peer_owners: HashMap<String, String>,
-    pub(crate) inboxes: HashMap<String, VecDeque<PeerMessage>>,
-}
-
-impl LocalBroker {
-    fn new() -> Self {
-        Self {
-            peers: HashMap::new(),
-            peer_owners: HashMap::new(),
-            inboxes: HashMap::new(),
-        }
-    }
-
-    /// Persist heartbeat TTL transitions back into `LocalBroker.peers` using the single
-    /// `transition_peer_status` function. Preserves `"idle"` while still `Online`.
-    pub(crate) fn tick_peers(&mut self, now: u64, stale_after: u64, offline_after: u64) {
-        for p in self.peers.values_mut() {
-            let current = broker_peer_status(&p.status);
-            let next = federation::transition_peer_status(
-                current,
-                federation::PeerEvent::Tick {
-                    last_seen_at: p.last_seen_at,
-                    stale_after,
-                    offline_after,
-                },
-                now,
-            );
-            p.status = match next {
-                federation::PeerStatus::Offline => "offline".into(),
-                federation::PeerStatus::Stale => "stale".into(),
-                federation::PeerStatus::Online => {
-                    if p.status == "idle" {
-                        "idle".into()
-                    } else {
-                        "online".into()
-                    }
-                }
-            };
-        }
-    }
-
-    /// Tick all local broker peers and prune any that have remained `Offline` past `prune_after`.
-    pub(crate) fn tick_and_prune_peers(
-        &mut self,
-        now: u64,
-        stale_after: u64,
-        offline_after: u64,
-        prune_after: u64,
-    ) -> Vec<String> {
-        self.tick_peers(now, stale_after, offline_after);
-        let expired: Vec<String> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| {
-                broker_peer_status(&p.status) == federation::PeerStatus::Offline
-                    && now.saturating_sub(p.last_seen_at) >= prune_after
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in &expired {
-            self.peers.remove(key);
-            self.peer_owners.remove(key);
-        }
-        expired
-    }
-
-    pub(crate) fn push_inbox(&mut self, peer: String, msg: PeerMessage) {
-        if !self.inboxes.contains_key(&peer) && self.inboxes.len() >= MAX_TOTAL_PEERS
-            && let Some(oldest_peer) = self
-                .inboxes
-                .iter()
-                .min_by_key(|(_, q)| q.back().map(|m| m.at).unwrap_or(0))
-                .map(|(k, _)| k.clone())
-        {
-            self.inboxes.remove(&oldest_peer);
-        }
-        let queue = self.inboxes.entry(peer).or_default();
-        queue.push_back(msg);
-        while queue.len() > MAX_INBOX_MESSAGES_PER_PEER {
-            queue.pop_front();
-        }
-    }
-}
-
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub read_pool: Option<Arc<postbox_store::StoreReadPool>>,
-    pub(crate) broker: AsyncMutex<LocalBroker>,
+    /// Serializes ask enqueue + journal publication against inbox drains without splitting peer state.
+    pub(crate) inbox_gate: AsyncMutex<()>,
     reply_order: AsyncMutex<()>,
     pub(crate) events: broadcast::Sender<HubEvent>,
     pub event_journal: events::EventJournal,
@@ -314,6 +220,10 @@ impl AppState {
             artifact_files::view::poster_link(&signer, id, rev, sha256)
         });
         let federation = federation::FederationState::new();
+        match store.list_remote_routes() {
+            Ok(routes) => federation.load_remote_routes(routes),
+            Err(e) => tracing::warn!(error = %e, "failed to load durable remote routes at startup"),
+        }
         let token_cache = federation.token_cache();
         let event_tickets = federation.event_tickets_handle();
         store.on_token_revoked_ids(move |revoked_ids| {
@@ -340,7 +250,7 @@ impl AppState {
         Arc::new(Self {
             store,
             read_pool,
-            broker: AsyncMutex::new(LocalBroker::new()),
+            inbox_gate: AsyncMutex::new(()),
             reply_order: AsyncMutex::new(()),
             events,
             event_journal,
@@ -546,53 +456,20 @@ impl AppState {
         }
     }
 
-    async fn register_broker_peer(
-        &self,
-        id: String,
-        name: String,
-        machine: String,
-        cwd: String,
-        owner_principal_id: Option<String>,
-    ) -> RpcResponse {
-        let mut b = self.broker.lock().await;
-        if !b.peers.contains_key(&name) && b.peers.len() >= MAX_TOTAL_PEERS {
-            return RpcResponse::Err {
-                code: "peer_limit_reached".into(),
-                message: format!("peer registry full (max {MAX_TOTAL_PEERS})"),
-                cycle: None,
-            };
-        }
-        // The peer becomes visible when the broker lock is released.
-        let event_seq = self.event_journal.head_seq();
-        b.peers.insert(
-            name.clone(),
-            PeerInfo {
-                id,
-                name: name.clone(),
-                machine,
-                status: "idle".into(),
-                cwd,
-                last_seen_at: now_secs(),
-            },
-        );
-        match owner_principal_id {
-            Some(owner) => {
-                b.peer_owners.insert(name, owner);
-            }
-            None => {
-                b.peer_owners.remove(&name);
-            }
-        }
-        RpcResponse::Ok {
-            event_seq: Some(event_seq),
-            message_id: None,
-            reply: None,
-            peers: None,
-            messages: None,
-        }
+    pub async fn handle_rpc(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
+        let local_principal = Principal::Human {
+            id: "local-rpc".into(),
+        };
+        self.handle_rpc_as(req, &local_principal, federation::InboxCaller::UnownedLocalSocket)
+            .await
     }
 
-    pub async fn handle_rpc(&self, req: RpcRequest) -> RpcResponse {
+    async fn handle_rpc_as(
+        self: &Arc<Self>,
+        req: RpcRequest,
+        principal: &Principal,
+        inbox_caller: federation::InboxCaller<'_>,
+    ) -> RpcResponse {
         match req {
             RpcRequest::Ping => RpcResponse::Ok {
                 event_seq: None,
@@ -602,117 +479,97 @@ impl AppState {
                 messages: None,
             },
             RpcRequest::Register {
-                id,
+                id: _,
                 name,
                 machine,
                 cwd,
-            } => self.register_broker_peer(id, name, machine, cwd, None).await,
-            RpcRequest::ListPeers => {
-                let mut b = self.broker.lock().await;
-                b.tick_and_prune_peers(
-                    now_secs(),
-                    federation::PEER_STALE_AFTER_SECS,
-                    federation::PEER_OFFLINE_AFTER_SECS,
-                    federation::PEER_PRUNE_AFTER_SECS,
-                );
-                let mut peers: Vec<PeerInfo> = b.peers.values().cloned().collect();
-                peers.sort_by(|a, b| a.name.cmp(&b.name));
-                RpcResponse::Ok {
-                    event_seq: None,
-                    message_id: None,
-                    reply: None,
-                    peers: Some(peers),
-                    messages: None,
-                }
-            }
+            } => self.federation.register_rpc_peer(
+                &self.store,
+                federation::RpcRegisterInput {
+                    event_seq: self.event_journal.head_seq(),
+                    raw_name: name,
+                    raw_machine: machine,
+                    cwd,
+                    owner_principal_id: None,
+                    now: now_secs(),
+                },
+            ),
+            RpcRequest::ListPeers => RpcResponse::Ok {
+                event_seq: None,
+                message_id: None,
+                reply: None,
+                peers: Some(self.federation.list_rpc_peers(now_secs())),
+                messages: None,
+            },
             RpcRequest::Send {
                 from,
                 to,
                 text,
                 thread_id,
-            } => {
-                let msg_id = Uuid::now_v7().to_string();
-                let at = now_secs();
-                let msg = PeerMessage {
-                    id: msg_id.clone(),
-                    from: from.clone(),
-                    to: to.clone(),
-                    text: text.clone(),
-                    thread_id: thread_id.clone(),
-                    ask_id: None,
-                    at,
-                };
-                let mut b = self.broker.lock().await;
-                b.push_inbox(to.clone(), msg);
-                drop(b);
-                let from_handle = self.resolve_peer_handle(&from, "agent", at);
-                let to_handle = self.resolve_peer_handle(&to, "agent", at);
-                let activity_key = federation::resolve_peer_effective_key(self, &from)
-                    .unwrap_or_else(|| from.clone());
-                let thread_title = thread_id
-                    .as_deref()
-                    .and_then(|tid| self.activity_thread_title(tid));
-                let activity = NewActivity {
-                    kind: ActivityKind::Send,
-                    correlation_id: Some(msg_id.clone()),
-                    from_peer: from.clone(),
-                    from_handle,
-                    to_peer: Some(to.clone()),
-                    to_handle: Some(to_handle),
-                    thread_id: thread_id.clone(),
-                    thread_title,
-                    body: text.clone(),
-                    status: ActivityStatus::Sent,
-                    latency_ms: None,
-                    created_at: at,
-                };
-                let event = events::ResponseEventKind::PeerMessage {
-                    message_id: msg_id.clone(),
-                    from_handle: Some(Box::from(activity.from_handle.as_str())),
-                    from_label: self
-                        .federation
-                        .lookup_peer_label_for(&from, &activity.from_handle)
-                        .map(Box::from),
+            } => match federation::execute_peer_send(
+                self,
+                principal,
+                federation::PeerSendInput {
                     from,
                     to,
                     text,
-                    thread_id: thread_id.clone(),
-                    ask_id: None,
-                };
-                self.record_peer_traffic(&activity_key, activity, Some(event));
-                let _ = self.events.send(HubEvent {
-                    kind: "rpc_message".into(),
                     thread_id,
-                    phase: None,
-                    actor_handle: None,
-                    deliveries: Vec::new(),
-                    at,
-                });
-                RpcResponse::Ok {
+                    correlation_id: None,
+                },
+            )
+            .await
+            {
+                Ok(out) => RpcResponse::Ok {
                     event_seq: None,
-                    message_id: Some(msg_id),
+                    message_id: Some(out.correlation_id),
                     reply: None,
                     peers: None,
                     messages: None,
-                }
-            }
+                },
+                Err((status, message)) => RpcResponse::Err {
+                    code: rpc_code_from_status(status, "send_failed").into(),
+                    message,
+                    cycle: None,
+                },
+            },
             RpcRequest::PollInbox { peer } => {
-                let Ok((_, drained)) =
-                    federation::drain_inboxes(self, &peer, federation::InboxTransport::Socket)
-                        .await
-                else {
-                    return RpcResponse::Err {
-                        code: "inbox_unavailable".into(),
-                        message: "Cannot access the inbox. Check the daemon logs.".into(),
-                        cycle: None,
-                    };
-                };
-                RpcResponse::Ok {
-                    event_seq: None,
-                    message_id: None,
-                    reply: None,
-                    peers: None,
-                    messages: Some(drained),
+                match federation::drain_peer_inbox(self, &peer, inbox_caller).await {
+                Ok(msgs) => {
+                    let converted: Vec<PeerMessage> = msgs
+                        .into_iter()
+                        .map(|m| PeerMessage {
+                            id: m.id,
+                            from: m.from,
+                            to: m.to,
+                            text: m.text,
+                            thread_id: m.thread_id,
+                            ask_id: (m.kind == "ask").then_some(m.correlation_id),
+                            at: m.at,
+                        })
+                        .collect();
+                    RpcResponse::Ok {
+                        event_seq: None,
+                        message_id: None,
+                        reply: None,
+                        peers: None,
+                        messages: Some(converted),
+                    }
+                }
+                Err((StatusCode::CONFLICT, message)) => RpcResponse::Err {
+                    code: "ambiguous_peer".into(),
+                    message,
+                    cycle: None,
+                },
+                Err((StatusCode::FORBIDDEN, message)) => RpcResponse::Err {
+                    code: "forbidden".into(),
+                    message,
+                    cycle: None,
+                },
+                Err((_, message)) => RpcResponse::Err {
+                    code: "inbox_unavailable".into(),
+                    message,
+                    cycle: None,
+                },
                 }
             }
             RpcRequest::Ask {
@@ -720,189 +577,107 @@ impl AppState {
                 to,
                 text,
                 timeout_ms,
-            } => {
-                let ask_id = Uuid::now_v7().to_string();
-                let at = now_secs();
-                let clamped_ms = liveness::clamp_ask_timeout_ms(Some(timeout_ms));
-
-                let liveness_from = self.federation.resolve_liveness_peer(&from);
-                let liveness_to = self.federation.resolve_liveness_peer(&to);
-                let rx = match self.liveness.register_ask(
-                    ask_id.clone(),
-                    liveness_from.clone(),
-                    liveness_to.clone(),
-                    at,
-                    clamped_ms,
-                ) {
-                    Ok(rx) => rx,
-                    Err(liveness::RegisterAskError::CycleDetected { cycle }) => {
-                        let reason = liveness::AskFailureReason::CycleDetected {
-                            cycle: cycle.clone(),
-                        };
-                        let message = reason.describe(&ask_id, &liveness_to);
-                        self.publish_ask_failed(ask_id, liveness_from, liveness_to, &reason, at);
-                        return RpcResponse::Err {
-                            code: "wait_cycle_detected".into(),
-                            message,
-                            cycle: Some(cycle),
-                        };
-                    }
-                    Err(liveness::RegisterAskError::DuplicateAskId) => {
-                        return RpcResponse::Err {
-                            code: "duplicate_ask_id".into(),
-                            message: format!("ask `{ask_id}` is already active"),
-                            cycle: None,
-                        };
-                    }
-                };
-
-                if let Some(reason) = self.check_target_liveness(&to, at).await {
-                    if let Some(ev) = self.liveness.fail_ask(&ask_id, reason.clone(), at) {
-                        self.publish_ask_failed(ev.ask_id, ev.asker, ev.target, &ev.reason, at);
-                    }
-                    return RpcResponse::Err {
-                        code: reason.code().into(),
-                        message: reason.describe(&ask_id, &to),
-                        cycle: reason.cycle(),
-                    };
-                }
-
-                let from_handle = self.resolve_peer_handle(&from, "agent", at);
-                let to_handle = self.resolve_peer_handle(&to, "agent", at);
-                let activity_key = federation::resolve_peer_effective_key(self, &from)
-                    .unwrap_or_else(|| from.clone());
-                let activity = NewActivity {
-                    kind: ActivityKind::Ask,
-                    correlation_id: Some(ask_id.clone()),
-                    from_peer: from.clone(),
-                    from_handle,
-                    to_peer: Some(to.clone()),
-                    to_handle: Some(to_handle),
-                    thread_id: None,
-                    thread_title: None,
-                    body: text.clone(),
-                    status: ActivityStatus::Pending,
-                    latency_ms: None,
-                    created_at: at,
-                };
-                // Keep the pending record and ask event ahead of any polled reply.
-                let mut b = self.broker.lock().await;
-                b.push_inbox(
-                    to.clone(),
-                    PeerMessage {
-                        id: ask_id.clone(),
-                        from: from.clone(),
-                        to: to.clone(),
-                        text: text.clone(),
-                        thread_id: None,
-                        ask_id: Some(ask_id.clone()),
-                        at,
-                    },
-                );
-                let event = events::ResponseEventKind::PeerMessage {
-                    message_id: ask_id.clone(),
-                    from_handle: Some(Box::from(activity.from_handle.as_str())),
-                    from_label: self
-                        .federation
-                        .lookup_peer_label_for(&from, &activity.from_handle)
-                        .map(Box::from),
+            } => match federation::execute_peer_ask(
+                self,
+                principal,
+                federation::PeerAskInput {
                     from,
-                    to: to.clone(),
+                    to,
                     text,
-                    thread_id: None,
-                    ask_id: Some(ask_id.clone()),
-                };
-                self.record_peer_traffic(&activity_key, activity, Some(event));
-                drop(b);
-                match tokio::time::timeout(Duration::from_millis(clamped_ms), rx).await {
-                    Ok(Ok(liveness::AskResolution::Replied { text, .. })) => RpcResponse::Ok {
-                        event_seq: None,
-                        message_id: Some(ask_id),
-                        reply: Some(text),
-                        peers: None,
-                        messages: None,
-                    },
-                    Ok(Ok(liveness::AskResolution::Failed(reason))) => RpcResponse::Err {
-                        code: reason.code().into(),
-                        message: reason.describe(&ask_id, &to),
-                        cycle: reason.cycle(),
-                    },
-                    Ok(Err(_)) => {
-                        let fail_at = now_secs();
-                        if let Some(ev) = self.liveness.fail_ask(
-                            &ask_id,
-                            liveness::AskFailureReason::Cancelled,
-                            fail_at,
-                        ) {
-                            self.publish_ask_failed(
-                                ev.ask_id,
-                                ev.asker,
-                                ev.target,
-                                &ev.reason,
-                                fail_at,
-                            );
-                        }
-                        RpcResponse::Err {
-                            code: "ask_cancelled".into(),
-                            message: "responder dropped ask".into(),
-                            cycle: None,
-                        }
-                    }
-                    Err(_) => {
-                        let fail_at = now_secs();
-                        if let Some(ev) = self.liveness.fail_ask(
-                            &ask_id,
-                            liveness::AskFailureReason::Timeout,
-                            fail_at,
-                        ) {
-                            self.publish_ask_failed(
-                                ev.ask_id,
-                                ev.asker,
-                                ev.target,
-                                &ev.reason,
-                                fail_at,
-                            );
-                        }
-                        RpcResponse::Err {
-                            code: "timeout".into(),
-                            message: format!("ask timed out after {clamped_ms} ms"),
-                            cycle: None,
-                        }
-                    }
-                }
-            }
-            RpcRequest::Reply { ask_id, from, text } => {
-                let at = now_secs();
-                let maybe_latency = self
-                    .liveness
-                    .complete_reply_with_latency(&ask_id, from.clone(), text.clone(), at);
-                if maybe_latency.is_some() || self.try_claim_watched_reply(&ask_id, &text, at) {
-                    let activity_key = federation::resolve_peer_effective_key(self, &from)
-                        .unwrap_or_else(|| from.clone());
-                    self.record_local_reply(
-                        &activity_key,
-                        &ask_id,
-                        &from,
-                        &text,
-                        maybe_latency,
-                        at,
-                    );
-                    RpcResponse::Ok {
-                        event_seq: None,
-                        message_id: Some(ask_id),
-                        reply: None,
-                        peers: None,
-                        messages: None,
-                    }
-                } else {
+                    correlation_id: None,
+                    timeout_ms,
+                    reply_endpoint: None,
+                    wait: true,
+                },
+            )
+            .await
+            {
+                Ok(federation::PeerAskOutcome::Replied {
+                    correlation_id,
+                    reply,
+                    ..
+                }) => RpcResponse::Ok {
+                    event_seq: None,
+                    message_id: Some(correlation_id),
+                    reply: Some(reply),
+                    peers: None,
+                    messages: None,
+                },
+                Ok(federation::PeerAskOutcome::Pending { correlation_id, .. }) => RpcResponse::Ok {
+                    event_seq: None,
+                    message_id: Some(correlation_id),
+                    reply: None,
+                    peers: None,
+                    messages: None,
+                },
+                Err((status, Json(val))) => {
+                    let code = val
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| rpc_code_from_status(status, "ask_failed"))
+                        .to_string();
+                    let message = val
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ask failed")
+                        .to_string();
+                    let cycle = val.get("cycle").and_then(|v| {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str().map(String::from))
+                                .collect()
+                        })
+                    });
                     RpcResponse::Err {
-                        code: "ask_not_found".into(),
-                        message: format!("no pending ask `{ask_id}`"),
-                        cycle: None,
+                        code,
+                        message,
+                        cycle,
                     }
                 }
-            }
+            },
+            RpcRequest::Reply { ask_id, from, text } => match federation::execute_peer_reply(
+                self,
+                principal,
+                federation::PeerReplyInput {
+                    correlation_id: ask_id,
+                    from,
+                    text,
+                },
+            )
+            .await
+            {
+                Ok(out) => RpcResponse::Ok {
+                    event_seq: None,
+                    message_id: Some(out.correlation_id),
+                    reply: None,
+                    peers: None,
+                    messages: None,
+                },
+                Err((StatusCode::NOT_FOUND, message)) => RpcResponse::Err {
+                    code: "ask_not_found".into(),
+                    message,
+                    cycle: None,
+                },
+                Err((status, message)) => RpcResponse::Err {
+                    code: rpc_code_from_status(status, "reply_failed").into(),
+                    message,
+                    cycle: None,
+                },
+            },
         }
+    }
+}
+
+fn rpc_code_from_status(status: StatusCode, fallback: &'static str) -> &'static str {
+    match status {
+        StatusCode::CONFLICT => "ambiguous_peer",
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::BAD_GATEWAY => "bad_gateway",
+        StatusCode::GATEWAY_TIMEOUT => "timeout",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        _ => fallback,
     }
 }
 
@@ -1034,6 +809,7 @@ async fn list_threads(
                 if let federation::AuthContext::Scoped {
                     scope: federation::TokenScope::Human,
                     principal_id,
+                    ..
                 } = viewer
                 {
                     store
@@ -1054,13 +830,12 @@ fn principal_actor(principal: &Principal) -> Option<String> {
     }
 }
 
-fn resolve_thread_target(state: &AppState, target: Target) -> Target {
-    match target {
-        Target::Agent(addr) => {
-            Target::Agent(federation::resolve_peer_effective_key(state, &addr).unwrap_or(addr))
-        }
-        Target::Any => Target::Any,
-    }
+fn resolve_thread_target(
+    state: &AppState,
+    target: Target,
+    thread_id: Option<&str>,
+) -> Result<Target, (StatusCode, String)> {
+    federation::resolve_thread_target(state, target, thread_id)
 }
 
 async fn create_thread(
@@ -1078,7 +853,7 @@ async fn create_thread(
     let init = match body.initial_phase.as_deref() {
         Some("inbox") => ThreadState::Inbox,
         _ => ThreadState::WaitingAgent {
-            target: resolve_thread_target(&state, body.target.unwrap_or(Target::Any)),
+            target: resolve_thread_target(&state, body.target.unwrap_or(Target::Any), None)?,
         },
     };
     let phase_name = match &init {
@@ -1277,7 +1052,7 @@ async fn post_command(
         Principal::Agent { id } => Some(id.as_str()),
         _ => None,
     };
-    let resolve_handoff_target = |target| resolve_thread_target(&state, target);
+    let resolve_handoff_target = |target| resolve_thread_target(&state, target, Some(&id));
     let cmd = match (body, &effective) {
         (ApiCommandBody::SetSubscription { agent, mode }, Principal::Human { .. }) => {
             let normalized = federation::resolve_peer_effective_key(&state, &agent).unwrap_or(agent);
@@ -1307,12 +1082,12 @@ async fn post_command(
         (ApiCommandBody::Handoff { next_target }, Principal::Agent { id }) => {
             Command::AgentHandoff {
                 agent: id.clone(),
-                next_target: resolve_handoff_target(next_target),
+                next_target: resolve_handoff_target(next_target)?,
             }
         }
         (ApiCommandBody::Handoff { next_target }, p) => Command::HumanHandoff {
             principal: p.clone(),
-            next_target: resolve_handoff_target(next_target),
+            next_target: resolve_handoff_target(next_target)?,
         },
         (ApiCommandBody::AskHuman, Principal::Agent { id }) => {
             Command::AgentAskHuman { agent: id.clone() }
@@ -1593,10 +1368,12 @@ async fn list_messages(
         Some(federation::AuthContext::Scoped {
             scope: federation::TokenScope::Human,
             principal_id,
+            ..
         }) => (Some(principal_id), None),
         Some(federation::AuthContext::Scoped {
             scope: federation::TokenScope::Agent,
             principal_id,
+            ..
         }) => {
             let eff = federation::resolve_effective_principal_key(&principal_id, peer_header);
             (Some(eff.clone()), Some(eff))
@@ -1661,6 +1438,7 @@ async fn thread_summary(
                 if let federation::AuthContext::Scoped {
                     scope: federation::TokenScope::Human,
                     principal_id,
+                    ..
                 } = viewer
                 {
                     store
@@ -1711,33 +1489,31 @@ async fn rpc_http(
         RpcRequest::Register { .. } | RpcRequest::Ping | RpcRequest::ListPeers => {}
     }
     if let RpcRequest::Register {
-        id: peer_id,
+        id: _,
         name,
         machine,
         cwd,
     } = req
     {
-        if let Principal::Agent { ref id } = principal {
-            let trimmed = name.trim();
-            if !trimmed.contains('@')
-                && federation::FederationState::has_foreign_broker_peer(&state, trimmed, id).await
-            {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    format!("short peer name `{trimmed}` is owned by another principal"),
-                ));
-            }
-        }
-        let (norm_name, valid_machine, owner_id) = federation::FederationState::authorize_rpc_register(
-            &state,
-            &principal,
-            &name,
-            &machine,
-            now_secs(),
-        )?;
-        let resp = state
-            .register_broker_peer(peer_id, norm_name, valid_machine, cwd, Some(owner_id))
-            .await;
+        let (_qualified, short_name, valid_machine, owner_id) =
+            federation::FederationState::authorize_rpc_register(
+                &state,
+                &principal,
+                &name,
+                &machine,
+                now_secs(),
+            )?;
+        let resp = state.federation.register_rpc_peer(
+            &state.store,
+            federation::RpcRegisterInput {
+                event_seq: state.event_journal.head_seq(),
+                raw_name: short_name,
+                raw_machine: valid_machine,
+                cwd,
+                owner_principal_id: Some(owner_id),
+                now: now_secs(),
+            },
+        );
         return Ok(Json(resp));
     }
     if let Principal::Agent { ref id } = principal {
@@ -1763,10 +1539,9 @@ async fn rpc_http(
                     ));
                 }
                 if !peer.contains('@')
-                    && (federation::FederationState::has_foreign_peer_with_short_name(
+                    && federation::FederationState::has_foreign_peer_with_short_name(
                         &state, peer, id,
-                    )? || federation::FederationState::has_foreign_broker_peer(&state, peer, id)
-                        .await)
+                    )?
                 {
                     return Err((
                         StatusCode::FORBIDDEN,
@@ -1778,7 +1553,14 @@ async fn rpc_http(
             RpcRequest::Ping | RpcRequest::ListPeers => {}
         }
     }
-    Ok(Json(state.handle_rpc(req).await))
+    let inbox_caller = match &principal {
+        Principal::Human { .. } => federation::InboxCaller::Human,
+        Principal::Agent { id } => federation::InboxCaller::Agent(id.as_str()),
+        Principal::Public => {
+            return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+        }
+    };
+    Ok(Json(state.handle_rpc_as(req, &principal, inbox_caller).await))
 }
 
 pub fn router(state: Arc<AppState>) -> Router {

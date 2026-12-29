@@ -7,6 +7,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use postbox_core::Principal;
 use postbox_store::{Store, StoredToken};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 const MAX_TOKEN_CACHE_ENTRIES: usize = 1024;
 
@@ -15,25 +16,33 @@ fn hash_token_bytes(raw: &str) -> [u8; 32] {
 }
 
 /// Generation-guarded in-memory cache of active bearer/cookie tokens keyed by SHA-256 digest.
-/// Any revocation increments `generation` under the write lock and clears all entries so a
-/// concurrent DB read started before revocation can never re-populate a revoked token.
+/// Any revocation increments `generation` under the write lock, clears all entries, and notifies
+/// open stream/wait subscribers via `gen_tx` so a revoked or password-rotated token closes live
+/// connections immediately and a concurrent DB read can never re-populate a revoked token.
 /// Cached entries authorize by `(id, scope, principal_id, revoked_at, expires_at)`; callers
 /// needing a freshly renamed display handle query `Store::lookup_handle` directly.
 pub(crate) struct TokenAuthCache {
     generation: AtomicU64,
+    gen_tx: watch::Sender<u64>,
     entries: RwLock<HashMap<[u8; 32], StoredToken>>,
 }
 
 impl TokenAuthCache {
     fn new() -> Self {
+        let (gen_tx, _) = watch::channel(0u64);
         Self {
             generation: AtomicU64::new(0),
+            gen_tx,
             entries: RwLock::new(HashMap::new()),
         }
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.gen_tx.subscribe()
     }
 
     pub(crate) fn get(&self, raw_token: &str) -> Option<StoredToken> {
@@ -91,8 +100,9 @@ impl TokenAuthCache {
             .entries
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         guard.clear();
+        let _ = self.gen_tx.send(next_gen);
     }
 }
 
@@ -156,8 +166,9 @@ pub fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
 
 use super::crypto::generate_event_ticket;
 use super::types::{
-    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerStatus, PeerView,
-    RelayMessage, RemoteReplyPhase, RemoteReplyRoute, TokenScope,
+    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerAddress, PeerStatus,
+    PeerTransport, PeerView, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
+    SessionLease, TokenScope,
 };
 use crate::liveness::PeerPresenceSnapshot;
 
@@ -224,32 +235,78 @@ impl FederationInner {
         expired
     }
 
+    /// Single peer resolver for the unified registry: resolves an exact `name@machine` or a unique
+    /// short `name` to `Local` / `Remote`, returns `Ambiguous` when multiple peers share a short
+    /// name, or `Unknown` when no peer matches.
+    pub(crate) fn resolve_peer(&self, raw: &str) -> ResolvedPeer {
+        let norm = super::validation::normalize_peer_ref(raw);
+        if norm.is_empty() {
+            return ResolvedPeer::Unknown(norm);
+        }
+        let to_resolved = |rec: &FederatedPeerRecord| {
+            let addr = PeerAddress::new(rec.name.clone(), rec.machine.clone());
+            if rec.transport == PeerTransport::RemoteHttp
+                && let Some(ref ep) = rec.endpoint
+            {
+                ResolvedPeer::Remote {
+                    address: addr,
+                    endpoint: ep.clone(),
+                    bearer_token: rec.bearer_token.clone(),
+                }
+            } else {
+                ResolvedPeer::Local(addr)
+            }
+        };
+        if let Some(rec) = self.peers.get(&norm) {
+            return to_resolved(rec);
+        }
+        if norm.contains('@') {
+            return ResolvedPeer::Unknown(norm);
+        }
+        let mut matches: Vec<&FederatedPeerRecord> = self
+            .peers
+            .values()
+            .filter(|rec| rec.name == norm)
+            .collect();
+        match matches.len() {
+            0 => ResolvedPeer::Unknown(norm),
+            1 => to_resolved(matches[0]),
+            _ => {
+                matches.sort_by(|a, b| a.address.cmp(&b.address));
+                ResolvedPeer::Ambiguous(
+                    matches
+                        .into_iter()
+                        .map(|rec| PeerAddress::new(rec.name.clone(), rec.machine.clone()))
+                        .collect(),
+                )
+            }
+        }
+    }
+
     /// Canonicalize an unqualified short peer name to its registered `name@machine` address
     /// when a single matching peer exists (or a single non-offline matching peer exists), so
     /// wait-graph cycle detection matches qualified `from` addresses against short `to` names.
     pub(crate) fn resolve_liveness_peer(&self, raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('@') || self.peers.contains_key(trimmed) {
-            return trimmed.to_string();
+        match self.resolve_peer(raw) {
+            ResolvedPeer::Local(addr) | ResolvedPeer::Remote { address: addr, .. } => {
+                addr.canonical()
+            }
+            ResolvedPeer::Unknown(norm) => norm,
+            ResolvedPeer::Ambiguous(_) => {
+                let trimmed = raw.trim();
+                let mut live_matches = self
+                    .peers
+                    .values()
+                    .filter(|p| p.name == trimmed && p.status != PeerStatus::Offline);
+                let Some(live_first) = live_matches.next() else {
+                    return trimmed.to_string();
+                };
+                if live_matches.next().is_none() {
+                    return live_first.address.clone();
+                }
+                trimmed.to_string()
+            }
         }
-        let mut all_matches = self.peers.values().filter(|p| p.name == trimmed);
-        let Some(first) = all_matches.next() else {
-            return trimmed.to_string();
-        };
-        if all_matches.next().is_none() {
-            return first.address.clone();
-        }
-        let mut live_matches = self
-            .peers
-            .values()
-            .filter(|p| p.name == trimmed && p.status != PeerStatus::Offline);
-        let Some(live_first) = live_matches.next() else {
-            return trimmed.to_string();
-        };
-        if live_matches.next().is_none() {
-            return live_first.address.clone();
-        }
-        trimmed.to_string()
     }
 }
 
@@ -280,6 +337,39 @@ impl FederationState {
         }
     }
 
+    /// Hydrate durable `RemoteHttp` routes loaded from SQLite at hub startup.
+    pub(crate) fn load_remote_routes(&self, routes: Vec<postbox_store::RemoteRouteRecord>) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        for route in routes {
+            inner.peers.insert(
+                route.address.clone(),
+                FederatedPeerRecord {
+                    address: route.address,
+                    name: route.name,
+                    machine: route.machine,
+                    handle: route.handle,
+                    label: None,
+                    owner_principal_id: route.owner_principal_id,
+                    status: PeerStatus::Online,
+                    rpc_idle: false,
+                    forum_opt_in: false,
+                    transport: PeerTransport::RemoteHttp,
+                    endpoint: Some(route.endpoint),
+                    bearer_token: route.bearer_token,
+                    cwd: route.cwd,
+                    model: None,
+                    harness: None,
+                    last_seen_at: route.updated_at,
+                    last_handle_sync_epoch: 0,
+                    last_preferred_name: None,
+                    last_db_touch_at: route.updated_at,
+                },
+            );
+        }
+    }
+
     pub(crate) fn token_cache(&self) -> Arc<TokenAuthCache> {
         Arc::clone(&self.token_cache)
     }
@@ -289,17 +379,23 @@ impl FederationState {
         self.token_cache.generation()
     }
 
+    /// Subscribe to monotonic token invalidation notifications (revocation, logout, password change).
+    pub(crate) fn subscribe_token_generation(&self) -> watch::Receiver<u64> {
+        self.token_cache.subscribe_generation()
+    }
+
     pub(crate) fn event_tickets_handle(
         &self,
     ) -> Arc<Mutex<HashMap<String, EventTicketRecord>>> {
         Arc::clone(&self.event_tickets)
     }
 
-    pub(crate) fn resolve_liveness_peer(&self, raw: &str) -> String {
-        self.inner
+    pub(crate) fn resolve_peer(&self, raw: &str) -> Result<ResolvedPeer, (StatusCode, String)> {
+        let inner = self
+            .inner
             .lock()
-            .map(|inner| inner.resolve_liveness_peer(raw))
-            .unwrap_or_else(|_| raw.trim().to_string())
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        Ok(inner.resolve_peer(raw))
     }
 
     /// Normalize whitespace around `@` in a peer reference (`"victim @ host"` -> `"victim@host"`).
@@ -317,33 +413,16 @@ impl FederationState {
         super::validation::has_foreign_peer_with_short_name(state, short_name, caller_id)
     }
 
-    /// Return true if `LocalBroker` holds a peer keyed by `short_name` whose authenticated
-    /// owner principal differs from `caller_id`.
-    pub(crate) async fn has_foreign_broker_peer(
-        state: &crate::AppState,
-        short_name: &str,
-        caller_id: &str,
-    ) -> bool {
-        let name = short_name.trim();
-        if name.is_empty() {
-            return false;
-        }
-        let b = state.broker.lock().await;
-        b.peer_owners
-            .get(name)
-            .is_some_and(|owner| owner != caller_id)
-    }
-
     /// Validate and authorize an HTTP `POST /api/rpc` `RpcRequest::Register` call, claiming
-    /// durable ownership of the qualified `name@machine` address before updating `LocalBroker`.
-    /// Returns `(normalized_name, normalized_machine, owner_principal_id)`.
+    /// durable ownership of the qualified `name@machine` address before updating the unified registry.
+    /// Returns `(canonical_address, short_name, normalized_machine, owner_principal_id)`.
     pub(crate) fn authorize_rpc_register(
         state: &crate::AppState,
         principal: &Principal,
         raw_name: &str,
         raw_machine: &str,
         now: u64,
-    ) -> Result<(String, String, String), (StatusCode, String)> {
+    ) -> Result<(String, String, String, String), (StatusCode, String)> {
         let (is_human, caller_id) = match principal {
             Principal::Human { id } => (true, id.clone()),
             Principal::Agent { id } => (false, id.clone()),
@@ -351,14 +430,12 @@ impl FederationState {
                 return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
             }
         };
-        let (norm_name, valid_machine, qualified) = if raw_name.contains('@') {
-            let (addr, _n, m) = super::validation::parse_peer_identity(Some(raw_name), None, None)?;
-            (addr.clone(), m, addr)
+        let (qualified, short_name, valid_machine) = if raw_name.contains('@') {
+            super::validation::parse_peer_identity(Some(raw_name), None, None)?
         } else {
             let n = super::validation::validate_identifier(raw_name, "name")?;
             let m = super::validation::validate_identifier(raw_machine, "machine")?;
-            let q = format!("{n}@{m}");
-            (n, m, q)
+            (format!("{n}@{m}"), n, m)
         };
         if !is_human {
             if !super::validation::principal_owns_peer(state, &caller_id, &qualified)? {
@@ -367,12 +444,16 @@ impl FederationState {
                     format!("agent `{caller_id}` cannot register peer `{qualified}`"),
                 ));
             }
-            if !norm_name.contains('@')
-                && super::validation::has_foreign_peer_with_short_name(state, &norm_name, &caller_id)?
+            if !raw_name.contains('@')
+                && super::validation::has_foreign_peer_with_short_name(
+                    state,
+                    &short_name,
+                    &caller_id,
+                )?
             {
                 return Err((
                     StatusCode::FORBIDDEN,
-                    format!("short peer name `{norm_name}` is owned by another principal"),
+                    format!("short peer name `{short_name}` is owned by another principal"),
                 ));
             }
             let mut store = state
@@ -393,7 +474,150 @@ impl FederationState {
                 }
             }
         }
-        Ok((norm_name, valid_machine, caller_id))
+        Ok((qualified, short_name, valid_machine, caller_id))
+    }
+}
+
+/// Parameters for [`FederationState::register_rpc_peer`].
+pub(crate) struct RpcRegisterInput {
+    pub event_seq: u64,
+    pub raw_name: String,
+    pub raw_machine: String,
+    pub cwd: String,
+    pub owner_principal_id: Option<String>,
+    pub now: u64,
+}
+
+impl FederationState {
+    /// Register or refresh a local RPC peer in the unified peer registry under canonical `name@machine`.
+    /// When `owner_principal_id` is `None` (unowned local Unix-socket RPC), refuses to overwrite
+    /// or spoof a peer already owned by an authenticated principal (H-R1-1).
+    pub(crate) fn register_rpc_peer(
+        &self,
+        store: &Mutex<Store>,
+        input: RpcRegisterInput,
+    ) -> postbox_core::rpc::RpcResponse {
+        let RpcRegisterInput {
+            event_seq,
+            raw_name,
+            raw_machine,
+            cwd,
+            owner_principal_id,
+            now,
+        } = input;
+        let parsed = if raw_name.contains('@') {
+            super::validation::parse_peer_identity(Some(&raw_name), None, None)
+        } else {
+            super::validation::parse_peer_identity(None, Some(&raw_name), Some(&raw_machine))
+        };
+        let (address, name, machine) = match parsed {
+            Ok(v) => v,
+            Err((_, message)) => {
+                return postbox_core::rpc::RpcResponse::Err {
+                    code: "bad_request".into(),
+                    message,
+                    cycle: None,
+                };
+            }
+        };
+        if owner_principal_id.is_none() {
+            let durable_owner = store
+                .lock()
+                .ok()
+                .and_then(|s| s.lookup_peer_owner(&address).ok().flatten());
+            if durable_owner.is_some() {
+                return postbox_core::rpc::RpcResponse::Err {
+                    code: "peer_owned".into(),
+                    message: format!("peer `{address}` is owned by an authenticated principal"),
+                    cycle: None,
+                };
+            }
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return postbox_core::rpc::RpcResponse::Err {
+                code: "internal_error".into(),
+                message: "lock poisoned".into(),
+                cycle: None,
+            };
+        };
+        super::peers::prune_expired_offline_peers(&mut inner, now);
+        if let Some(existing) = inner.peers.get_mut(&address) {
+            if owner_principal_id.is_none() && !existing.owner_principal_id.is_empty() {
+                return postbox_core::rpc::RpcResponse::Err {
+                    code: "peer_owned".into(),
+                    message: format!("peer `{address}` is owned by an authenticated principal"),
+                    cycle: None,
+                };
+            }
+            if existing.transport == PeerTransport::RemoteHttp {
+                return postbox_core::rpc::RpcResponse::Err {
+                    code: "remote_route_conflict".into(),
+                    message: format!("peer `{address}` is configured as a remote route"),
+                    cycle: None,
+                };
+            }
+            existing.status = PeerStatus::Online;
+            existing.rpc_idle = true;
+            existing.cwd = cwd;
+            existing.last_seen_at = now;
+            if let Some(owner) = owner_principal_id {
+                existing.owner_principal_id = owner;
+            }
+        } else {
+            if inner.peers.len() >= MAX_TOTAL_PEERS
+                && super::peers::evict_oldest_offline_peer(&mut inner).is_none()
+            {
+                return postbox_core::rpc::RpcResponse::Err {
+                    code: "peer_limit_reached".into(),
+                    message: format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                    cycle: None,
+                };
+            }
+            let sync_epoch = inner.offline_epoch;
+            inner.peers.insert(
+                address.clone(),
+                FederatedPeerRecord {
+                    address,
+                    name,
+                    machine,
+                    handle: String::new(),
+                    label: None,
+                    owner_principal_id: owner_principal_id.unwrap_or_default(),
+                    status: PeerStatus::Online,
+                    rpc_idle: true,
+                    forum_opt_in: false,
+                    transport: PeerTransport::LocalUnix,
+                    endpoint: None,
+                    bearer_token: None,
+                    cwd,
+                    model: None,
+                    harness: None,
+                    last_seen_at: now,
+                    last_handle_sync_epoch: sync_epoch,
+                    last_preferred_name: None,
+                    last_db_touch_at: 0,
+                },
+            );
+        }
+        postbox_core::rpc::RpcResponse::Ok {
+            event_seq: Some(event_seq),
+            message_id: None,
+            reply: None,
+            peers: None,
+            messages: None,
+        }
+    }
+
+    /// Tick and prune expired offline peers in the unified registry, then list all peers as `PeerInfo`.
+    pub(crate) fn list_rpc_peers(&self, now: u64) -> Vec<postbox_core::rpc::PeerInfo> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        super::peers::prune_expired_offline_peers(&mut inner, now);
+        let mut peers: Vec<postbox_core::rpc::PeerInfo> =
+            inner.peers.values().map(FederatedPeerRecord::peer_info).collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.machine.cmp(&b.machine)));
+        peers
     }
 
     /// Convert a verified [`StoredToken`] into its [`AuthContext`].
@@ -405,6 +629,10 @@ impl FederationState {
         Ok(AuthContext::Scoped {
             scope,
             principal_id: rec.principal_id,
+            lease: SessionLease {
+                token_id: rec.id,
+                expires_at: rec.expires_at,
+            },
         })
     }
 
@@ -678,6 +906,7 @@ impl FederationState {
                 scope,
                 principal_id,
                 expires_at,
+                token_expires_at,
             },
         );
         Ok((ticket, expires_at))
@@ -701,6 +930,10 @@ impl FederationState {
             Ok(AuthContext::Scoped {
                 scope: rec.scope,
                 principal_id: rec.principal_id,
+                lease: SessionLease {
+                    token_id: rec.token_id,
+                    expires_at: rec.token_expires_at,
+                },
             })
         } else {
             Err(StatusCode::UNAUTHORIZED)
@@ -786,6 +1019,7 @@ impl FederationState {
             AuthContext::Scoped {
                 scope,
                 principal_id,
+                ..
             } => match scope {
                 TokenScope::Human => Ok(Principal::Human { id: principal_id }),
                 TokenScope::Agent => Ok(Principal::Agent { id: principal_id }),

@@ -748,6 +748,29 @@ impl Store {
         lookup_peer_owner_on_conn(&self.conn, address)
     }
 
+    /// List durable `(address, owner_principal_id)` pairs whose short name matches `short_name`.
+    pub fn list_peer_owners_by_short_name(
+        &self,
+        short_name: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let name = short_name.trim();
+        if name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT address, owner_principal_id
+             FROM peer_ownership
+             WHERE address = ?1
+                OR (instr(address, '@') > 0
+                    AND substr(address, 1, instr(address, '@') - 1) = ?1)
+             ORDER BY address ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![name], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Return true when any durably claimed peer address matching `short_name` (exact or
     /// `short_name@<machine>`) is owned by a principal other than `caller_principal_id`.
     pub fn has_foreign_peer_with_short_name(

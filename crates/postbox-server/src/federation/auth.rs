@@ -389,6 +389,7 @@ pub(super) async fn mint_event_ticket(
         let AuthContext::Scoped {
             scope,
             principal_id,
+            ..
         } = super::state::FederationState::auth_context_from_token(tok.clone())
             .map_err(|s| (s, "unauthorized".into()))?
         else {

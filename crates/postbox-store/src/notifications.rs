@@ -85,6 +85,19 @@ impl NotificationBatch<'_> {
         &self.replies
     }
 
+    /// Return the persisted journal sequence head observed inside this `IMMEDIATE` transaction.
+    pub fn persisted_event_seq(&self) -> Result<u64, StoreError> {
+        let seq: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT last_seq FROM event_journal_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seq.unwrap_or(0).max(0) as u64)
+    }
+
     /// Keep the post, its current attempt, and the entire replay batch atomic.
     /// The caller must hold the journal publication lock through live delivery.
     pub fn commit(

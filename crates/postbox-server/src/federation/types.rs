@@ -1,6 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use postbox_core::rpc::PeerInfo;
 use postbox_core::{SubMode, Target};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -190,6 +191,59 @@ pub enum PeerTransport {
     RemoteHttp,
 }
 
+/// Canonical qualified peer address (`name@machine`), the sole key in the unified peer registry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PeerAddress {
+    pub name: String,
+    pub machine: String,
+}
+
+impl PeerAddress {
+    pub fn new(name: impl Into<String>, machine: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            machine: machine.into(),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (n, m) = raw.trim().split_once('@')?;
+        let n = n.trim();
+        let m = m.trim();
+        if n.is_empty() || m.is_empty() {
+            return None;
+        }
+        Some(Self {
+            name: n.to_string(),
+            machine: m.to_string(),
+        })
+    }
+
+    pub fn canonical(&self) -> String {
+        format!("{}@{}", self.name, self.machine)
+    }
+}
+
+impl fmt::Display for PeerAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.name, self.machine)
+    }
+}
+
+/// Closed outcome of resolving a peer reference (`name@machine` or short `name`) against
+/// the unified peer registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedPeer {
+    Local(PeerAddress),
+    Remote {
+        address: PeerAddress,
+        endpoint: String,
+        bearer_token: Option<String>,
+    },
+    Ambiguous(Vec<PeerAddress>),
+    Unknown(String),
+}
+
 /// Events accepted by [`transition_peer_status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerEvent {
@@ -274,7 +328,10 @@ pub(crate) struct EventTicketRecord {
     pub(crate) token_id: String,
     pub(crate) scope: TokenScope,
     pub(crate) principal_id: String,
+    /// Ticket pickup expiry (`now + EVENT_TICKET_TTL_SECS`, capped by `token_expires_at`).
     pub(crate) expires_at: u64,
+    /// Backing bearer/session token expiry carried into the opened stream's [`SessionLease`].
+    pub(crate) token_expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +354,8 @@ pub(super) struct FederatedPeerRecord {
     pub(super) label: Option<String>,
     pub(super) owner_principal_id: String,
     pub(super) status: PeerStatus,
+    /// Preserves `"idle"` status formatting for RPC-registered peers while [`PeerStatus::Online`].
+    pub(super) rpc_idle: bool,
     pub(super) forum_opt_in: bool,
     pub(super) transport: PeerTransport,
     pub(super) endpoint: Option<String>,
@@ -321,8 +380,13 @@ impl FederatedPeerRecord {
     }
 
     /// Advance presence status from `last_seen_at`; returns `true` when the peer transitions to `Offline`.
+    /// Configured `RemoteHttp` routes are decoupled from session presence timers and remain `Online`.
     #[must_use]
     pub(super) fn tick(&mut self, now: u64, stale_after: u64, offline_after: u64) -> bool {
+        if self.transport == PeerTransport::RemoteHttp {
+            self.status = PeerStatus::Online;
+            return false;
+        }
         let was_offline = self.status == PeerStatus::Offline;
         self.status = transition_peer_status(
             self.status,
@@ -352,6 +416,23 @@ impl FederatedPeerRecord {
             harness: self.harness.clone(),
             last_seen_at: self.last_seen_at,
             last_activity_at,
+        }
+    }
+
+    pub(super) fn peer_info(&self) -> PeerInfo {
+        let status = match self.status {
+            PeerStatus::Offline => "offline",
+            PeerStatus::Stale => "stale",
+            PeerStatus::Online if self.rpc_idle => "idle",
+            PeerStatus::Online => "online",
+        };
+        PeerInfo {
+            id: self.address.clone(),
+            name: self.name.clone(),
+            machine: self.machine.clone(),
+            status: status.into(),
+            cwd: self.cwd.clone(),
+            last_seen_at: self.last_seen_at,
         }
     }
 }
@@ -435,6 +516,28 @@ pub(super) struct RemoteReplyRoute {
     pub(super) phase: RemoteReplyPhase,
 }
 
+/// Backing token identity and optional expiry carried by an authenticated request or live stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLease {
+    pub token_id: String,
+    pub expires_at: Option<u64>,
+}
+
+/// Closed reason why a live stream's backing credential ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEndReason {
+    Revoked,
+    Expired,
+    PasswordChanged,
+}
+
+/// Closed authentication lifecycle state for an open event stream or `/api/wait` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamAuth {
+    Live(SessionLease),
+    Ended(StreamEndReason),
+}
+
 /// Authenticated caller context resolved from `Authorization: Bearer ...`.
 #[derive(Debug, Clone)]
 pub enum AuthContext {
@@ -442,6 +545,7 @@ pub enum AuthContext {
     Scoped {
         scope: TokenScope,
         principal_id: String,
+        lease: SessionLease,
     },
 }
 

@@ -19,9 +19,8 @@ use postbox_store::{
 use serde::Deserialize;
 
 use crate::federation::{
-    principal_matches_peer, resolve_peer_last_activity, transition_peer_status, AuthContext,
-    CachedAuth, PeerEvent, PeerStatus, PeerTransport, PeerView, TokenScope,
-    PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS,
+    principal_matches_peer, resolve_peer_last_activity, AuthContext, CachedAuth, PeerStatus,
+    PeerView, TokenScope, PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS,
 };
 use crate::{map_store_err, now_secs, AppState};
 
@@ -230,6 +229,7 @@ async fn get_activity(
         AuthContext::Scoped {
             scope,
             principal_id,
+            ..
         } => (scope, principal_id),
     };
 
@@ -247,34 +247,25 @@ async fn get_activity(
 
     let now = now_secs();
 
-    // 1. Snapshot live peer metadata and local Unix-socket broker peers in canonical `broker -> federation.inner` order.
-    let (live_peers_with_owners, broker_peers) = {
-        let mut broker = state.broker.lock().await;
-        let live = state.federation.snapshot_peer_views_with_owners(
-            now,
-            PEER_STALE_AFTER_SECS,
-            PEER_OFFLINE_AFTER_SECS,
-        );
-        broker.tick_and_prune_peers(
-            now,
-            PEER_STALE_AFTER_SECS,
-            PEER_OFFLINE_AFTER_SECS,
-            crate::federation::PEER_PRUNE_AFTER_SECS,
-        );
-        (live, broker.peers.values().cloned().collect::<Vec<_>>())
-    };
+    // 1. Snapshot live peer metadata from the unified peer registry.
+    let mut live_peers_with_owners = state.federation.snapshot_peer_views_with_owners(
+        now,
+        PEER_STALE_AFTER_SECS,
+        PEER_OFFLINE_AFTER_SECS,
+    );
 
-    // 3. Query durable activity + active thread leases + `handles.last_activity_at` on the RO pool.
+    // 2. Query durable activity + active thread leases + `handles.last_activity_at` on the RO pool.
     // PB-BV01 & H1: Authorize historical private traffic strictly from immutable recorded owner
     // principal columns in SQLite (`from_owner_principal_id` / `to_owner_principal_id`), never
     // from mutable live `inner.peers`.
     let filter_c = filter.clone();
     let caller_principal_c = caller_principal.clone();
-    let live_addrs: std::collections::HashSet<String> = live_peers_with_owners
+    let missing_handle_addrs: Vec<String> = live_peers_with_owners
         .iter()
+        .filter(|(lp, _)| lp.handle.is_empty())
         .map(|(lp, _)| lp.address.clone())
         .collect();
-    let (mut feed, active_leases, activity_map, extra_broker_views) = state
+    let (mut feed, active_leases, activity_map, hydrated_handles) = state
         .run_read(
             |msg| (StatusCode::INTERNAL_SERVER_ERROR, msg.into()),
             move |store| {
@@ -291,64 +282,33 @@ async fn get_activity(
                     .map_err(map_store_err)?;
                 let leases = store.list_active_thread_leases().map_err(map_store_err)?;
                 let activity_map = store.get_last_activity_map().unwrap_or_default();
-
-                let mut extra = Vec::new();
-                for p in broker_peers {
-                    let addr = if p.name.contains('@') {
-                        p.name.clone()
-                    } else {
-                        format!("{}@{}", p.name, p.machine)
-                    };
-                    if live_addrs.contains(&addr) {
-                        continue;
-                    }
-                    let base = crate::broker_peer_status(&p.status);
-                    let status = transition_peer_status(
-                        base,
-                        PeerEvent::Tick {
-                            last_seen_at: p.last_seen_at,
-                            stale_after: PEER_STALE_AFTER_SECS,
-                            offline_after: PEER_OFFLINE_AFTER_SECS,
-                        },
-                        now,
-                    );
+                let mut handles = HashMap::new();
+                for addr in missing_handle_addrs {
                     let handle = store
                         .lookup_handle(&addr)
                         .ok()
                         .flatten()
                         .unwrap_or_else(|| candidate_agent_handle(&addr, 0));
-                    let last_activity_at = resolve_peer_last_activity(None, &addr, &activity_map);
-                    extra.push(PeerView {
-                        address: addr,
-                        name: p.name,
-                        machine: p.machine,
-                        handle,
-                        label: None,
-                        status,
-                        forum_listening: false,
-                        transport: PeerTransport::LocalUnix,
-                        endpoint: None,
-                        cwd: p.cwd,
-                        model: None,
-                        harness: None,
-                        last_seen_at: p.last_seen_at,
-                        last_activity_at,
-                    });
+                    handles.insert(addr, handle);
                 }
-                Ok((feed, leases, activity_map, extra))
+                Ok((feed, leases, activity_map, handles))
             },
         )
         .await?;
 
-    let mut live_peers: Vec<PeerView> = live_peers_with_owners
-        .into_iter()
+    let live_peers: Vec<PeerView> = live_peers_with_owners
+        .drain(..)
         .map(|(mut pv, owner)| {
-            pv.last_activity_at =
-                resolve_peer_last_activity(Some(&owner), &pv.address, &activity_map);
+            if pv.handle.is_empty()
+                && let Some(h) = hydrated_handles.get(&pv.address)
+            {
+                pv.handle = h.clone();
+            }
+            let owner_opt = (!owner.is_empty()).then_some(owner.as_str());
+            pv.last_activity_at = resolve_peer_last_activity(owner_opt, &pv.address, &activity_map);
             pv
         })
         .collect();
-    live_peers.extend(extra_broker_views);
 
     // PB-BV01: Redact correlation IDs and double-check Read/Keep exclusion on non-private items.
     match scope {

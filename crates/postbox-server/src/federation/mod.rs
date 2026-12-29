@@ -34,28 +34,32 @@ pub use http_client::{
     http_request, http_request_pinned, http_request_with_headers, HttpClientError, HttpResponse,
     MAX_HTTP_RESPONSE_BYTES,
 };
-pub(crate) use peers::{InboxTransport, drain_inboxes, require_forum_listener};
+pub(crate) use peers::{drain_peer_inbox, require_forum_listener, InboxCaller};
 pub use peers::{
     resolve_peer_last_activity, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS,
     PEER_STALE_AFTER_SECS,
 };
-pub(crate) use state::extract_credential_token;
+pub(crate) use relay::{
+    enforce_ask_target, execute_peer_ask, execute_peer_reply, execute_peer_send, PeerAskInput,
+    PeerAskOutcome, PeerReplyInput, PeerSendInput,
+};
+pub(crate) use state::{extract_credential_token, RpcRegisterInput};
 pub use state::{
     extract_raw_auth_token, extract_session_cookie, FederationState, SESSION_COOKIE_NAME,
 };
 pub use types::{
     transition_device_auth, transition_peer_status, transition_remote_reply, transition_token,
-    AuthContext, DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerEvent,
-    PeerStatus, PeerTransport, PeerView, RelayMessage, RemoteReplyEvent, RemoteReplyPhase,
-    TokenCommand, TokenMetadata, TokenScope, TokenStatus, TokenTransitionError,
+    AuthContext, DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerAddress,
+    PeerEvent, PeerStatus, PeerTransport, PeerView, RelayMessage, RemoteReplyEvent,
+    RemoteReplyPhase, ResolvedPeer, SessionLease, StreamAuth, StreamEndReason, TokenCommand,
+    TokenMetadata, TokenScope, TokenStatus, TokenTransitionError,
 };
 pub use validation::{
     allow_local_federation, extract_peer_harness, extract_peer_model, principal_matches_peer,
     principal_owns_peer, require_relay_principal, require_relay_principal_with,
-    resolve_effective_principal_key, resolve_peer_effective_key, sanitize_harness, sanitize_model,
-    MAX_HARNESS_LEN, MAX_MODEL_LEN,
+    resolve_effective_principal_key, resolve_peer_effective_key, resolve_thread_target,
+    sanitize_harness, sanitize_model, ThreadTargetResolution, MAX_HARNESS_LEN, MAX_MODEL_LEN,
 };
-pub(crate) use relay::enforce_ask_target;
 pub(crate) use validation::require_human;
 
 /// Mount device-code auth, scoped token lifecycle, peer relay, and federation routes.
@@ -75,6 +79,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/tokens/{id}", delete(auth::revoke_token))
         .route("/api/threads/{id}/keep", post(auth::keep_thread))
         .route("/api/peers/register", post(peers::register_peer))
+        .route("/api/peers/routes/{peer}", delete(peers::remove_remote_route))
         .route("/api/peers/heartbeat", post(peers::heartbeat_peer))
         .route("/api/peers/disconnect", post(peers::disconnect_peer))
         .route("/api/peers", get(peers::list_peers))
