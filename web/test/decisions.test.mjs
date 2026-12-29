@@ -403,6 +403,19 @@ test('a draft of a closed request does not hold an update, and stays for the rea
   dropDrafts();
 });
 
+test('the text of each editor that keeps a draft counts one time, so its topic can end the wait of an update', async () => {
+  const { isStoredEditor } = await import('../src/decisions.js');
+  const { hasUnsavedFormDraft } = await import('../src/ui-version.js');
+  const page = (parent) => {
+    const area = { value: 'My text', closest: (selector) => selector.split(',').some(part => part.trim() === parent) ? {} : null };
+    return { querySelectorAll: () => [area] };
+  };
+  for (const parent of ['.postbox-form', '.forum-composer', '.agent-forum-composer']) {
+    assert.equal(hasUnsavedFormDraft(page(parent), isStoredEditor), false, parent);
+  }
+  assert.equal(hasUnsavedFormDraft(page('.artifact-comment'), isStoredEditor), true, 'no draft keeps this text');
+});
+
 test('answers that wait for a sign-in hold an update, and a reply holds it until its topic is gone', async () => {
   const { bindReply } = await import('../src/decisions.js');
   dropDrafts();

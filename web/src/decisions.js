@@ -60,6 +60,10 @@ function topicGone(id, { threads, trashedThreads, listLoaded }) {
   return listLoaded && (trashedThreads.some(thread => thread.id === id) || !threads.some(thread => thread.id === id));
 }
 
+/** The forms that keep their text through `saveDraft` or `bindReply`. `hasDrafts` decides for that text. */
+const STORED_EDITORS = '.postbox-form, .forum-composer, .agent-forum-composer';
+export const isStoredEditor = area => area.closest(STORED_EDITORS) != null;
+
 /**
  * True when the page keeps text that the reader did not send. `workspace` has the lists and the view
  * of the page: with it, a draft counts only while its request or its topic can still take the text.

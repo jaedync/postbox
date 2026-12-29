@@ -140,55 +140,79 @@ export function transitionUpdate(update, event) {
   }
 }
 
-/** What keeps a reload away from the reader's commands: Free, Running (a count) or Result (an error or Undo shows). */
+/** The commands of the reader that run now: Free or Running (a count). */
 export function transitionHold(hold, event) {
   switch (event.type) {
     case "BEGIN":
       return { tag: "Running", count: (hold.count ?? 0) + 1 };
     case "SETTLED":
       if (hold.tag !== "Running") return hold;
-      if (hold.count > 1) return { tag: "Running", count: hold.count - 1 };
-      return { tag: event.result ? "Result" : "Free" };
-    case "EXPIRED":
-      return hold.tag === "Result" ? { tag: "Free" } : hold;
+      return hold.count > 1 ? { tag: "Running", count: hold.count - 1 } : { tag: "Free" };
     default:
       throw new Error(`Unknown hold event: ${event.type}`);
   }
 }
 
-/** A reload between two requests of a command drops the rest of it, so an update waits for `run`. */
+/**
+ * What the shown notice keeps away: None (nothing), Fresh (a new error or Undo holds each update for a short time)
+ * or OldUndo (a reload may come, but no other notice may take the place of the button).
+ * Only a command gives a second error more time, so errors of the page itself cannot hold an update for ever.
+ */
+export function transitionResult(result, event) {
+  switch (event.type) {
+    case "SHOWN":
+      if (event.shows === "Nothing") return result.tag === "None" ? result : { tag: "None" };
+      if (result.tag === "Fresh" && result.shows === event.shows && !event.byCommand) return result;
+      return { tag: "Fresh", shows: event.shows };
+    case "EXPIRED":
+      if (result.tag !== "Fresh") return result;
+      return { tag: result.shows === "Undo" ? "OldUndo" : "None" };
+    default:
+      throw new Error(`Unknown result event: ${event.type}`);
+  }
+}
+
+/**
+ * Keeps an update away from the commands of the reader and from their results. A reload between two requests of a
+ * command drops the rest of it, and a reload after it drops the error. `onFree` runs when an update can go on.
+ */
 export function createCommandHold({
-  showsResult = () => false,
   onFree = () => {},
   graceMs = RESULT_GRACE_MS,
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
   clearTimer = (id) => globalThis.clearTimeout(id),
 } = {}) {
   let hold = { tag: "Free" };
+  let result = { tag: "None" };
   let timer = null;
-  function move(event) {
-    const before = hold;
+  const isHeld = () => hold.tag === "Running" || result.tag === "Fresh";
+  function moveHold(event) {
     hold = transitionHold(hold, event);
-    if (hold === before) return;
+    if (!isHeld()) onFree();
+  }
+  function moveResult(event) {
+    const before = result;
+    result = transitionResult(result, event);
+    if (result === before) return;
     if (timer !== null) clearTimer(timer);
-    timer = null;
-    if (hold.tag === "Result") {
-      timer = setTimer(() => {
-        timer = null;
-        move({ type: "EXPIRED" });
-      }, graceMs);
-    }
-    if (hold.tag === "Free") onFree();
+    timer = result.tag === "Fresh" ? setTimer(() => moveResult({ type: "EXPIRED" }), graceMs) : null;
+    if (!isHeld()) onFree();
   }
   return {
-    // A result that the reader dismissed needs no more time.
-    isHeld: () => hold.tag === "Running" || (hold.tag === "Result" && showsResult()),
+    isHeld,
+    /** True while a notice of an update would take the place of an old Undo. */
+    keepsUndo: () => result.tag === "OldUndo",
+    /** Tell it of each change of the notice. `shows` is Error, Undo or Nothing. */
+    noticeShown(shows) {
+      moveResult({ type: "SHOWN", shows, byCommand: hold.tag === "Running" });
+    },
+    /** `work` must show its own error: after `run` a reload can come before the notice. */
     async run(work) {
-      move({ type: "BEGIN" });
+      moveHold({ type: "BEGIN" });
       try {
         return await work();
       } finally {
-        move({ type: "SETTLED", result: showsResult() });
+        moveHold({ type: "SETTLED" });
       }
     },
   };

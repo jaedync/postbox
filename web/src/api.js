@@ -1836,6 +1836,7 @@ export function createApiClient({
       // Do not ask while the scripts still load. Their answers vary by cookie, so WebKit then gets app.js twice.
       const opened = await sharedLanSession();
       signal?.throwIfAborted();
+      if (session.epoch !== epoch) throw Object.assign(new Error("The sign-in changed."), { sessionEnded: true });
       // After a refusal the 401 of the request itself opens the sign-in screen.
       if (!opened) return read(await attempt());
     }
@@ -2022,10 +2023,7 @@ export function createApiClient({
       if (principal_id && String(principal_id).trim()) {
         payload.principal_id = String(principal_id).trim();
       }
-      return requestJson("/api/tokens", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
+      return requestCommand("/api/tokens", "POST", payload);
     },
     async revokeToken(tokenId) {
       return requestJson(`/api/tokens/${encodeURIComponent(tokenId)}`, {
@@ -2110,8 +2108,9 @@ export function createApiClient({
     },
     /** Fails when the hub did not confirm the sign-out: then the session cookie can still be valid. */
     async logout() {
+      const signal = AbortSignal.timeout(COMMAND_TIMEOUT_MS);
       const send = (headers) => doFetch(`${baseUrl}/api/auth/logout`, {
-        method: "POST", credentials: "same-origin", headers, body: "{}",
+        method: "POST", credentials: "same-origin", headers, body: "{}", signal,
       });
       const headers = authHeaders();
       let res = await send(headers);
@@ -2212,16 +2211,11 @@ export function createApiClient({
       );
     },
     async markArtifactRead(artifactId, rev) {
-      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/read`, {
-        method: 'POST', body: JSON.stringify({ artifact_rev: rev }),
-      });
+      return requestCommand(`/api/artifacts/${encodeURIComponent(artifactId)}/read`, 'POST', { artifact_rev: rev });
     },
     async markThreadRead(threadId, lastReadMessageId = null) {
       const body = lastReadMessageId ? { last_read_message_id: lastReadMessageId } : {};
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/read`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/read`, "POST", body);
     },
     async postMessage(threadId, body, kind = "comment", notifyPeer) {
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
@@ -2278,6 +2272,7 @@ export function createApiClient({
       if (payload.allow_partial === true) body.allow_partial = true;
       const res = await fetchWithSession(`/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
         method: "POST",
+        signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS),
         body: JSON.stringify(body),
       });
       notifyUiVersionFromResponse(res);

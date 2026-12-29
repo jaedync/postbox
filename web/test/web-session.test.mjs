@@ -127,6 +127,29 @@ test("a sign-in during the LAN session request stops the second attempt of the o
   assert.equal(sent.filter((url) => url.endsWith("/trash")).length, 1);
 });
 
+test("a request that waits for the first LAN session is not sent after another sign-in", async () => {
+  let grant;
+  const sent = [];
+  const api = createApiClient({
+    getToken: () => "",
+    sessionMissing: true,
+    fetchImpl: async (url) => {
+      sent.push(url);
+      if (url !== LAN_SESSION) return json(200, { ok: true });
+      await new Promise((done) => { grant = done; });
+      return json(200, { ok: true });
+    },
+  });
+  const old = outcome(api.trashThread("t-1"));
+  await tick();
+  api.beginSession();
+  grant();
+  const error = await old;
+  assert.deepEqual(sent, [LAN_SESSION], "the command must not run for the next person");
+  assert.equal(error.sessionEnded, true, "the page has no place for this error");
+  assert.equal(await outcome(api.trashThread("t-1")), "ok");
+});
+
 test("the LAN session that replaces an ended one keeps the page signed in", async () => {
   const hub = heldHub({ lan: true });
   const list = outcome(hub.api.listThreads());
@@ -223,13 +246,21 @@ test("a command that gets no answer ends after a time limit", async () => {
   AbortSignal.timeout = (ms) => { limits.push(ms); return AbortSignal.abort(new DOMException("late", "TimeoutError")); };
   try {
     const api = createApiClient({ fetchImpl: async (url, { signal } = {}) => { signal?.throwIfAborted(); return json(200); } });
-    for (const call of [() => api.sendCommand("t-1", "snooze"), () => api.trashThread("t-1"), () => api.restoreThread("t-1"), () => api.purgeThread("t-1")]) {
-      assert.match((await outcome(call())).message, /did not answer|no answer|connection/i);
+    const calls = {
+      command: () => api.sendCommand("t-1", "snooze"), trash: () => api.trashThread("t-1"),
+      restore: () => api.restoreThread("t-1"), purge: () => api.purgeThread("t-1"),
+      answers: () => api.submitArtifactAnswers("a-1", { answers: {} }),
+      artifactRead: () => api.markArtifactRead("a-1", 1), threadRead: () => api.markThreadRead("t-1"),
+      token: () => api.createToken({ scope: "agent", label: "ci" }), signOut: () => api.logout(),
+    };
+    for (const [name, call] of Object.entries(calls)) {
+      limits.length = 0;
+      assert.match((await outcome(call())).message ?? "no error", /did not answer/, name);
+      assert.deepEqual(limits, [60_000], name);
     }
   } finally {
     AbortSignal.timeout = timeout;
   }
-  assert.deepEqual(limits, [60_000, 60_000, 60_000, 60_000]);
 });
 
 test("a list or a ticket that the hub forbids needs another sign-in, and a forbidden command does not", async () => {

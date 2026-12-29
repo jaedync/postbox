@@ -97,6 +97,14 @@ async function openHub(profile) {
     await page.evaluate(() => { location.hash = '#/settings'; });
     await page.locator('#settings-signout-btn').waitFor();
   };
+  /** The page reads a newer version from another answer of the hub. */
+  hub.announce = async () => {
+    hub.version = NEWER;
+    const read = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/threads');
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await (await read).finished();
+    await page.waitForTimeout(300);
+  };
   hub.shot = async (name) => {
     if (!shots) return;
     // A notice or a screen that still moves in is not what the reader sees.
@@ -320,6 +328,67 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
     await hub.reloaded();
   });
+
+  scenario('the error of a token that the hub did not make stays before an update', async (hub) => {
+    const { page } = hub;
+    await hub.settings();
+    hub.answers.set('/api/tokens', async (route) => {
+      if (route.request().method() === 'GET') return null;
+      await hub.announce();
+      return json(500, { error: 'disk full' });
+    });
+    const form = page.locator('.create-token-form');
+    await form.getByLabel('Token label').fill('build-agent');
+    await form.getByLabel('Token label').blur();
+    await form.getByRole('button', { name: 'Create token' }).tap();
+    await hub.notice.getByText('disk full').waitFor();
+    await page.waitForTimeout(500);
+    assert.ok(await hub.sameDocument());
+    assert.equal(await form.getByRole('button', { name: 'Create token' }).isEnabled(), true);
+    await hub.shot('update-waits-for-token-error');
+    await hub.notice.getByRole('button', { name: 'Dismiss' }).tap();
+    await hub.reloaded();
+  });
+
+  scenario('an update waits for the sign-out and for its error', async (hub) => {
+    const { page } = hub;
+    await hub.settings();
+    const button = page.locator('#settings-signout-btn');
+    hub.answers.set('/api/auth/logout', async () => { await hub.announce(); return json(503); });
+    await button.tap();
+    await hub.notice.getByText('You are still signed in').waitFor();
+    await page.waitForTimeout(500);
+    assert.ok(await hub.sameDocument());
+    assert.equal(await button.isEnabled(), true);
+    hub.answers.set('/api/auth/logout', async () => { hub.ended = true; return json(200, { ok: true }); });
+    await button.tap();
+    await page.locator(gate).waitFor();
+    await page.waitForURL(`${hub.mock.url}/`);
+    assert.equal(hub.sentTo('/logout').length, 2);
+  });
+
+  for (const [name, end] of [
+    ['Dismiss', (hub) => hub.notice.getByRole('button', { name: 'Dismiss' }).tap()],
+    ['a moment', () => {}],
+  ]) {
+    scenario(`after the error of a reaction, ${name} brings the notice of an update without another answer`, async (hub) => {
+      const { page, data } = hub;
+      await hub.openTopic('ask');
+      await page.locator('.postbox-form textarea').first().fill('Not sent yet');
+      await hub.openTopic('review-2');
+      for (const { id } of data.timelines['review-2'].messages) {
+        hub.answers.set(`/api/threads/review-2/messages/${id}/reactions`, () => json(500, { error: 'disk full' }));
+      }
+      await page.locator('.reaction-trigger-btn').first().tap();
+      await page.locator('.reaction-picker button').first().tap();
+      await hub.notice.getByText('disk full').waitFor();
+      await hub.announce();
+      assert.match(await hub.notice.innerText(), /disk full/);
+      await end(hub);
+      await hub.notice.getByText('A newer Postbox UI is ready.').waitFor({ timeout: 12_000 });
+      assert.ok(await hub.sameDocument());
+    });
+  }
 
   scenario('a new token stops a bulk Trash, and the notice says what did not change', async (hub) => {
     const { page } = hub;

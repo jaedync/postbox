@@ -83,7 +83,7 @@ import { initPush, mountPushSettings } from "./push.js";
 import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
-import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -97,7 +97,7 @@ import {
   resolveActiveTheme,
   saveCustomTheme,
 } from "./themes.js";
-import { RESULT_GRACE_MS, createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
+import { createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
 import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
 import { createLibrary } from './library.js';
@@ -305,22 +305,20 @@ const demoMode = params.get("demo") === "1";
 const forumDelivery = demoMode ? null : createForumDelivery();
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
-let noticeAt = 0;
-
-/** The button that takes a Trash back, or a new error. The notice of an update waits for it. */
-const showsResult = () => state.notice.undo?.kind === "restore_threads" ||
-  (state.notice.tag === "Error" && performance.now() - noticeAt < RESULT_GRACE_MS);
+/** The part of a notice that an update must not take away: a new error, or the button that takes a Trash back. */
+const resultOf = ({ tag, undo }) =>
+  tag === "Error" ? "Error" : undo?.kind === "restore_threads" ? "Undo" : "Nothing";
 
 const commandHold = createCommandHold({
-  showsResult,
-  onFree: () => uiVersion.flushPendingIfIdle(),
+  // A change of the notice comes from inside `dispatch`, which must end before the notice of an update.
+  onFree: () => queueMicrotask(() => uiVersion.flushPendingIfIdle()),
 });
 
 /** Text that a reload would lose. The draft of a request that closed does not count. */
 function keepsUnsentText() {
   const { threads, trashedThreads, view } = state;
   return hasDrafts({ threads, trashedThreads, view, listLoaded: threadsLoadedOnce }) ||
-    hasUnsavedFormDraft(document, area => area.closest(".postbox-form, .forum-composer") != null);
+    hasUnsavedFormDraft(document, isStoredEditor);
 }
 
 const uiVersion = createUiVersionController({
@@ -346,7 +344,7 @@ const uiVersion = createUiVersionController({
     window.location.reload();
   },
   onUpdatePending: () => {
-    if (showsResult()) return false;
+    if (commandHold.keepsUndo()) return false;
     dispatch({
       type: "NOTICE_INFO",
       text: "A newer Postbox UI is ready.",
@@ -1417,7 +1415,7 @@ function dispatch(action) {
   if (moved) pendingDeepLink = null;
 
   state = next;
-  if (next.notice !== prev.notice) noticeAt = performance.now();
+  if (next.notice !== prev.notice) commandHold.noticeShown(resultOf(next.notice));
   noteTopicChanges(prev, action);
   if (readLimit && (activeThreadOf(state)?.id !== readLimit || action.type === 'READER_CHOSE' ||
       (['OPEN_THREAD', 'SELECT_THREAD'].includes(action.type) && !action.linkVisit && !action.postVisit))) readLimit = null;
@@ -5413,7 +5411,7 @@ function renderSessionToken() {
   const signOutBtn = el("button", "btn btn-secondary", "Sign out");
   signOutBtn.type = "button";
   signOutBtn.id = "settings-signout-btn";
-  signOutBtn.addEventListener("click", async () => {
+  signOutBtn.addEventListener("click", () => void commandHold.run(async () => {
     signOutBtn.disabled = true;
     try {
       await api.logout();
@@ -5431,10 +5429,12 @@ function renderSessionToken() {
     if (demoMode) {
       dispatch({ type: "NOTICE_INFO", text: "Signed out." });
       signOutBtn.disabled = false;
-    } else {
-      window.location.replace("/");
+      return;
     }
-  });
+    window.location.replace("/");
+    // The next page has the newest UI. A reload of this page would stop its load, so an update waits.
+    await new Promise((done) => setTimeout(done, RELOAD_STALL_MS));
+  }));
   signOutRow.append(signOutBtn);
   tokenSection.append(signOutRow);
   return tokenSection;
@@ -5687,24 +5687,25 @@ function renderSettingsView() {
     const label = labelInput.value.trim();
     if (!label) return;
     createBtn.disabled = true;
-    try {
-      await commandHold.run(async () => {
-        const created = await api.createToken({
+    const created = await commandHold.run(async () => {
+      try {
+        const answer = await api.createToken({
           scope: scopeSelect.value,
           label,
           principal_id: principalInput.value.trim(),
         });
-        mintedSecret = { token: created.token, label: created.label || label };
-      });
-      labelInput.value = "";
-      principalInput.value = "";
-      dispatch({ type: "NOTICE_INFO", text: "Access token created." });
-      await loadAdminConsoleData();
-    } catch (err) {
-      noticeFailure(err, "Failed to create token.");
-    } finally {
-      createBtn.disabled = false;
-    }
+        mintedSecret = { token: answer.token, label: answer.label || label };
+        labelInput.value = "";
+        principalInput.value = "";
+        dispatch({ type: "NOTICE_INFO", text: "Access token created." });
+        return true;
+      } catch (err) {
+        noticeFailure(err, "Failed to create token.");
+        return false;
+      }
+    });
+    createBtn.disabled = false;
+    if (created) await loadAdminConsoleData();
   });
   adminTokensSection.append(createForm);
   wrap.append(adminTokensSection);
