@@ -24,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::artifacts_api::{err_json, map_artifact_err, ApiError};
 use crate::blobs::api::blob_store;
 use crate::blobs::upload::blob_state;
-use crate::blobs::{BlobState, BlobStore};
+use crate::blobs::{BlobPin, BlobState, BlobStore};
 use crate::AppState;
 
 /// Chunk size for streaming file scans past 2 MiB with overlap (PB-B06).
@@ -297,21 +297,18 @@ async fn compile_scanner_async(
         .map(Arc::new)
 }
 
-/// Turn the file list of a request into a checked bundle.
+/// Keep the returned pins until the revision transaction finishes, including on cancellation.
 pub async fn prepare(
     state: &Arc<AppState>,
     files: Vec<FileRef>,
     entry: Option<String>,
     policy: PublishPolicy,
     custom_infra_patterns: &[String],
-) -> Result<BundleInput, ApiError> {
+) -> Result<(BundleInput, Vec<BlobPin>), ApiError> {
     let scanner = compile_scanner_async(custom_infra_patterns).await?;
     if files.is_empty() {
-        return Ok(BundleInput {
-            entry,
-            scanner: Some(scanner),
-            ..BundleInput::default()
-        });
+        let bundle = BundleInput { entry, scanner: Some(scanner), ..BundleInput::default() };
+        return Ok((bundle, Vec::new()));
     }
     validate_paths(files.iter().map(|f| f.path.as_str())).map_err(|e| map_artifact_err(e.into()))?;
     if let Some(bad) = files.iter().find(|f| !is_sha256_hex(&f.sha256)) {
@@ -321,17 +318,20 @@ pub async fn prepare(
         ));
     }
     let blobs = Arc::clone(blob_store(state)?);
-    let bundle = index_files(state, &blobs, files).await?;
+    let (bundle, pins) = index_files(state, &blobs, files).await?;
     let limiter = limiter_for(&blobs);
     let scan = scan_bundle_files(&blobs, &limiter, &scanner, &bundle).await?;
     match decide(scan.findings, policy) {
-        ScanDecision::Allow { warnings } => Ok(BundleInput {
-            files: bundle,
-            entry,
-            search_text: scan.search_text,
-            warnings,
-            scanner: Some(scanner),
-        }),
+        ScanDecision::Allow { warnings } => Ok((
+            BundleInput {
+                files: bundle,
+                entry,
+                search_text: scan.search_text,
+                warnings,
+                scanner: Some(scanner),
+            },
+            pins,
+        )),
         ScanDecision::Refuse { findings } => Err(map_artifact_err(ArtifactStoreError::ScanRefused {
             secret_blocked: findings.iter().any(|f| f.tier == FindingTier::Secret),
             findings,
@@ -345,8 +345,9 @@ async fn index_files(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     files: Vec<FileRef>,
-) -> Result<Vec<BundleFile>, ApiError> {
+) -> Result<(Vec<BundleFile>, Vec<BlobPin>), ApiError> {
     let mut out = Vec::with_capacity(files.len());
+    let mut pins = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut verified_sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for FileRef { path, sha256 } in files {
@@ -357,8 +358,11 @@ async fn index_files(
         if missing.contains(&sha256) {
             continue;
         }
+        // Pin before the probe so a positive result stays valid throughout scanning.
+        let pin = blobs.pin(&sha256).await;
         match blob_state(state, blobs, &sha256).await {
             Ok(BlobState::Complete { size }) => {
+                pins.push(pin);
                 verified_sizes.insert(sha256.clone(), size);
                 out.push(BundleFile { mime: mime_for(&path).into(), path, sha256, size });
             }
@@ -376,7 +380,7 @@ async fn index_files(
         }
     }
     if missing.is_empty() {
-        Ok(out)
+        Ok((out, pins))
     } else {
         Err(map_artifact_err(ArtifactStoreError::MissingBlobs(missing)))
     }

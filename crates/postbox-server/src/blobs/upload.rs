@@ -10,10 +10,11 @@ use futures::StreamExt;
 use postbox_store::artifacts::{ArtifactStoreError, BlobRecord};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::MutexGuard;
 use uuid::Uuid;
 
 use super::{
-    create_private_dir, file_len, remove_if_present, BlobError, BlobState, BlobStore, HashGuard,
+    create_private_dir, file_len, remove_if_present, BlobError, BlobPin, BlobState, BlobStore, HashLock,
 };
 use crate::{now_secs, AppState};
 
@@ -99,10 +100,7 @@ impl AppState {
     }
 }
 
-/// State of a hash. A complete blob gets a new grace period only when its disk file is
-/// verified present; an installed unindexed file is self-healed into SQLite under `hash_lock`.
-/// Never blocks on an active upload holding `hash_lock`: when contended, inspects the index
-/// and `.part` offset without stalling `/api/blobs/check` or `POST /api/artifacts`.
+/// Verify the installed bytes before renewing the grace period or repairing the index.
 pub(crate) async fn blob_state(
     state: &AppState,
     blobs: &Arc<BlobStore>,
@@ -111,9 +109,7 @@ pub(crate) async fn blob_state(
     inspect_blob_state(state, blobs, sha256, true).await
 }
 
-/// State of a hash for a reader. It does not renew an existing indexed blob's grace period,
-/// still self-heals a verified unindexed blob when uncontended, and never blocks on an active
-/// upload so `GET /api/blobs/{sha}` resume probes return immediately.
+/// Resume probes synchronize with commits but never renew an indexed blob's grace period.
 pub(super) async fn peek_blob_state(
     state: &AppState,
     blobs: &Arc<BlobStore>,
@@ -129,43 +125,15 @@ async fn inspect_blob_state(
     touch_if_present: bool,
 ) -> Result<BlobState, UploadError> {
     let lock = blobs.hash_lock(sha256);
-    if let Ok(guard) = lock.try_lock_owned() {
-        let guard = HashGuard { _guard: guard };
-        return blob_state_locked(state, blobs, sha256, &guard, touch_if_present).await;
-    }
-    // Contended (an active upload or GC holds `hash_lock`): probe disk and index without blocking.
-    let record = state.index_blob(|store| store.blob(sha256))?;
-    let blobs_c = Arc::clone(blobs);
-    let sha_c = sha256.to_string();
-    let probe = tokio::task::spawn_blocking(move || -> std::io::Result<BlobState> {
-        if let Some(record) = record
-            && file_len(&blobs_c.path(&sha_c))? == Some(record.size)
-        {
-            return Ok(BlobState::Complete { size: record.size });
-        }
-        Ok(match blobs_c.part_len(&sha_c)? {
-            Some(offset) => BlobState::Partial { offset },
-            None => BlobState::Missing,
-        })
-    })
-    .await??;
-    if let BlobState::Complete { .. } = probe
-        && touch_if_present
-    {
-        // Confirm the SQLite row still exists after renewing `last_used_at` (linearizes with GC).
-        return match state.index_blob(|store| store.touch_blob(sha256, now_secs()))? {
-            Some(touched) => Ok(BlobState::Complete { size: touched.size }),
-            None => Ok(BlobState::Missing),
-        };
-    }
-    Ok(probe)
+    let guard = lock.state.lock().await;
+    blob_state_locked(state, blobs, sha256, &guard, touch_if_present).await
 }
 
 async fn blob_state_locked(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     sha256: &str,
-    _guard: &HashGuard,
+    _guard: &MutexGuard<'_, ()>,
     touch_if_present: bool,
 ) -> Result<BlobState, UploadError> {
     let record = state.index_blob(|store| store.blob(sha256))?;
@@ -220,10 +188,13 @@ async fn blob_state_locked(
     }
 }
 
-async fn lock_hash(blobs: &Arc<BlobStore>, sha256: &str) -> Result<HashGuard, UploadError> {
-    let lock = blobs.hash_lock(sha256);
-    match tokio::time::timeout(LOCK_WAIT, lock.lock_owned()).await {
-        Ok(guard) => Ok(HashGuard { _guard: guard }),
+async fn lock_upload<'a>(
+    blobs: &BlobStore,
+    sha256: &str,
+    lock: &'a HashLock,
+) -> Result<MutexGuard<'a, ()>, UploadError> {
+    match tokio::time::timeout(LOCK_WAIT, lock.upload.lock()).await {
+        Ok(guard) => Ok(guard),
         Err(_) => Err(UploadError::Busy { offset: blobs.part_len(sha256)?.unwrap_or(0) }),
     }
 }
@@ -241,10 +212,9 @@ async fn admit_part(
     state: &AppState,
     blobs: &Arc<BlobStore>,
     part: &Part,
-    guard: &HashGuard,
 ) -> Result<AdmitDecision, UploadError> {
     blobs.ensure_size(part.size)?;
-    let offset = match blob_state_locked(state, blobs, &part.sha256, guard, true).await? {
+    let offset = match blob_state(state, blobs, &part.sha256).await? {
         done @ BlobState::Complete { .. } => return Ok(AdmitDecision::AlreadyComplete(done)),
         BlobState::Partial { offset } => offset,
         BlobState::Missing => 0,
@@ -288,13 +258,7 @@ async fn verify_smaller_candidate(
     deadline: tokio::time::Instant,
 ) -> Result<BlobState, UploadError> {
     create_private_dir(&blobs.tmp_dir())?;
-    let tmp = TempFile(blobs.tmp_dir().join(format!("{}.whole", Uuid::now_v7())));
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp.0)
-        .await?;
+    let (tmp, mut file) = TempFile::create(blobs).await?;
     let mut stream = body.into_data_stream();
     let mut sha = Sha256::new();
     let mut crc = crc32fast::Hasher::new();
@@ -325,12 +289,9 @@ async fn verify_smaller_candidate(
         size: written,
         crc32: crc.finalize(),
     };
-    let (blobs_c, sha_c, tmp_path) = (Arc::clone(blobs), part.sha256.clone(), tmp.0.clone());
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        blobs_c.install(&tmp_path, &sha_c)?;
-        remove_if_present(&blobs_c.part_path(&sha_c))
-    })
-    .await??;
+    let lock = blobs.hash_lock(&part.sha256);
+    let _state = lock.state.lock().await;
+    tmp.install(Arc::clone(blobs), part.sha256.clone()).await?;
     state.index_blob(|store| store.record_blob(&part.sha256, record, now_secs()))?;
     Ok(BlobState::Complete { size: record.size })
 }
@@ -348,8 +309,9 @@ pub(super) async fn put_part(
     tokio::spawn(async move {
         let upload_permit = permit;
         let deadline = tokio::time::Instant::now() + MAX_UPLOAD_DURATION;
-        let admitted = match lock_hash(&blobs, &part.sha256).await {
-            Ok(guard) => admit_part(&state, &blobs, &part, &guard)
+        let lock = blobs.hash_lock(&part.sha256);
+        let admitted = match lock_upload(&blobs, &part.sha256, &lock).await {
+            Ok(guard) => admit_part(&state, &blobs, &part)
                 .await
                 .map(|decision| (guard, decision)),
             Err(e) => Err(e),
@@ -389,6 +351,7 @@ pub(super) async fn put_part(
         if end < part.size {
             return Ok(BlobState::Partial { offset: end });
         }
+        let _state = lock.state.lock().await;
         let record = {
             let (blobs, sha256) = (Arc::clone(&blobs), part.sha256.clone());
             tokio::task::spawn_blocking(move || blobs.finish(&blobs.part_path(&sha256), &sha256))
@@ -457,12 +420,39 @@ async fn append(
     result
 }
 
-/// Removes the temporary file of an upload without a known hash.
-struct TempFile(PathBuf);
+struct TempFile {
+    path: PathBuf,
+    _pin: BlobPin,
+}
+
+impl TempFile {
+    async fn create(blobs: &BlobStore) -> Result<(Self, tokio::fs::File), UploadError> {
+        let name = format!("{}.whole", Uuid::now_v7());
+        let pin = blobs.pin(&name).await;
+        let path = blobs.tmp_dir().join(name);
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .await?;
+        Ok((Self { path, _pin: pin }, file))
+    }
+
+    /// Both whole-file paths supersede a partial only after a verified install.
+    async fn install(self, blobs: Arc<BlobStore>, digest: String) -> Result<(), UploadError> {
+        tokio::task::spawn_blocking(move || {
+            blobs.install(&self.path, &digest)?;
+            remove_if_present(&blobs.part_path(&digest))
+        })
+        .await??;
+        Ok(())
+    }
+}
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        if let Err(e) = remove_if_present(&self.0) {
+        if let Err(e) = remove_if_present(&self.path) {
             tracing::warn!(error = %e, "cannot remove a temporary blob file");
         }
     }
@@ -484,13 +474,7 @@ pub(super) async fn ingest(
         let deadline = tokio::time::Instant::now() + MAX_UPLOAD_DURATION;
         create_private_dir(&blobs.tmp_dir())?;
         blobs.ensure_space(declared.unwrap_or(0))?;
-        let tmp = TempFile(blobs.tmp_dir().join(format!("{}.whole", Uuid::now_v7())));
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp.0)
-            .await?;
+        let (tmp, mut file) = TempFile::create(&blobs).await?;
         let mut stream = body.into_data_stream();
         let mut sha = Sha256::new();
         let mut crc = crc32fast::Hasher::new();
@@ -510,13 +494,50 @@ pub(super) async fn ingest(
         drop(file);
         let sha256 = format!("{:x}", sha.finalize());
         let record = BlobRecord { size, crc32: crc.finalize() };
-        let guard = lock_hash(&blobs, &sha256).await?;
-        if !matches!(blob_state_locked(&state, &blobs, &sha256, &guard, true).await?, BlobState::Complete { .. }) {
-            let (blobs, name) = (Arc::clone(&blobs), sha256.clone());
-            tokio::task::spawn_blocking(move || blobs.install(&tmp.0, &name)).await??;
+        let lock = blobs.hash_lock(&sha256);
+        let _upload = lock_upload(&blobs, &sha256, &lock).await?;
+        let guard = lock.state.lock().await;
+        let current = blob_state_locked(&state, &blobs, &sha256, &guard, true).await?;
+        if matches!(current, BlobState::Complete { .. }) {
+            remove_if_present(&blobs.part_path(&sha256))?;
+        } else {
+            tmp.install(Arc::clone(&blobs), sha256.clone()).await?;
         }
         state.index_blob(|store| store.record_blob(&sha256, record, now_secs()))?;
         Ok((sha256, record))
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postbox_artifacts::content_hash_hex;
+    use postbox_core::Config;
+    use postbox_store::Store;
+
+    #[tokio::test]
+    async fn pb4_contended_peek_observes_the_finished_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let state = AppState::new(store);
+        let blobs = state.blobs.as_ref().unwrap();
+        let data = b"installed";
+        let digest = content_hash_hex(data);
+        let path = blobs.path(&digest);
+        let lock = blobs.hash_lock(&digest);
+        let guard = lock.state.lock().await;
+        create_private_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+
+        // Force the first poll between rename and index insertion, without a timer.
+        let probe = peek_blob_state(&state, blobs, &digest);
+        tokio::pin!(probe);
+        assert!(futures::poll!(&mut probe).is_pending());
+        let record = BlobRecord { size: data.len() as u64, crc32: crc32fast::hash(data) };
+        state.store.lock().unwrap().record_blob(&digest, record, 1).unwrap();
+        drop(guard);
+        assert_eq!(probe.await.unwrap(), BlobState::Complete { size: record.size });
+        assert_eq!(state.store.lock().unwrap().unused_blobs(2).unwrap(), [digest.as_str()]);
+    }
 }
