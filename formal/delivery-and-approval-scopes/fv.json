@@ -23,7 +23,7 @@
     "withdrawalAfterRestore",
     "sameSecondReask"
   ],
-  "syncCommit": "9279d0a4d83d311c98146abdb3878b7056060ca8",
+  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",

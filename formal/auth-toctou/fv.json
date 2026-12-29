@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "5c8f0e0471190a378d309be5de120c2be5871e7a",
+  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:402-458), check_target_access (:2247-2379), replay_handler (:2384-2527), evaluate_stream_lease (:2532-2552), wait_handler (:2601-2829), sse_events_handler (:2847-3044)"
+      "what": "JournalFilter::allows_visibility (:402-458), check_target_access (:2247-2379), replay_handler (:2384-2527), evaluate_stream_lease (:2532-2552), wait_handler (:2601-2851), sse_events_handler (:2869-3076)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
