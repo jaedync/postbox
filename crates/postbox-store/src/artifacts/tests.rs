@@ -54,6 +54,32 @@ const PREVIOUS_REVISION_INSERT: &str =
      VALUES(?1, ?2, 'Old', 'body', '{}', '<p>body</p>', 'h', 'worker', 'agent', 1, 1)";
 
 #[test]
+fn inline_html_rejects_case_and_folder_collisions_with_index_html() {
+    let input = PublishArtifactInput {
+        artifact_id: None, slug: "page".into(), title: "Page".into(),
+        kind: ArtifactKind::Html, body: Some("<p>Page</p>".into()), payload: None,
+        thread_id: None, create_thread: false, thread_slug: None,
+        initial_phase: Default::default(), policy: PublishPolicy::default(),
+        custom_infra_patterns: vec![],
+    };
+    let prepare = |paths: &[&str]| {
+        let files = paths.iter().map(|path| BundleFile {
+            path: (*path).into(), sha256: "ab".repeat(32), size: 1, mime: "text/plain".into(),
+        }).collect();
+        let bundle = BundleInput { files, ..Default::default() };
+        content::prepare_artifact_content("page", 1, "worker", &input, &bundle)
+    };
+    for path in ["INDEX.HTML", "Index.html", "index.html/a.js", "INDEX.HTML/a.js"] {
+        assert!(matches!(prepare(&[path]), Err(ArtifactStoreError::Artifact(_))), "{path}");
+    }
+    for paths in [["Docs", "docs/a.txt"], ["A", "a"], ["a", "a"], ["a", "../b"]] {
+        assert!(matches!(prepare(&paths), Err(ArtifactStoreError::Artifact(_))), "{paths:?}");
+    }
+    let page = prepare(&["sub/index.html", "index.html.bak"]).unwrap();
+    assert_eq!(page.entry.as_deref(), Some("index.html"));
+}
+
+#[test]
 fn files_migration_keeps_old_rows_and_lets_the_previous_release_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("postbox.db");
@@ -396,8 +422,7 @@ fn immutable_revisions_comments_fts_and_push_subscriptions_round_trip() {
     store.delete_push_subscription(&sub.id, &owner).unwrap();
 }
 
-#[test]
-fn migrates_legacy_artifact_schema_preserving_privacy_and_rev_bound_reviews() {
+fn legacy_artifact_db() -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
         r#"
@@ -458,6 +483,53 @@ fn migrates_legacy_artifact_schema_preserving_privacy_and_rev_bound_reviews() {
     )
     .unwrap();
 
+    conn
+}
+
+#[test]
+fn artifact_schema_migrations_use_begin_immediate_and_rollback_cleanly() {
+    use crate::tests::{assert_in_immediate, trace_migration};
+    let conn = legacy_artifact_db();
+    conn.execute_batch(
+        "CREATE TABLE artifact_form_answers(id INTEGER PRIMARY KEY, artifact_id TEXT, server_rev INTEGER);
+         CREATE TABLE push_subscriptions(id TEXT PRIMARY KEY);
+         CREATE TRIGGER fail_private BEFORE UPDATE ON artifact_revisions
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    ).unwrap();
+    let sql = trace_migration(&conn, || {
+        assert!(schema::migrate(&conn).unwrap_err().to_string().contains("boom"));
+    });
+    assert!(!schema::table_has_column(&conn, "artifact_revisions", "private").unwrap());
+    for prefix in [
+        "ALTER TABLE ARTIFACTS ADD COLUMN SESSION",
+        "ALTER TABLE ARTIFACT_FORM_ANSWERS ADD COLUMN FEEDBACK",
+        "ALTER TABLE ARTIFACT_FORM_ANSWERS ADD COLUMN UNANSWERED_JSON",
+        "ALTER TABLE PUSH_SUBSCRIPTIONS ADD COLUMN TOKEN_ID",
+        "ALTER TABLE ARTIFACT_REVISIONS ADD COLUMN PRIVATE",
+    ] {
+        assert_in_immediate(&sql, prefix);
+    }
+    conn.execute_batch(
+        "DROP TRIGGER fail_private;
+         PRAGMA ignore_check_constraints = ON;
+         UPDATE artifact_hunk_reviews SET state = 'invalid';
+         PRAGMA ignore_check_constraints = OFF;",
+    ).unwrap();
+    let sql = trace_migration(&conn, || {
+        assert!(schema::migrate(&conn).unwrap_err().to_string().contains("CHECK constraint"));
+    });
+    assert_in_immediate(&sql, "INSERT INTO ARTIFACT_HUNK_REVIEWS_V2");
+    assert!(!schema::table_has_column(&conn, "artifact_hunk_reviews", "artifact_rev").unwrap());
+    assert!(!schema::table_has_column(&conn, "artifact_hunk_reviews_v2", "artifact_rev").unwrap());
+    conn.execute_batch("UPDATE artifact_hunk_reviews SET state = 'accepted'").unwrap();
+    let sql = trace_migration(&conn, || schema::migrate(&conn).unwrap());
+    assert_in_immediate(&sql, "DROP TABLE ARTIFACT_HUNK_REVIEWS");
+    assert_in_immediate(&sql, "DROP TABLE ARTIFACT_GALLERY_DECISIONS");
+}
+
+#[test]
+fn migrates_legacy_artifact_schema_preserving_privacy_and_rev_bound_reviews() {
+    let conn = legacy_artifact_db();
     // Run migration twice to confirm idempotency.
     super::schema::migrate(&conn).unwrap();
     super::schema::migrate(&conn).unwrap();

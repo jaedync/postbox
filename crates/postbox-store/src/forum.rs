@@ -157,16 +157,23 @@ pub fn init_forum_schema(conn: &Connection) -> Result<(), StoreError> {
 }
 
 fn migrate_handles_activity_column(conn: &Connection) -> Result<(), StoreError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(handles)")?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if !cols.iter().any(|c| c == "last_activity_at") {
-        conn.execute("ALTER TABLE handles ADD COLUMN last_activity_at INTEGER", [])?;
+    let handle_cols = |c: &Connection| -> rusqlite::Result<Vec<String>> {
+        c.prepare("PRAGMA table_info(handles)")?
+            .query_map([], |r| r.get(1))?
+            .collect()
+    };
+    let cols = handle_cols(conn)?;
+    if cols.iter().any(|c| c == "last_activity_at") && cols.iter().any(|c| c == "last_touched_at") {
+        return Ok(());
     }
-    if !cols.iter().any(|c| c == "last_touched_at") {
-        conn.execute("ALTER TABLE handles ADD COLUMN last_touched_at INTEGER", [])?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let cols = handle_cols(&tx)?;
+    for name in ["last_activity_at", "last_touched_at"] {
+        if !cols.iter().any(|c| c == name) {
+            tx.execute(&format!("ALTER TABLE handles ADD COLUMN {name} INTEGER"), [])?;
+        }
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -828,59 +835,37 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
 /// Idempotently retire legacy v0.3/v0.4 random `<adj>-<noun>` agent handles on startup,
 /// replacing them with clean principal-derived handles while preserving non-legacy handles.
 pub fn migrate_legacy_agent_handles(conn: &Connection) -> Result<usize, StoreError> {
-    let legacy_rows: Vec<(String, String, u64)> = {
+    fn load_legacy_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u64)>> {
         let mut stmt = conn.prepare(
             "SELECT principal_id, handle, created_at
              FROM handles
              WHERE via = 'agent'
              ORDER BY created_at ASC, principal_id ASC",
         )?;
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?.max(0) as u64,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(_, h, _)| is_legacy_generated_handle(h))
-        .collect()
-    };
-
-    if legacy_rows.is_empty() {
-        return Ok(0);
-    }
-
-    let mut migrated = 0usize;
-    conn.execute_batch("SAVEPOINT migrate_legacy_agent_handles")?;
-    let res: Result<(), StoreError> = (|| {
-        for (principal_id, old_handle, created_at) in legacy_rows {
-            let next = ensure_handle_with_preference_on_conn(
-                conn,
-                &principal_id,
-                "agent",
-                None,
-                created_at,
-            )?;
-            if next != old_handle {
-                migrated += 1;
+        let mut rows = stmt.query([])?;
+        let mut legacy = Vec::new();
+        while let Some(row) = rows.next()? {
+            let handle: String = row.get(1)?;
+            if is_legacy_generated_handle(&handle) {
+                legacy.push((row.get(0)?, handle, row.get::<_, i64>(2)?.max(0) as u64));
             }
         }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("RELEASE SAVEPOINT migrate_legacy_agent_handles")?;
-            Ok(migrated)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch(
-                "ROLLBACK TO SAVEPOINT migrate_legacy_agent_handles; RELEASE SAVEPOINT migrate_legacy_agent_handles",
-            );
-            Err(e)
+        Ok(legacy)
+    }
+
+    if load_legacy_rows(conn)?.is_empty() {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let mut migrated = 0;
+    for (principal_id, old_handle, created_at) in load_legacy_rows(&tx)? {
+        let next = ensure_handle_with_preference_on_conn(&tx, &principal_id, "agent", None, created_at)?;
+        if next != old_handle {
+            migrated += 1;
         }
     }
+    tx.commit()?;
+    Ok(migrated)
 }
 
 pub(crate) fn ensure_handle_on_conn(
@@ -1745,6 +1730,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forum_migrations_use_begin_immediate_without_bare_savepoint() {
+        use crate::tests::{assert_in_immediate, trace_migration};
+        let store = Store::open_in_memory(Config::default()).unwrap();
+        let conn = &store.conn;
+        conn.execute_batch(
+            "ALTER TABLE handles DROP COLUMN last_activity_at;
+             ALTER TABLE handles DROP COLUMN last_touched_at;
+             INSERT INTO handles(principal_id, handle, via, created_at) VALUES
+                ('first', 'copper-plover', 'agent', 1), ('second', 'chalk-thrush', 'agent', 2);
+             CREATE TRIGGER fail_second BEFORE UPDATE OF handle ON handles
+             WHEN OLD.principal_id = 'second' BEGIN SELECT abs(-9223372036854775808); END;",
+        ).unwrap();
+        let sql = trace_migration(conn, || migrate_handles_activity_column(conn).unwrap());
+        assert_in_immediate(&sql, "ALTER TABLE HANDLES ADD COLUMN LAST_ACTIVITY_AT");
+        assert_in_immediate(&sql, "ALTER TABLE HANDLES ADD COLUMN LAST_TOUCHED_AT");
+        let sql = trace_migration(conn, || {
+            // A constraint error would retry handle allocation. Integer overflow stops it.
+            let error = migrate_legacy_agent_handles(conn).unwrap_err();
+            assert!(error.to_string().contains("integer overflow"), "{error}");
+        });
+        assert_in_immediate(&sql, "INSERT INTO HANDLES");
+        let first: String = conn.query_row(
+            "SELECT handle FROM handles WHERE principal_id = 'first'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(first, "copper-plover");
+        conn.execute_batch("DROP TRIGGER fail_second").unwrap();
+        let sql = trace_migration(conn, || assert_eq!(migrate_legacy_agent_handles(conn).unwrap(), 2));
+        let begin = sql.iter().position(|s| s == "BEGIN IMMEDIATE").unwrap();
+        assert_in_immediate(&sql[begin..], "SELECT PRINCIPAL_ID, HANDLE, CREATED_AT");
+        let sql = trace_migration(conn, || {
+            migrate_handles_activity_column(conn).unwrap();
+            assert_eq!(migrate_legacy_agent_handles(conn).unwrap(), 0);
+        });
+        assert!(!sql.iter().any(|s| s.starts_with("BEGIN")));
     }
 
     #[test]

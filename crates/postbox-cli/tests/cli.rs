@@ -554,6 +554,201 @@ fn cli_token_bootstrap_creates_human_token_and_guards_duplicates() {
     assert!(store.authenticate(tok).unwrap().is_human());
 }
 
+#[cfg(unix)]
+fn backup_to_data_path(data: &Path, dest: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_postbox"))
+        .arg("backup").arg(dest).arg("--data-dir").arg(data).output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_preserves_the_active_serve_lock_inode() {
+    use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
+    use std::fs::File;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let path = data.join("serve.lock");
+    let lock = File::create_new(&path).unwrap();
+    flock(&lock, NonBlockingLockExclusive).unwrap();
+    symlink(data, data.join("alias")).unwrap();
+    for target in [path.clone(), data.join("alias/serve.lock")] {
+        let out = backup_to_data_path(data, &target);
+        let reopened = File::open(&path).unwrap();
+        assert_eq!(
+            reopened.metadata().unwrap().ino(),
+            lock.metadata().unwrap().ino(),
+            "backup replaced the locked inode"
+        );
+        assert_eq!(flock(&reopened, NonBlockingLockExclusive), Err(rustix::io::Errno::WOULDBLOCK));
+        assert!(!out.status.success(), "accepted {target:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_reserves_local_socket_and_lock_names_before_creation() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let alias = data.join("alias");
+    symlink(data, &alias).unwrap();
+    for name in ["local.sock", "serve.lock"] {
+        let path = data.join(name);
+        for target in [path.clone(), alias.join(name), alias.join(name).join("copy.db")] {
+            assert!(!backup_to_data_path(data, &target).status.success(), "accepted {target:?}");
+            assert!(!path.exists());
+        }
+        let other = data.join("archives").join(name);
+        assert!(backup_to_data_path(data, &other).status.success());
+    }
+    let socket = data.join("local.sock");
+    std::fs::write(&socket, b"reserved").unwrap();
+    assert!(!backup_to_data_path(data, &socket).status.success());
+    assert_eq!(std::fs::read(socket).unwrap(), b"reserved");
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_reserves_data_names_in_any_ascii_case() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&data, &alias).unwrap();
+    for mixed in [
+        "Serve.Lock", "Local.Sock", "PostBox.DB", "PostBox.Db-Wal", "postbox.DB-Shm", "Postbox.Db-Journal",
+    ] {
+        let uppercase = mixed.to_ascii_uppercase();
+        for name in [uppercase.as_str(), mixed] {
+            let nested = alias.join(name).join("copy.db");
+            for dest in [data.join(name), alias.join(name), nested] {
+                let out = backup_to_data_path(&data, &dest);
+                assert!(!out.status.success(), "accepted {dest:?}");
+            }
+            assert!(!alias.join(name).is_dir(), "created a reserved directory: {name}");
+        }
+    }
+    for dest in [data.join("SERVE.LOCK.bak"), data.join("archive/POSTBOX.DB"), dir.path().join("LOCAL.SOCK")] {
+        let out = backup_to_data_path(&data, &dest);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_identifies_special_files_at_either_endpoint() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let pipe = data.join("pipe");
+    mkfifoat(CWD, &pipe, Mode::RUSR).unwrap();
+    let other = data.join("other");
+    std::fs::create_dir(&other).unwrap();
+    mkfifoat(CWD, other.join("postbox.db"), Mode::RUSR).unwrap();
+    for out in [backup_to_data_path(data, &pipe), backup_to_data_path(&other, &data.join("copy.db"))] {
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("special file"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_blocks_wal_shm_and_symlinks_and_preserves_readonly_source() {
+    use postbox_store::rusqlite::{Connection, OpenFlags};
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let src = data.join("postbox.db");
+    let dest = data.join("backups/copy.db");
+    let refuse = |to: &Path| assert!(!backup_to_data_path(data, to).status.success(), "accepted {to:?}");
+    refuse(&dest);
+    assert!(!src.exists());
+    let db = Connection::open(&src).unwrap();
+    db.execute_batch("CREATE TABLE legacy(n); INSERT INTO legacy VALUES(1);").unwrap();
+    let alias = data.join("alias");
+    symlink(data, &alias).unwrap();
+    for name in ["postbox.db-wal", "postbox.db-shm", "postbox.db-journal"] {
+        let file = data.join(name);
+        assert!(!file.exists());
+        refuse(&file);
+        refuse(&alias.join(name));
+        refuse(&alias.join(name).join("copy.db"));
+        assert!(!file.exists(), "backup created a directory at {name}");
+    }
+    refuse(&src);
+    refuse(data);
+    refuse(Path::new(""));
+    refuse(&data.join("missing/dir/"));
+    refuse(&data.join("missing/dir/."));
+    assert!(!data.join("missing").exists());
+    let fifo = data.join("pipe");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+    refuse(&fifo);
+    db.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO legacy VALUES(2);").unwrap();
+    for name in ["postbox.db-wal", "postbox.db-shm"] {
+        let file = data.join(name);
+        assert!(file.is_file());
+        refuse(&file);
+    }
+    fs::write(data.join("existing"), b"original").unwrap();
+    for name in ["postbox.db", "postbox.db-wal", "existing", "absent"] {
+        let link = data.join(format!("link-{name}"));
+        symlink(data.join(name), &link).unwrap();
+        refuse(&link);
+        assert!(link.is_symlink());
+    }
+    assert_eq!(fs::read(data.join("existing")).unwrap(), b"original");
+    let linked = data.join("linked");
+    fs::create_dir(&linked).unwrap();
+    symlink(&src, linked.join("postbox.db")).unwrap();
+    assert!(!backup_to_data_path(&linked, &dest).status.success());
+    assert!(!dest.exists());
+
+    let snapshot = || {
+        let out = backup_to_data_path(data, &dest);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let meta = fs::metadata(&dest).unwrap();
+        assert_eq!(json["bytes"], meta.len());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let copy = Connection::open_with_flags(&dest, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let sum: i64 = copy.query_row("SELECT sum(n) FROM legacy", [], |r| r.get(0)).unwrap();
+        assert_eq!(sum, 3, "snapshot must include committed WAL rows");
+        let tables: i64 = copy.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 1, "backup must not install the Postbox schema");
+    };
+    snapshot();
+    drop(db);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o400)).unwrap();
+    let modified = fs::metadata(&src).unwrap().modified().unwrap();
+    let original = fs::read(&src).unwrap();
+    snapshot();
+    assert_eq!(fs::metadata(&src).unwrap().modified().unwrap(), modified);
+    assert_eq!(fs::read(&src).unwrap(), original);
+
+    let broken = data.join("broken");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("postbox.db"), b"not a database").unwrap();
+    let previous = fs::read(&dest).unwrap();
+    assert!(!backup_to_data_path(&broken, &dest).status.success());
+    assert_eq!(fs::read(&dest).unwrap(), previous);
+    for entry in fs::read_dir(dest.parent().unwrap()).unwrap() {
+        assert!(!entry.unwrap().file_name().to_string_lossy().starts_with(".postbox-backup-"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_end_to_end_publish_trash_and_backup() {
     use std::io::Write;

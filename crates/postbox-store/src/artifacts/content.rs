@@ -9,7 +9,7 @@ use postbox_artifacts::structured::{
 };
 use postbox_artifacts::{ArtifactError, ArtifactKind};
 
-use postbox_artifacts::bundle::{viewer_for, Viewer, INDEX_HTML};
+use postbox_artifacts::bundle::{validate_paths, viewer_for, Viewer, INDEX_HTML};
 
 use super::types::{ArtifactStoreError, BundleInput, PublishArtifactInput};
 
@@ -39,6 +39,9 @@ pub(super) fn prepare_artifact_content(
     if bundle.files.is_empty() && bundle.entry.is_some() {
         return Err(ArtifactError::Validation("entry needs a list of files".into()).into());
     }
+    if !bundle.files.is_empty() {
+        validate_paths(bundle.files.iter().map(|file| file.path.as_str()))?;
+    }
     let mut prepared = prepare_kind(artifact_id, rev, author, input, bundle)?;
     if !bundle.files.is_empty() {
         prepared.entry = resolve_revision_entry(input, bundle)?;
@@ -59,9 +62,16 @@ fn resolve_revision_entry(
     let entry = bundle.entry.as_deref();
     match input.kind {
         ArtifactKind::Html if input.visible_body().is_some() => {
-            if paths.contains(&INDEX_HTML) {
+            if paths.iter().any(|path| path.eq_ignore_ascii_case(INDEX_HTML)) {
                 return Err(ArtifactError::Validation(
                     "body and the file index.html are both the page; send only one".into(),
+                ));
+            }
+            if paths.iter().any(|path| {
+                path.split_once('/').is_some_and(|(top, _)| top.eq_ignore_ascii_case(INDEX_HTML))
+            }) {
+                return Err(ArtifactError::Validation(
+                    "an html body is served as index.html; no file may use index.html as a folder".into(),
                 ));
             }
             if entry.is_some_and(|e| e != INDEX_HTML) {

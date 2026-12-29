@@ -1394,3 +1394,54 @@ async fn f8_http_utf16_bom_bypass_refused_single_and_multichunk_without_recompil
         "custom_infra_patterns must compile exactly once across BOM streaming scans"
     );
 }
+
+#[tokio::test]
+async fn inline_html_rejects_case_and_folder_collisions_with_index_html() {
+    let hub = Hub::new();
+    let html = json!({"kind": "html", "body": "<p>Page</p>"});
+    for path in ["INDEX.HTML", "Index.html", "index.html/a.js", "INDEX.HTML/a.js"] {
+        let reply = hub.try_publish(&[(path, b"file")], html.clone()).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    hub.publish(&[("sub/index.html", PAGE), ("index.html.bak", PAGE)], html).await;
+}
+
+#[tokio::test]
+async fn download_zip_refuses_legacy_case_and_prefix_collisions() {
+    use postbox_artifacts::bundle::MAX_BUNDLE_FILES;
+    use postbox_store::rusqlite::{params, Connection};
+    let hub = Hub::new();
+    let db = Connection::open(hub.dir.path().join("postbox.db")).unwrap();
+    let html = json!({"kind": "html", "body": "<p>Page</p>"});
+    for (file, legacy, extra) in [
+        ("README.md", "readme.md", json!({})),
+        ("Docs", "docs/a.txt", json!({})),
+        ("a.js", "INDEX.HTML", html.clone()),
+        ("a.js", "INDEX.HTML/a.js", html.clone()),
+    ] {
+        let created = hub.publish(&[(file, b"data")], extra).await;
+        db.execute(
+            "INSERT INTO artifact_files(artifact_id, rev, path, sha256, size, mime)
+             SELECT artifact_id, rev, ?2, sha256, size, mime FROM artifact_files WHERE artifact_id = ?1",
+            params![id(&created), legacy],
+        ).unwrap();
+        let reply = hub.open(&format!("{}~download", base(&created)), &[]).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{file} and {legacy}");
+        assert_eq!(reply.header("cache-control"), "no-store");
+    }
+
+    // Reuse one blob to test the full ZIP limit without 2000 upload requests.
+    let created = hub.publish(&[("f0", b"x")], html).await;
+    let added = db.execute(
+        "WITH RECURSIVE files(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM files WHERE n+1 < ?2)
+         INSERT INTO artifact_files(artifact_id, rev, path, sha256, size, mime)
+         SELECT artifact_id, rev, 'f' || n, sha256, size, mime FROM artifact_files, files
+         WHERE artifact_id = ?1 AND path = 'f0'",
+        params![id(&created), MAX_BUNDLE_FILES],
+    ).unwrap();
+    assert_eq!(added, MAX_BUNDLE_FILES - 1);
+    let reply = hub.open(&format!("{}~download", base(&created)), &[]).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("content-type"), "application/zip");
+    assert!(reply.bytes.starts_with(b"PK"));
+}
