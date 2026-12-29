@@ -360,8 +360,8 @@ pub const MAX_CUSTOM_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
 const MAX_CUSTOM_REGEX_CACHE_ENTRIES: usize = 512;
 /// Maximum findings emitted per tier (`Secret` or `PrivateInfra`) in one `scan` call (H-1).
 pub const MAX_SCAN_FINDINGS_PER_TIER: usize = 200;
-/// Monotonic version of built-in scanner rules for scan-result cache keys (H4).
-pub const SCANNER_RULE_VERSION: u32 = 2;
+/// Monotonic version of built-in scanner rules for scan-result cache keys (H4 / PB-H2).
+pub const SCANNER_RULE_VERSION: u32 = 3;
 
 struct CachedCustomRegex {
     regex: Regex,
@@ -685,74 +685,12 @@ fn merge_capped_findings(
 }
 
 /// True when `path` has a text, markup, script, or config filename/extension that must never
-/// downgrade to `Encoding::Binary` on stray NUL bytes (PB-B06).
+/// downgrade to `Encoding::Binary` on stray NUL bytes (PB-B06 / PB-H2).
+///
+/// Delegates to [`crate::bundle::is_text_typed_path`] so bundle serving and publish scanning
+/// share one source of truth.
 pub fn is_text_typed_path(path: &str) -> bool {
-    let file_name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    if file_name == ".env" || file_name.starts_with(".env.") || file_name == "dockerfile" {
-        return true;
-    }
-    let Some((_, ext)) = file_name.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        ext,
-        "html"
-            | "htm"
-            | "txt"
-            | "md"
-            | "markdown"
-            | "json"
-            | "jsonl"
-            | "ndjson"
-            | "js"
-            | "mjs"
-            | "cjs"
-            | "ts"
-            | "tsx"
-            | "jsx"
-            | "css"
-            | "scss"
-            | "less"
-            | "svg"
-            | "xml"
-            | "xhtml"
-            | "csv"
-            | "tsv"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "ini"
-            | "env"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "py"
-            | "rs"
-            | "go"
-            | "java"
-            | "kt"
-            | "c"
-            | "h"
-            | "cpp"
-            | "cc"
-            | "hpp"
-            | "rb"
-            | "php"
-            | "sql"
-            | "conf"
-            | "cfg"
-            | "log"
-            | "diff"
-            | "patch"
-            | "tf"
-            | "tfvars"
-            | "properties"
-    )
+    crate::bundle::is_text_typed_path(path)
 }
 
 /// Result of the scan of one file.
@@ -1455,5 +1393,105 @@ mod tests {
             "genuine binary tool.bin must have zero findings: {:?}",
             bin_scan.findings
         );
+    }
+
+    #[test]
+    fn pb_h2_every_viewer_text_type_is_text_typed_and_scans_nul_prefixed_blobs() {
+        use crate::bundle::{
+            FILE_TYPES, TEXT_EXTENSIONS, TEXT_NAMES, Viewer, viewer_for,
+        };
+
+        let scanner = PublishScanner::new(&[r"\bcorp-vault\.example\b".to_string()]).unwrap();
+        let secret_val = format!("{}{}", "Sup3rS3c", "ret99");
+        let mut nul_payload = vec![0x00u8, b'\n'];
+        nul_payload.extend_from_slice(
+            format!(
+                "db_password = \"{secret_val}\"\n192.168.42.10\ncorp-vault.example\n"
+            )
+            .as_bytes(),
+        );
+
+        let assert_scans_nul = |path: &str| {
+            assert!(
+                is_text_typed_path(path),
+                "PB-H2: `{path}` must be classified as text-typed"
+            );
+            let scanned = scanner.scan_file(path, &nul_payload);
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+                "PB-H2: `{path}` missed secret-assignment on NUL-prefixed blob: {:?}",
+                scanned.findings
+            );
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "192.168.42.10"),
+                "PB-H2: `{path}` missed private IPv4 on NUL-prefixed blob: {:?}",
+                scanned.findings
+            );
+            assert!(
+                scanned.findings.iter().any(
+                    |f| f.tier == FindingTier::PrivateInfra && f.snippet == "corp-vault.example"
+                ),
+                "PB-H2: `{path}` missed custom_infra_patterns on NUL-prefixed blob: {:?}",
+                scanned.findings
+            );
+        };
+
+        // 1. Every entry in bundle::FILE_TYPES must match text vs binary parity.
+        for (ext, mime, viewer) in FILE_TYPES {
+            let lower_path = format!("nested/sample.{ext}");
+            let upper_path = format!("NESTED\\SAMPLE.{}", ext.to_ascii_uppercase());
+            let should_be_text = matches!(
+                viewer,
+                Viewer::Text | Viewer::Page | Viewer::Markdown | Viewer::Table
+            ) || *mime == "image/svg+xml; charset=utf-8"
+                || *mime == "model/gltf+json";
+            if should_be_text {
+                assert_scans_nul(&lower_path);
+                assert!(
+                    is_text_typed_path(&upper_path),
+                    "PB-H2: uppercase/backslash `{upper_path}` must be text-typed"
+                );
+            } else {
+                assert!(
+                    !is_text_typed_path(&lower_path),
+                    "PB-H2: binary FILE_TYPES entry `{lower_path}` ({viewer:?}) must stay non-text"
+                );
+            }
+        }
+
+        // 2. Every extension in bundle::TEXT_EXTENSIONS must be Viewer::Text and text-typed.
+        for ext in TEXT_EXTENSIONS {
+            let lower_path = format!("src/file.{ext}");
+            let upper_path = format!("SRC\\FILE.{}", ext.to_ascii_uppercase());
+            assert_eq!(viewer_for(&lower_path), Viewer::Text, "{lower_path}");
+            assert_scans_nul(&lower_path);
+            assert!(
+                is_text_typed_path(&upper_path),
+                "PB-H2: uppercase/backslash `{upper_path}` must be text-typed"
+            );
+        }
+
+        // 3. Every extensionless/dotfile name in bundle::TEXT_NAMES must be Viewer::Text and text-typed.
+        for name in TEXT_NAMES {
+            let lower_path = format!("dir/{name}");
+            let upper_path = format!("DIR\\{}", name.to_ascii_uppercase());
+            assert_eq!(viewer_for(&lower_path), Viewer::Text, "{lower_path}");
+            assert_scans_nul(&lower_path);
+            assert!(
+                is_text_typed_path(&upper_path),
+                "PB-H2: uppercase/backslash `{upper_path}` must be text-typed"
+            );
+        }
+
+        // 4. Dotenv variants and tfvars stay text-typed.
+        for extra in [".env.local", "deploy/.env.production", "infra/prod.tfvars"] {
+            assert_scans_nul(extra);
+        }
     }
 }

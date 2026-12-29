@@ -21,6 +21,8 @@ mod tests;
 pub(crate) use files::effective_kind_sql;
 pub(crate) use schema::{migrate, migrate_library_index};
 pub(crate) use publish::author_name;
+pub use content::{prepare_publish, PreparedPublish};
+pub use publish::{watch_html_read_sanitizations, ArtifactCardRecord, HtmlReadSanitizeProbe};
 pub use answer_events::{AnswerEvent, AnswerTarget, GateDecision};
 pub(crate) use files::PosterLink;
 pub use library::{LibraryCursor, LibraryItem, LibraryPage, LibraryQuery, LibraryType, PreviewSource};

@@ -9,9 +9,31 @@ use postbox_artifacts::structured::{
 };
 use postbox_artifacts::{ArtifactError, ArtifactKind};
 
-use postbox_artifacts::bundle::{validate_paths, viewer_for, Viewer, INDEX_HTML};
+use postbox_artifacts::bundle::{validate_paths, viewer_for, BundleFile, Viewer, INDEX_HTML};
+use postbox_artifacts::content_hash_hex;
+use postbox_core::Principal;
 
-use super::types::{ArtifactStoreError, BundleInput, PublishArtifactInput};
+use super::types::{principal_identity, ArtifactStoreError, BundleInput, PublishArtifactInput};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCAN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_PREPARE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn test_scan_and_prepare_counts() -> (u64, u64) {
+    (
+        TEST_SCAN_CALLS.with(std::cell::Cell::get),
+        TEST_PREPARE_CALLS.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn reset_test_scan_and_prepare_counts() {
+    TEST_SCAN_CALLS.with(|c| c.set(0));
+    TEST_PREPARE_CALLS.with(|c| c.set(0));
+}
 
 pub(super) struct PreparedContent {
     pub(super) body_text: String,
@@ -22,6 +44,104 @@ pub(super) struct PreparedContent {
     pub(super) entry: Option<String>,
 }
 
+pub(super) struct FinalizedPayload {
+    pub(super) payload_json: String,
+    pub(super) content_hash: String,
+}
+
+/// Scanned, validated, and pre-rendered artifact publish payload computed outside
+/// `state.store` and SQLite `BEGIN IMMEDIATE` (PB-M3).
+pub struct PreparedPublish {
+    pub(super) input: PublishArtifactInput,
+    pub(super) bundle: BundleInput,
+    pub(super) warnings: Vec<ScanFinding>,
+    pub(super) prepared: PreparedContent,
+    /// Pre-serialized payload and content hash for all non-`Card` kinds.
+    /// `ArtifactKind::Card` embeds the authoritative `(artifact_id, rev)` and finalizes
+    /// those fields inside `commit_prepared_publish` after `resolve_target_revision`.
+    pub(super) finalized: Option<FinalizedPayload>,
+}
+
+pub(super) fn compute_content_hash(
+    title: &str,
+    body_text: &str,
+    payload_json: &str,
+    files: &[BundleFile],
+) -> String {
+    let mut hash_material = format!("{title}|{body_text}|{payload_json}");
+    for file in files {
+        hash_material.push_str(&format!("|{}\0{}", file.path, file.sha256));
+    }
+    content_hash_hex(hash_material.as_bytes())
+}
+
+/// Validate input, run `PublishScanner`, sanitize/render content, and compute the content hash
+/// before acquiring `state.store` or opening SQLite `BEGIN IMMEDIATE` (PB-M3).
+pub fn prepare_publish(
+    input: PublishArtifactInput,
+    bundle: BundleInput,
+    principal: &Principal,
+) -> Result<PreparedPublish, ArtifactStoreError> {
+    let (author, _via) = principal_identity(principal)?;
+    if input.title.trim().is_empty() || input.slug.trim().is_empty() {
+        return Err(
+            ArtifactError::Validation("slug and title must be non-empty".into()).into(),
+        );
+    }
+    let warnings = scan_publish_input(&input, &bundle)?;
+    if input.kind == ArtifactKind::Card {
+        // Validate bundle constraints and card metadata before any transaction; defer only
+        // stamping the authoritative `(artifact_id, rev)` until `commit_prepared_publish`.
+        let validated = prepare_artifact_content("pending", 1, author, &input, &bundle)?;
+        let raw_payload = input
+            .payload
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        return Ok(PreparedPublish {
+            input,
+            bundle,
+            warnings,
+            prepared: PreparedContent {
+                body_text: validated.body_text,
+                payload: raw_payload,
+                rendered_html: None,
+                fts_body: validated.fts_body,
+                entry: validated.entry,
+            },
+            finalized: None,
+        });
+    }
+    let prepared = prepare_artifact_content("", 1, author, &input, &bundle)?;
+    let payload_json = serde_json::to_string(&prepared.payload)?;
+    let content_hash = compute_content_hash(
+        &input.title,
+        &prepared.body_text,
+        &payload_json,
+        &bundle.files,
+    );
+    Ok(PreparedPublish {
+        input,
+        bundle,
+        warnings,
+        prepared,
+        finalized: Some(FinalizedPayload {
+            payload_json,
+            content_hash,
+        }),
+    })
+}
+
+pub(super) fn finalize_card_content(
+    artifact_id: &str,
+    rev: u64,
+    author: &str,
+    input: &PublishArtifactInput,
+    raw_body: String,
+    raw_payload: serde_json::Value,
+) -> Result<PreparedContent, ArtifactStoreError> {
+    prepare_card(artifact_id, rev, author, input, raw_body, raw_payload)
+}
+
 pub(super) fn prepare_artifact_content(
     artifact_id: &str,
     rev: u64,
@@ -29,6 +149,8 @@ pub(super) fn prepare_artifact_content(
     input: &PublishArtifactInput,
     bundle: &BundleInput,
 ) -> Result<PreparedContent, ArtifactStoreError> {
+    #[cfg(test)]
+    TEST_PREPARE_CALLS.with(|c| c.set(c.get() + 1));
     if !bundle.files.is_empty() && !input.kind.is_document() {
         return Err(ArtifactError::Validation(format!(
             "kind `{}` cannot have files; use markdown, html or files",
@@ -399,6 +521,8 @@ pub(super) fn scan_publish_input(
     input: &PublishArtifactInput,
     bundle: &BundleInput,
 ) -> Result<Vec<ScanFinding>, ArtifactStoreError> {
+    #[cfg(test)]
+    TEST_SCAN_CALLS.with(|c| c.set(c.get() + 1));
     // M-1: Reuse the pre-compiled scanner passed from intake so regex compilation never runs
     // under the global store write lock, even if the bounded regex LRU cache evicted entries.
     let compiled;

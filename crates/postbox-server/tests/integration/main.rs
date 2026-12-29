@@ -20,6 +20,7 @@ mod lan_passwordless;
 mod library;
 mod liveness_deadlock;
 mod pb1_auth_inbox_device_limits;
+mod pb2_scanner_and_locks;
 mod peer_events;
 mod peer_replay;
 mod peer_wait_graph_fixes;
