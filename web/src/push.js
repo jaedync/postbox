@@ -88,7 +88,31 @@ function createController(api, env) {
     if (method !== "DELETE") return res.json();
   }
 
-  const savedId = () => env.localStorage.getItem(SAVED_ID);
+  function savedId() {
+    try {
+      return env.localStorage?.getItem(SAVED_ID) ?? null;
+    } catch {
+      return null;
+    }
+  }
+  function writeSavedId(id) {
+    try {
+      const storage = env.localStorage;
+      if (!storage || typeof storage.setItem !== "function") return false;
+      storage.setItem(SAVED_ID, id);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function clearSavedId() {
+    try {
+      env.localStorage?.removeItem(SAVED_ID);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const remove = (id) => request(`${SUBSCRIPTIONS}/${validId(id)}`, "DELETE");
 
   async function save(subscription) {
@@ -97,14 +121,22 @@ function createController(api, env) {
     const id = validId(data?.id);
     // A refreshed endpoint gets a new ID. Retain the old ID until cleanup succeeds.
     if (previous && previous !== id) await remove(previous);
-    env.localStorage.setItem(SAVED_ID, id);
+    if (!writeSavedId(id) && savedId() !== id) {
+      if (previous && previous !== id) clearSavedId();
+      try {
+        await remove(id);
+      } catch (error) {
+        console.warn("Could not remove unpersisted push subscription.", error?.name);
+      }
+      throw new Error("Could not store push subscription ID");
+    }
   }
 
   async function cleanUp() {
     const id = savedId();
     if (id) {
       await remove(id);
-      env.localStorage.removeItem(SAVED_ID);
+      clearSavedId();
     }
   }
 

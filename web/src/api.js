@@ -19,7 +19,15 @@ const SSE_EVENT_NAMES = [
   "peer_activity",
   "peer_message",
   "peer_updated",
+  "peer_send",
+  "peer_ask",
+  "peer_reply",
   "ask_replied",
+  "ask_failed",
+  "federation_thread_handoff",
+  "federation_peer_send",
+  "federation_peer_ask",
+  "federation_peer_reply",
   // The hub lost events for this stream. Lists must be reloaded.
   "resync",
 ];
@@ -46,6 +54,35 @@ export function transitionSession(session, event) {
     default:
       throw new Error("Unknown session transition");
   }
+}
+
+/**
+ * Tracks in-flight loads scoped to the active sign-in session.
+ * Resetting starts a fresh generation so stale loads from an earlier sign-in
+ * never block, commit into, or release locks for a newer sign-in.
+ */
+export function createSessionLoads(trackSession) {
+  let active = new Set();
+  return {
+    has: (key) => active.has(key),
+    [Symbol.iterator]: () => active[Symbol.iterator](),
+    begin(key) {
+      if (active.has(key)) return null;
+      const signedIn = trackSession();
+      if (!signedIn()) return null;
+      const generation = active;
+      generation.add(key);
+      return {
+        isCurrent: () => generation === active && signedIn(),
+        finish() {
+          generation.delete(key);
+        },
+      };
+    },
+    reset() {
+      active = new Set();
+    },
+  };
 }
 
 /**
@@ -215,7 +252,7 @@ export function normalizeArtifact(raw, extras = {}) {
     };
   }
 
-  if (meta.kind === "form") {
+  if (base.kind === "form") {
     const fields = Array.isArray(payload.fields)
       ? payload.fields.map((f) => ({ ...f, kind: f.kind ?? f.type }))
       : [];
@@ -237,7 +274,7 @@ export function normalizeArtifact(raw, extras = {}) {
     };
   }
 
-  if (meta.kind === "diff") {
+  if (base.kind === "diff") {
     const files = Array.isArray(payload.files) ? payload.files : [];
     const hunkReviews = raw.hunk_reviews && typeof raw.hunk_reviews === "object" ? raw.hunk_reviews : {};
     const hunks = [];
@@ -268,7 +305,7 @@ export function normalizeArtifact(raw, extras = {}) {
     };
   }
 
-  if (meta.kind === "gallery") {
+  if (base.kind === "gallery") {
     const srcItems = Array.isArray(payload.items)
       ? payload.items
       : Array.isArray(raw.gallery_page?.items)
@@ -284,7 +321,7 @@ export function normalizeArtifact(raw, extras = {}) {
     };
   }
 
-  if (meta.kind === "dashboard") {
+  if (base.kind === "dashboard") {
     const kpis = Array.isArray(payload.kpis)
       ? payload.kpis.map((k) => ({
           label: k.label,
@@ -322,7 +359,7 @@ export function normalizeArtifact(raw, extras = {}) {
     };
   }
 
-  if (meta.kind === "card") {
+  if (base.kind === "card") {
     return {
       ...base,
       kind: "card",
@@ -331,7 +368,7 @@ export function normalizeArtifact(raw, extras = {}) {
     };
   }
 
-  if (meta.kind === "motion") {
+  if (base.kind === "motion") {
     return {
       ...base,
       kind: "motion",

@@ -338,6 +338,10 @@ function createFakeDom() {
     addEventListener(ev, fn) {
       this.listeners.set(ev, fn);
     }
+    querySelectorAll() {
+      return [];
+    }
+    normalize() {}
     remove() {
       this.removed = true;
     }
@@ -784,6 +788,121 @@ test("renderCardArtifact, renderMotionArtifact, and renderDashboardArtifact rend
     const dashTree = walkFake(dashNode);
     assert.equal(dashTree.filter((n) => n.tagName === "TABLE").length, 2, "must render every table in tables[]");
     assert.ok(dashTree.some((n) => n.textContent === "Throughput"), "must render series blocks");
+  } finally {
+    globalThis.document = prev;
+  }
+});
+
+test("renderDiffArtifact honors chosenRev across revision selection and unified/split toggles", async () => {
+  const { renderDiffArtifact } = await import("../src/renderers.js");
+  const prev = globalThis.document;
+  globalThis.document = createFakeDom();
+  try {
+    const decided = [];
+    const diffArt = {
+      id: "art-diff-rev",
+      kind: "diff",
+      artifact_rev: 2,
+      current_rev: 2,
+      filePath: "src/new.rs",
+      decisions: { h2: "pending" },
+      hunks: [
+        {
+          id: "h2",
+          header: "@@ -10,2 +10,2 @@ fn v2",
+          lines: [
+            { kind: "del", text: "v1_body()" },
+            { kind: "add", text: "v2_body()" },
+          ],
+        },
+      ],
+      revisions: [
+        {
+          rev: 1,
+          kind: "diff",
+          payload: {
+            files: [{
+              new_path: "src/old.rs",
+              hunks: [{
+                id: "h1",
+                header: "@@ -1,2 +1,2 @@ fn v1",
+                lines: [
+                  { kind: "removed", text: "init_v0()" },
+                  { kind: "added", text: "v1_body()" },
+                ],
+              }],
+            }],
+          },
+        },
+        {
+          rev: 2,
+          kind: "diff",
+          payload: {
+            files: [{
+              new_path: "src/new.rs",
+              hunks: [{
+                id: "h2",
+                header: "@@ -10,2 +10,2 @@ fn v2",
+                lines: [
+                  { kind: "removed", text: "v1_body()" },
+                  { kind: "added", text: "v2_body()" },
+                ],
+              }],
+            }],
+          },
+        },
+      ],
+    };
+
+    const node = renderDiffArtifact(diffArt, {
+      onHunkDecision: async (hunkId, decision, rev) => {
+        decided.push({ hunkId, decision, rev });
+        return decision;
+      },
+    });
+    const text = () => collectFakeText(node);
+    assert.ok(text().includes("src/new.rs"));
+    assert.ok(text().includes("v2_body()"));
+    assert.ok(!text().includes("init_v0()"));
+
+    const select = walkFake(node).find((n) => n.className === "rev-select");
+    assert.ok(select, "revision select must be mounted");
+    select.value = "1";
+    select.listeners.get("change")();
+    assert.ok(text().includes("src/old.rs"), "file path label must update to chosenRev");
+    assert.ok(text().includes("init_v0()"), "chosenRev hunks must render");
+    assert.ok(!text().includes("v2_body()"), "latest revision hunks must not stay on screen");
+
+    const splitBtn = walkFake(node).find((n) => n.tagName === "BUTTON" && n.textContent === "Side-by-side");
+    splitBtn.listeners.get("click")();
+    assert.ok(text().includes("init_v0()"), "split view must keep Rev 1 content");
+    assert.ok(!text().includes("v2_body()"));
+
+    const acceptRev1 = walkFake(node).find((n) => n.tagName === "BUTTON" && n.textContent === "Accept");
+    acceptRev1.listeners.get("click")();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(decided, [{ hunkId: "h1", decision: "accepted", rev: 1 }]);
+
+    select.value = "2";
+    select.listeners.get("change")();
+    assert.ok(text().includes("src/new.rs"));
+    assert.ok(text().includes("v2_body()"));
+    assert.ok(!text().includes("init_v0()"));
+
+    // When opened directly on an older rev 1 (e.g., cross-kind switch from rev 2 html),
+    // the revision bar must start on rev 1 rather than clobbering it with rev 2.
+    const openedRev1 = renderDiffArtifact({
+      ...diffArt,
+      artifact_rev: 1,
+      filePath: "src/old.rs",
+      hunks: [{ id: "h1", header: "@@ -1,2 +1,2 @@ fn v1", lines: [{ kind: "add", text: "v1_body()" }] }],
+      revisions: [
+        diffArt.revisions[0],
+        { rev: 2, kind: "html", payload: {} },
+      ],
+    }, {});
+    assert.ok(collectFakeText(openedRev1).includes("v1_body()"));
+    assert.equal(walkFake(openedRev1).find((n) => n.className === "rev-select").value, "1");
   } finally {
     globalThis.document = prev;
   }

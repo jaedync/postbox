@@ -415,3 +415,38 @@ test('in each order of answers, commands, notices and drafts, an update cuts not
     for (const { work, done } of running) { work.resolve(); await done; }
   }
 });
+
+test('createUiVersionController boots cleanly when window.sessionStorage getter throws SecurityError', (t) => {
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const blockedWindow = {};
+  Object.defineProperty(blockedWindow, 'sessionStorage', {
+    get() { throw new DOMException('Storage disabled', 'SecurityError'); },
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, 'window', { value: blockedWindow, configurable: true, writable: true });
+  t.after(() => {
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else delete globalThis.window;
+  });
+
+  const pending = [];
+  let reloads = 0;
+  let ctrl;
+  assert.doesNotThrow(() => {
+    ctrl = createUiVersionController({
+      bootedVersion: BOOTED,
+      hasDraft: () => false,
+      onUpdatePending: (ver, info) => pending.push({ ver, info }),
+      reload: () => { reloads += 1; },
+      fetchImpl: null,
+      doc: null,
+    });
+  });
+  assert.equal(ctrl.saveNavigation({ href: 'https://hub.test/', held: false }), false);
+  const res = ctrl.observeServerVersion(NEWER);
+  assert.equal(res.action, 'deferred');
+  assert.equal(res.reason, 'no_guard');
+  assert.equal(reloads, 0);
+  assert.deepEqual(pending, [{ ver: NEWER, info: { loopGuarded: true } }]);
+});

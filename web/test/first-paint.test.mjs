@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Script } from 'node:vm';
+import { Script, createContext } from 'node:vm';
 import { BUILTIN_THEMES, THEME_PAIRS, resolveActiveTheme } from '../src/themes.js';
 
 const script = new Script(readFileSync(new URL('../first-paint.js', import.meta.url), 'utf8'));
@@ -222,4 +222,48 @@ test('only a reload of the page takes its saved navigation state, and any page l
     assert.equal(bad.window.postboxStartHeld, undefined);
     assert.equal(bad.store.size, 0);
   }
+});
+
+test('first-paint boots and registers reload and notification handlers when sessionStorage and localStorage getters throw SecurityError', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const location = { origin: 'https://hub.test', href: 'https://hub.test/', hash: '#/mail/inbox', reloads: 0, reload() { this.reloads += 1; } };
+  const listeners = {};
+  let onMessage = null;
+  const window = {
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent() {},
+  };
+  const sandbox = {
+    document: { documentElement: { style: { setProperty() {} }, dataset: { startup: 'loading' }, hasAttribute: () => true }, querySelectorAll: () => [], addEventListener() {} },
+    window,
+    console,
+    DOMException,
+    getComputedStyle: () => ({ getPropertyValue: () => '1' }),
+    setTimeout() {},
+    clearTimeout() {},
+    matchMedia: () => ({ matches: false }),
+    Event: class { constructor(type) { this.type = type; } },
+    location,
+    URL,
+    JSON,
+    navigator: { serviceWorker: { addEventListener(type, fn) { if (type === 'message') onMessage = fn; } } },
+  };
+  const ctx = createContext(sandbox);
+  new Script(`
+    const proto = Object.getPrototypeOf(globalThis);
+    for (const name of ['localStorage', 'sessionStorage']) {
+      Object.defineProperty(proto, name, {
+        get() { throw new DOMException('Storage disabled', 'SecurityError'); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  `).runInContext(ctx);
+  assert.doesNotThrow(() => script.runInContext(ctx));
+  assert.equal(typeof window.postboxStartReload, 'function', 'postboxStartReload must still be registered');
+  assert.equal(typeof onMessage, 'function', 'service worker message handler must still be registered');
+  onMessage({ origin: location.origin, data: { type: 'postbox:open-thread', threadId: 't_9' } });
+  assert.equal(location.hash, '#/thread/t_9');
+  assert.equal(warn.mock.callCount(), 1);
 });

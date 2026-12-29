@@ -824,7 +824,8 @@ function attachRevisionBar(root, artifact, { onRenderContent, onAfterChange }) {
   }
 
   const latestRev = revisions[revisions.length - 1].rev;
-  let selectedRev = latestRev;
+  const shownRev = artifact?.artifact_rev ?? artifact?.rev;
+  let selectedRev = revisions.some((r) => r.rev === shownRev) ? shownRev : latestRev;
   let comparing = false;
 
   const bar = makeEl("div", "revision-bar");
@@ -1432,14 +1433,84 @@ export function renderFormArtifact(artifact, options = {}) {
   return root;
 }
 
+function normalizeDiffLineKind(kind) {
+  if (kind === "added" || kind === "add") return "add";
+  if (kind === "removed" || kind === "del") return "del";
+  return "ctx";
+}
+
+function diffViewOfRevision(artifact, chosenRev) {
+  const currentRev = artifact.artifact_rev ?? artifact.rev ?? 1;
+  if (!chosenRev || chosenRev.rev === currentRev) {
+    return {
+      rev: currentRev,
+      filePath: artifact.filePath || "patch.diff",
+      hunks: artifact.hunks || [],
+      decisions: artifact.decisions || {},
+      fallbackText: null,
+    };
+  }
+  if (Array.isArray(chosenRev.hunks)) {
+    return {
+      rev: chosenRev.rev,
+      filePath: chosenRev.filePath || artifact.filePath || "patch.diff",
+      hunks: chosenRev.hunks.map((hunk) => ({
+        ...hunk,
+        lines: (hunk.lines || []).map((ln) => ({
+          kind: normalizeDiffLineKind(ln.kind),
+          text: ln.text ?? "",
+        })),
+      })),
+      decisions: chosenRev.decisions || {},
+      fallbackText: null,
+    };
+  }
+  const payload = chosenRev.payload && typeof chosenRev.payload === "object" ? chosenRev.payload : null;
+  if (Array.isArray(payload?.files)) {
+    const hunks = [];
+    const decisions = {};
+    for (const file of payload.files) {
+      for (const hunk of file.hunks || []) {
+        decisions[hunk.id] = hunk.review_state ?? "pending";
+        hunks.push({
+          id: hunk.id,
+          header: hunk.header,
+          lines: (hunk.lines || []).map((ln) => ({
+            kind: normalizeDiffLineKind(ln.kind),
+            text: ln.text ?? "",
+          })),
+        });
+      }
+    }
+    const filePath =
+      payload.files.length > 0
+        ? payload.files.map((f) => f.new_path || f.old_path).filter(Boolean).join(", ")
+        : "patch.diff";
+    return { rev: chosenRev.rev, filePath, hunks, decisions, fallbackText: null };
+  }
+  return {
+    rev: chosenRev.rev,
+    filePath: chosenRev.title || artifact.filePath || "patch.diff",
+    hunks: [],
+    decisions: {},
+    fallbackText: revisionText(chosenRev),
+  };
+}
+
 // 3. Unified / Side-by-Side Diff viewer with per-hunk Accept / Reject, revision history, and find
 export function renderDiffArtifact(artifact, { onHunkDecision }) {
   const root = makeEl("section", "artifact artifact-diff");
   let mode = "unified";
-  let decisions = { ...(artifact.decisions || {}) };
+  let activeView = diffViewOfRevision(artifact, null);
+  let showingDiffPanel = false;
+  const decisionsByRev = new Map([[activeView.rev, { ...activeView.decisions }]]);
+  const decisionsFor = (view) => {
+    if (!decisionsByRev.has(view.rev)) decisionsByRev.set(view.rev, { ...view.decisions });
+    return decisionsByRev.get(view.rev);
+  };
 
   const toolbar = makeEl("div", "diff-toolbar");
-  const fileLabel = makeEl("span", "mono-meta", artifact.filePath || "patch.diff");
+  const fileLabel = makeEl("span", "mono-meta", activeView.filePath);
   const modeGroup = makeEl("div", "segmented");
   const unifiedBtn = makeEl("button", "btn btn-quiet is-active", "Unified");
   const splitBtn = makeEl("button", "btn btn-quiet", "Side-by-side");
@@ -1453,11 +1524,21 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
 
   function drawHunks() {
     hunksContainer.replaceChildren();
+    fileLabel.textContent = activeView.filePath || "patch.diff";
     unifiedBtn.classList.toggle("is-active", mode === "unified");
     splitBtn.classList.toggle("is-active", mode === "split");
 
-    for (const hunk of artifact.hunks || []) {
-      const state = decisions[hunk.id] || "pending";
+    if (activeView.fallbackText != null) {
+      const pre = makeEl("pre", "md-pre");
+      pre.append(makeEl("code", null, activeView.fallbackText));
+      hunksContainer.append(pre);
+      findCtrl.rerun();
+      return;
+    }
+
+    const revDecisions = decisionsFor(activeView);
+    for (const hunk of activeView.hunks || []) {
+      const state = revDecisions[hunk.id] || "pending";
       const card = makeEl("article", `diff-hunk diff-${state}`);
 
       const head = makeEl("div", "diff-hunk-head");
@@ -1472,15 +1553,17 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
       const rejectBtn = makeEl("button", `btn btn-quiet ${state === "rejected" ? "is-active" : ""}`, "Reject");
       acceptBtn.type = "button";
       rejectBtn.type = "button";
+      const targetRev = activeView.rev;
       const runDecision = async (nextDecision) => {
         acceptBtn.disabled = true;
         rejectBtn.disabled = true;
         try {
-          const result = await onHunkDecision?.(hunk.id, nextDecision);
+          const result = await onHunkDecision?.(hunk.id, nextDecision, targetRev);
           if (result === false) return;
           const resolved = typeof result === "string" ? result : nextDecision;
-          decisions = applyDiffDecision(decisions, hunk.id, resolved);
-          drawHunks();
+          const currentDecisions = decisionsByRev.get(targetRev) || {};
+          decisionsByRev.set(targetRev, applyDiffDecision(currentDecisions, hunk.id, resolved));
+          if (!showingDiffPanel && activeView.rev === targetRev) drawHunks();
         } catch (err) {
           console.warn("Diff hunk decision failed:", err?.message || err);
         } finally {
@@ -1532,18 +1615,25 @@ export function renderDiffArtifact(artifact, { onHunkDecision }) {
 
   unifiedBtn.addEventListener("click", () => {
     mode = "unified";
-    drawHunks();
+    unifiedBtn.classList.toggle("is-active", true);
+    splitBtn.classList.toggle("is-active", false);
+    if (!showingDiffPanel) drawHunks();
   });
   splitBtn.addEventListener("click", () => {
     mode = "split";
-    drawHunks();
+    unifiedBtn.classList.toggle("is-active", false);
+    splitBtn.classList.toggle("is-active", true);
+    if (!showingDiffPanel) drawHunks();
   });
 
   const hasRevBar = attachRevisionBar(root, artifact, {
-    onRenderContent: (_chosenRev, diffPanel) => {
+    onRenderContent: (chosenRev, diffPanel) => {
       if (diffPanel) {
+        showingDiffPanel = true;
         hunksContainer.replaceChildren(diffPanel);
       } else {
+        showingDiffPanel = false;
+        activeView = diffViewOfRevision(artifact, chosenRev);
         drawHunks();
       }
     },

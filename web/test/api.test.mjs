@@ -1135,3 +1135,163 @@ test("normalizeArtifact preserves html, card, motion, dashboard tables/series, a
   assert.equal(seen[0], "/api/threads/t-missing-from-list");
   await assert.rejects(() => liveApi.getThread("t-404"), (err) => err.status === 404);
 });
+
+test("subscribeEvents registers and dispatches federation_thread_handoff, ask_failed, and peer SSE events", async (t) => {
+  const required = [
+    "federation_thread_handoff",
+    "ask_failed",
+    "peer_send",
+    "peer_ask",
+    "peer_reply",
+    "federation_peer_send",
+    "federation_peer_ask",
+    "federation_peer_reply",
+  ];
+  const sources = [];
+  class FakeEventSource {
+    constructor() {
+      this.listeners = new Map();
+      this.closed = false;
+      sources.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    addEventListener(name, fn) {
+      this.listeners.set(name, fn);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  const received = [];
+  const api = createApiClient({
+    demoMode: false,
+    getToken: () => "tok-live",
+    fetchImpl: async () => makeJsonResponse(200, { ticket: "tkt-fed" }),
+    EventSourceImpl: FakeEventSource,
+  });
+  const stop = api.subscribeEvents({
+    onEvent: (payload, type) => received.push({ type, payload }),
+  });
+  t.after(stop);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sources.length, 1);
+  for (const name of required) {
+    const handler = sources[0].listeners.get(name);
+    assert.equal(typeof handler, "function", `missing SSE listener for ${name}`);
+    handler({ type: name, data: JSON.stringify({ kind: name, thread_id: name === "federation_thread_handoff" ? "t-fed-1" : null }) });
+  }
+  assert.deepEqual(received.map((entry) => entry.type), required);
+  stop();
+});
+
+test("normalizeArtifact normalizes cross-kind older revisions using revision.kind instead of meta.kind", () => {
+  const metaBase = {
+    id: "art-cross",
+    slug: "cross-kind",
+    title: "Cross-kind artifact",
+    server_rev: 3,
+    current_rev: 2,
+    thread_id: "t-1",
+    private: true,
+    author_handle: "worker",
+    via: "agent",
+  };
+
+  // rev 1 diff when latest meta.kind is html (or card)
+  for (const latestKind of ["html", "card", "motion"]) {
+    const diffRev = normalizeArtifact({
+      artifact: { ...metaBase, kind: latestKind },
+      revision: {
+        rev: 1,
+        kind: "diff",
+        payload: {
+          files: [{
+            new_path: "src/lib.rs",
+            hunks: [{ id: "h1", header: "@@ -1 +1 @@", lines: [{ kind: "added", text: "ok()" }] }],
+          }],
+        },
+      },
+      hunk_reviews: { h1: { state: "accepted" } },
+    });
+    assert.equal(diffRev.kind, "diff", `latest ${latestKind}`);
+    assert.equal(diffRev.filePath, "src/lib.rs");
+    assert.equal(diffRev.hunks.length, 1);
+    assert.equal(diffRev.hunks[0].lines[0].kind, "add");
+    assert.equal(diffRev.decisions.h1, "accepted");
+  }
+
+  // rev 1 form when latest meta.kind is html
+  const formRev = normalizeArtifact({
+    artifact: { ...metaBase, kind: "html" },
+    revision: {
+      rev: 1,
+      kind: "form",
+      payload: { description: "Pick one", fields: [{ id: "q1", type: "choice", label: "Choice", options: ["a", "b"] }] },
+    },
+  }, {
+    answersEnvelope: {
+      server_rev: 5,
+      answers: [{ artifact_rev: 1, via: "human", answers: { q1: "a" }, created_at: 1700000000 }],
+    },
+  });
+  assert.equal(formRev.kind, "form");
+  assert.equal(formRev.fields.length, 1);
+  assert.equal(formRev.fields[0].kind, "choice");
+  assert.deepEqual(formRev.answers, { q1: "a" });
+
+  // rev 1 gallery when latest meta.kind is markdown
+  const galleryRev = normalizeArtifact({
+    artifact: { ...metaBase, kind: "markdown" },
+    revision: {
+      rev: 1,
+      kind: "gallery",
+      payload: { items: [{ id: "g1", title: "Shot 1", decision: "picked" }] },
+    },
+  });
+  assert.equal(galleryRev.kind, "gallery");
+  assert.equal(galleryRev.items.length, 1);
+  assert.equal(galleryRev.items[0].picked, true);
+
+  // rev 1 dashboard when latest meta.kind is html
+  const dashRev = normalizeArtifact({
+    artifact: { ...metaBase, kind: "html" },
+    revision: {
+      rev: 1,
+      kind: "dashboard",
+      payload: {
+        kpis: [{ label: "p95", value: 4.2, unit: "ms" }],
+        tables: [{ id: "t1", title: "Runs", columns: ["Name"], rows: [["a"]] }],
+      },
+    },
+  });
+  assert.equal(dashRev.kind, "dashboard");
+  assert.equal(dashRev.kpis[0].value, "4.2 ms");
+  assert.equal(dashRev.tables.length, 1);
+
+  // rev 1 card when latest meta.kind is html
+  const cardRev = normalizeArtifact({
+    artifact: { ...metaBase, kind: "html" },
+    revision: {
+      rev: 1,
+      kind: "card",
+      payload: { description: "Brief card", tags: ["release"] },
+    },
+  });
+  assert.equal(cardRev.kind, "card");
+  assert.equal(cardRev.description, "Brief card");
+  assert.deepEqual(cardRev.tags, ["release"]);
+
+  // rev 1 motion when latest meta.kind is html
+  const motionRev = normalizeArtifact({
+    artifact: { ...metaBase, kind: "html" },
+    revision: {
+      rev: 1,
+      kind: "motion",
+      payload: { fps: 30, duration_ms: 800, width: 640, height: 360, tracks: [{ id: "tr1" }] },
+    },
+  });
+  assert.equal(motionRev.kind, "motion");
+  assert.equal(motionRev.fps, 30);
+  assert.equal(motionRev.tracks.length, 1);
+});

@@ -3,6 +3,7 @@
 import {
   COMMAND_TIMEOUT_MS,
   createApiClient,
+  createSessionLoads,
   hunkStateFromAction,
   isTransientError,
   loadStoredToken,
@@ -394,9 +395,17 @@ let state = createInitialState({
 // The page this one replaced held a link (first-paint.js reload target): stay held.
 if (window.postboxStartHeld) state = reduce(state, { type: 'LINK_FAILED' });
 
-const artifactLoadsInFlight = new Set();
+const artifactLoadsInFlight = createSessionLoads(() => api.trackSession());
 const messagesLoadedFor = new Set();
 const messagesFailedFor = new Set();
+function resetThreadLoads() {
+  artifactLoadsInFlight.reset();
+  messagesLoadedFor.clear();
+  messagesFailedFor.clear();
+  staleTimelines.clear();
+  allTimelinesStale = false;
+  olderRevision = null;
+}
 let highlightAgentTimer = null;
 const POST_UNAVAILABLE = 'Post unavailable.';
 let postLink = { tag: 'Idle' };
@@ -1510,6 +1519,7 @@ function dispatch(action) {
     forumReceipts?.clear();
     peerReads.discard();
     readMarkedFor = new Set();
+    resetThreadLoads();
     clearEditors();
   }
   if (action.type === 'VIEWER_LOADED' && returnDrafts(writer => !viewerChanged(writer, state.viewer))) clearEditors();
@@ -1672,7 +1682,7 @@ async function answersOf(raw, early) {
 async function hydrateNormalizedArtifact(raw, parts = {}) {
   if (!raw) return null;
   const artifactId = raw.artifact?.id ?? raw.id;
-  const kind = raw.artifact?.kind ?? raw.kind;
+  const kind = raw.revision?.kind ?? raw.artifact?.kind ?? raw.kind;
   let comments = null;
   let answersEnvelope = null;
   let revisions = Array.isArray(raw.revisions) ? raw.revisions : null;
@@ -1881,14 +1891,15 @@ async function ensureThreadArtifact(threadId) {
   const needsMessages = !messagesLoadedFor.has(threadId);
   if (!needsArtifact && !needsMessages) return;
 
-  artifactLoadsInFlight.add(threadId);
+  const load = artifactLoadsInFlight.begin(threadId);
+  if (!load) return;
   if (needsMessages) staleTimelines.delete(threadId);
   let retryCurrent = false;
   // A failure belongs to the visit that started this request, not to a newer one.
   const visitAtStart = postLink.target;
   try {
     const timelinePromise = needsMessages ? api.getThreadTimeline(threadId).catch(error => {
-      if (error?.sessionEnded) return null;
+      if (error?.sessionEnded || !load.isCurrent()) return null;
       messagesFailedFor.add(threadId);
       noticeFailure(error, 'Could not refresh the discussion.');
       return null;
@@ -1897,17 +1908,18 @@ async function ensureThreadArtifact(threadId) {
     const artifactId = current.artifact_id;
     // The posts still show when the artifact does not load.
     let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId, undefined, current.artifact_kind).catch(error => {
+      if (error?.sessionEnded || !load.isCurrent()) return null;
       noticeFailure(error, "Failed to load thread details.");
       return null;
     }) : current.artifact;
 
     const response = await timelinePromise;
+    if (!load.isCurrent() || state.sync.tag === "AuthRequired") return;
     const latest =
       state.threads.find((t) => t.id === threadId) ||
       state.trashedThreads.find((t) => t.id === threadId) ||
       current;
     if (latest === current && !state.threads.includes(latest) && !state.trashedThreads.includes(latest)) return;
-    if (state.sync.tag === "AuthRequired") return;
     const stillNeeded = () =>
       activeThreadOf(state)?.id === threadId || (postLink.tag === 'Opening' && postLink.target.threadId === threadId);
     if (supersededLoad(current, latest)) {
@@ -1955,9 +1967,10 @@ async function ensureThreadArtifact(threadId) {
       },
     });
   } catch (err) {
-    noticeFailure(err, "Failed to load thread details.");
+    if (load.isCurrent()) noticeFailure(err, "Failed to load thread details.");
   } finally {
-    artifactLoadsInFlight.delete(threadId);
+    load.finish();
+    if (!load.isCurrent()) return;
     if (retryCurrent) void ensureThreadArtifact(threadId);
     else if (postLink.tag === 'Opening' && postLink.target.threadId === threadId) {
       // A cached timeline can be identical, so no THREAD_UPSERT was necessary.
@@ -2653,7 +2666,19 @@ function runLiveRefresh({ activity }) {
   if (activity || state.view.tag === "Agents") refreshFleet();
 }
 
-const PEER_EVENTS = new Set(["peer_activity", "peer_message", "peer_updated"]);
+const PEER_EVENTS = new Set([
+  "peer_activity",
+  "peer_message",
+  "peer_updated",
+  "peer_send",
+  "peer_ask",
+  "peer_reply",
+  "ask_replied",
+  "ask_failed",
+  "federation_peer_send",
+  "federation_peer_ask",
+  "federation_peer_reply",
+]);
 // Outside Agents only the number of agents shows, so a busy fleet is read at the first event and then at this pace.
 const FLEET_PACE_MS = 400;
 let fleetReadAt = -Infinity;
@@ -2764,10 +2789,8 @@ function reconnectEvents() {
       }
       const needsActivity =
         eventName === "resync" ||
-        eventName === "peer_activity" ||
-        eventName === "peer_message" ||
-        eventName === "peer_updated" ||
-        eventName === "ask_replied" ||
+        PEER_EVENTS.has(eventName) ||
+        eventName === "federation_thread_handoff" ||
         eventName === "form_answered" ||
         eventName === "delivery_updated" ||
         eventName === "thread_reply" ||
@@ -2781,6 +2804,7 @@ function reconnectEvents() {
 /** The credentials changed or came back. From here, the answers to older requests say nothing about the session. */
 function startSession() {
   api.beginSession();
+  resetThreadLoads();
   reconnectEvents();
   return refreshThreads();
 }
@@ -3666,7 +3690,7 @@ function shownArtifact(thread) {
   return { ...olderRevision.artifact, current_rev: latest.current_rev };
 }
 
-const isStageThread = thread => ["html", "files"].includes(thread.artifact?.kind ?? thread.artifact_kind);
+const isStageThread = thread => ["html", "files"].includes(shownArtifact(thread)?.kind ?? thread.artifact_kind);
 
 function iconButton(label, art, run, cls = "") {
   const button = el("button", `btn btn-quiet icon-btn ${cls}`.trim());
@@ -3693,6 +3717,19 @@ const MENU_ICONS = {
   bubble: ["M4 4h12v9.5H9.5L6 16.5v-3H4z"],
 };
 
+function revisionMenuGroup(art) {
+  const latest = art?.current_rev ?? 1;
+  if (latest < 2) return [];
+  const activeRev = activeStage?.id === art.id ? activeStage.stage.rev : (art.artifact_rev ?? art.rev ?? latest);
+  const revisions = Array.from({ length: Math.min(latest, 12) }, (_, at) => latest - at);
+  return [revisions.map(rev => ({
+    label: rev === latest ? `Revision ${rev}, latest` : `Revision ${rev}`,
+    checked: rev === activeRev,
+    icon: icon(...MENU_ICONS.history),
+    run: () => void openRevision(art, rev),
+  }))];
+}
+
 /** The file part of the "More" menu: open it alone, save it, or go to an older revision. */
 function stageMenuGroups(art) {
   if (!activeStage) return [];
@@ -3703,30 +3740,38 @@ function stageMenuGroups(art) {
   const { stage } = activeStage;
   const { source } = stage;
   if (source !== undefined) files.push({ label: source ? "Show document" : "Show source", icon: icon(...ICONS.text), run: () => { stage.source = !source; } });
-  const latest = art.current_rev ?? 1;
-  if (latest < 2) return [files];
-  const revisions = Array.from({ length: Math.min(latest, 12) }, (_, at) => latest - at);
-  return [files, revisions.map(rev => ({
-    label: rev === latest ? `Revision ${rev}, latest` : `Revision ${rev}`, checked: rev === activeStage.stage.rev,
-    icon: icon(...MENU_ICONS.history), run: () => void openRevision(art, rev),
-  }))];
+  return [files, ...revisionMenuGroup(art)];
 }
 
 let revisionChoice = 0;
 
 async function openRevision(art, rev) {
   const choice = ++revisionChoice;
+  const signedIn = api.trackSession();
+  const expectedStage = activeStage;
+  const expectedViewTag = state.view.tag;
+  const expectedThreadId = expectedViewTag === "Artifact" ? null : activeThreadOf(state)?.id;
   try {
     const next = await loadNormalizedArtifact(art.id, rev);
-    if (choice !== revisionChoice || activeStage?.id !== art.id) return;
+    if (!signedIn() || choice !== revisionChoice) return;
+    if (expectedStage && activeStage !== expectedStage) return;
+    if (expectedViewTag === "Artifact") {
+      if (state.view.tag !== "Artifact" || state.view.id !== art.id) return;
+    } else if (activeThreadOf(state)?.id !== expectedThreadId) {
+      return;
+    }
     if (!next) throw new Error("This revision is not available.");
-    activeStage.stage.take(next);
+    if (isStageArtifact(next)) {
+      if (activeStage?.id === art.id) activeStage.stage.take(next);
+    } else {
+      dropStage();
+    }
     if (state.view.tag === "Artifact") return dispatch({ type: "ARTIFACT_LOADED", id: art.id, artifact: next });
     const threadId = activeThreadOf(state)?.id;
     olderRevision = rev < (art.current_rev ?? rev) ? { threadId, artifact: next } : null;
     render();
   } catch (error) {
-    if (choice === revisionChoice) noticeFailure(error, "This revision is not available.");
+    if (signedIn() && choice === revisionChoice) noticeFailure(error, "This revision is not available.");
   }
 }
 
@@ -3746,7 +3791,10 @@ function openThreadMenu(anchor, threadId) {
   const thread = [...state.threads, ...state.trashedThreads].find(t => t.id === threadId);
   if (!thread) return;
   const act = [{ label: "Copy link", icon: icon(...MENU_ICONS.link), run: () => void copyText(`${window.location.origin}/#/thread/${thread.id}`, "Link copied.") }];
-  const groups = isStageThread(thread) && thread.artifact ? stageMenuGroups(thread.artifact) : [];
+  const shown = shownArtifact(thread);
+  const groups = isStageThread(thread) && shown
+    ? stageMenuGroups(shown)
+    : (olderRevision?.threadId === thread.id && shown ? revisionMenuGroup(shown) : []);
   const narrow = state.viewport === "phone" && isStageThread(thread) && thread.trashed_at == null;
   const move = narrow ? [
     { label: "Snooze", icon: icon(...MAIL_FILTER_ICONS.snoozed), run: () => void runThreadCommand(thread.id, "snooze") },
@@ -3788,12 +3836,14 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
 
   if (art.kind === "diff") {
     return renderDiffArtifact(art, {
-      onHunkDecision: (hunkId, decision) => runPageCommand(() => api.reviewHunk(id, hunkId, decision, artifactRev), (res, notify) => {
+      onHunkDecision: (hunkId, decision, rev = artifactRev) => runPageCommand(() => api.reviewHunk(id, hunkId, decision, rev), (res, notify) => {
         const persistedState = res?.state ?? hunkStateFromAction(decision);
-        onUpdateArtifact((latestArt) => ({
-          ...latestArt,
-          decisions: { ...(latestArt.decisions || {}), [hunkId]: persistedState },
-        }));
+        if (rev === artifactRev) {
+          onUpdateArtifact((latestArt) => ({
+            ...latestArt,
+            decisions: { ...(latestArt.decisions || {}), [hunkId]: persistedState },
+          }));
+        }
         notify({ type: "NOTICE_CLEAR" });
         return persistedState;
       }, "Hunk review failed."),
@@ -4065,10 +4115,16 @@ function renderStandaloneArtifactView() {
     actions.append(thread);
   }
   if (isStage) actions.append(iconButton("Full screen", STAGE_ICONS.full, () => activeStage?.stage.enter(), "stage-full-btn"));
-  const more = iconButton("More", MENU_ICONS.more, button => openMenu(button, [
-    ...(isStage ? stageMenuGroups(state.view.artifact ?? art) : []),
-    [{ label: "Copy link", icon: icon(...MENU_ICONS.link), run: () => void copyText(`${window.location.origin}/#/artifact/${art.id}`, "Link copied.") }],
-  ], { label: "Artifact" }), "thread-more-btn");
+  const more = iconButton("More", MENU_ICONS.more, button => {
+    const current = state.view.artifact ?? art;
+    const groups = isStageArtifact(current)
+      ? stageMenuGroups(current)
+      : (current.current_rev >= 2 && (current.artifact_rev ?? current.rev) < current.current_rev ? revisionMenuGroup(current) : []);
+    openMenu(button, [
+      ...groups,
+      [{ label: "Copy link", icon: icon(...MENU_ICONS.link), run: () => void copyText(`${window.location.origin}/#/artifact/${art.id}`, "Link copied.") }],
+    ], { label: "Artifact" });
+  }, "thread-more-btn");
   more.setAttribute("aria-haspopup", "menu");
   more.setAttribute("aria-expanded", "false");
   actions.append(more);
