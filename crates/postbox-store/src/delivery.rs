@@ -3,7 +3,7 @@
 //! Lifecycle: `WaitingHuman` -> `Sent` -> `Delivered` -> `PickedUp`
 //! enforced through a single pure transition function [`transition_delivery`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use postbox_core::{Target, ThreadRecord, ThreadState};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS form_delivery_receipts (
 -- answer_floor: MAX(artifact_form_answers.id) when the gate opened (agent_ask_human).
 -- approved_artifact_id/rev: the form version whose answer gave consent, if any.
 CREATE TABLE IF NOT EXISTS approval_scopes (
-    thread_id TEXT PRIMARY KEY,
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     answer_floor INTEGER NOT NULL,
     approved_artifact_id TEXT,
     approved_artifact_rev INTEGER
@@ -994,6 +994,94 @@ impl Store {
         tx.commit()?;
         Ok((next.to_view(), changed))
     }
+}
+
+/// Batch-load the current live form delivery view for many threads in one `json_each(?1)` query,
+/// eliminating N+1 `get_delivery` lookups during `list_threads`.
+pub(crate) fn load_deliveries_batch(
+    conn: &Connection,
+    thread_ids: &[&str],
+) -> Result<HashMap<String, DeliveryView>, StoreError> {
+    if thread_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids_json = serde_json::to_string(thread_ids)?;
+    let mut stmt = conn.prepare_cached(
+        "WITH wanted AS (
+             SELECT DISTINCT value AS thread_id FROM json_each(?1)
+         ),
+         live_forms AS (
+             SELECT a.thread_id, a.id, a.current_rev, a.server_rev, a.updated_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY a.thread_id
+                        ORDER BY a.created_at DESC, a.rowid DESC
+                    ) AS rn
+             FROM artifacts a
+             JOIN wanted w ON w.thread_id = a.thread_id
+             WHERE a.kind = 'form' AND a.trashed_at IS NULL
+         )
+         SELECT lf.thread_id, lf.id, lf.server_rev, d.stage, d.answered_at, d.delivered_at,
+                d.delivered_to, d.delivered_to_handle, d.picked_up_at, d.picked_up_by,
+                d.picked_up_by_handle, d.updated_at, lf.updated_at,
+                (SELECT fa.created_at
+                 FROM artifact_form_answers fa
+                 WHERE fa.artifact_id = lf.id
+                   AND fa.artifact_rev = lf.current_rev
+                   AND fa.server_rev = lf.server_rev
+                   AND fa.via = 'human'
+                 LIMIT 1)
+         FROM live_forms lf
+         LEFT JOIN form_delivery_receipts d
+           ON d.thread_id = lf.thread_id
+          AND d.artifact_id = lf.id
+          AND d.server_rev = lf.server_rev
+         WHERE lf.rn = 1",
+    )?;
+    let rows = stmt.query_map(params![ids_json], |r| {
+        let thread_id: String = r.get(0)?;
+        let artifact_id: String = r.get(1)?;
+        let server_rev: u64 = r.get(2)?;
+        let rec = if let Some(stage_raw) = r.get::<_, Option<String>>(3)? {
+            let stage = DeliveryStage::parse(&stage_raw).ok_or(rusqlite::Error::InvalidQuery)?;
+            DeliveryRecord {
+                thread_id: thread_id.clone(),
+                artifact_id,
+                server_rev,
+                stage,
+                answered_at: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                delivered_at: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+                delivered_to: r.get(6)?,
+                delivered_to_handle: r.get(7)?,
+                picked_up_at: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                picked_up_by: r.get(9)?,
+                picked_up_by_handle: r.get(10)?,
+                updated_at: r.get::<_, i64>(11)?.max(0) as u64,
+            }
+        } else {
+            let event = match r.get::<_, Option<u64>>(13)? {
+                Some(at) => DeliveryTransitionEvent::HumanSubmitted {
+                    thread_id: thread_id.clone(),
+                    artifact_id,
+                    server_rev,
+                    at,
+                },
+                None => DeliveryTransitionEvent::FormCreated {
+                    thread_id: thread_id.clone(),
+                    artifact_id,
+                    server_rev,
+                    at: r.get(12)?,
+                },
+            };
+            transition_delivery(None, event).expect("a form starts a delivery")
+        };
+        Ok((thread_id, rec.to_view()))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (tid, view) = row?;
+        out.insert(tid, view);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
