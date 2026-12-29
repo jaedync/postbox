@@ -883,6 +883,12 @@ function buildFilterSearchParams(filter, since, timeoutMs) {
 }
 
 const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
+// Node schedules delays outside the signed 32-bit range after just 1 ms.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+function sseTimeout(value, fallback) {
+  return Number.isInteger(value) && value > 0 && value <= MAX_TIMER_MS ? value : fallback;
+}
 
 /**
  * SSE watcher driven exclusively by the pure `connection.mjs` state machine.
@@ -900,13 +906,14 @@ export class PostboxWatcher extends EventEmitter {
   #retryTimer = null;
   #nextSubId = 1;
   #subscriptions = new Map();
+  #connectTimeoutMs;
   #idleTimeoutMs;
-  #idleTimer = null;
+  #streamTimer = null;
   #subscriptionCursor = null;
   #batchedReplay = true;
 
   /**
-   * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, filter?: Record<string, unknown> | null, since?: number | null }} options
+   * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, filter?: Record<string, unknown> | null, since?: number | null, connectTimeoutMs?: number, idleTimeoutMs?: number }} options
    */
   constructor(options) {
     super();
@@ -922,10 +929,10 @@ export class PostboxWatcher extends EventEmitter {
     this.#state = createConnectionState(options.initialCursor ?? null);
     // The server sends a keepalive comment about every 15 s. Silence for longer than this
     // means a half-open stream (for example after suspend or a NAT drop): reconnect with the cursor.
-    this.#idleTimeoutMs =
-      typeof options.idleTimeoutMs === "number" && options.idleTimeoutMs > 0
-        ? options.idleTimeoutMs
-        : DEFAULT_SSE_IDLE_TIMEOUT_MS;
+    this.#idleTimeoutMs = sseTimeout(options.idleTimeoutMs, DEFAULT_SSE_IDLE_TIMEOUT_MS);
+    this.#connectTimeoutMs = sseTimeout(
+      options.connectTimeoutMs, Math.min(DEFAULT_REQUEST_TIMEOUT_MS, this.#idleTimeoutMs),
+    );
   }
 
   /**
@@ -1235,7 +1242,9 @@ export class PostboxWatcher extends EventEmitter {
   #rebaseSubscriptions(headSeq) {
     if (!Number.isSafeInteger(headSeq) || headSeq < 0) return;
     this.#subscriptionCursor = headSeq;
+    const res = this.#res;
     this.emit("cursor_reset", headSeq);
+    if (this.#res !== res) return;
     if (this.#initialSince !== null && this.#initialSince > headSeq) this.#initialSince = headSeq;
     for (const entry of this.#subscriptions.values()) {
       this.#rebaseEntry(entry, headSeq);
@@ -1248,15 +1257,20 @@ export class PostboxWatcher extends EventEmitter {
     }
   }
 
-  #dispatch(event) {
+  #dispatch(event, afterCommit) {
     const prev = this.#state;
     const { state, effects } = transition(prev, event, {
       selfPrincipal: this.#selfPrincipal,
       backoff: this.#backoff,
     });
     this.#state = state;
+    // A synchronous reply or reset listener can restart the stream. It must resume at this cursor.
+    afterCommit?.();
+    if (this.#state !== state) return;
     if (state !== prev) {
       this.emit("state", state);
+      // A listener can stop or restart the watcher before the transport effect runs.
+      if (this.#state !== state) return;
     }
     for (const effect of effects) {
       this.#runEffect(effect);
@@ -1310,52 +1324,63 @@ export class PostboxWatcher extends EventEmitter {
     }
   }
 
-  #clearIdleTimer() {
-    if (this.#idleTimer !== null) {
-      clearTimeout(this.#idleTimer);
-      this.#idleTimer = null;
-    }
+  #failStream(req, error) {
+    if (this.#req !== req || (this.#state.kind !== "Live" && this.#state.kind !== "Connecting")) return;
+    this.#closeActiveStream();
+    this.#dispatch({ type: "ERROR", error, now: Date.now() });
   }
 
-  #armIdleTimer(req) {
-    this.#clearIdleTimer();
-    this.#idleTimer = setTimeout(() => {
-      this.#idleTimer = null;
-      if (this.#req !== req) return;
-      this.#closeActiveStream();
-      this.#dispatch({ type: "ERROR", error: "SSE idle timeout", now: Date.now() });
-    }, this.#idleTimeoutMs);
-    if (typeof this.#idleTimer.unref === "function") {
-      this.#idleTimer.unref();
-    }
+  #clearStreamTimer() {
+    clearTimeout(this.#streamTimer);
+    this.#streamTimer = null;
+  }
+
+  #armStreamTimer(req) {
+    this.#clearStreamTimer();
+    const connecting = this.#state.kind === "Connecting";
+    this.#streamTimer = setTimeout(() => {
+      this.#failStream(req, connecting ? "SSE connect timeout" : "SSE idle timeout");
+    }, connecting ? this.#connectTimeoutMs : this.#idleTimeoutMs);
+    this.#streamTimer.unref?.();
   }
 
   #closeActiveStream() {
-    this.#clearIdleTimer();
-    // Keep a no-op error listener after destroy: an aborted socket emits "socket hang up".
-    const swallowAbort = () => {};
-    if (this.#res) {
-      this.#res.removeAllListeners();
-      this.#res.on("error", swallowAbort);
-      this.#res.destroy();
-      this.#res = null;
+    this.#clearStreamTimer();
+    // Invalidate both identities before destroy() can emit more error or close events.
+    const req = this.#req;
+    const res = this.#res;
+    this.#req = null;
+    this.#res = null;
+    res?.destroy();
+    req?.destroy();
+  }
+
+  #notifyFrame(res, { payload, id }, headerReset) {
+    // Any synchronous listener can replace the stream and its subscriptions.
+    if (
+      payload?.kind === "resync" && payload.reason === "cursor_reset" &&
+      Number.isSafeInteger(payload.head_seq) && payload.head_seq >= 0 && payload.head_seq !== headerReset
+    ) {
+      this.#rebaseSubscriptions(payload.head_seq);
+      if (this.#res !== res) return;
+    } else if (Number.isSafeInteger(payload?.seq) && payload.seq >= 0) {
+      this.#subscriptionCursor = Math.max(this.#subscriptionCursor ?? 0, payload.seq);
     }
-    if (this.#req) {
-      // destroy() can emit ECONNRESET on the next tick before socket assignment.
-      // Keep the guarded error listener until the request closes.
-      const req = this.#req;
-      this.#req = null;
-      req.destroy();
+    if (payload?.kind === "resync" && Number.isSafeInteger(payload.missed) && payload.missed > 0) {
+      this.emit("replay_error", new Error("Stream missed " + payload.missed + " events"), "stream");
+      if (this.#res !== res) return;
     }
+    this.emit("event", payload, id);
+    if (this.#res !== res) return;
+    const matchedCount = this.#deliverToSubscriptions(payload);
+    if (matchedCount === 0 && payload?.kind === "ask_failed") this.emit("ask_failed", payload);
   }
 
   #openSse(cursor) {
     this.#closeActiveStream();
-    const params = buildFilterSearchParams(
-      this.#filter,
-      cursor ? null : this.#initialSince,
-      null,
-    );
+    const since = cursor ? null : this.#initialSince;
+    const requested = cursor ?? this.#initialSince ?? this.#subscriptionCursor;
+    const params = buildFilterSearchParams(this.#filter, since, null);
     const qs = params.toString();
     const url = new URL(qs ? `/api/events?${qs}` : "/api/events", this.#baseUrl);
     const mod = url.protocol === "https:" ? https : http;
@@ -1367,11 +1392,9 @@ export class PostboxWatcher extends EventEmitter {
     if (this.#token) {
       headers.Authorization = `Bearer ${this.#token}`;
     }
-    if (cursor) {
-      headers["Last-Event-ID"] = cursor;
-    } else if (this.#initialSince === null && this.#subscriptionCursor !== null) {
+    if (since === null && requested !== null) {
       // Bridge the gap between the journal head check, initial /wait replay and SSE connect.
-      headers["Last-Event-ID"] = String(this.#subscriptionCursor);
+      headers["Last-Event-ID"] = String(requested);
     }
 
     const req = mod.request(url, { method: "GET", headers }, (res) => {
@@ -1379,88 +1402,59 @@ export class PostboxWatcher extends EventEmitter {
         res.destroy();
         return;
       }
+      this.#clearStreamTimer();
+      this.#res = res;
+      const fail = (error) => {
+        if (this.#res === res) this.#failStream(req, error);
+      };
+      res.on("end", () => fail("SSE stream ended"));
+      res.on("error", (err) => fail(err.message));
+      res.on("close", () => fail("SSE stream closed prematurely"));
       if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-        const status = res.statusCode ?? 0;
-        res.resume();
-        this.#closeActiveStream();
-        this.#dispatch({ type: "ERROR", error: `SSE HTTP ${status}`, now: Date.now() });
+        fail(`SSE HTTP ${res.statusCode ?? 0}`);
         return;
       }
 
-      this.#res = res;
       res.setEncoding("utf8");
       const baseline = res.headers["x-postbox-cursor"];
       const initial = typeof baseline === "string" && /^[0-9]+$/.test(baseline) ? baseline : null;
       // A disconnect may arrive before the reset control frame.
-      const requested = cursor ?? this.#initialSince;
-      let headerReset = initial !== null && Number(requested) > Number(initial) ? Number(initial) : null;
-      if (headerReset !== null) this.#rebaseSubscriptions(headerReset);
-      this.#dispatch({ type: "CONNECTED", transport: "http", cursor: initial ?? cursor });
+      let headerReset = requested !== null && initial !== null && Number(requested) > Number(initial)
+        ? Number(initial) : null;
+      this.#dispatch({ type: "CONNECTED", transport: "http", cursor: initial ?? cursor }, () => {
+        if (headerReset !== null) this.#rebaseSubscriptions(headerReset);
+      });
+      if (this.#res !== res) return;
       for (const entry of this.#subscriptions.values()) void this.#startReplay(entry);
-      this.#armIdleTimer(req);
+      this.#armStreamTimer(req);
 
       let buffer = "";
       res.on("data", (chunk) => {
-        this.#armIdleTimer(req);
+        if (this.#res !== res) return;
+        this.#armStreamTimer(req);
         buffer += chunk;
         let sepIdx = buffer.search(/\r?\n\r?\n/);
-        while (sepIdx !== -1) {
+        while (this.#res === res && sepIdx !== -1) {
           const block = buffer.slice(0, sepIdx);
           const sepMatch = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
           buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
           const parsed = parseSseBlock(block);
           if (parsed) {
-            if (
-              parsed.payload?.kind === "resync" &&
-              parsed.payload?.reason === "cursor_reset" &&
-              Number.isSafeInteger(parsed.payload?.head_seq) && parsed.payload.head_seq >= 0 &&
-              parsed.payload.head_seq !== headerReset
-            ) {
-              this.#rebaseSubscriptions(parsed.payload.head_seq);
-              this.#subscriptionCursor = parsed.payload.head_seq;
-            } else if (Number.isSafeInteger(parsed.payload?.seq) && parsed.payload.seq >= 0) {
-              this.#subscriptionCursor = Math.max(this.#subscriptionCursor ?? 0, parsed.payload.seq);
-            }
-            if (parsed.payload?.kind === "resync" && Number.isSafeInteger(parsed.payload.missed) && parsed.payload.missed > 0) {
-              this.emit("replay_error", new Error("Stream missed " + parsed.payload.missed + " events"), "stream");
-            }
+            this.#dispatch(
+              { type: "EVENT_RECEIVED", eventId: parsed.id, event: parsed.payload },
+              () => this.#notifyFrame(res, parsed, headerReset),
+            );
             headerReset = null;
-            this.emit("event", parsed.payload, parsed.id);
-            const matchedCount = this.#deliverToSubscriptions(parsed.payload);
-            if (matchedCount === 0 && parsed.payload?.kind === "ask_failed") {
-              this.emit("ask_failed", parsed.payload);
-            }
-            this.#dispatch({
-              type: "EVENT_RECEIVED",
-              eventId: parsed.id,
-              event: parsed.payload,
-            });
           }
           sepIdx = buffer.search(/\r?\n\r?\n/);
-        }
-      });
-
-      res.on("end", () => {
-        if (this.#state.kind === "Live" || this.#state.kind === "Connecting") {
-          this.#closeActiveStream();
-          this.#dispatch({ type: "ERROR", error: "SSE stream ended", now: Date.now() });
-        }
-      });
-
-      res.on("error", (err) => {
-        if (this.#state.kind === "Live" || this.#state.kind === "Connecting") {
-          this.#closeActiveStream();
-          this.#dispatch({ type: "ERROR", error: err.message, now: Date.now() });
         }
       });
     });
 
     this.#req = req;
-    req.on("error", (err) => {
-      if (this.#req !== req) return;
-      this.#closeActiveStream();
-      this.#dispatch({ type: "ERROR", error: err.message, now: Date.now() });
-    });
+    req.on("error", (err) => this.#failStream(req, err.message));
+    // A socket timeout alone cannot bound DNS, TCP, TLS and the wait for response headers.
+    this.#armStreamTimer(req);
     req.end();
   }
 }
@@ -2360,7 +2354,7 @@ export class PostboxClient extends EventEmitter {
 
   /**
    * Create a live SSE watcher connected to `/api/events`.
-   * @param {{ selfPrincipal?: string | null, initialCursor?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, filter?: Record<string, unknown> | null, since?: number | null }} [opts]
+   * @param {{ selfPrincipal?: string | null, initialCursor?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, filter?: Record<string, unknown> | null, since?: number | null, connectTimeoutMs?: number, idleTimeoutMs?: number }} [opts]
    */
   createWatcher(opts = {}) {
     const defaultSelf = [this.canonicalPrincipal, this.peer, this.principal].filter(
@@ -2374,7 +2368,8 @@ export class PostboxClient extends EventEmitter {
       initialCursor: opts.initialCursor ?? null,
       filter: opts.filter ?? null,
       since: opts.since ?? null,
-      ...(typeof opts.idleTimeoutMs === "number" ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
+      connectTimeoutMs: opts.connectTimeoutMs,
+      idleTimeoutMs: opts.idleTimeoutMs,
     });
   }
 
