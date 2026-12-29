@@ -1,4 +1,4 @@
-// crates/postbox-server/src/events.rs at 9577fbee789d063c4355401bd463ae3f5d9a9135.
+// crates/postbox-server/src/events.rs at 2d3e3f42215897d5ab9f391937313c582cc71463.
 // Section references below use this file unless they name another source.
 module eventsSseWait {
   type Fixture = Stream | Poll | Deadline | Bytes | Ceiling | Filters | Machine | Slots | Grace | Owners | Recorded | Expiry
@@ -88,7 +88,7 @@ module eventsSseWait {
       counts: p.counts.setBy(principal(i), n => n - 1),
       refs: if (k < 0) p.refs else p.refs.setBy(k, n => n - 1) }
   }
-  // 956-986, 1406-1428, 1510-1537, 1957-1961, 2631-2654, 2877-2894. Failed registration drops the slot.
+  // 956-986, 1406-1428, 1510-1537, 1957-1961, 2631-2654, 2899-2916. Failed registration drops the slot.
   action reserve(i: int): bool = {
     val p = s.pool
     val k = key(i)
@@ -106,7 +106,7 @@ module eventsSseWait {
       record(afterOpen, status, [], 0, status == expected),
     }
   }
-  // 885-920, 2953-2957. An SSE drop includes the task observing tx.closed().
+  // 885-920, 2975-2979. An SSE drop includes the task observing tx.closed().
   action remove(i: int): bool = all {
     s.fixture == Slots, s.pool.active.contains(i),
     commit({ ...s, pool: release(s.pool, i) },
@@ -158,7 +158,7 @@ module eventsSseWait {
     val floor = if (w.ring.length() == 0) w.head + 1 else w.ring.head()
     if (floor > c + 1) floor - c - 1 else 0
   }
-  // 1949-2014, 2180-2188, 2635-2654, 2888-2919. Last-Event-ID overrides the URL.
+  // 1949-2014, 2180-2188, 2635-2654, 2910-2941. Last-Event-ID overrides the URL.
   // Modes: absent, zero, at head, ahead, valid header over ahead, invalid header, previous.
   pure def url(m: int, h: int): int =
     if (m == 0 or m == 2) h else if (m == 3 or m == 4) h + 1
@@ -184,7 +184,7 @@ module eventsSseWait {
           and (c > s.head) == (requested > s.head)),
     }
   }
-  // 1118-1157, 2671-2722, 2936-2994. Drain a ready prefix with no intervening writer.
+  // 1118-1157, 2669-2744, 2958-3016. Drain a ready prefix with no intervening writer.
   // Tokio sync/broadcast.rs:1334-1354,1424-1427. Lag replaces rx at the locked snapshot.
   action pump = {
     val behind = s.rx.length() > CAP
@@ -205,12 +205,12 @@ module eventsSseWait {
         out == expected and loss == lost),
     }
   }
-  // 2693-2698, 2813-2827. The 408 response preserves the last consumed cursor and reset flag.
+  // 2714-2720, 2835-2849. The 408 response preserves the last consumed cursor and reset flag.
   action expire = all {
     s.fixture == Deadline, s.phase == Waiting,
     commit({ ...s, phase: TimedOut, pool: release(s.pool, 2) }, Expired),
   }
-  // 885-898, 2631-2633, 2922-2923, 2956. A wait future or SSE body can drop before consumption.
+  // 885-898, 2631-2633, 2944-2945, 2978. A wait future or SSE body can drop before consumption.
   action disconnect = all {
     flow(s.fixture), connected(s),
     commit({ ...s, phase: Closed, pool: release(s.pool, 2), pending: [], rx: [], due: [] }, Dropped),
@@ -271,7 +271,7 @@ module eventsSseWait {
     }
   }
 
-  // 1957-1973, 2103-2132, 2693-2698. Timeout arms grace before Drop removes the active key.
+  // 1957-1973, 2103-2132, 2714-2720. Timeout arms grace before Drop removes the active key.
   action watch = all {
     Set(Grace, Expiry).contains(s.fixture), s.phase == Subscribing,
     commit({ ...s, pool: acquire(s.pool, 0), phase: Waiting }, Opened),
@@ -307,7 +307,7 @@ module eventsSseWait {
         phase: Waiting, pool: acquire(s.pool, 3) }, Accepted),
     }
   }
-  // 426-454, 1755-1781, 2693-2722. An unrelated responder publishes a watcher-only reply.
+  // 426-454, 1755-1781, 2714-2744. An unrelated responder publishes a watcher-only reply.
   // There are no durable participants. Both delivery paths depend on the owner record.
   action answer = all {
     s.fixture == Owners, s.phase == Waiting,
