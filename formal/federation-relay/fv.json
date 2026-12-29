@@ -1,0 +1,688 @@
+{
+  "spec": "federationRelay.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "positiveAck",
+    "expiredIdFenced",
+    "oneFlight",
+    "busyConflict",
+    "missingRetry",
+    "targetSnapshot",
+    "stableFlight",
+    "abortRestores",
+    "retryClass",
+    "refusalCloses",
+    "replyCommits",
+    "expiryScope",
+    "correlationReserved",
+    "noDuplicateAsk",
+    "oncePerSend",
+    "sendReceipt",
+    "drainExact",
+    "noLostCursor",
+    "headMonotone",
+    "terminalStable",
+    "rejectLate",
+    "timeoutCloses",
+    "cancelOnFailure",
+    "waitResult",
+    "rejectCycle",
+    "failOffline",
+    "removalCloses"
+  ],
+  "syncCommit": "2ab352a023b866c835ef0d4e746b76b6ad20d501",
+  "covers": [
+    {
+      "path": "crates/postbox-server/src/federation/relay.rs",
+      "what": "143-187,229-280,409-476,478-587,615-935,937-990,992-1015,1017-1065,1067-1226,1251-1354: lookup, dispatch, correlation, cursors, retry, receipt and guard drop"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/forward.rs",
+      "what": "25-30,71-128,159-201,215-248,266-332,432-448,478-702: receive, replay keys, return reservation, expiry and local completion"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/http_client.rs",
+      "what": "214-268,276-306,381-388,464-569: response status, headers, redirect policy and one pinned HTTP request"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/types.rs",
+      "what": "249-284,384-403,481-519,554-580: presence, return phase, route and envelopes"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/peers.rs",
+      "what": "77-107,242-289,303-388,397-435,515-531,541-547,599-632,686-687,689-748,1397-1580,1584-1646: inbox, directory, disconnect and route removal"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/state.rs",
+      "what": "177-191,207-313,342-373,656-692: inbox, expiry, resolution, route reload and snapshots"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/validation.rs",
+      "what": "138-145,741-764,845-929: peer normalization and loopback endpoint checks"
+    },
+    {
+      "path": "crates/postbox-server/src/lib.rs",
+      "what": "53-58,173-276,1566-1607: wall clock, hub construction and HTTP router"
+    },
+    {
+      "path": "crates/postbox-server/src/liveness.rs",
+      "what": "21-24,173-232,234-252,332-510,542-592,625-730,736-828,891-902,920-950,1003-1018: wait graph, resolution, deadlines and failure publication"
+    },
+    {
+      "path": "crates/postbox-server/src/events.rs",
+      "what": "1200-1268,1270-1345,1370-1376,1807-1934,1940-2014: traffic, head, journal publication and subscription"
+    },
+    {
+      "path": "crates/postbox-store/src/remote_routes.rs",
+      "what": "80-152: SQLite upsert, deletion, startup and lookup"
+    },
+    {
+      "path": "crates/postbox-store/src/activity.rs",
+      "what": "635-743,843-855,900-997,1015-1025,1118-1120: message and reply rows, failure and lookup"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/mod.rs",
+      "what": "81-96: relay HTTP routes"
+    },
+    {
+      "path": "crates/postbox-store/src/lib.rs",
+      "what": "890-900,923-1045: SQLite journal head, publication transaction and replay window"
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "F1: a redirect completes a POST without acceptance.",
+      "expect": {
+        "violates": "positiveAck"
+      }
+    },
+    {
+      "name": "at-sync-expiry",
+      "why": "F2: an inbound duplicate can install a new route during expiry.",
+      "expect": {
+        "violates": "expiredIdFenced"
+      }
+    },
+    {
+      "name": "at-sync-other",
+      "why": "Check the remaining properties on the production transitions.",
+      "invariants": [
+        "oneFlight",
+        "busyConflict",
+        "missingRetry",
+        "targetSnapshot",
+        "stableFlight",
+        "abortRestores",
+        "retryClass",
+        "refusalCloses",
+        "replyCommits",
+        "expiryScope",
+        "correlationReserved",
+        "noDuplicateAsk",
+        "oncePerSend",
+        "sendReceipt",
+        "drainExact",
+        "noLostCursor",
+        "headMonotone",
+        "terminalStable",
+        "rejectLate",
+        "timeoutCloses",
+        "cancelOnFailure",
+        "waitResult",
+        "rejectCycle",
+        "failOffline",
+        "removalCloses"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "at-sync-replay",
+      "why": "Use the explicit sweep API in CI. The manual probe covers the wall clock path.",
+      "replace": [
+        {
+          "from": "val WALL_CLOCK = true",
+          "to": "val WALL_CLOCK = false"
+        }
+      ],
+      "invariants": [
+        "expiredIdFenced",
+        "oneFlight",
+        "busyConflict",
+        "missingRetry",
+        "targetSnapshot",
+        "stableFlight",
+        "abortRestores",
+        "retryClass",
+        "refusalCloses",
+        "replyCommits",
+        "expiryScope",
+        "correlationReserved",
+        "noDuplicateAsk",
+        "oncePerSend",
+        "sendReceipt",
+        "drainExact",
+        "noLostCursor",
+        "headMonotone",
+        "terminalStable",
+        "rejectLate",
+        "timeoutCloses",
+        "cancelOnFailure",
+        "waitResult",
+        "rejectCycle",
+        "failOffline",
+        "removalCloses"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fixed",
+      "why": "Require HTTP success. Record expiry before checking the ID under the same lock.",
+      "replace": [
+        {
+          "from": "val ACCEPT_REDIRECT = true",
+          "to": "val ACCEPT_REDIRECT = false"
+        },
+        {
+          "from": "val MARK_BEFORE_REUSE = false",
+          "to": "val MARK_BEFORE_REUSE = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-accept-error",
+      "base": "fixed",
+      "mirrors": "relay.rs:464: accept error",
+      "replace": [
+        {
+          "from": "code < 300 or",
+          "to": "code < 501 or"
+        }
+      ],
+      "expect": {
+        "violates": "positiveAck"
+      }
+    },
+    {
+      "name": "mutant-forget-expiry",
+      "base": "fixed",
+      "mirrors": "forward.rs:543: forget expiry",
+      "replace": [
+        {
+          "from": "s.route != Absent or terminal(s)",
+          "to": "s.route != Absent or s.life == Replied or s.life == Cancelled"
+        }
+      ],
+      "expect": {
+        "violates": "expiredIdFenced"
+      }
+    },
+    {
+      "name": "mutant-skip-reservation",
+      "base": "fixed",
+      "mirrors": "relay.rs:1321: skip reservation",
+      "replace": [
+        {
+          "from": "route:InFlight, job:Posting",
+          "to": "route:Pending, job:Posting"
+        }
+      ],
+      "expect": {
+        "violates": "oneFlight"
+      }
+    },
+    {
+      "name": "mutant-busy-as-missing",
+      "base": "fixed",
+      "mirrors": "relay.rs:1192: busy as missing",
+      "replace": [
+        {
+          "from": "s.route == InFlight) record(Begin, 0, s, 409",
+          "to": "s.route == InFlight) record(Begin, 0, s, 404"
+        }
+      ],
+      "expect": {
+        "violates": "busyConflict"
+      }
+    },
+    {
+      "name": "mutant-missing-as-gone",
+      "base": "fixed",
+      "mirrors": "relay.rs:1201: missing as gone",
+      "replace": [
+        {
+          "from": "target == Down) record(Begin, 0, s, 502",
+          "to": "target == Down) record(Begin, 0, s, 404"
+        }
+      ],
+      "expect": {
+        "violates": "missingRetry"
+      }
+    },
+    {
+      "name": "mutant-discard-pin",
+      "base": "fixed",
+      "mirrors": "relay.rs:1308: discard pin",
+      "replace": [
+        {
+          "from": "val target = if (s.fixture == Pinned) First else s.link",
+          "to": "val target = s.link"
+        }
+      ],
+      "expect": {
+        "violates": "targetSnapshot"
+      }
+    },
+    {
+      "name": "mutant-abort-stuck",
+      "base": "fixed",
+      "mirrors": "relay.rs:1268: abort stuck",
+      "replace": [
+        {
+          "from": "if (s.route == InFlight) Pending",
+          "to": "if (s.route == InFlight) InFlight"
+        }
+      ],
+      "expect": {
+        "violates": "abortRestores"
+      }
+    },
+    {
+      "name": "mutant-refuse-401",
+      "base": "fixed",
+      "mirrors": "relay.rs:468: refuse 401",
+      "replace": [
+        {
+          "from": "Set(401, 403, 408, 429)",
+          "to": "Set(403, 408, 429)"
+        }
+      ],
+      "expect": {
+        "violates": "retryClass"
+      }
+    },
+    {
+      "name": "mutant-refuse-403",
+      "base": "fixed",
+      "mirrors": "relay.rs:468: refuse 403",
+      "replace": [
+        {
+          "from": "Set(401, 403, 408, 429)",
+          "to": "Set(401, 408, 429)"
+        }
+      ],
+      "expect": {
+        "violates": "retryClass"
+      }
+    },
+    {
+      "name": "mutant-refuse-408",
+      "base": "fixed",
+      "mirrors": "relay.rs:468: refuse 408",
+      "replace": [
+        {
+          "from": "Set(401, 403, 408, 429)",
+          "to": "Set(401, 403, 429)"
+        }
+      ],
+      "expect": {
+        "violates": "retryClass"
+      }
+    },
+    {
+      "name": "mutant-refuse-429",
+      "base": "fixed",
+      "mirrors": "relay.rs:468: refuse 429",
+      "replace": [
+        {
+          "from": "Set(401, 403, 408, 429)",
+          "to": "Set(401, 403, 408)"
+        }
+      ],
+      "expect": {
+        "violates": "retryClass"
+      }
+    },
+    {
+      "name": "mutant-refuse-server",
+      "base": "fixed",
+      "mirrors": "relay.rs:468: refuse server",
+      "replace": [
+        {
+          "from": "and code < 500",
+          "to": "and code <= 500"
+        }
+      ],
+      "expect": {
+        "violates": "retryClass"
+      }
+    },
+    {
+      "name": "mutant-retry-refusal",
+      "base": "fixed",
+      "mirrors": "relay.rs:1131: retry refusal",
+      "replace": [
+        {
+          "from": "else if (refused(code))",
+          "to": "else if (false)"
+        }
+      ],
+      "expect": {
+        "violates": "refusalCloses"
+      }
+    },
+    {
+      "name": "mutant-skip-success",
+      "base": "fixed",
+      "mirrors": "relay.rs:1166: skip success",
+      "replace": [
+        {
+          "from": "route:Absent, life:Replied",
+          "to": "route:Absent, life:Fresh"
+        }
+      ],
+      "expect": {
+        "violates": "replyCommits"
+      }
+    },
+    {
+      "name": "mutant-expire-flight",
+      "base": "fixed",
+      "mirrors": "state.rs:229: expire flight",
+      "replace": [
+        {
+          "from": "if (s.route == Pending) record(Sweep",
+          "to": "if (s.route != Absent) record(Sweep"
+        }
+      ],
+      "expect": {
+        "violates": "expiryScope"
+      }
+    },
+    {
+      "name": "mutant-reuse-id",
+      "base": "fixed",
+      "mirrors": "relay.rs:752: reuse id",
+      "replace": [
+        {
+          "from": "val reserved = s.route != Absent or s.life != Fresh",
+          "to": "val reserved = s.life != Fresh"
+        }
+      ],
+      "expect": {
+        "violates": "correlationReserved"
+      }
+    },
+    {
+      "name": "mutant-forget-route",
+      "base": "fixed",
+      "mirrors": "forward.rs:552: forget route",
+      "replace": [
+        {
+          "from": "val taken = s.route != Absent or terminal(s)",
+          "to": "val taken = terminal(s)"
+        }
+      ],
+      "expect": {
+        "violates": "noDuplicateAsk"
+      }
+    },
+    {
+      "name": "mutant-forget-send",
+      "base": "fixed",
+      "mirrors": "forward.rs:291: forget send",
+      "replace": [
+        {
+          "from": "if (s.remoteHead > 0)",
+          "to": "if (false)"
+        }
+      ],
+      "expect": {
+        "violates": "oncePerSend"
+      }
+    },
+    {
+      "name": "mutant-omit-receipt",
+      "base": "fixed",
+      "mirrors": "relay.rs:530: omit receipt",
+      "replace": [
+        {
+          "from": "sent:s.sent+1",
+          "to": "sent:s.sent"
+        }
+      ],
+      "expect": {
+        "violates": "sendReceipt"
+      }
+    },
+    {
+      "name": "mutant-drain-ended",
+      "base": "fixed",
+      "mirrors": "peers.rs:386: drain ended",
+      "replace": [
+        {
+          "from": "s.queued and not(terminal(s))",
+          "to": "s.queued"
+        }
+      ],
+      "expect": {
+        "violates": "drainExact"
+      }
+    },
+    {
+      "name": "mutant-late-cursor",
+      "base": "fixed",
+      "mirrors": "relay.rs:927: late cursor",
+      "replace": [
+        {
+          "from": "end, 202, s.cursor",
+          "to": "end, 202, s.head"
+        }
+      ],
+      "expect": {
+        "violates": "noLostCursor"
+      }
+    },
+    {
+      "name": "mutant-head-reset",
+      "base": "fixed",
+      "mirrors": "lib.rs:208: head reset",
+      "replace": [
+        {
+          "from": "...s, restarted:true",
+          "to": "...s, restarted:true, head:0"
+        }
+      ],
+      "expect": {
+        "violates": "headMonotone"
+      }
+    },
+    {
+      "name": "mutant-overwrite-terminal",
+      "base": "fixed",
+      "mirrors": "liveness.rs:570: overwrite terminal",
+      "replace": [
+        {
+          "from": "else record(Answer, 0, s, 404, 0)",
+          "to": "else record(Answer, 0, { ...s, life:Replied }, 404, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "terminalStable"
+      }
+    },
+    {
+      "name": "mutant-late-status",
+      "base": "fixed",
+      "mirrors": "relay.rs:1220: late status",
+      "replace": [
+        {
+          "from": "else record(Answer, 0, s, 404, 0)",
+          "to": "else record(Answer, 0, s, if (s.fixture == Local) 409 else 404, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "rejectLate"
+      }
+    },
+    {
+      "name": "mutant-late-deadline",
+      "base": "fixed",
+      "mirrors": "liveness.rs:752: late deadline",
+      "replace": [
+        {
+          "from": "failWait(s, Timeout), 0, 1",
+          "to": "s, 0, 0"
+        }
+      ],
+      "expect": {
+        "violates": "timeoutCloses"
+      }
+    },
+    {
+      "name": "mutant-leave-wait",
+      "base": "fixed",
+      "mirrors": "relay.rs:870: leave wait",
+      "replace": [
+        {
+          "from": "failWait(end, Cancelled), 502",
+          "to": "end, 502"
+        }
+      ],
+      "expect": {
+        "violates": "cancelOnFailure"
+      }
+    },
+    {
+      "name": "mutant-timeout-status",
+      "base": "fixed",
+      "mirrors": "relay.rs:998: timeout status",
+      "replace": [
+        {
+          "from": "if (l == Timeout) 504",
+          "to": "if (l == Timeout) 502"
+        }
+      ],
+      "expect": {
+        "violates": "waitResult"
+      }
+    },
+    {
+      "name": "mutant-cycle-status",
+      "base": "fixed",
+      "mirrors": "relay.rs:807: cycle status",
+      "replace": [
+        {
+          "from": "reverse:true, head:s.head+1 }, 409",
+          "to": "reverse:true, head:s.head+1 }, 400"
+        }
+      ],
+      "expect": {
+        "violates": "rejectCycle"
+      }
+    },
+    {
+      "name": "mutant-offline-status",
+      "base": "fixed",
+      "mirrors": "relay.rs:1000: offline status",
+      "replace": [
+        {
+          "from": "failWait(s, Offline), 503",
+          "to": "failWait(s, Offline), 404"
+        }
+      ],
+      "expect": {
+        "violates": "failOffline"
+      }
+    },
+    {
+      "name": "mutant-orphan-wait",
+      "base": "fixed",
+      "mirrors": "peers.rs:1616: orphan wait",
+      "replace": [
+        {
+          "from": "val fails = s.life == Waiting",
+          "to": "val fails = s.life == Waiting and s.fixture == Local"
+        }
+      ],
+      "expect": {
+        "violates": "removalCloses"
+      }
+    },
+    {
+      "name": "mutant-stale-finish",
+      "base": "fixed",
+      "mirrors": "relay.rs:1173: stale finish",
+      "replace": [
+        {
+          "from": "...end, route:Absent, life:Replied",
+          "to": "...end, link:Down, route:Absent, life:Replied"
+        }
+      ],
+      "expect": {
+        "violates": "stableFlight"
+      }
+    },
+    {
+      "name": "mutant-retarget-flight",
+      "base": "fixed",
+      "mirrors": "peers.rs:632: also replace the captured endpoint of an active POST on registration",
+      "replace": [
+        {
+          "from": "{ ...s, link:Second }",
+          "to": "{ ...s, link:Second, wire:if (active(s)) Second else s.wire }"
+        }
+      ],
+      "expect": {
+        "violates": "stableFlight"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync-replay",
+    "out": "traces.itf.jsonl.gz",
+    "n": 200,
+    "steps": 18,
+    "seed": "0x5eedf3",
+    "witnesses": [
+      "witnessRedirect",
+      "witnessSendRedirect",
+      "witnessAskRedirect",
+      "witnessExpiredRepeat",
+      "witnessBusy",
+      "witnessCollision",
+      "witnessRetry",
+      "witnessMissing",
+      "witnessSwap",
+      "witnessCaptured",
+      "witnessReconnected",
+      "witnessAborted",
+      "witnessExpired",
+      "witnessOverTTL",
+      "witnessAckLost",
+      "witnessReplay",
+      "witnessReload",
+      "witnessSend",
+      "witnessInbox",
+      "witnessFiltered",
+      "witnessEarly",
+      "witnessResolution",
+      "witnessTimeout",
+      "witnessOffline",
+      "witnessLocal",
+      "witnessCycle",
+      "witnessCancel",
+      "witnessRemoved",
+      "witnessReply200",
+      "witnessReply400",
+      "witnessReply401",
+      "witnessReply403",
+      "witnessReply408",
+      "witnessReply409",
+      "witnessReply429",
+      "witnessReply500",
+      "witnessReply503"
+    ]
+  }
+}
