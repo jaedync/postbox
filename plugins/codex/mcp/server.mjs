@@ -261,31 +261,35 @@ export const REGISTRATION_PHASES = Object.freeze([
 ]);
 
 export function createRegistrationState() {
-  return Object.freeze({ phase: "Idle", failures: 0 });
+  return Object.freeze({ phase: "Idle", failures: 0, registrationGen: 0 });
 }
 
 /** Single pure transition function for {@link REGISTRATION_PHASES}. */
 export function transitionRegistrationState(state, event) {
-  const { phase } = state;
+  const { phase, registrationGen } = state;
   if (phase === "Closed") return state;
+  // A reconnect can reuse the same connection. Only the active attempt owns its callbacks.
+  if (event.type !== "ATTEMPT" && event.type !== "SHUTDOWN" && event.registrationGen !== registrationGen) {
+    return state;
+  }
   switch (event.type) {
     case "SHUTDOWN":
-      return Object.freeze({ phase: "Closed", failures: 0 });
+      return Object.freeze({ phase: "Closed", failures: 0, registrationGen });
     case "ATTEMPT":
       if (phase === "Registering" || phase === "Online") return state;
-      return Object.freeze({ phase: "Registering", failures: state.failures });
+      return Object.freeze({ phase: "Registering", failures: state.failures, registrationGen: registrationGen + 1 });
     case "REGISTERED":
-      return phase === "Registering" ? Object.freeze({ phase: "Online", failures: 0 }) : state;
+      return phase === "Registering" ? Object.freeze({ phase: "Online", failures: 0, registrationGen }) : state;
     case "FORGOTTEN":
-      return phase === "Online" ? createRegistrationState() : state;
+      return phase === "Online" ? Object.freeze({ phase: "Idle", failures: 0, registrationGen }) : state;
     case "ATTEMPT_FAILED":
     case "CONNECTION_LOST": {
-      const applies = phase === "Registering" || (phase === "Online" && event.type === "CONNECTION_LOST");
-      if (!applies) return state;
-      if (!event.transient) return Object.freeze({ phase: "Failed", failures: 0 });
+      const source = event.type === "ATTEMPT_FAILED" ? "Registering" : "Online";
+      if (phase !== source) return state;
+      if (!event.transient) return Object.freeze({ phase: "Failed", failures: 0, registrationGen });
       const failures = state.failures + 1;
       const delayMs = backoffDelayMs(failures, event.baseDelayMs, event.maxDelayMs);
-      return Object.freeze({ phase: "Backoff", failures, delayMs });
+      return Object.freeze({ phase: "Backoff", failures, delayMs, registrationGen });
     }
     default:
       return state;
@@ -1982,17 +1986,21 @@ export function createMcpRequestHandler(options = {}) {
     clientInfo: null,
     handle: null,
     conn: null,
-    registerPromise: null,
+    registerTask: null,
     registration: createRegistrationState(),
     heartbeatTimer: null,
   };
   const isOnline = () => session.registration.phase === "Online";
   const isClosed = () => session.registration.phase === "Closed";
 
-  // The reconnect timer belongs to the Backoff phase: each transition replaces or cancels it.
+  // Only Online owns a heartbeat, and only Backoff owns a reconnect timer.
   function moveRegistration(event) {
     const next = transitionRegistrationState(session.registration, event);
     if (next === session.registration) return false;
+    if (isOnline()) {
+      clearInterval(session.heartbeatTimer);
+      session.heartbeatTimer = null;
+    }
     session.registration = next;
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -2003,10 +2011,11 @@ export function createMcpRequestHandler(options = {}) {
     return true;
   }
 
-  function registrationFailed(type, err) {
+  function registrationFailed(type, err, registrationGen) {
     if (!autoRegister || session.deduplicated) return;
     const moved = moveRegistration({
       type,
+      registrationGen,
       transient: isTransientWaitError(err),
       baseDelayMs: options.reconnectBaseMs,
       maxDelayMs: options.reconnectMaxMs,
@@ -2025,16 +2034,30 @@ export function createMcpRequestHandler(options = {}) {
   }
 
   async function registerInBackground() {
-    moveRegistration({ type: "ATTEMPT" });
-    if (session.registration.phase !== "Registering") return;
-    try {
-      // Only a tool call may start a local daemon again: the user can have stopped it.
-      if (!session.conn && lastConn?.mode === "local" && !(await checkHealthz(lastConn.serverUrl)).ok) {
-        throw Object.assign(new Error("the local Postbox daemon is not running"), { code: "ECONNREFUSED" });
+    if (!moveRegistration({ type: "ATTEMPT" })) return;
+    const attempt = session.registration;
+    // A tool can resolve the connection and take over this attempt during the health check.
+    const preparing = () =>
+      session.registration === attempt && session.registerTask?.registrationGen !== attempt.registrationGen;
+    if (!session.conn && lastConn?.mode === "local") {
+      const ownsProbe = () => preparing() && !session.conn;
+      try {
+        // Only a tool call may restart a local daemon that the user stopped.
+        const health = await checkHealthz(lastConn.serverUrl);
+        if (!health.ok) {
+          throw Object.assign(new Error("the local Postbox daemon is not running"), { code: "ECONNREFUSED" });
+        }
+      } catch (err) {
+        if (ownsProbe()) registrationFailed("ATTEMPT_FAILED", err, attempt.registrationGen);
+        return;
       }
-      await ensureRegistered(await ensureConn());
+      if (!ownsProbe()) return;
+    }
+    try {
+      const conn = await ensureConn();
+      if (preparing()) await ensureRegistered(conn);
     } catch (err) {
-      registrationFailed("ATTEMPT_FAILED", err);
+      if (preparing()) registrationFailed("ATTEMPT_FAILED", err, attempt.registrationGen);
     }
   }
 
@@ -2124,8 +2147,8 @@ export function createMcpRequestHandler(options = {}) {
         session.workspaceCwd = rootPath;
         const nextName = resolveSessionDisplayName();
         const { harness, model } = resolveSessionMetadata();
-        if (!session.deduplicated && !isOnline() && session.registerPromise) {
-          await session.registerPromise.catch((err) =>
+        if (!session.deduplicated && !isOnline() && session.registerTask) {
+          await session.registerTask.promise.catch((err) =>
             logMcpWarning("in-flight registration failed before root heartbeat", err),
           );
         }
@@ -2163,11 +2186,11 @@ export function createMcpRequestHandler(options = {}) {
     }
   }
 
-  function startHeartbeat() {
-    if (session.heartbeatTimer || !autoRegister || session.deduplicated || isClosed()) return;
+  function startHeartbeat(registrationGen) {
+    const current = () => isOnline() && session.registration.registrationGen === registrationGen;
     session.heartbeatTimer = setInterval(() => {
       const activeConn = session.conn;
-      if (session.deduplicated || !isOnline() || !session.peer || !activeConn) return;
+      if (!current() || !session.peer || !activeConn) return;
       const displayName = resolveSessionDisplayName();
       const { harness, model } = resolveSessionMetadata();
       const body = { peer: session.peer };
@@ -2192,13 +2215,14 @@ export function createMcpRequestHandler(options = {}) {
         body,
         timeoutMs: 5_000,
       }).catch((err) => {
-        if (shouldInvalidateConn(err) && session.conn === activeConn) {
+        if (!current() || session.conn !== activeConn) return;
+        if (shouldInvalidateConn(err)) {
           session.conn = null;
-          registrationFailed("CONNECTION_LOST", err);
+          registrationFailed("CONNECTION_LOST", err, registrationGen);
+          return;
         }
         // After a hub restart the in-memory peer table is empty; re-register automatically on 403.
-        if (err?.status === 403 && !isClosed() && session.conn === activeConn) {
-          moveRegistration({ type: "FORGOTTEN" });
+        if (err?.status === 403 && moveRegistration({ type: "FORGOTTEN", registrationGen })) {
           void ensureRegistered(activeConn).catch((regErr) => logMcpWarning("heartbeat re-register failed", regErr));
         }
       });
@@ -2215,13 +2239,16 @@ export function createMcpRequestHandler(options = {}) {
     const { harness, model } = resolveSessionMetadata();
     session.conn = conn;
     if (!autoRegister || session.deduplicated || isOnline()) return;
-    moveRegistration({ type: "ATTEMPT" });
-    if (session.registerPromise) {
-      await session.registerPromise;
-      return;
-    }
-    session.registerPromise = (async () => {
+    // Background reconnects enter Registering before resolving the connection.
+    if (session.registration.phase !== "Registering" && !moveRegistration({ type: "ATTEMPT" })) return;
+    const attempt = session.registration;
+    const { registrationGen } = attempt;
+    if (session.registerTask?.registrationGen === registrationGen) return session.registerTask.promise;
+
+    // Install the owner before request construction, which can throw synchronously.
+    const promise = Promise.resolve().then(async () => {
       try {
+        if (session.registration !== attempt) return;
         const regBody = {
           peer: session.peer,
           cwd: effectiveCwd(),
@@ -2258,36 +2285,35 @@ export function createMcpRequestHandler(options = {}) {
           }).catch((err) => logMcpWarning("post-close disconnect failed", err));
           return;
         }
+        if (!moveRegistration({ type: "REGISTERED", registrationGen })) return;
         if (resp?.data?.address) {
           session.peer = resp.data.address;
         }
         if (resp?.data?.handle) {
           session.handle = resp.data.handle;
         }
-        if (moveRegistration({ type: "REGISTERED" })) reportedFailure = null;
-        startHeartbeat();
+        reportedFailure = null;
+        startHeartbeat(registrationGen);
       } catch (err) {
+        if (session.registration !== attempt) return;
         if (shouldInvalidateConn(err) && session.conn === conn) {
           session.conn = null;
         }
         // Keep tool calls usable even when hub is temporarily unreachable or read-scoped.
-        registrationFailed("ATTEMPT_FAILED", err);
+        registrationFailed("ATTEMPT_FAILED", err, registrationGen);
       } finally {
-        session.registerPromise = null;
+        if (session.registerTask?.registrationGen === registrationGen) session.registerTask = null;
       }
-    })();
-    await session.registerPromise;
+    });
+    session.registerTask = { registrationGen, promise };
+    return promise;
   }
 
   async function shutdown() {
     const wasOnline = isOnline();
     moveRegistration({ type: "SHUTDOWN" });
-    if (session.heartbeatTimer) {
-      clearInterval(session.heartbeatTimer);
-      session.heartbeatTimer = null;
-    }
-    if (session.registerPromise) {
-      await session.registerPromise.catch((err) => logMcpWarning("in-flight registration failed during shutdown", err));
+    if (session.registerTask) {
+      await session.registerTask.promise.catch((err) => logMcpWarning("in-flight registration failed during shutdown", err));
     }
     if (!session.deduplicated && wasOnline && session.conn && session.peer) {
       try {
@@ -2450,18 +2476,21 @@ export function createMcpRequestHandler(options = {}) {
                   },
                 }
               : validated;
+          const { registrationGen } = session.registration;
           try {
             const result = await executeTool(toolName, watchCursor, conn, session, effectiveCwd());
             return ok(result);
           } catch (err) {
-            if (shouldInvalidateConn(err) && session.conn === conn) {
+            if (session.conn !== conn) throw err;
+            if (shouldInvalidateConn(err) && session.registration.registrationGen === registrationGen) {
               session.conn = null;
-              registrationFailed("CONNECTION_LOST", err);
+              registrationFailed("CONNECTION_LOST", err, registrationGen);
             }
             // If the hub restarted and cleared its in-memory peer table, re-register once and retry.
             const peerOps = new Set(["postbox_send", "postbox_ask", "postbox_reply", "postbox_watch"]);
             if (err?.status === 403 && autoRegister && !session.deduplicated && !isClosed() && peerOps.has(toolName)) {
-              moveRegistration({ type: "FORGOTTEN" });
+              // A heartbeat may already have re-registered this connection. Reuse that attempt.
+              moveRegistration({ type: "FORGOTTEN", registrationGen });
               await ensureRegistered(conn);
               const retryResult = await executeTool(toolName, validated, conn, session, effectiveCwd());
               return ok(retryResult);

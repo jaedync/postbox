@@ -447,15 +447,26 @@ test("registration transitions stay in a closed set and backoff is capped", () =
   const queue = [createRegistrationState()];
   while (queue.length > 0) {
     const state = queue.pop();
-    const key = JSON.stringify(state);
+    // Generation numbers are unbounded. Only equality with the active attempt matters.
+    const key = JSON.stringify({ ...state, registrationGen: 0 });
     if (reached.has(key) || state.failures > 8) continue;
     reached.set(key, state);
     assert.ok(REGISTRATION_PHASES.includes(state.phase), key);
     assert.ok(Object.isFrozen(state));
+    assert.ok(Number.isSafeInteger(state.registrationGen));
     assert.equal(Number.isFinite(state.delayMs), state.phase === "Backoff", key);
     assert.ok((state.delayMs ?? 0) <= 20, key);
     for (const event of events) {
-      const next = transitionRegistrationState(state, event);
+      const { registrationGen } = state;
+      const next = transitionRegistrationState(state, { ...event, registrationGen });
+      const starts = event.type === "ATTEMPT" && ["Idle", "Failed", "Backoff"].includes(state.phase);
+      assert.equal(next.registrationGen, registrationGen + Number(starts), key);
+      if (["REGISTERED", "ATTEMPT_FAILED", "FORGOTTEN", "CONNECTION_LOST"].includes(event.type)) {
+        const stale = { ...event, registrationGen: registrationGen - 1 };
+        assert.equal(transitionRegistrationState(state, stale), state, event.type);
+        const source = ["REGISTERED", "ATTEMPT_FAILED"].includes(event.type) ? "Registering" : "Online";
+        assert.equal(next !== state, state.phase === source, event.type + " from " + key);
+      }
       if (state.phase === "Closed") assert.equal(next, state, "Closed is terminal");
       if (next.phase === "Online" && state.phase !== "Online") {
         assert.deepEqual([state.phase, event.type], ["Registering", "REGISTERED"]);

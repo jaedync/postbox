@@ -9,12 +9,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
-use postbox_server::federation::{HttpResponse, MAX_HTTP_RESPONSE_BYTES};
+use postbox_server::federation::HttpResponse;
 use postbox_store::sanitize_agent_display_name;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:7740";
+// CLI event envelopes can exceed the federation client's smaller response limit.
+const MAX_HTTP_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,7 +28,7 @@ pub enum RequestError {
     InvalidRequest(String),
     /// Transient transport, timeout, connection drop, or truncated response error (safe to retry).
     TransientTransport(String),
-    /// Non-retryable transport/TLS error (for example, certificate validation failure).
+    /// A TLS validation failure or response size violation cannot be fixed by a retry.
     PermanentTransport(String),
 }
 
@@ -932,7 +934,7 @@ pub async fn http_or_https_request_typed(
     if let Some(content_len) = resp.content_length()
         && content_len > MAX_HTTP_RESPONSE_BYTES
     {
-        return Err(RequestError::TransientTransport(format!(
+        return Err(RequestError::PermanentTransport(format!(
             "{method} {url} failed: response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
         )));
     }
@@ -944,7 +946,7 @@ pub async fn http_or_https_request_typed(
         .map_err(|e| classify_reqwest_error(method, url, e))?
     {
         if (raw.len().saturating_add(chunk.len()) as u64) > MAX_HTTP_RESPONSE_BYTES {
-            return Err(RequestError::TransientTransport(format!(
+            return Err(RequestError::PermanentTransport(format!(
                 "{method} {url} failed: response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
             )));
         }
@@ -969,7 +971,7 @@ pub async fn http_or_https_request_typed(
             ))
         })?;
         if (out.len() as u64) > MAX_HTTP_RESPONSE_BYTES {
-            return Err(RequestError::TransientTransport(format!(
+            return Err(RequestError::PermanentTransport(format!(
                 "{method} {url} failed: decompressed response body exceeds {MAX_HTTP_RESPONSE_BYTES} byte limit"
             )));
         }
@@ -1541,7 +1543,8 @@ mod tests {
         .unwrap_err();
         big_srv.await.unwrap();
         assert!(
-            cap_err.to_string().contains("byte limit"),
+            matches!(cap_err, RequestError::PermanentTransport(_))
+                && cap_err.to_string().contains("byte limit"),
             "oversized response must hit byte cap, got: {cap_err:?}"
         );
     }
@@ -1732,7 +1735,7 @@ mod tests {
         .unwrap_err();
         bomb_srv.await.unwrap();
         assert!(
-            matches!(bomb_err, RequestError::TransientTransport(_))
+            matches!(bomb_err, RequestError::PermanentTransport(_))
                 && bomb_err.to_string().contains("byte limit"),
             "gzip bomb must fail with byte limit error, got: {bomb_err:?}"
         );
