@@ -99,7 +99,7 @@ import {
 } from "./themes.js";
 import { createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
-import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
+import { onDeadLayerEntry, onLayerEntry } from './layers.js';
 import { createLibrary } from './library.js';
 import { closeLightbox } from './lightbox.js';
 import { closeOverlay, openMenu } from './overlay.js';
@@ -523,7 +523,7 @@ let returning = null; // The app goes one entry back by itself, so that step rou
 let delayedMove = null; // A move that waits until the browser is on the entry of the app again.
 let pressedBack = 0; // The reader pressed Back in the app, and the browser is on its way.
 let lateAddress = null; // The browser refused a change of the address.
-let steppingOver = null; // The app leaves the entry of a full screen that closed before.
+let steppingOver = null; // { from, forward, timer } while the app leaves the entry of a full screen that closed before.
 
 const addressNow = () => (hasArtifactQuery(window.location.search) ? null : window.location.hash);
 function urlOf(address) {
@@ -6062,9 +6062,10 @@ function routeLocation({ force = false } = {}) {
   window.clearInterval(returning);
   returning = null;
   if (!force && onDeadLayerEntry()) return stepOverEntry();
-  window.clearTimeout(steppingOver);
+  window.clearTimeout(steppingOver?.timer);
   steppingOver = null;
-  if (!force && (inLayer() || isRoutedEntry())) return settleAddress();
+  // An entry between two steps back is no place of the reader either.
+  if (!force && (onLayerEntry() || isRoutedEntry())) return settleAddress();
   window.clearTimeout(lateAddress);
   delayedMove = lateAddress = null;
   if (!force) keepScroll();
@@ -6083,12 +6084,17 @@ function routeLocation({ force = false } = {}) {
 
 // The entry of a closed full screen shows what the entry below it shows, so go on in the direction of
 // the reader. Without the Navigation API that direction is unknown, and the entry below is right.
+// Another entry of a closed view can follow, and one move of the browser can bring two events.
 function stepOverEntry() {
-  if (steppingOver) return;
+  const from = JSON.stringify(window.history.state);
+  if (steppingOver?.from === from) return;
   const index = entryIndex();
-  const forward = index != null && routed.index != null && index > routed.index && index < window.navigation.entries().length - 1;
+  // After the last entry, the way goes back over all of them.
+  const canGoOn = index != null && index < window.navigation.entries().length - 1;
+  const forward = canGoOn && (steppingOver ? steppingOver.forward : routed.index != null && index > routed.index);
+  window.clearTimeout(steppingOver?.timer);
   // If the step does not come, the entry opens as a link.
-  steppingOver = window.setTimeout(() => routeLocation({ force: true }), STEP_OVER_MS);
+  steppingOver = { from, forward, timer: window.setTimeout(() => routeLocation({ force: true }), STEP_OVER_MS) };
   window.history.go(forward ? 1 : -1);
 }
 
