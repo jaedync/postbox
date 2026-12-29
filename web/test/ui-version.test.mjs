@@ -6,9 +6,12 @@ import {
   RELOAD_TARGET_STORAGE_KEY,
   UI_VERSION_HEADER,
   UI_VERSION_PLACEHOLDER,
+  RESULT_GRACE_MS,
+  createCommandHold,
   createUiVersionController,
   isValidUiVersion,
   shouldAllowAutoReload,
+  transitionUpdate,
 } from "../src/ui-version.js";
 
 function createMemoryStorage() {
@@ -186,4 +189,229 @@ test('the saved navigation state mirrors the page and reports a failed write', (
   controller.cancelReload();
   controller.reloadNow();
   assert.equal(reloads, 2, 'after a failed reload an update can start again');
+});
+
+const BOOTED = 'aaaaaaaaaaaaaaaa';
+const NEWER = 'bbbbbbbbbbbbbbbb';
+const NEWEST = 'cccccccccccccccc';
+
+/** A controller with a draft and a command that the test sets. */
+function updates(options = {}) {
+  const page = { draft: false, busy: false, reloads: 0, notices: [] };
+  page.controller = createUiVersionController({
+    bootedVersion: BOOTED, storage: createMemoryStorage(), fetchImpl: null, doc: null,
+    hasDraft: () => page.draft, isBusy: () => page.busy, reload: () => { page.reloads += 1; },
+    onUpdatePending: (version) => page.notices.push(version), ...options,
+  });
+  return page;
+}
+
+test('an update that waits for a draft gives one notice for each version', () => {
+  const page = updates();
+  page.draft = true;
+  for (let i = 0; i < 5; i += 1) page.controller.observeServerVersion(NEWER);
+  page.controller.flushPendingIfIdle();
+  assert.deepEqual(page.notices, [NEWER], 'a later answer of the hub must not replace another notice, such as Undo');
+  page.controller.observeServerVersion(NEWEST);
+  page.controller.observeServerVersion(NEWEST);
+  page.controller.observeServerVersion(NEWER);
+  assert.deepEqual(page.notices, [NEWER, NEWEST]);
+  assert.equal(page.reloads, 0);
+});
+
+test('a notice that the page refuses for now comes at a later answer', () => {
+  let refuses = true;
+  const asked = [];
+  const page = updates({ onUpdatePending: (version) => { asked.push(version); return !refuses; } });
+  page.draft = true;
+  page.controller.observeServerVersion(NEWER);
+  page.controller.observeServerVersion(NEWER);
+  refuses = false;
+  page.controller.observeServerVersion(NEWER);
+  assert.equal(asked.length, 3);
+  page.controller.observeServerVersion(NEWER);
+  assert.equal(asked.length, 3);
+});
+
+test('a running command holds the update without a notice, and the update goes on after it', () => {
+  const page = updates();
+  page.busy = true;
+  assert.deepEqual(page.controller.observeServerVersion(NEWER), { action: 'deferred', reason: 'command_running', version: NEWER });
+  assert.equal(page.controller.flushPendingIfIdle(), false);
+  assert.deepEqual([page.reloads, page.notices.length], [0, 0]);
+  page.busy = false;
+  assert.equal(page.controller.flushPendingIfIdle(), true);
+  assert.equal(page.reloads, 1);
+});
+
+test('Refresh now reloads also while a command runs', () => {
+  const page = updates();
+  page.busy = page.draft = true;
+  page.controller.observeServerVersion(NEWER);
+  page.controller.reloadNow();
+  assert.equal(page.reloads, 1);
+});
+
+test('the update machine has three states and leaves Reloading only after a failed reload', () => {
+  const current = { tag: 'Current' };
+  const announced = transitionUpdate(current, { type: 'NEWER', version: NEWER });
+  assert.deepEqual(announced, { tag: 'Announced', version: NEWER });
+  assert.equal(transitionUpdate(announced, { type: 'NEWER', version: NEWER }), announced);
+  assert.deepEqual(transitionUpdate(announced, { type: 'SAME' }), current, 'the hub went back to the version of this page');
+  const reloading = transitionUpdate(announced, { type: 'RELOAD', version: NEWER });
+  assert.equal(reloading.tag, 'Reloading');
+  for (const event of [{ type: 'SAME' }, { type: 'NEWER', version: NEWEST }, { type: 'RELOAD', version: NEWEST }]) {
+    assert.equal(transitionUpdate(reloading, event), reloading);
+  }
+  assert.equal(transitionUpdate(reloading, { type: 'RELOAD_FAILED' }), announced);
+  assert.equal(transitionUpdate(announced, { type: 'RELOAD_FAILED' }), announced);
+  assert.throws(() => transitionUpdate(current, { type: 'OTHER' }));
+});
+
+/** The hold, the update and the notice of a page, joined as app.js joins them, with a clock that the test moves. */
+function openPage() {
+  const page = { draft: false, reloads: 0, notice: 'Nothing', announced: [], timers: new Map(), last: 0, now: 1 };
+  /** `shows` is Error, Undo, Update or Nothing. */
+  page.show = (shows) => { page.notice = shows; page.hold.noticeShown(shows === 'Update' ? 'Nothing' : shows); };
+  page.hold = createCommandHold({
+    onFree: () => page.updates.flushPendingIfIdle(),
+    setTimer: (fn, ms) => { page.timers.set(++page.last, { fn, ms }); return page.last; },
+    clearTimer: (id) => page.timers.delete(id),
+  });
+  page.updates = createUiVersionController({
+    bootedVersion: BOOTED, storage: createMemoryStorage(), fetchImpl: null, doc: null, now: () => page.now,
+    hasDraft: () => page.draft, isBusy: () => page.hold.isHeld(), reload: () => { page.reloads += 1; page.onReload?.(); },
+    onUpdatePending: (version) => {
+      if (page.hold.keepsUndo()) return false;
+      assert.ok(!['Error', 'Undo'].includes(page.notice) || !page.timers.size, 'the reader still needs this notice');
+      page.announced.push(version);
+      page.show('Update');
+      return true;
+    },
+  });
+  page.expire = () => { const [[id, timer]] = page.timers; page.timers.delete(id); timer.fn(); };
+  return page;
+}
+
+test('the hold ends after the last command, also when a command fails', async () => {
+  let freed = 0;
+  const hold = createCommandHold({ onFree: () => { freed += 1; } });
+  const [first, second] = [Promise.withResolvers(), Promise.withResolvers()];
+  const runs = [hold.run(() => first.promise), hold.run(() => second.promise)];
+  assert.equal(hold.isHeld(), true);
+  first.resolve('done');
+  assert.equal(await runs[0], 'done');
+  assert.deepEqual([hold.isHeld(), freed], [true, 0]);
+  second.reject(new Error('refused'));
+  await assert.rejects(runs[1], /refused/);
+  assert.deepEqual([hold.isHeld(), freed], [false, 1]);
+});
+
+test('an update that comes during a command that fails waits for the error', async () => {
+  const page = openPage();
+  await page.hold.run(async () => {
+    page.updates.observeServerVersion(NEWER);
+    page.show('Error');
+  });
+  assert.deepEqual([page.notice, page.reloads], ['Error', 0]);
+  page.updates.observeServerVersion(NEWER);
+  assert.deepEqual([page.notice, page.reloads], ['Error', 0]);
+  assert.deepEqual([...page.timers.values()].map((timer) => timer.ms), [RESULT_GRACE_MS]);
+  page.expire();
+  assert.equal(page.reloads, 1);
+});
+
+for (const [name, end] of [['the end of its time', (page) => page.expire()], ['Dismiss', (page) => page.show('Nothing')]]) {
+  test(`an error keeps the notice of an update away until ${name}, without another answer of the hub`, () => {
+    const page = openPage();
+    page.draft = true;
+    page.show('Error');
+    page.updates.observeServerVersion(NEWER);
+    assert.deepEqual([page.notice, page.announced], ['Error', []]);
+    end(page);
+    assert.deepEqual([page.notice, page.announced, page.reloads, page.timers.size], ['Update', [NEWER], 0, 0]);
+  });
+
+  test(`an error outside a command holds a reload until ${name}`, () => {
+    const page = openPage();
+    page.show('Error');
+    page.updates.observeServerVersion(NEWER);
+    assert.equal(page.reloads, 0);
+    end(page);
+    assert.equal(page.reloads, 1);
+  });
+}
+
+test('only a command gives a second error more time, so errors of the page itself cannot hold an update for ever', async () => {
+  const page = openPage();
+  const timer = () => [...page.timers.keys()];
+  page.show('Error');
+  const first = timer();
+  page.show('Error');
+  assert.deepEqual(timer(), first);
+  await page.hold.run(async () => page.show('Error'));
+  assert.equal(page.timers.size, 1);
+  assert.notDeepEqual(timer(), first);
+});
+
+test('an Undo holds a reload for a short time, and the notice of an update until it goes', async () => {
+  const page = openPage();
+  page.draft = true;
+  await page.hold.run(async () => page.show('Undo'));
+  page.updates.observeServerVersion(NEWER);
+  page.expire();
+  page.updates.observeServerVersion(NEWER);
+  assert.deepEqual([page.notice, page.announced], ['Undo', []]);
+  page.show('Nothing');
+  assert.deepEqual([page.notice, page.announced], ['Update', [NEWER]]);
+
+  const idle = openPage();
+  await idle.hold.run(async () => idle.show('Undo'));
+  idle.updates.observeServerVersion(NEWER);
+  assert.equal(idle.reloads, 0);
+  idle.expire();
+  assert.equal(idle.reloads, 1);
+});
+
+test('in each order of answers, commands, notices and drafts, an update cuts nothing, comes one time, and does not wait without a reason', async () => {
+  let seed = 23;
+  const next = (limit) => { seed = (seed * 1103515245 + 12345) % 2147483648; return (seed >> 8) % limit; };
+  for (let round = 0; round < 300; round += 1) {
+    const page = openPage();
+    const running = [];
+    let cut = 0, reloading = false;
+    page.onReload = () => {
+      reloading = true;
+      if (running.length || page.draft || page.timers.size) cut += 1;
+    };
+    for (let turn = 0; turn < 40; turn += 1) {
+      page.now += next(20_000);
+      const kind = next(10);
+      if (kind < 3) page.updates.observeServerVersion([BOOTED, NEWER, NEWEST][next(3)]);
+      else if (kind === 3) { const work = Promise.withResolvers(); running.push({ work, done: page.hold.run(() => work.promise) }); }
+      else if (kind === 4 && running.length) {
+        page.show(['Error', 'Undo', 'Nothing'][next(3)]);
+        const [{ work, done }] = running.splice(next(running.length), 1);
+        work.resolve();
+        await done;
+      } else if (kind === 5) { page.draft = !page.draft; if (!page.draft) page.updates.flushPendingIfIdle(); }
+      else if (kind === 6 && page.timers.size) page.expire();
+      else if (kind === 7) {
+        // After a failed reload the update waits for the next answer.
+        reloading = false;
+        page.updates.cancelReload();
+        page.updates.observeServerVersion(page.updates.getPendingVersion() ?? BOOTED);
+      }
+      else if (kind === 8) page.show('Error');
+      else if (kind === 9) page.show('Nothing');
+      assert.equal(cut, 0, `round ${round}`);
+      assert.equal(new Set(page.announced).size, page.announced.length, `round ${round}`);
+      assert.ok(page.timers.size <= 1);
+      const waits = page.updates.getPendingVersion();
+      if (waits && !reloading && !page.hold.isHeld() && !page.hold.keepsUndo()) {
+        assert.ok(page.announced.includes(waits), `round ${round}: the reader knows of an update that waits`);
+      }
+    }
+    for (const { work, done } of running) { work.resolve(); await done; }
+  }
 });

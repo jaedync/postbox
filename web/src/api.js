@@ -25,6 +25,49 @@ const SSE_EVENT_NAMES = [
 ];
 
 const LAN_SESSION_TIMEOUT_MS = 10_000;
+// An update of the page and the next press on the same button wait for a command.
+const COMMAND_TIMEOUT_MS = 60_000;
+
+/**
+ * The sign-in of this page. SigningIn: the page has credentials, and no answer proved them yet. SignedIn: the hub
+ * accepted one request. SignedOut: the hub refused, or confirmed a sign-out. Each sign-in has its own epoch, so an
+ * answer to a request of an older one changes nothing.
+ */
+export function transitionSession(session, event) {
+  const { tag, epoch } = session;
+  switch (event.type) {
+    case "Begin":
+      return { tag: "SigningIn", epoch: epoch + 1 };
+    case "Accepted":
+      return tag === "SigningIn" && event.epoch === epoch ? { tag: "SignedIn", epoch } : session;
+    case "Refused":
+    case "Ended":
+      return tag !== "SignedOut" && event.epoch === epoch ? { tag: "SignedOut", epoch } : session;
+    default:
+      throw new Error("Unknown session transition");
+  }
+}
+
+/**
+ * The session that a hub without a password gives to a browser on the LAN. Missing: the page came without a session,
+ * so the first request asks for one. Requesting: one request asks, and the others wait for its `answer`. Present: the
+ * hub gave one. Unknown: only the answer to a request can tell. `grants` counts the sessions that the hub gave.
+ */
+export function transitionLanSession(lan, event) {
+  const { tag, grants } = lan;
+  if (event.type === "Ask") return tag === "Requesting" ? lan : { tag: "Requesting", grants, before: tag, answer: event.answer };
+  if (tag !== "Requesting") return lan;
+  switch (event.type) {
+    case "Granted":
+      return { tag: "Present", grants: grants + 1 };
+    case "Refused":
+      return { tag: "Unknown", grants };
+    case "NoAnswer":
+      return { tag: lan.before, grants };
+    default:
+      throw new Error("Unknown LAN session transition");
+  }
+}
 
 export function loadStoredToken() {
   try {
@@ -1074,6 +1117,8 @@ export function createApiClient({
   fetchImpl = null,
   EventSourceImpl = null,
   onServerUiVersion = null,
+  // Runs one time for each sign-in that the hub ended.
+  onSessionEnded = null,
   sessionMissing = pageWithoutSession(),
 } = {}) {
   if (demoMode) {
@@ -1086,6 +1131,8 @@ export function createApiClient({
 
     return {
       isDemo: true,
+      beginSession() {},
+      trackSession: () => () => true,
       async listThreads() {
         return structuredClone(db.threads);
       },
@@ -1676,8 +1723,71 @@ export function createApiClient({
     }
   }
 
-  let lanSessionRequest = null;
-  let lanSessionCount = 0;
+  // The browser can hold a cookie, so a page starts with a sign-in that no answer proved yet.
+  let session = { tag: "SigningIn", epoch: 1 };
+  let lan = { tag: sessionMissing ? "Missing" : "Unknown", grants: 0 };
+  let sentCount = 0;
+  let newestAccepted = 0;
+  let listCheck = null;
+  let endedEpoch = 0;
+  const endedAnswers = new WeakSet();
+
+  function moveSession(type, epoch = session.epoch) {
+    const previous = session;
+    session = transitionSession(session, { type, epoch });
+    if (session.tag === "SignedOut") endedEpoch = session.epoch;
+    return session !== previous;
+  }
+
+  function trackSession() {
+    const { epoch } = session;
+    return () => session.epoch === epoch && session.tag !== "SignedOut";
+  }
+
+  /** The list decides if the session ended. No answer decides nothing, and the next request asks again. */
+  function checkWithList() {
+    const { epoch } = session;
+    // A check that began before this sign-in says nothing about it.
+    if (listCheck?.epoch === epoch) return listCheck.answer;
+    const check = { epoch };
+    check.answer = requestJson("/api/threads", {}, { decides: true })
+      .catch((err) => {
+        if (!err?.sessionEnded) console.warn("Could not check the session.", err?.status || err?.name);
+      })
+      .finally(() => { if (listCheck === check) listCheck = null; });
+    listCheck = check;
+    return check.answer;
+  }
+
+  /**
+   * The one place that reads a refused session. `decides` marks the list and the event ticket: each signed-in page
+   * may read them, so a 403 also asks for another sign-in.
+   */
+  async function readSession(res, { epoch, order, decides }) {
+    if (res.ok && session.epoch === epoch) {
+      newestAccepted = Math.max(newestAccepted, order);
+      moveSession("Accepted", epoch);
+    }
+    if (res.status !== 401 && !(decides && res.status === 403)) {
+      if (epoch <= endedEpoch) endedAnswers.add(res);
+      return res;
+    }
+    // The hub accepted a newer request, so this answer can be from before a new cookie.
+    if (!decides && session.epoch === epoch && order < newestAccepted) await checkWithList();
+    else if (moveSession("Refused", epoch)) onSessionEnded?.();
+    if (session.epoch !== epoch || session.tag === "SignedOut") endedAnswers.add(res);
+    return res;
+  }
+
+  /**
+   * `sessionEnded` says that the request belongs to a session that ended. The page has no notice for it: the
+   * next reader can be another person.
+   */
+  async function errorOf(res) {
+    const err = await parseErrorResponse(res);
+    if (endedAnswers.has(res)) err.sessionEnded = true;
+    return err;
+  }
 
   /**
    * Asks for the session that a server without a password gives to a browser on the LAN. False means that
@@ -1685,61 +1795,88 @@ export function createApiClient({
    * throws, and the caller tries again as after any lost connection.
    */
   async function requestLanSession() {
-    const res = await doFetch(`${baseUrl}/api/auth/lan-session`, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-      // Every request that needs the session waits for this answer.
-      signal: AbortSignal.timeout(LAN_SESSION_TIMEOUT_MS),
-    });
-    if (isTransientStatus(res.status)) throw await parseErrorResponse(res);
-    sessionMissing = false;
-    if (res.ok) lanSessionCount += 1;
-    return res.ok;
+    let answer = "NoAnswer";
+    try {
+      const res = await doFetch(`${baseUrl}/api/auth/lan-session`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        // Every request that needs the session waits for this answer.
+        signal: AbortSignal.timeout(LAN_SESSION_TIMEOUT_MS),
+      });
+      if (isTransientStatus(res.status)) throw await parseErrorResponse(res);
+      answer = res.ok ? "Granted" : "Refused";
+      return res.ok;
+    } finally {
+      lan = transitionLanSession(lan, { type: answer });
+    }
   }
 
   function sharedLanSession() {
-    lanSessionRequest ??= requestLanSession().finally(() => { lanSessionRequest = null; });
-    return lanSessionRequest;
+    if (lan.tag !== "Requesting") lan = transitionLanSession(lan, { type: "Ask", answer: requestLanSession() });
+    return lan.answer;
   }
 
   /**
    * Runs `send`, and runs it once more after a 401 if the server gives this browser a LAN session.
    * Without any session the LAN session comes first. Requests that wait together share one request for it.
+   * Only the 401 that stays after that can end the session (readSession).
    */
-  async function withSession(send, signal) {
+  async function withSession(send, signal, { decides = false } = {}) {
+    const { epoch } = session;
     const token = getToken?.() || "";
-    if (sessionMissing && !token) {
+    let order = 0;
+    const attempt = () => {
+      order = ++sentCount;
+      return send();
+    };
+    const read = (res) => readSession(res, { epoch, order, decides });
+    if (!token && (lan.tag === "Missing" || lan.before === "Missing")) {
       // Do not ask while the scripts still load. Their answers vary by cookie, so WebKit then gets app.js twice.
       const opened = await sharedLanSession();
       signal?.throwIfAborted();
+      if (session.epoch !== epoch) throw Object.assign(new Error("The sign-in changed."), { sessionEnded: true });
       // After a refusal the 401 of the request itself opens the sign-in screen.
-      if (!opened) return send();
+      if (!opened) return read(await attempt());
     }
-    const countAtStart = lanSessionCount;
-    const res = await send();
-    if (res.status !== 401) return res;
-    if (lanSessionCount === countAtStart) {
-      if (!(await sharedLanSession())) return res;
-    }
+    const grantsAtStart = lan.grants;
+    const res = await attempt();
+    // A request of an older sign-in must not run again for the person who signed in after it.
+    if (res.status !== 401 || session.epoch !== epoch) return read(res);
+    if (lan.grants === grantsAtStart && !(await sharedLanSession())) return read(res);
     signal?.throwIfAborted();
+    if (session.epoch !== epoch) return read(res);
     // The server reads a bearer token before the session cookie, so a refused token must go.
     if (token && getToken() === token) clearToken();
-    return send();
+    return read(await attempt());
   }
 
-  function fetchWithSession(path, options, headers = {}) {
-    return withSession(() => doFetch(`${baseUrl}${path}`, {
-      credentials: "same-origin",
-      ...options,
-      headers: { ...authHeaders(), ...headers },
-    }), options.signal);
+  async function fetchWithSession(path, options, headers = {}, rules = {}) {
+    const { epoch } = session;
+    try {
+      return await withSession(() => doFetch(`${baseUrl}${path}`, {
+        credentials: "same-origin",
+        ...options,
+        headers: { ...authHeaders(), ...headers },
+      }), options.signal, rules);
+    } catch (err) {
+      if (epoch <= endedEpoch) err.sessionEnded = true;
+      throw err;
+    }
   }
 
-  async function requestJson(path, options = {}) {
-    const res = await fetchWithSession(path, options, options.headers);
+  async function requestJson(path, options = {}, rules = {}) {
+    const res = await fetchWithSession(path, options, options.headers, rules);
     return readJson(res);
+  }
+
+  function requestCommand(path, method, body) {
+    return requestJson(path, {
+      method,
+      signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS),
+      ...(body && { body: JSON.stringify(body) }),
+    });
   }
 
   /** In these requests a 401 can also mean a wrong password, so it does not ask for a LAN session. */
@@ -1756,7 +1893,7 @@ export function createApiClient({
   async function readJson(res) {
     notifyUiVersionFromResponse(res);
     if (!res.ok) {
-      throw await parseErrorResponse(res);
+      throw await errorOf(res);
     }
     return res.json();
   }
@@ -1766,14 +1903,14 @@ export function createApiClient({
       signal,
       method: "POST",
       body: JSON.stringify({}),
-    });
+    }, {}, { decides: true });
     signal?.throwIfAborted();
     notifyUiVersionFromResponse(res);
     if (res.status === 404 || res.status === 405) {
       return null;
     }
     if (!res.ok) {
-      throw await parseErrorResponse(res);
+      throw await errorOf(res);
     }
     const data = await res.json();
     if (typeof data?.ticket !== 'string' || !data.ticket) throw new Error('Invalid event ticket');
@@ -1783,8 +1920,15 @@ export function createApiClient({
   return {
     isDemo: false,
     withSession,
+    session: () => ({ ...session }),
+    /** The credentials changed or came back. Call this before the first request that uses them. */
+    beginSession() {
+      moveSession("Begin");
+    },
+    /** Returns a function that is true while the sign-in of this moment is the current one. */
+    trackSession,
     async listThreads() {
-      return requestJson("/api/threads");
+      return requestJson("/api/threads", {}, { decides: true });
     },
     async listNotifications(threadId) {
       return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/notifications');
@@ -1817,21 +1961,13 @@ export function createApiClient({
       }
     },
     async trashThread(threadId) {
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/trash`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/trash`, "POST", {});
     },
     async restoreThread(threadId) {
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/restore`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/restore`, "POST", {});
     },
     async purgeThread(threadId) {
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}?now=1`, {
-        method: "DELETE",
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}?now=1`, "DELETE");
     },
     async getArtifactRevisions(artifactId) {
       try {
@@ -1887,10 +2023,7 @@ export function createApiClient({
       if (principal_id && String(principal_id).trim()) {
         payload.principal_id = String(principal_id).trim();
       }
-      return requestJson("/api/tokens", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
+      return requestCommand("/api/tokens", "POST", payload);
     },
     async revokeToken(tokenId) {
       return requestJson(`/api/tokens/${encodeURIComponent(tokenId)}`, {
@@ -1933,10 +2066,7 @@ export function createApiClient({
         action === "snooze"
           ? { action: "snooze", wake_at: Math.floor(Date.now() / 1000) + 3600 }
           : { action };
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/command`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/command`, "POST", body);
     },
     listProfilePhotos() {
       return requestJson('/api/profile-photos', { redirect: 'error' });
@@ -1946,7 +2076,7 @@ export function createApiClient({
         throw new Error('Invalid photo revision.');
       }
       const res = await fetchWithSession(`/api/profile-photos/${revision}`, { method: 'GET', redirect: 'error' });
-      if (!res.ok) throw await parseErrorResponse(res);
+      if (!res.ok) throw await errorOf(res);
       if (res.headers.get('Content-Type') !== 'image/png') throw new Error('Expected a PNG.');
       return res.blob();
     },
@@ -1976,13 +2106,19 @@ export function createApiClient({
       }
       return res.json();
     },
+    /** Fails when the hub did not confirm the sign-out: then the session cookie can still be valid. */
     async logout() {
-      try {
-        await requestAuthJson("/api/auth/logout", {});
-      } catch (err) {
-        if (err?.status === 401 || err?.status === 404 || err?.status === 405) return { ok: true };
-        throw err;
-      }
+      const signal = AbortSignal.timeout(COMMAND_TIMEOUT_MS);
+      const send = (headers) => doFetch(`${baseUrl}/api/auth/logout`, {
+        method: "POST", credentials: "same-origin", headers, body: "{}", signal,
+      });
+      const headers = authHeaders();
+      let res = await send(headers);
+      // The server reads a bearer token before the cookie, so a refused token says nothing about the cookie.
+      if (res.status === 401 && headers.Authorization) res = await send({ "Content-Type": headers["Content-Type"] });
+      // A 401 says that no session is left.
+      if (!res.ok && res.status !== 401) throw await parseErrorResponse(res);
+      moveSession("Ended");
       return { ok: true };
     },
     async getPasswordStatus() {
@@ -2075,16 +2211,11 @@ export function createApiClient({
       );
     },
     async markArtifactRead(artifactId, rev) {
-      return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/read`, {
-        method: 'POST', body: JSON.stringify({ artifact_rev: rev }),
-      });
+      return requestCommand(`/api/artifacts/${encodeURIComponent(artifactId)}/read`, 'POST', { artifact_rev: rev });
     },
     async markThreadRead(threadId, lastReadMessageId = null) {
       const body = lastReadMessageId ? { last_read_message_id: lastReadMessageId } : {};
-      return requestJson(`/api/threads/${encodeURIComponent(threadId)}/read`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/read`, "POST", body);
     },
     async postMessage(threadId, body, kind = "comment", notifyPeer) {
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
@@ -2141,6 +2272,7 @@ export function createApiClient({
       if (payload.allow_partial === true) body.allow_partial = true;
       const res = await fetchWithSession(`/api/artifacts/${encodeURIComponent(artifactId)}/answers`, {
         method: "POST",
+        signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS),
         body: JSON.stringify(body),
       });
       notifyUiVersionFromResponse(res);
@@ -2152,7 +2284,7 @@ export function createApiClient({
         };
       }
       if (!res.ok) {
-        throw await parseErrorResponse(res);
+        throw await errorOf(res);
       }
       const data = await readJsonOrEmpty(res);
       return {
@@ -2302,8 +2434,7 @@ export function createApiClient({
           if (connection === attempt) transition('Ticket', ticket);
         }, err => {
           if (connection !== attempt) return;
-          transition(err?.status === 401 || err?.status === 403 ? 'Auth' : 'Failed',
-            err?.message || 'Event stream unreachable');
+          transition(err?.sessionEnded ? 'Auth' : 'Failed', err?.message || 'Event stream unreachable');
         });
       }
 

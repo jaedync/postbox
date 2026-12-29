@@ -38,15 +38,48 @@ export function returnDrafts(isWriter) {
   return true;
 }
 
-export function hasDrafts() {
-  return drafts.size > 0 || replies.size > 0 || held != null;
+/**
+ * True when no answer can go out for a draft any more. The page must know that: without a list, and
+ * for a form without a topic, the request counts as open. A new revision keeps its request open.
+ */
+function requestClosed(id, draft, { threads, trashedThreads, view, listLoaded }) {
+  const row = threads.find(thread => thread.id === draft.threadId || thread.artifact_id === id);
+  const threadId = draft.threadId ?? row?.id;
+  if (!listLoaded || threadId == null || (view.tag === 'Artifact' && view.id === id)) return false;
+  if (topicGone(threadId, { threads, trashedThreads, listLoaded })) return true;
+  // A report can take the place of the form in the list. The delivery still names the form.
+  const isSent = delivery => delivery?.artifact_id === id && ['sent', 'delivered', 'picked_up'].includes(delivery.stage);
+  if (row.artifact_id && row.artifact_id !== id) return row.artifact_kind === 'form' || (isSent(row.delivery) && !draft.editing);
+  if (row.record?.approval?.pending) return false;
+  // A person can change an answer that they sent, until another answer comes in.
+  if (isSent(row.delivery) && (row.artifact?.editing || row.artifact_server_rev === draft.version)) return false;
+  return isSent(row.delivery) || row.record?.state?.phase === 'settled';
+}
+
+function topicGone(id, { threads, trashedThreads, listLoaded }) {
+  return listLoaded && (trashedThreads.some(thread => thread.id === id) || !threads.some(thread => thread.id === id));
+}
+
+/** The forms that keep their text through `saveDraft` or `bindReply`. `hasDrafts` decides for that text. */
+const STORED_EDITORS = '.postbox-form, .forum-composer, .agent-forum-composer';
+export const isStoredEditor = area => area.closest(STORED_EDITORS) != null;
+
+/**
+ * True when the page keeps text that the reader did not send. `workspace` has the lists and the view
+ * of the page: with it, a draft counts only while its request or its topic can still take the text.
+ */
+export function hasDrafts(workspace = null) {
+  if (held != null) return true;
+  if (!workspace) return drafts.size > 0 || replies.size > 0;
+  return [...drafts].some(([id, draft]) => !requestClosed(id, draft, workspace)) ||
+    [...replies].some(([id, reply]) => reply.state.tag === 'Sending' || !topicGone(id, workspace));
 }
 
 /** `boxOpen` says that the form shows its own box for feedback, also when the reader emptied it. */
 export function saveDraft(form, values, feedback = '', boxOpen = false) {
   if (!form.id) return;
   const fields = new Map(form.fields.map(field => [field.id, JSON.stringify(field)]));
-  drafts.set(form.id, { fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
+  drafts.set(form.id, { threadId: form.thread_id ?? null, editing: form.editing === true, fields, revision: revisionOf(form), version: form.server_rev, values: { ...values }, feedback, boxOpen });
 }
 
 export function draftFor(form) {

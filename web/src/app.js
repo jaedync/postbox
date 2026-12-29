@@ -80,10 +80,10 @@ import {
 } from "./state.js";
 import { createPasswordSettings } from "./password-settings.js";
 import { initPush, mountPushSettings } from "./push.js";
-import { createReadOrder } from "./read-order.js";
+import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
-import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
 import { createKeyGuard, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -97,7 +97,7 @@ import {
   resolveActiveTheme,
   saveCustomTheme,
 } from "./themes.js";
-import { createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
+import { createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
 import { inLayer, onDeadLayerEntry, onLayerEntry } from './layers.js';
 import { createLibrary } from './library.js';
@@ -305,13 +305,31 @@ const demoMode = params.get("demo") === "1";
 const forumDelivery = demoMode ? null : createForumDelivery();
 const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
+/** The part of a notice that an update must not take away: a new error, or the button that takes a Trash back. */
+const resultOf = ({ tag, undo }) =>
+  tag === "Error" ? "Error" : undo?.kind === "restore_threads" ? "Undo" : "Nothing";
+
+const commandHold = createCommandHold({
+  // A change of the notice comes from inside `dispatch`, which must end before the notice of an update.
+  onFree: () => queueMicrotask(() => uiVersion.flushPendingIfIdle()),
+});
+
+/** Text that a reload would lose. The draft of a request that closed does not count. */
+function keepsUnsentText() {
+  const { threads, trashedThreads, view } = state;
+  return hasDrafts({ threads, trashedThreads, view, listLoaded: threadsLoadedOnce }) ||
+    hasUnsavedFormDraft(document, isStoredEditor);
+}
+
 const uiVersion = createUiVersionController({
   demoMode,
+  isBusy: () => commandHold.isHeld(),
   // A reload would drop a held link, after which the default row can be read.
   // While any link is active (pending, held, opened or a linked post) the update
   // waits: a list change after the reload starts could end the link on this page.
-  // It also waits while the page cannot save its navigation state for the reload.
-  hasDraft: () => hasDrafts() || hasUnsavedFormDraft(document) ||
+  // It also waits while the page cannot save its navigation state for the reload, and
+  // while it shows a new token, which the hub gives one time only.
+  hasDraft: () => keepsUnsentText() || mintedSecret !== null ||
     state.linkHold.tag !== 'None' || postLink.tag !== 'Idle' || !navigationSaved,
   reload: () => {
     saveNavigationState({ force: true });
@@ -326,17 +344,20 @@ const uiVersion = createUiVersionController({
     window.location.reload();
   },
   onUpdatePending: () => {
+    if (commandHold.keepsUndo()) return false;
     dispatch({
       type: "NOTICE_INFO",
       text: "A newer Postbox UI is ready.",
       undo: { kind: "reload_ui" },
     });
+    return true;
   },
 });
 
 const api = createApiClient({
   demoMode,
   onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
+  onSessionEnded: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
   clearToken() {
     saveStoredToken("");
     redrawSessionToken();
@@ -796,10 +817,6 @@ async function applyPendingDeepLink() {
         thread = await resolveThreadById(target.id);
       } catch (err) {
         if (pendingDeepLink !== target) return;
-        if (err?.status === 401) {
-          dispatch({ type: "SYNC_AUTH_REQUIRED" });
-          return;
-        }
         linkFailed(target, err);
         return;
       }
@@ -821,10 +838,6 @@ async function applyPendingDeepLink() {
         raw = await api.getArtifact(target.id);
       } catch (err) {
         if (pendingDeepLink !== target) return;
-        if (err?.status === 401) {
-          dispatch({ type: "SYNC_AUTH_REQUIRED" });
-          return;
-        }
         linkFailed(target, err);
         return;
       }
@@ -864,11 +877,6 @@ async function applyPendingDeepLink() {
         dispatch({ type: 'LINK_OPENED' });
       } catch (err) {
         if (!currentVisit()) return;
-        if (err?.status === 401) {
-          pendingDeepLink = target;
-          dispatch({ type: "SYNC_AUTH_REQUIRED" });
-          return;
-        }
         linkFailed(target, err);
       }
     }
@@ -882,6 +890,7 @@ let lastDetailSig = null;
 let lastRenderedDetailThreadId = null;
 let lastNoticeSig = "";
 const listReads = createReadOrder();
+const listRetry = createListRetry({ run: () => void refreshThreads({ live: true }) });
 const topicChanges = createTopicChanges();
 const trashReads = createReadOrder();
 const peerReads = createReadOrder();
@@ -1348,6 +1357,12 @@ function noteTopicChanges(prev, action) {
   if (state.trashedThreads !== prev.trashedThreads && trashReads.discard()) scheduleSseRefresh(false);
 }
 
+/** An ended session has its own screen, and an error of an older sign-in has no place on this page. */
+function noticeFailure(error, fallback) {
+  if (error?.sessionEnded) return;
+  dispatch({ type: "NOTICE_ERROR", text: error?.message || fallback });
+}
+
 function dispatch(action) {
   const prev = state;
   let next = reduce(state, action);
@@ -1400,6 +1415,7 @@ function dispatch(action) {
   if (moved) pendingDeepLink = null;
 
   state = next;
+  if (next.notice !== prev.notice) commandHold.noticeShown(resultOf(next.notice));
   noteTopicChanges(prev, action);
   if (readLimit && (activeThreadOf(state)?.id !== readLimit || action.type === 'READER_CHOSE' ||
       (['OPEN_THREAD', 'SELECT_THREAD'].includes(action.type) && !action.linkVisit && !action.postVisit))) readLimit = null;
@@ -1421,6 +1437,7 @@ function dispatch(action) {
     clearThreadRows();
     threadsLoadedOnce = false;
     formSubmitsInFlight = new Set();
+    commandsRunning = new Set();
     topicChanges.clear();
     for (const reads of [listReads, trashReads, activityReads, viewerReads, passwordReads]) reads.discard();
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
@@ -1701,7 +1718,6 @@ async function markOpenedReportRead() {
   } catch (error) {
     if (seen !== readMarkedFor) return;
     seen.delete(key);
-    if (error?.status === 401) return dispatch({ type: 'SYNC_AUTH_REQUIRED' });
     console.warn('Could not mark the report as read.', error?.status);
   }
 }
@@ -1746,7 +1762,6 @@ async function markActiveThreadRead(thread, conversation = null) {
   } catch (err) {
     if (seen !== readMarkedFor) return;
     seen.delete(key);
-    if (err?.status === 401) return dispatch({ type: 'SYNC_AUTH_REQUIRED' });
     console.warn('Could not mark the visible post as read.', err?.status);
   }
 }
@@ -1789,12 +1804,8 @@ async function markAllArtifactsRead() {
           readMarkedFor.add(`${id}:${last.id}`);
         }
         saved.add(id);
-      } catch (error) {
+      } catch {
         if (state.artifactReads !== batch) return;
-        if (error?.status === 401) {
-          dispatch({ type: 'SYNC_AUTH_REQUIRED' });
-          return;
-        }
         failed = true;
       }
     }
@@ -1821,19 +1832,16 @@ async function ensureThreadArtifact(threadId) {
   const visitAtStart = postLink.target;
   try {
     const timelinePromise = needsMessages ? api.getThreadTimeline(threadId).catch(error => {
-      if (error?.status === 401 || error?.status === 403) {
-        dispatch({ type: 'SYNC_AUTH_REQUIRED' });
-        return null;
-      }
+      if (error?.sessionEnded) return null;
       messagesFailedFor.add(threadId);
-      dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
+      noticeFailure(error, 'Could not refresh the discussion.');
       return null;
     }) : Promise.resolve(null);
 
     const artifactId = current.artifact_id;
     // The posts still show when the artifact does not load.
     let loaded = needsArtifact ? await loadNormalizedArtifact(artifactId, undefined, current.artifact_kind).catch(error => {
-      dispatch({ type: "NOTICE_ERROR", text: error?.message || "Failed to load thread details." });
+      noticeFailure(error, "Failed to load thread details.");
       return null;
     }) : current.artifact;
 
@@ -1884,7 +1892,7 @@ async function ensureThreadArtifact(threadId) {
       },
     });
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to load thread details." });
+    noticeFailure(err, "Failed to load thread details.");
   } finally {
     artifactLoadsInFlight.delete(threadId);
     if (retryCurrent) void ensureThreadArtifact(threadId);
@@ -2003,7 +2011,47 @@ function rowLeaving(threadId, direction) {
   };
 }
 
-async function runThreadCommand(threadId, action) {
+let commandsRunning = new Set();
+
+/**
+ * A second press while the same command runs on a thread does nothing, unless the reader opened the thread again:
+ * a newer visit has its own command. An update of the page waits for the command.
+ */
+async function runCommand(action, ids, send) {
+  const running = commandsRunning;
+  const visit = routeSeq;
+  const key = id => `${visit}:${action}:${id}`;
+  const targets = [...new Set(ids || [])].filter(id => !running.has(key(id)));
+  if (targets.length === 0) return;
+  for (const id of targets) running.add(key(id));
+  try {
+    await commandHold.run(() => send(targets));
+  } finally {
+    for (const id of targets) running.delete(key(id));
+  }
+}
+
+const runThreadCommand = (id, action) => runCommand(action, [id], () => sendThreadCommand(id, action));
+const runBulkCommand = (ids, action) =>
+  action === "trash" ? runTrashThreads(ids) : runCommand(action, ids, targets => sendBulkCommand(targets, action));
+const runTrashThreads = (ids) => runCommand("trash", ids, trashThreads);
+const runRestoreThreads = (ids) => runCommand("restore", ids, restoreThreads);
+const runPurgeThread = (id) => runCommand("purge", [id], () => purgeThread(id));
+
+/**
+ * The sign-in that a command belongs to. After a sign-out (`left`) its result is not for this page. A new token
+ * also stops the rest of the command (`stopped`), but the same reader then sees what changed and what did not.
+ */
+function commandSession() {
+  const signedIn = api.trackSession();
+  const running = commandsRunning;
+  return {
+    left: () => running !== commandsRunning,
+    stopped: () => (signedIn() ? null : new Error("The sign-in changed.")),
+  };
+}
+
+async function sendThreadCommand(threadId, action) {
   // The prediction includes the return to the list after a snooze in the open thread.
   const closes = state.view.tag === 'Thread' && state.view.id === threadId;
   const token = action === 'snooze'
@@ -2011,6 +2059,7 @@ async function runThreadCommand(threadId, action) {
       ...(closes ? [{ type: 'CLOSE_OR_BACK' }] : [])]) : null;
   const visit = readerActing(threadId, action === 'snooze' ? 'snooze' : null);
   const route = routeSeq;
+  const session = commandSession();
   const row = action === 'snooze' ? rowLeaving(threadId, 'right') : null;
   try {
     let res;
@@ -2023,6 +2072,7 @@ async function runThreadCommand(threadId, action) {
     }
     readerActed(threadId, true, visit);
     await row?.left();
+    if (session.left()) return;
     const nextState =
       res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
     dispatch({
@@ -2046,27 +2096,30 @@ async function runThreadCommand(threadId, action) {
       dispatch({ type: "NOTICE_INFO", text: COMMAND_NOTICE_LABELS[action] || "Updated thread." });
     }
   } catch (err) {
-    if (state.notice.text !== POST_UNAVAILABLE) dispatch({ type: "NOTICE_ERROR", text: err?.message || "Command failed." });
+    if (state.notice.text !== POST_UNAVAILABLE) noticeFailure(err, "Command failed.");
   }
 }
 
-async function runBulkCommand(ids, action) {
-  const targets = [...new Set(ids || [])];
-  if (targets.length === 0) return;
-  if (action === "trash") {
-    await runTrashThreads(targets);
-    return;
-  }
+async function sendBulkCommand(targets, action) {
   const route = routeSeq;
+  const session = commandSession();
   let okCount = 0;
   let lastError = null;
   const tokens = new Map(action === 'snooze' ? targets.map(id =>
     [id, advanceToken(state, id, { type: 'THREAD_PHASE_CHANGED', id, state: { phase: 'snoozed' } })]) : []);
   const visits = new Map(targets.map(id => [id, readerActing(id, action === 'snooze' ? 'snooze' : null)]));
   for (const id of targets) {
+    // The rest must not run for the next person who signs in.
+    const stopped = session.stopped();
+    if (stopped) {
+      readerActed(id, false, visits.get(id));
+      lastError ??= stopped;
+      continue;
+    }
     try {
       const res = await api.sendCommand(id, action);
       readerActed(id, true, visits.get(id));
+      if (session.left()) continue;
       const nextState =
         res?.next?.state || { phase: action === "snooze" ? "snoozed" : "working" };
       dispatch({
@@ -2084,6 +2137,7 @@ async function runBulkCommand(ids, action) {
       lastError = err;
     }
   }
+  if (session.left()) return;
   dispatch({ type: "BULK_CLEAR" });
   if (lastError && okCount === 0) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Bulk action failed." });
@@ -2097,16 +2151,21 @@ function unchangedNote(count, error) {
   return count ? ` ${count} did not change: ${error?.message || "The hub refused the command."}` : "";
 }
 
-async function runTrashThreads(ids) {
-  const targets = [...new Set(ids || [])];
-  if (targets.length === 0) return;
+async function trashThreads(targets) {
   const tokens = new Map(targets.map(id => [id, advanceToken(state, id, { type: 'THREAD_TRASHED', id })]));
   const visits = new Map(targets.map(id => [id, readerActing(id, 'trash')]));
   const route = routeSeq;
+  const session = commandSession();
   const trashedIds = [];
   let lastError = null;
 
   for (const id of targets) {
+    const stopped = session.stopped();
+    if (stopped) {
+      readerActed(id, false, visits.get(id));
+      lastError ??= stopped;
+      continue;
+    }
     const row = targets.length === 1 ? rowLeaving(id, 'left') : null;
     try {
       let res;
@@ -2119,6 +2178,7 @@ async function runTrashThreads(ids) {
       }
       readerActed(id, true, visits.get(id));
       await row?.left();
+      if (session.left()) continue;
       dispatch({
         type: "THREAD_TRASHED",
         id,
@@ -2135,6 +2195,7 @@ async function runTrashThreads(ids) {
     }
   }
 
+  if (session.left()) return;
   dispatch({ type: "BULK_CLEAR" });
   if (trashedIds.length === 0 && lastError) {
     // "Post unavailable" explains a rejected Trash of a lost post better than its error.
@@ -2151,16 +2212,22 @@ async function runTrashThreads(ids) {
   }
 }
 
-async function runRestoreThreads(ids) {
-  const targets = [...new Set(ids || [])];
-  if (targets.length === 0) return;
+async function restoreThreads(targets) {
+  const session = commandSession();
   let okCount = 0;
   let lastError = null;
   const visits = new Map(targets.map(id => [id, readerActing(id)]));
   for (const id of targets) {
+    const stopped = session.stopped();
+    if (stopped) {
+      readerActed(id, false, visits.get(id));
+      lastError ??= stopped;
+      continue;
+    }
     try {
       await api.restoreThread(id);
       readerActed(id, true, visits.get(id));
+      if (session.left()) continue;
       dispatch({ type: "THREAD_RESTORED", id });
       okCount += 1;
     } catch (err) {
@@ -2168,6 +2235,7 @@ async function runRestoreThreads(ids) {
       lastError = err;
     }
   }
+  if (session.left()) return;
   if (okCount === 0 && lastError) {
     dispatch({ type: "NOTICE_ERROR", text: lastError?.message || "Restore failed." });
   } else if (okCount > 0) {
@@ -2179,10 +2247,11 @@ async function runRestoreThreads(ids) {
   }
 }
 
-async function runPurgeThread(id) {
+async function purgeThread(id) {
   const token = advanceToken(state, id, { type: 'THREAD_PURGED', id });
   const visit = readerActing(id, 'trash');
   const route = routeSeq;
+  const session = commandSession();
   try {
     try {
       await api.purgeThread(id);
@@ -2191,12 +2260,13 @@ async function runPurgeThread(id) {
       throw err;
     }
     readerActed(id, true, visit);
+    if (session.left()) return;
     pendingPurgeId = null;
     dispatch({ type: "THREAD_PURGED", id, keepVisit: route !== routeSeq });
     readerAdvanced(token, route);
     dispatch({ type: "NOTICE_INFO", text: "Deleted permanently." });
   } catch (err) {
-    dispatch({ type: "NOTICE_ERROR", text: err?.message || "Permanent delete failed." });
+    noticeFailure(err, "Permanent delete failed.");
   }
 }
 
@@ -2284,6 +2354,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     sseRefreshNeedsActivity = false;
   }
   const read = listReads.start();
+  listRetry.started();
   try {
     const rows = await api.listThreads();
     if (!read.isCurrent()) return;
@@ -2304,6 +2375,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     }
     const newest = read.isNewest();
     read.show();
+    if (newest) listRetry.stop();
     const { threads, kept } = topicChanges.merge(rows, read.number, state.threads);
     if (kept) scheduleSseRefresh(false);
     // The live update can beat both the snooze response and the row animation.
@@ -2357,14 +2429,15 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
     void refreshPasswordStatus();
     void applyPendingDeepLink();
   } catch (err) {
-    if (!read.isCurrent()) return;
-    if (err?.status === 401 || err?.status === 403) {
-      dispatch({ type: "SYNC_AUTH_REQUIRED" });
-    } else if (!read.isNewest()) {
+    // The API client ended a refused session before this, and its lists with it.
+    if (err?.sessionEnded || !read.isCurrent()) return;
+    if (!read.isNewest()) {
       // The list that runs now reports the state of the connection.
     } else if (typeof unsubscribeEvents?.isOpen === "function" && unsubscribeEvents.isOpen()) {
       // Keep the healthy SSE stream intact; surface a clickable sync error without triggering a reconnect loop.
       dispatch({ type: "SYNC_ERROR", error: err?.message || "Failed to load threads" });
+      // An open stream can stay quiet, and then no event asks for the list again.
+      listRetry.failed();
     } else if (state.sync.tag !== "Reconnecting" && state.sync.tag !== "Connecting") {
       dispatch({ type: "SYNC_OFFLINE", error: err?.message || "Failed to load threads" });
     }
@@ -2457,11 +2530,14 @@ let offlineVersionCheckTimer = null;
 function stopEvents() {
   unsubscribeEvents?.();
   unsubscribeEvents = null;
+  listRetry.stop();
   window.clearTimeout(sseRefreshTimer);
   window.clearTimeout(offlineVersionCheckTimer);
   window.clearTimeout(highlightAgentTimer);
   sseRefreshTimer = offlineVersionCheckTimer = highlightAgentTimer = null;
   pendingSseRefresh = pendingSseNeedsActivity = sseRefreshNeedsActivity = false;
+  // Its timer is gone, so nothing else ends the highlight.
+  if (state.highlightedAgent !== null) dispatch({ type: "HIGHLIGHT_AGENT", handle: null });
 }
 
 /** A file that is open without its thread gets its new revision here. */
@@ -2502,7 +2578,6 @@ function reconnectEvents() {
         void uiVersion.checkServerVersionNow();
       }
     },
-    onAuthRequired: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
     onOffline: (error) => {
       dispatch({ type: "SYNC_OFFLINE", error });
       if (!demoMode && offlineVersionCheckTimer === null) {
@@ -2540,6 +2615,13 @@ function reconnectEvents() {
       scheduleSseRefresh(needsActivity);
     },
   });
+}
+
+/** The credentials changed or came back. From here, the answers to older requests say nothing about the session. */
+function startSession() {
+  api.beginSession();
+  reconnectEvents();
+  return refreshThreads();
 }
 
 function showCount(badge, count, context) {
@@ -3271,12 +3353,6 @@ function renderThreadList(filter) {
   settleRows?.();
 }
 
-/** The answers stay in the form. After a refused session they wait for the next sign-in. */
-function answerNotSent(err) {
-  if (err?.status === 401) return dispatch({ type: "SYNC_AUTH_REQUIRED" });
-  dispatch({ type: "NOTICE_ERROR", text: err?.message || "Could not send your answer. Try again." });
-}
-
 async function submitDecision(thread, artifact, payload) {
   if (formSubmitsInFlight.has(thread.id)) return;
   const id = artifact.id;
@@ -3314,9 +3390,9 @@ async function submitDecision(thread, artifact, payload) {
       receipt?.focus({ preventScroll: true });
       void animateEnter(receipt, { variant: "fade-up", durationMs: 240 });
     }
-    uiVersion.flushPendingIfIdle();
   } catch (err) {
-    answerNotSent(err);
+    // The answers stay in the form. After a refused session they wait for the next sign-in.
+    noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
     inFlight.delete(thread.id);
     if (inFlight === formSubmitsInFlight && !inFlight.size) {
@@ -3353,14 +3429,14 @@ function renderDecision(thread, art) {
       update({ ...art, editing: false });
       dom.mainContent.querySelector('.form-edit')?.focus();
     },
-    onSubmit: payload => submitDecision(thread, art, payload),
+    onSubmit: payload => commandHold.run(() => submitDecision(thread, art, payload)),
     onReload: async () => {
       try {
         const fresh = await loadNormalizedArtifact(art.id);
         if (!fresh) throw new Error("The request is unavailable. Open the inbox and try again.");
         update({ ...fresh, reloaded: true });
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err.message });
+        noticeFailure(err, "Could not load the request again.");
       }
     },
   });
@@ -3415,8 +3491,11 @@ function stageFor(art) {
 }
 
 function dropStage() {
-  activeStage?.stage.dispose();
+  if (!activeStage) return;
+  activeStage.stage.dispose();
   activeStage = null;
+  // A revision that still loads was for the stage that closed.
+  revisionChoice += 1;
 }
 
 function dropHiddenStage() {
@@ -3493,7 +3572,7 @@ async function openRevision(art, rev) {
     olderRevision = rev < (art.current_rev ?? rev) ? { threadId, artifact: next } : null;
     render();
   } catch (error) {
-    if (choice === revisionChoice) dispatch({ type: "NOTICE_ERROR", text: error?.message || "This revision is not available." });
+    if (choice === revisionChoice) noticeFailure(error, "This revision is not available.");
   }
 }
 
@@ -3546,7 +3625,7 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
           dispatch({ type: "NOTICE_CLEAR" });
           return true;
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to post comment." });
+          noticeFailure(err, "Failed to post comment.");
           return false;
         }
       },
@@ -3572,7 +3651,7 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
           dispatch({ type: "NOTICE_CLEAR" });
           return persistedState;
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Hunk review failed." });
+          noticeFailure(err, "Hunk review failed.");
           return false;
         }
       },
@@ -3598,7 +3677,7 @@ function renderArtifactNode(art, { artifactId, shownTitle, onUpdateArtifact, ren
           dispatch({ type: "NOTICE_CLEAR" });
           return true;
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Gallery decision failed." });
+          noticeFailure(err, "Gallery decision failed.");
           return false;
         }
       },
@@ -3688,9 +3767,8 @@ async function submitStandaloneDecision(artifact, payload) {
       conflict: null,
     };
     dispatch({ type: "ARTIFACT_LOADED", id, artifact: saved });
-    uiVersion.flushPendingIfIdle();
   } catch (err) {
-    answerNotSent(err);
+    noticeFailure(err, "Could not send your answer. Try again.");
   } finally {
     standaloneFormSubmitsInFlight.delete(id);
   }
@@ -3710,14 +3788,14 @@ function renderStandaloneForm(art) {
       dropDrafts(art.id);
       update({ ...art, editing: false });
     },
-    onSubmit: (payload) => submitStandaloneDecision(art, payload),
+    onSubmit: (payload) => commandHold.run(() => submitStandaloneDecision(art, payload)),
     onReload: async () => {
       try {
         const fresh = await loadNormalizedArtifact(art.id);
         if (!fresh) throw new Error("This artifact is unavailable. Open the inbox and try again.");
         update({ ...fresh, reloaded: true });
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to reload artifact." });
+        noticeFailure(err, "Failed to reload artifact.");
       }
     },
   });
@@ -4499,7 +4577,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
         thread: { ...latest, messages: nextMsgs },
       });
     } catch (err) {
-      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
+      noticeFailure(err, "Reaction failed.");
     }
   };
 
@@ -4552,7 +4630,7 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     bindReply(composer, replyInput, replyBtn, {
       threadId: thread.id,
       send: text => postThreadReply(thread.id, text),
-      onError: err => dispatch({ type:'NOTICE_ERROR', text:err.message || 'Could not send the reply.' }),
+      onError: err => noticeFailure(err, 'Could not send the reply.'),
       onSaved: () => uiVersion.flushPendingIfIdle(),
     });
     discussion.append(composer);
@@ -4648,7 +4726,7 @@ function renderAgentsView() {
         dispatch({type:'THREAD_UPSERT',thread:{...thread,following:result.following}});
         void refreshThreads({withFleet:false});
       } catch (error) {
-        dispatch({type:'NOTICE_ERROR',text:error.message || 'Could not update Following.'});
+        noticeFailure(error, 'Could not update Following.');
       }
     },
     selectedAgent: state.agentsFilterHandle,
@@ -4666,7 +4744,7 @@ function renderAgentsView() {
         const messages = await api.listMessages(threadId);
         dispatch({ type: 'THREAD_MESSAGES_LOADED', threadId, expected, messages });
       } catch (error) {
-        dispatch({ type: 'NOTICE_ERROR', text: error?.message || 'Could not refresh the discussion.' });
+        noticeFailure(error, 'Could not refresh the discussion.');
         throw error;
       }
     },
@@ -4685,7 +4763,7 @@ function renderAgentsView() {
           });
         }
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Reaction failed." });
+        noticeFailure(err, "Reaction failed.");
       }
     },
     onOpenThread: (threadId) => {
@@ -4754,10 +4832,13 @@ function renderAuthGate() {
         saveStoredToken("");
       }
       dispatch({ type: "NOTICE_CLEAR" });
-      if (demoMode) dispatch({ type: "SYNC_CONNECTING" });
-      else reconnectEvents();
-      await refreshThreads();
-      if (demoMode) dispatch({ type: "SYNC_LIVE", cursor: 1 });
+      if (demoMode) {
+        dispatch({ type: "SYNC_CONNECTING" });
+        await refreshThreads();
+        dispatch({ type: "SYNC_LIVE", cursor: 1 });
+      } else {
+        await startSession();
+      }
     } catch (err) {
       showError(err?.message || "Invalid password.", pwInput);
     } finally {
@@ -4794,8 +4875,7 @@ function renderAuthGate() {
     dispatch({ type: "NOTICE_CLEAR" });
     errorBox.hidden = true;
     if (!demoMode) {
-      reconnectEvents();
-      void refreshThreads().then(() => {
+      void startSession().then(() => {
         if (state.sync.tag === "AuthRequired") showError("The hub refused this token.", tokenInput);
       });
     }
@@ -5060,7 +5140,7 @@ function renderDevicesSlot(slot) {
         dispatch({ type: "NOTICE_INFO", text: `Approved device ${dev.user_code}.` });
         await loadAdminConsoleData();
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Device approval failed." });
+        noticeFailure(err, "Device approval failed.");
         approveBtn.disabled = false;
       }
     });
@@ -5074,7 +5154,7 @@ function renderDevicesSlot(slot) {
         dispatch({ type: "NOTICE_INFO", text: `Denied device ${dev.user_code}.` });
         await loadAdminConsoleData();
       } catch (err) {
-        dispatch({ type: "NOTICE_ERROR", text: err?.message || "Device denial failed." });
+        noticeFailure(err, "Device denial failed.");
         denyBtn.disabled = false;
       }
     });
@@ -5105,6 +5185,7 @@ function renderTokensSlot(slot) {
     dismissBtn.addEventListener("click", () => {
       mintedSecret = null;
       renderTokensSlot(slot);
+      uiVersion.flushPendingIfIdle();
     });
     actions.append(copyBtn, dismissBtn);
     panel.append(actions);
@@ -5152,7 +5233,7 @@ function renderTokensSlot(slot) {
           dispatch({ type: "NOTICE_INFO", text: `Revoked token ${tok.label || tok.id}.` });
           await loadAdminConsoleData();
         } catch (err) {
-          dispatch({ type: "NOTICE_ERROR", text: err?.message || "Token revoke failed." });
+          noticeFailure(err, "Token revoke failed.");
           revokeBtn.disabled = false;
         }
       });
@@ -5306,10 +5387,7 @@ function renderSessionToken() {
       saveStoredToken("");
       redrawSessionToken({ focus: true });
       dispatch({ type: "NOTICE_INFO", text: "Token cleared." });
-      if (!demoMode) {
-        reconnectEvents();
-        void refreshThreads();
-      }
+      if (!demoMode) void startSession();
     });
     tokenForm.append(clearBtn);
   }
@@ -5322,8 +5400,7 @@ function renderSessionToken() {
     redrawSessionToken({ focus: true });
     dispatch({ type: "NOTICE_INFO", text: nextToken ? "Token saved." : "Token cleared." });
     if (!demoMode) {
-      reconnectEvents();
-      void refreshThreads();
+      void startSession();
       void loadAdminConsoleData();
     }
   });
@@ -5334,27 +5411,49 @@ function renderSessionToken() {
   const signOutBtn = el("button", "btn btn-secondary", "Sign out");
   signOutBtn.type = "button";
   signOutBtn.id = "settings-signout-btn";
-  signOutBtn.addEventListener("click", async () => {
+  signOutBtn.addEventListener("click", () => void commandHold.run(async () => {
     signOutBtn.disabled = true;
-    profilePhotos?.clear();
-    viewerReads.discard();
     try {
       await api.logout();
     } catch (err) {
-      console.warn("Server logout failed; clearing local session.", err?.status || err?.name || err);
+      // The session cookie can still be valid, so the page must not show that the session ended.
+      console.warn("The hub did not confirm the sign-out.", err?.status || err?.name || err);
+      signOutBtn.disabled = false;
+      dispatch({ type: "NOTICE_ERROR", text: "Could not sign out. You are still signed in. Try again." });
+      return;
     }
+    profilePhotos?.clear();
+    viewerReads.discard();
     saveStoredToken("");
     dispatch({ type: "SYNC_AUTH_REQUIRED", signedOut: true });
     if (demoMode) {
       dispatch({ type: "NOTICE_INFO", text: "Signed out." });
       signOutBtn.disabled = false;
-    } else {
-      window.location.replace("/");
+      return;
     }
-  });
+    window.location.replace("/");
+    // The next page has the newest UI. A reload of this page would stop its load, so an update waits.
+    await new Promise((done) => setTimeout(done, RELOAD_STALL_MS));
+  }));
   signOutRow.append(signOutBtn);
   tokenSection.append(signOutRow);
   return tokenSection;
+}
+
+/** Shows the card for decision alerts above the password while someone is signed in. */
+function syncPushSettings() {
+  const { section } = passwordSettings;
+  const card = section.parentElement.querySelector(":scope > .push-settings");
+  if (demoMode || isSignedOut(state)) {
+    card?.remove();
+    return;
+  }
+  if (card) return;
+  const push = el("section", "settings-card push-settings");
+  const controls = el("div", "push-controls");
+  push.append(el("h3", "section-heading", "Decision alerts"), controls);
+  section.before(push);
+  mountPushSettings(controls, { api });
 }
 
 function renderSettingsView() {
@@ -5385,20 +5484,13 @@ function renderSettingsView() {
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     passwordSettings.sync(state);
+    syncPushSettings();
     renderSettingsAdminSlots();
     return;
   }
 
   lastDetailSig = "settings";
   const wrap = el("div", "settings-view");
-  if (!demoMode && !isSignedOut(state)) {
-    const push = el("section", "settings-card");
-    const controls = el("div", "push-controls");
-    push.append(el("h3", "section-heading", "Decision alerts"), controls);
-    wrap.append(push);
-    mountPushSettings(controls, { api });
-  }
-
   if (profilePhotos) wrap.prepend(profilePhotos.settings());
 
   // 1. Password
@@ -5406,6 +5498,7 @@ function renderSettingsView() {
   passwordSettings.reset();
   passwordSettings.sync(state);
   wrap.append(pwSection);
+  syncPushSettings();
 
   // 2. Appearance & Terminal Color Schemes
   const themeSection = el("section", "settings-card");
@@ -5594,22 +5687,25 @@ function renderSettingsView() {
     const label = labelInput.value.trim();
     if (!label) return;
     createBtn.disabled = true;
-    try {
-      const created = await api.createToken({
-        scope: scopeSelect.value,
-        label,
-        principal_id: principalInput.value.trim(),
-      });
-      mintedSecret = { token: created.token, label: created.label || label };
-      labelInput.value = "";
-      principalInput.value = "";
-      dispatch({ type: "NOTICE_INFO", text: "Access token created." });
-      await loadAdminConsoleData();
-    } catch (err) {
-      dispatch({ type: "NOTICE_ERROR", text: err?.message || "Failed to create token." });
-    } finally {
-      createBtn.disabled = false;
-    }
+    const created = await commandHold.run(async () => {
+      try {
+        const answer = await api.createToken({
+          scope: scopeSelect.value,
+          label,
+          principal_id: principalInput.value.trim(),
+        });
+        mintedSecret = { token: answer.token, label: answer.label || label };
+        labelInput.value = "";
+        principalInput.value = "";
+        dispatch({ type: "NOTICE_INFO", text: "Access token created." });
+        return true;
+      } catch (err) {
+        noticeFailure(err, "Failed to create token.");
+        return false;
+      }
+    });
+    createBtn.disabled = false;
+    if (created) await loadAdminConsoleData();
   });
   adminTokensSection.append(createForm);
   wrap.append(adminTokensSection);
@@ -5776,7 +5872,7 @@ dom.sidebar.addEventListener("keydown", event => {
 });
 dom.drawerCloseBtn.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
 dom.backdrop.addEventListener("click", () => dispatch({ type: "DRAWER_CLOSE" }));
-dom.markArtifactsRead.addEventListener('click', () => void markAllArtifactsRead());
+dom.markArtifactsRead.addEventListener('click', () => void commandHold.run(markAllArtifactsRead));
 dom.mailNavBtn?.addEventListener('click', () => dispatch({ type: 'NAVIGATE_MAIL', filter: state.lastMailFilter }));
 dom.agentsNavBtn?.addEventListener("click", () => dispatch({ type: "OPEN_AGENTS" }));
 dom.mobileTabBar?.addEventListener("click", (e) => {
@@ -5827,13 +5923,12 @@ async function resumeSession() {
   try {
     await api.getMe();
   } catch (error) {
-    if (error?.status !== 401) console.warn('Could not check the session.', error?.status || error?.name);
+    if (!error?.sessionEnded) console.warn('Could not check the session.', error?.status || error?.name);
     return;
   }
   if (state.sync.tag !== 'AuthRequired') return;
   dispatch({ type: 'NOTICE_CLEAR' });
-  reconnectEvents();
-  await refreshThreads();
+  await startSession();
 }
 
 if (!demoMode) {

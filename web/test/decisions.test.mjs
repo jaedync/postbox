@@ -339,3 +339,102 @@ test('a reply waits through a sign-in, and a consent does not', async () => {
   dropDrafts();
   assert.equal(mount().value, '');
 });
+
+// What the page knows: the live list, the Trash and the open view.
+const workspace = (row, options = {}) => ({ threads: row ? [row] : [], trashedThreads: [], view: { tag: 'Mail' }, listLoaded: true, ...options });
+const asked = (row = {}) => ({
+  id: 't', artifact_id: 'a', artifact_rev: 3, artifact_server_rev: 5,
+  record: { state: { phase: 'inbox' }, approval: { pending: true } },
+  delivery: { stage: 'waiting_human', artifact_id: 'a' }, ...row,
+});
+const answered = { record: { state: { phase: 'waiting_agent' }, approval: { pending: false } }, artifact_server_rev: 6 };
+
+test('a draft holds an update while its request can still take the answer', () => {
+  dropDrafts();
+  const request = { ...form, thread_id: 't' };
+  saveDraft(request, { why: 'typed' });
+  const open = [
+    ['the open request', asked()],
+    ['a new revision, which gives the draft back', asked({ artifact_rev: 4, artifact_server_rev: 6 })],
+    ['a snoozed request', asked({ record: { state: { phase: 'snoozed' }, approval: { pending: true } } })],
+    ['a new question on the same form after an answer', asked({ artifact_server_rev: 7, artifact_rev: 4 })],
+    ['a change of the reader to their own sent answer', asked({ ...answered, artifact_server_rev: 5, delivery: { stage: 'sent', artifact_id: 'a' } })],
+    ['a change of a sent answer after the topic closed', asked({ ...answered, record: { state: { phase: 'settled' } }, artifact_server_rev: 5, delivery: { stage: 'picked_up', artifact_id: 'a' } })],
+    ['the open request below a report', asked({ artifact_id: 'b', artifact_kind: 'markdown' })],
+    ['an answer that the reader changes in the thread', asked({ ...answered, artifact: { id: 'a', editing: true }, delivery: { stage: 'delivered', artifact_id: 'a' } })],
+  ];
+  for (const [name, row] of open) assert.equal(hasDrafts(workspace(row)), true, name);
+  assert.equal(hasDrafts(workspace(null, { listLoaded: false })), true, 'the page has no list yet');
+  assert.equal(hasDrafts(workspace(null, { view: { tag: 'Artifact', id: 'a' } })), true, 'the form is on the screen');
+  assert.deepEqual(draftFor(request).values, { why: 'typed' });
+  dropDrafts();
+  saveDraft({ ...form, thread_id: null }, { why: 'typed' });
+  assert.equal(hasDrafts(workspace(null)), true, 'a form without a topic has no row that can close it');
+  dropDrafts();
+});
+
+test('a change of a sent answer holds an update below a report, and not after another request', () => {
+  dropDrafts();
+  saveDraft({ ...form, thread_id: 't', editing: true }, { why: 'typed' });
+  const sent = { ...answered, delivery: { stage: 'sent', artifact_id: 'a' } };
+  assert.equal(hasDrafts(workspace(asked({ ...sent, artifact_id: 'b', artifact_kind: 'markdown' }))), true);
+  assert.equal(hasDrafts(workspace(asked({ ...sent, artifact_id: 'b', artifact_kind: 'form' }))), false);
+  dropDrafts();
+});
+
+test('a draft of a closed request does not hold an update, and stays for the reader', () => {
+  dropDrafts();
+  const request = { ...form, thread_id: 't' };
+  saveDraft(request, { why: 'typed' });
+  const closed = [
+    ...['sent', 'delivered', 'picked_up'].map((stage) => [stage, workspace(asked({ ...answered, delivery: { stage, artifact_id: 'a' } }))]),
+    ['settled', workspace(asked({ record: { state: { phase: 'settled' }, approval: { pending: false } } }))],
+    ['deleted', workspace(null)],
+    ['in the Trash', workspace(asked(), { threads: [], trashedThreads: [asked({ trashed_at: 1 })] })],
+    ['answered on another device, below a report', workspace(asked({ ...answered, artifact_id: 'b', artifact_kind: 'markdown', delivery: { stage: 'sent', artifact_id: 'a' } }))],
+    ['replaced by another request', workspace(asked({ artifact_id: 'b', artifact_kind: 'form', delivery: { stage: 'waiting_human', artifact_id: 'b' } }))],
+  ];
+  for (const [name, now] of closed) assert.equal(hasDrafts(now), false, name);
+  assert.equal(hasDrafts(), true, 'the text itself is not dropped');
+  assert.deepEqual(draftFor(request).values, { why: 'typed' });
+  // One open draft is enough.
+  saveDraft({ ...form, id: 'other', thread_id: 'u' }, { why: 'typed' });
+  assert.equal(hasDrafts(workspace(asked({ id: 'u', artifact_id: 'other', delivery: null }))), true);
+  dropDrafts();
+});
+
+test('the text of each editor that keeps a draft counts one time, so its topic can end the wait of an update', async () => {
+  const { isStoredEditor } = await import('../src/decisions.js');
+  const { hasUnsavedFormDraft } = await import('../src/ui-version.js');
+  const page = (parent) => {
+    const area = { value: 'My text', closest: (selector) => selector.split(',').some(part => part.trim() === parent) ? {} : null };
+    return { querySelectorAll: () => [area] };
+  };
+  for (const parent of ['.postbox-form', '.forum-composer', '.agent-forum-composer']) {
+    assert.equal(hasUnsavedFormDraft(page(parent), isStoredEditor), false, parent);
+  }
+  assert.equal(hasUnsavedFormDraft(page('.artifact-comment'), isStoredEditor), true, 'no draft keeps this text');
+});
+
+test('answers that wait for a sign-in hold an update, and a reply holds it until its topic is gone', async () => {
+  const { bindReply } = await import('../src/decisions.js');
+  dropDrafts();
+  saveDraft({ ...form, thread_id: 't' }, { why: 'typed' });
+  holdDrafts('ana');
+  assert.equal(hasDrafts(workspace(null)), true);
+  dropDrafts();
+  const handlers = {};
+  const editor = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
+  const sent = Promise.withResolvers();
+  bindReply(editor, editor, {}, { threadId: 't', send: () => sent.promise, onError: assert.fail });
+  editor.value = 'My reply';
+  handlers.input();
+  assert.equal(hasDrafts(workspace(asked({ record: { state: { phase: 'settled' } } }))), true, 'a closed topic still takes a reply');
+  assert.equal(hasDrafts(workspace(null)), false);
+  const flight = handlers.submit({ preventDefault() {} });
+  assert.equal(hasDrafts(workspace(null)), true, 'the reply is on its way');
+  sent.resolve();
+  await flight;
+  assert.equal(hasDrafts(workspace(null)), false);
+  dropDrafts();
+});
