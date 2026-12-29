@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApiClient } from '../src/api.js';
-import { cropSquare, imageDimensions, transitionPhotoEditor } from '../src/profile-photos.js';
+import { cropSquare, imageDimensions, isPhotoChanging, transitionPhotoEditor } from '../src/profile-photos.js';
 
 function random(seed) {
   return maximum => {
@@ -75,4 +75,10 @@ test('photo API authenticates every request, refuses URL revisions and ties muta
   assert.equal(requests[1][1].headers['X-Postbox-Photo-For'], 'human:owner');
   assert.equal(requests[1][1].body, image);
   assert.equal(requests[2][1].method, 'DELETE');
+});
+
+test('the editor keeps its controls only while the hub has not answered', () => {
+  const phases = ['Ready', 'Opening', 'Cropping', 'Saving', 'ConfirmRemoval', 'Removing'];
+  assert.deepEqual(phases.filter(isPhotoChanging), ['Saving', 'Removing']);
+  assert.equal(isPhotoChanging(undefined), false, 'no editor is open');
 });

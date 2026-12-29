@@ -24,6 +24,9 @@ export function transitionPhotoEditor(phase, action) {
   }
 }
 
+/** The hub has not answered a change yet, so the editor keeps its controls. */
+export const isPhotoChanging = (phase) => phase === 'Saving' || phase === 'Removing';
+
 // Do not trust file names or MIME hints. Bound both axes and the pixel count
 // before asking WebKit to decode a local image. Never create URLs from file text.
 export function imageDimensions(bytes) {
@@ -83,6 +86,7 @@ function button(label, onClick, kind = 'secondary') {
   return node;
 }
 
+/** `hasPhoto()` reads the index, which can change while the editor is open. */
 function createEditor(section, viewer, hasPhoto, onChange) {
   let phase = 'Ready';
   let bitmap = null;
@@ -91,7 +95,7 @@ function createEditor(section, viewer, hasPhoto, onChange) {
   input.type = 'file';
   input.accept = 'image/png,image/jpeg';
   input.hidden = true;
-  const select = button(hasPhoto ? 'Replace photo' : 'Choose photo', () => input.click());
+  const select = button('Choose photo', () => input.click());
   const remove = button('Remove photo', () => move('remove'), 'quiet');
   const confirm = button('Remove', () => submit('confirm'), 'danger');
   const save = button('Save photo', () => submit('save'), 'primary');
@@ -150,12 +154,13 @@ function createEditor(section, viewer, hasPhoto, onChange) {
     notice.classList.toggle('is-error', action === 'failed');
     notice.textContent = '';
     select.disabled = remove.disabled = phase === 'Opening';
-    save.disabled = cancel.disabled = zoom.disabled = confirm.disabled = phase === 'Saving' || phase === 'Removing';
+    save.disabled = cancel.disabled = zoom.disabled = confirm.disabled = isPhotoChanging(phase);
     switch (phase) {
       case 'Ready':
         dispose();
+        select.textContent = hasPhoto() ? 'Replace photo' : 'Choose photo';
         actions.replaceChildren(select);
-        if (hasPhoto) actions.append(remove);
+        if (hasPhoto()) actions.append(remove);
         row.replaceChildren(createAvatarNode(viewer.handle, viewer.via, 56), actions);
         if (action === 'cancel') select.focus();
         break;
@@ -205,10 +210,8 @@ function createEditor(section, viewer, hasPhoto, onChange) {
       if (action === 'save' && !image) throw new Error('Could not encode photo.');
       await onChange(viewer, image);
       if (!section.contains(row)) return;
-      hasPhoto = Boolean(image);
-      select.textContent = hasPhoto ? 'Replace photo' : 'Choose photo';
       move('done');
-      notice.textContent = hasPhoto ? 'Photo saved.' : 'Photo removed.';
+      notice.textContent = image ? 'Photo saved.' : 'Photo removed.';
       if (row.isConnected) select.focus();
     } catch {
       if (!section.contains(row)) return;
@@ -236,7 +239,7 @@ export function createProfilePhotos(api) {
     if (!section) return;
     section.replaceChildren();
     section.hidden = viewer?.via !== 'human';
-    if (!section.hidden) editor = createEditor(section, viewer, Boolean(current()), change);
+    if (!section.hidden) editor = createEditor(section, viewer, () => Boolean(current()), change);
   }
   async function change(owner, image) {
     if (owner !== viewer) return;
@@ -271,7 +274,8 @@ export function createProfilePhotos(api) {
         if (changed) viewer = nextViewer;
         entries = next;
         paint();
-        if (changed || previous !== current()?.revision) render();
+        // Another device can change the photo during a save here. The editor shows the result of that save itself.
+        if (changed || (previous !== current()?.revision && !isPhotoChanging(editor?.phase))) render();
       } catch (error) {
         if (ticket !== sequence) return;
         if ([401, 403, 404].includes(error?.status)) clear();
@@ -288,7 +292,7 @@ export function createProfilePhotos(api) {
     leaveSettings() {
       // Keep the same controls until a submitted change settles. Reopening
       // Settings must not enable a second write or leave stale buttons behind.
-      if (editor?.phase === 'Saving' || editor?.phase === 'Removing') return;
+      if (isPhotoChanging(editor?.phase)) return;
       section = null;
       render();
     },
