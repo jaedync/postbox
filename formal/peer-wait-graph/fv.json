@@ -1,0 +1,493 @@
+{
+  "spec": "peerWaitGraph.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "waitGraphAcyclic",
+    "noSelfWaitEdge",
+    "edgeBijection",
+    "terminalAskImmutable",
+    "terminalHistoryBounded",
+    "sweepClearsStaleOrOfflineTargets",
+    "validResponderOnly",
+    "handleTableConsistent",
+    "deadlineAndReason",
+    "waiterConservation",
+    "targetRouting",
+    "checkBeforeWait"
+  ],
+  "syncCommit": "f72615acc5256caedf5e52ff1c0cdd366f6a92a8",
+  "covers": [
+    {
+      "path": "crates/postbox-server/src/liveness.rs",
+      "what": "21-59,88-253,285-410,462-482,531-756,784-911: transition, graph, deadlines, FIFO, oneshot, sweep, journal, handles"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/types.rs",
+      "what": "247-284,385-401,481-507,555-578: presence and remote transport"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/peers.rs",
+      "what": "27-30,76-147,252-287,396-436,486-685,971-1050,1184-1318,1398-1578,1583-1623: registration, heartbeat, disconnect, prune and route removal"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/state.rs",
+      "what": "241-310,654-704: peer resolution, clock snapshots, active keys"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/relay.rs",
+      "what": "138-182,303-414,436-472,610-940,991-1134,1192-1233: caller, dispatch, reply and terminal handling"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/validation.rs",
+      "what": "149-164,516-531: address comparison and handle key"
+    },
+    {
+      "path": "crates/postbox-server/src/events.rs",
+      "what": "115-117,540-557,1111-1163,1205-1258,1895-1998: ask filters and reply events"
+    },
+    {
+      "path": "crates/postbox-server/src/lib.rs",
+      "what": "91-121,371-382: AppState and handle lookup"
+    },
+    {
+      "path": "crates/postbox-store/src/forum.rs",
+      "what": "429-446,1125-1190: traffic references, pruning and lookup"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/forward.rs",
+      "what": "519-703: inbound return routes and receipt of remote replies"
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "F1: Missing references fall back to the local queue.",
+      "expect": {
+        "violates": "targetRouting"
+      }
+    },
+    {
+      "name": "at-sync-route-removal",
+      "why": "F2: A sweep sees no entry after remote route removal.",
+      "expect": {
+        "violates": "sweepClearsStaleOrOfflineTargets"
+      }
+    },
+    {
+      "name": "at-sync-return",
+      "why": "F5: The terminal writer replaces a pending ask without removing its edge.",
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    },
+    {
+      "name": "at-sync-wake",
+      "why": "F5: Replacement drops a pending sender without sending a resolution.",
+      "expect": {
+        "violates": "waiterConservation"
+      }
+    },
+    {
+      "name": "at-sync-return-success",
+      "why": "F5: record_remote_replied also replaces the record after releasing the ID.",
+      "replace": [
+        {
+          "from": "pure val RETURN_OK = false",
+          "to": "pure val RETURN_OK = true"
+        }
+      ],
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    },
+    {
+      "name": "at-sync-reopen",
+      "why": "F3 replaces a reply. F5 can also leave an edge on a terminal record.",
+      "expect": {
+        "violates": "terminalAskImmutable"
+      }
+    },
+    {
+      "name": "at-sync-admission",
+      "why": "F4: Registration exposes an edge before the target check.",
+      "expect": {
+        "violates": "checkBeforeWait"
+      }
+    },
+    {
+      "name": "at-sync-history",
+      "why": "F3 also leaves a pending ID in the terminal FIFO.",
+      "expect": {
+        "violates": "terminalHistoryBounded"
+      }
+    },
+    {
+      "name": "at-sync-other",
+      "why": "Check all other obligations on the unchanged implementation.",
+      "invariants": [
+        "waitGraphAcyclic",
+        "noSelfWaitEdge",
+        "validResponderOnly",
+        "handleTableConsistent",
+        "deadlineAndReason"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "reserve-return",
+      "why": "F5 alone: retain the inbound reservation across the terminal write.",
+      "replace": [
+        {
+          "from": "pure val RESERVE_RETURN = false",
+          "to": "pure val RESERVE_RETURN = true"
+        }
+      ],
+      "invariants": [
+        "edgeBijection",
+        "waiterConservation"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "reopen-with-reservation",
+      "base": "reserve-return",
+      "why": "Isolate F3 by blocking only the earlier F5 counterexample.",
+      "expect": {
+        "violates": "terminalAskImmutable"
+      }
+    },
+    {
+      "name": "fixed",
+      "why": "Assume known routes, atomic admission, retained ID exclusion, reservation through terminal writes and failure on lost routes.",
+      "replace": [
+        {
+          "from": "pure val FIXED = false",
+          "to": "pure val FIXED = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fixed-return-success",
+      "base": "fixed",
+      "why": "Check all obligations at the successful return boundary too.",
+      "replace": [
+        {
+          "from": "pure val RETURN_OK = false",
+          "to": "pure val RETURN_OK = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-skip-hop",
+      "base": "fixed",
+      "mirrors": "liveness.rs:191-213 skips the second BFS hop",
+      "replace": [
+        {
+          "from": "| CA => ab and bc",
+          "to": "| CA => false"
+        }
+      ],
+      "expect": {
+        "violates": "waitGraphAcyclic"
+      }
+    },
+    {
+      "name": "mutant-skip-self",
+      "base": "fixed",
+      "mirrors": "liveness.rs:179-181 accepts a self wait",
+      "replace": [
+        {
+          "from": "| AA => true",
+          "to": "| AA => false"
+        }
+      ],
+      "expect": {
+        "violates": "noSelfWaitEdge"
+      }
+    },
+    {
+      "name": "mutant-collapse-parallel",
+      "base": "fixed",
+      "mirrors": "liveness.rs:230 overwrites the count",
+      "replace": [
+        {
+          "from": "p, n => n + 1",
+          "to": "p, n => 1"
+        }
+      ],
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    },
+    {
+      "name": "mutant-drop-both",
+      "base": "fixed",
+      "mirrors": "liveness.rs:241-245 removes both references",
+      "replace": [
+        {
+          "from": "edge, n => n - 1",
+          "to": "edge, n => 0"
+        }
+      ],
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    },
+    {
+      "name": "mutant-leak-edge",
+      "base": "fixed",
+      "mirrors": "liveness.rs:556,619,697 keeps the ID",
+      "replace": [
+        {
+          "from": "edges: w.edges.set(i, Empty)",
+          "to": "edges: w.edges"
+        }
+      ],
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    },
+    {
+      "name": "mutant-allow-reuse",
+      "base": "fixed",
+      "mirrors": "liveness.rs:362-366 only rejects pending duplicates",
+      "replace": [
+        {
+          "from": "(FIXED and terminal(old))",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "terminalAskImmutable"
+      }
+    },
+    {
+      "name": "mutant-uncapped-history",
+      "base": "fixed",
+      "mirrors": "liveness.rs:310 retains an extra terminal",
+      "replace": [
+        {
+          "from": "queue.length() > CAP",
+          "to": "queue.length() > CAP + 1"
+        }
+      ],
+      "expect": {
+        "violates": "terminalHistoryBounded"
+      }
+    },
+    {
+      "name": "mutant-wrong-victim",
+      "base": "fixed",
+      "mirrors": "liveness.rs:311-315 drops the newest ID",
+      "replace": [
+        {
+          "from": "val oldest = queue.head()",
+          "to": "val oldest = i"
+        }
+      ],
+      "expect": {
+        "violates": "terminalHistoryBounded"
+      }
+    },
+    {
+      "name": "mutant-ignore-stale",
+      "base": "fixed",
+      "mirrors": "liveness.rs:669-675 ignores a stale target",
+      "replace": [
+        {
+          "from": "status == Offline or status == Stale or",
+          "to": "status == Offline or"
+        }
+      ],
+      "expect": {
+        "violates": "sweepClearsStaleOrOfflineTargets"
+      }
+    },
+    {
+      "name": "mutant-ignore-offline",
+      "base": "fixed",
+      "mirrors": "liveness.rs:663-668 ignores a disconnect",
+      "replace": [
+        {
+          "from": "status == Offline or status == Stale or",
+          "to": "status == Stale or"
+        }
+      ],
+      "expect": {
+        "violates": "sweepClearsStaleOrOfflineTargets"
+      }
+    },
+    {
+      "name": "mutant-foreign-reply",
+      "base": "fixed",
+      "mirrors": "federation/relay.rs:998 skips the recorded owner check",
+      "replace": [
+        {
+          "from": "if (not(allowed)) commit",
+          "to": "if (false) commit"
+        }
+      ],
+      "expect": {
+        "violates": "validResponderOnly"
+      }
+    },
+    {
+      "name": "mutant-prune-referenced",
+      "base": "fixed",
+      "mirrors": "postbox-store/src/forum.rs:443-446 ignores peer traffic",
+      "replace": [
+        {
+          "from": "t - w.touched < PRUNE or w.traffic",
+          "to": "t - w.touched < PRUNE"
+        }
+      ],
+      "expect": {
+        "violates": "handleTableConsistent"
+      }
+    },
+    {
+      "name": "mutant-prune-early",
+      "base": "fixed",
+      "mirrors": "federation/peers.rs:91 uses the offline TTL for prune",
+      "replace": [
+        {
+          "from": "age >= PRUNE",
+          "to": "age >= OFFLINE"
+        }
+      ],
+      "expect": {
+        "violates": "handleTableConsistent"
+      }
+    },
+    {
+      "name": "mutant-late-deadline",
+      "base": "fixed",
+      "mirrors": "liveness.rs:654 skips the exact deadline",
+      "replace": [
+        {
+          "from": "w.now >= a.deadline",
+          "to": "w.now > a.deadline"
+        }
+      ],
+      "expect": {
+        "violates": "deadlineAndReason"
+      }
+    },
+    {
+      "name": "mutant-uncapped-timeout",
+      "base": "fixed",
+      "mirrors": "liveness.rs:334-342 omits the maximum clamp",
+      "replace": [
+        {
+          "from": "if (ms > MAX_MS) MAX_MS",
+          "to": "if (ms > MAX_MS) ms"
+        }
+      ],
+      "expect": {
+        "violates": "deadlineAndReason"
+      }
+    },
+    {
+      "name": "mutant-skip-notification",
+      "base": "fixed",
+      "mirrors": "liveness.rs:561,624,710 omits the send",
+      "replace": [
+        {
+          "from": "w.notified.union(Set(i))",
+          "to": "w.notified"
+        }
+      ],
+      "expect": {
+        "violates": "waiterConservation"
+      }
+    },
+    {
+      "name": "mutant-local-remote",
+      "base": "fixed",
+      "mirrors": "federation/state.rs:248-258 selects local delivery for a remote route",
+      "replace": [
+        {
+          "from": "if (w.fixture == Remote) Forward",
+          "to": "if (w.fixture == Remote) Queue"
+        }
+      ],
+      "expect": {
+        "violates": "targetRouting"
+      }
+    },
+    {
+      "name": "mutant-late-presence",
+      "base": "fixed",
+      "mirrors": "federation/relay.rs:689-754 checks after registration",
+      "replace": [
+        {
+          "from": "FIXED and p == AB and down(s.peer)",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "checkBeforeWait"
+      }
+    },
+    {
+      "name": "mutant-stuck-forward",
+      "base": "fixed",
+      "mirrors": "federation/relay.rs:1065-1073 leaves an HTTP 503 in flight",
+      "replace": [
+        {
+          "from": "inbound: Waiting }, Retriable",
+          "to": "inbound: Sending }, Retriable"
+        }
+      ],
+      "expect": {
+        "violates": "targetRouting"
+      }
+    },
+    {
+      "name": "mutant-release-before-cancel",
+      "base": "fixed",
+      "mirrors": "federation/relay.rs:1056-1063 releases the ID before recording a refusal",
+      "replace": [
+        {
+          "from": "s.fixture == ReturnGap and (FIXED or RESERVE_RETURN)",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 200,
+    "steps": 16,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessThreeHop",
+      "witnessSelf",
+      "witnessParallelDrop",
+      "witnessHistory",
+      "witnessStaleRevival",
+      "witnessWrongPeer",
+      "witnessTimeout",
+      "witnessCascade",
+      "witnessLateReply",
+      "witnessPrune",
+      "witnessPinned",
+      "witnessOfflineCleanup",
+      "witnessOrphan",
+      "witnessRetry",
+      "witnessForwardBusy",
+      "witnessForwardedReply",
+      "witnessOffline",
+      "witnessUnknown",
+      "witnessReopened",
+      "witnessRemoved",
+      "witnessReverse"
+    ]
+  }
+}
