@@ -118,7 +118,8 @@ fn check_source(src: &Path) -> BackupResult<()> {
     match fs::symlink_metadata(src) {
         Ok(meta) if meta.is_file() => Ok(()),
         Ok(_) => Err(format!(
-            "source database {} must be a regular file, not a symbolic link", src.display()
+            "source database {} must be a regular file, not a directory, symbolic link or special file",
+            src.display()
         ).into()),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             Err(format!("source database not found at {}", src.display()).into())
@@ -138,30 +139,38 @@ fn check_destination(dest: &Path) -> BackupResult<&OsStr> {
             "backup destination {} is a directory; provide a file path", dest.display()
         ).into()),
         Ok(_) => Err(format!(
-            "backup destination {} must be a regular file, not a symbolic link", dest.display()
+            "backup destination {} must be a regular file, not a symbolic link or special file",
+            dest.display()
         ).into()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(name),
         Err(e) => Err(e.into()),
     }
 }
 
+fn reserved_backup_path(root: &Path, target: &Path) -> bool {
+    const RESERVED: [&str; 6] = [
+        "serve.lock", "local.sock", "postbox.db", "postbox.db-wal", "postbox.db-shm", "postbox.db-journal",
+    ];
+    let Ok(relative) = target.strip_prefix(root) else {
+        return false;
+    };
+    // A case-insensitive volume can resolve a different spelling to the same live file.
+    // Check the first component so a missing sidecar cannot become a directory either.
+    relative.iter().next().is_some_and(|first| {
+        RESERVED.iter().any(|name| first.eq_ignore_ascii_case(OsStr::new(name)))
+    })
+}
+
 fn backup_parent(src: &Path, data_dir: &Path, dest: &Path, name: &OsStr) -> BackupResult<PathBuf> {
     let data = data_dir.canonicalize()?;
-    let databases = [src.canonicalize()?, data.join("postbox.db")];
+    let source = src.canonicalize()?;
+    let source_parent = source.parent().ok_or("missing source database directory")?;
     let check = |parent: &Path| -> BackupResult<()> {
         let target = parent.join(name);
-        // The server locks an inode. Replacing its path would let a second server acquire a new lock.
-        if target.starts_with(data.join("serve.lock")) || target.starts_with(data.join("local.sock")) {
-            return Err("backup destination must not use serve.lock or local.sock in the data directory".into());
-        }
-        for db in &databases {
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let mut reserved = db.as_os_str().to_owned();
-                reserved.push(suffix);
-                if target.starts_with(&reserved) {
-                    return Err("backup destination must not be the live database or a SQLite sidecar".into());
-                }
-            }
+        if reserved_backup_path(&data, &target)
+            || (source_parent != data && reserved_backup_path(source_parent, &target))
+        {
+            return Err("Postbox reserves this path for the database, its sidecars, the server lock or the local socket".into());
         }
         Ok(())
     };

@@ -613,6 +613,56 @@ fn backup_reserves_local_socket_and_lock_names_before_creation() {
 
 #[cfg(unix)]
 #[test]
+fn backup_reserves_data_names_in_any_ascii_case() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&data, &alias).unwrap();
+    for mixed in [
+        "Serve.Lock", "Local.Sock", "PostBox.DB", "PostBox.Db-Wal", "postbox.DB-Shm", "Postbox.Db-Journal",
+    ] {
+        let uppercase = mixed.to_ascii_uppercase();
+        for name in [uppercase.as_str(), mixed] {
+            let nested = alias.join(name).join("copy.db");
+            for dest in [data.join(name), alias.join(name), nested] {
+                let out = backup_to_data_path(&data, &dest);
+                assert!(!out.status.success(), "accepted {dest:?}");
+            }
+            assert!(!alias.join(name).is_dir(), "created a reserved directory: {name}");
+        }
+    }
+    for dest in [data.join("SERVE.LOCK.bak"), data.join("archive/POSTBOX.DB"), dir.path().join("LOCAL.SOCK")] {
+        let out = backup_to_data_path(&data, &dest);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_identifies_special_files_at_either_endpoint() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let pipe = data.join("pipe");
+    mkfifoat(CWD, &pipe, Mode::RUSR).unwrap();
+    let other = data.join("other");
+    std::fs::create_dir(&other).unwrap();
+    mkfifoat(CWD, other.join("postbox.db"), Mode::RUSR).unwrap();
+    for out in [backup_to_data_path(data, &pipe), backup_to_data_path(&other, &data.join("copy.db"))] {
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("special file"), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn backup_blocks_wal_shm_and_symlinks_and_preserves_readonly_source() {
     use postbox_store::rusqlite::{Connection, OpenFlags};
     use std::fs;
