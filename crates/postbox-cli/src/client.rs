@@ -142,15 +142,167 @@ pub fn credentials_path(data_dir: &Path) -> PathBuf {
     data_dir.join("credentials.json")
 }
 
-pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let server = val.get("server")?.as_str()?.trim();
-    let token = val.get("token")?.as_str()?.trim();
-    if server.is_empty() || token.is_empty() {
-        return None;
+const MAX_CREDENTIALS_FILE_BYTES: u64 = 64 * 1024;
+
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(bytes[..end].to_vec()))
     }
-    Some(SavedCredentials {
+    #[cfg(not(unix))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Load saved credentials while enforcing Unix ownership, regular-file, symlink, size, and `0600` mode checks.
+///
+/// Returns `Ok(None)` when the file does not exist or contains invalid/incomplete JSON.
+/// Returns `Err` with an actionable message when the path is a symlink, non-regular file,
+/// oversized (`> 64 KiB`), owned by a different UID, or has group/world permission bits set
+/// (`mode & 0o077 != 0`).
+pub fn load_credentials_file_checked(path: &Path) -> Result<Option<SavedCredentials>, String> {
+    let raw = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            let fd = match rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) => {
+                    return Err(format!(
+                        "refusing symlink credentials file {}: replace it with a regular 0600 file",
+                        path.display()
+                    ));
+                }
+                Err(other) => {
+                    return Err(format!(
+                        "cannot open credentials file {}: {other}",
+                        path.display()
+                    ));
+                }
+            };
+            let file = std::fs::File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("cannot inspect credentials file {}: {e}", path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular credentials file {}",
+                    path.display()
+                ));
+            }
+            let expected_uid = rustix::process::geteuid().as_raw();
+            if meta.uid() != expected_uid {
+                return Err(format!(
+                    "refusing credentials file {} owned by uid {} (expected uid {})",
+                    path.display(),
+                    meta.uid(),
+                    expected_uid
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "refusing credentials file {} with mode {:04o} (looser than 0600); run: chmod 600 \"{}\"",
+                    path.display(),
+                    mode,
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_CREDENTIALS_FILE_BYTES {
+                return Err(format!(
+                    "refusing oversized credentials file {} ({} bytes; max {} bytes)",
+                    path.display(),
+                    meta.len(),
+                    MAX_CREDENTIALS_FILE_BYTES
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_CREDENTIALS_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("cannot read credentials file {}: {e}", path.display()))?;
+            if bytes.len() as u64 > MAX_CREDENTIALS_FILE_BYTES {
+                return Err(format!(
+                    "refusing oversized credentials file {} (exceeds {} bytes)",
+                    path.display(),
+                    MAX_CREDENTIALS_FILE_BYTES
+                ));
+            }
+            String::from_utf8(bytes)
+                .map_err(|e| format!("cannot read credentials file {}: {e}", path.display()))?
+        }
+        #[cfg(not(unix))]
+        {
+            let file = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot open credentials file {}: {e}",
+                        path.display()
+                    ));
+                }
+            };
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("cannot inspect credentials file {}: {e}", path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular credentials file {}",
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_CREDENTIALS_FILE_BYTES {
+                return Err(format!(
+                    "refusing oversized credentials file {} ({} bytes; max {} bytes)",
+                    path.display(),
+                    meta.len(),
+                    MAX_CREDENTIALS_FILE_BYTES
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_CREDENTIALS_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("cannot read credentials file {}: {e}", path.display()))?;
+            if bytes.len() as u64 > MAX_CREDENTIALS_FILE_BYTES {
+                return Err(format!(
+                    "refusing oversized credentials file {} (exceeds {} bytes)",
+                    path.display(),
+                    MAX_CREDENTIALS_FILE_BYTES
+                ));
+            }
+            String::from_utf8(bytes)
+                .map_err(|e| format!("cannot read credentials file {}: {e}", path.display()))?
+        }
+    };
+
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(server) = val.get("server").and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
+    let Some(token) = val.get("token").and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
+    if server.is_empty() || token.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SavedCredentials {
         server: server.to_string(),
         token: token.to_string(),
         scope: val
@@ -159,28 +311,23 @@ pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-    })
+    }))
 }
 
-pub fn load_credentials(data_dir: &Path) -> Option<SavedCredentials> {
+pub fn load_credentials_file(path: &Path) -> Result<Option<SavedCredentials>, String> {
+    load_credentials_file_checked(path)
+}
+
+pub fn load_credentials(data_dir: &Path) -> Result<Option<SavedCredentials>, String> {
     load_credentials_file(&credentials_path(data_dir))
 }
 
-/// Create `dir` with `0700` permissions on Unix, refuse symlinks, and tighten looser bits via `fchmod`.
+/// Create `dir` with `0700` permissions on Unix, refuse symlinks, shared sticky, and foreign-UID
+/// directories, and tighten looser bits via `fchmod`.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let meta = std::fs::symlink_metadata(dir)?;
+    let dir = strip_trailing_slashes(dir);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -194,23 +341,48 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
                 ));
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
         Err(e) => return Err(e),
     }
     #[cfg(unix)]
     {
         use rustix::fs::{Mode, OFlags};
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let fd = rustix::fs::open(
-            dir,
+            &dir,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|e| match e {
-            rustix::io::Errno::LOOP => std::io::Error::new(
+            rustix::io::Errno::LOOP | rustix::io::Errno::MLINK => std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("refusing symlink data directory {}", dir.display()),
             ),
+            rustix::io::Errno::NOTDIR
+                if std::fs::symlink_metadata(&dir)
+                    .is_ok_and(|m| m.file_type().is_symlink()) =>
+            {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink data directory {}", dir.display()),
+                )
+            }
             other => std::io::Error::from(other),
         })?;
         let file = std::fs::File::from(fd);
@@ -221,7 +393,21 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
                 format!("{} is not a directory", dir.display()),
             ));
         }
-        if (meta.permissions().mode() & 0o077) != 0 {
+        let expected_uid = rustix::process::geteuid().as_raw();
+        let raw_mode = meta.permissions().mode();
+        let is_shared_sticky = (raw_mode & 0o1002) == 0o1002;
+        if is_shared_sticky || meta.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing data directory {} owned by uid {} (expected uid {}); use a private 0700 directory",
+                    dir.display(),
+                    meta.uid(),
+                    expected_uid
+                ),
+            ));
+        }
+        if (raw_mode & 0o077) != 0 {
             file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         }
     }
@@ -432,8 +618,15 @@ pub fn save_credentials(
 ) -> std::io::Result<PathBuf> {
     use std::io::Write;
 
-    ensure_private_dir(data_dir)?;
-    let path = credentials_path(data_dir);
+    let data_dir = strip_trailing_slashes(data_dir);
+    ensure_private_dir(&data_dir)?;
+    let path = credentials_path(&data_dir);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink credentials file {}", path.display()),
+        ));
+    }
     let payload = serde_json::to_string_pretty(&serde_json::json!({
         "server": server.trim_end_matches('/'),
         "token": token,
@@ -456,10 +649,25 @@ pub fn save_credentials(
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp_path)?;
-    file.write_all(payload.as_bytes())?;
-    file.sync_all()?;
+    let write_res: std::io::Result<()> = (|| {
+        file.write_all(payload.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    std::fs::rename(&tmp_path, &path)?;
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(path)
 }
 
@@ -511,17 +719,23 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
 ///
 /// Saved tokens are bound to their saved server: when an explicit `--server` or `POSTBOX_SERVER`
 /// targets a different server (`!servers_match`), the saved token is never attached.
+/// Fails closed if `credentials.json` is consulted and violates symlink, regular-file, size,
+/// ownership, or `0600` permission checks.
 pub fn resolve_credentials_from(
     server_flag: Option<&str>,
     token_flag: Option<&str>,
     data_dir: &Path,
     env_lookup: impl Fn(&str) -> Option<String>,
-) -> ResolvedCredentials {
+) -> Result<ResolvedCredentials, String> {
     let explicit_server = non_empty_trimmed(server_flag)
         .or_else(|| non_empty_trimmed(env_lookup("POSTBOX_SERVER").as_deref()));
     let explicit_token = non_empty_trimmed(token_flag)
         .or_else(|| non_empty_trimmed(env_lookup("POSTBOX_TOKEN").as_deref()));
-    let saved = load_credentials(data_dir);
+    let saved = if explicit_server.is_some() && explicit_token.is_some() {
+        None
+    } else {
+        load_credentials(data_dir)?
+    };
 
     if let Some(token) = explicit_token {
         let server = explicit_server
@@ -529,7 +743,7 @@ pub fn resolve_credentials_from(
             .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())
             .trim_end_matches('/')
             .to_string();
-        return ResolvedCredentials::Explicit { server, token };
+        return Ok(ResolvedCredentials::Explicit { server, token });
     }
 
     if let Some(target) = explicit_server {
@@ -537,35 +751,35 @@ pub fn resolve_credentials_from(
         if let Some(creds) = saved
             && servers_match(&creds.server, &server)
         {
-            return ResolvedCredentials::SavedFor {
+            return Ok(ResolvedCredentials::SavedFor {
                 server,
                 token: creds.token,
-            };
+            });
         }
-        return ResolvedCredentials::Anonymous { server };
+        return Ok(ResolvedCredentials::Anonymous { server });
     }
 
     if let Some(creds) = saved {
-        return ResolvedCredentials::SavedFor {
+        return Ok(ResolvedCredentials::SavedFor {
             server: creds.server.trim_end_matches('/').to_string(),
             token: creds.token,
-        };
+        });
     }
 
-    ResolvedCredentials::Anonymous {
+    Ok(ResolvedCredentials::Anonymous {
         server: DEFAULT_SERVER_URL.to_string(),
-    }
+    })
 }
 
 pub fn resolve_server_and_token(
     server_flag: Option<&str>,
     token_flag: Option<&str>,
     data_dir: &Path,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     resolve_credentials_from(server_flag, token_flag, data_dir, |key| {
         std::env::var(key).ok()
     })
-    .into_pair()
+    .map(ResolvedCredentials::into_pair)
 }
 
 pub fn url_encode(input: &str) -> String {
@@ -948,7 +1162,7 @@ mod tests {
 
         // Default (no overrides) uses saved server and token together.
         assert_eq!(
-            resolve_credentials_from(None, None, dir.path(), |_| None),
+            resolve_credentials_from(None, None, dir.path(), |_| None).unwrap(),
             ResolvedCredentials::SavedFor {
                 server: "https://hub-a.example".into(),
                 token: "pbx_hub_a_secret".into(),
@@ -957,7 +1171,8 @@ mod tests {
 
         // Explicit --server for a different host MUST NOT load hub A's saved token.
         assert_eq!(
-            resolve_credentials_from(Some("http://127.0.0.1:18090/"), None, dir.path(), |_| None),
+            resolve_credentials_from(Some("http://127.0.0.1:18090/"), None, dir.path(), |_| None)
+                .unwrap(),
             ResolvedCredentials::Anonymous {
                 server: "http://127.0.0.1:18090".into(),
             }
@@ -967,7 +1182,8 @@ mod tests {
         assert_eq!(
             resolve_credentials_from(None, None, dir.path(), |k| {
                 (k == "POSTBOX_SERVER").then(|| "https://hub-b.example".into())
-            }),
+            })
+            .unwrap(),
             ResolvedCredentials::Anonymous {
                 server: "https://hub-b.example".into(),
             }
@@ -980,7 +1196,8 @@ mod tests {
                 None,
                 dir.path(),
                 |_| None
-            ),
+            )
+            .unwrap(),
             ResolvedCredentials::SavedFor {
                 server: "https://HUB-A.EXAMPLE:443".into(),
                 token: "pbx_hub_a_secret".into(),
@@ -994,7 +1211,8 @@ mod tests {
                 Some("pbx_hub_b_explicit"),
                 dir.path(),
                 |_| None
-            ),
+            )
+            .unwrap(),
             ResolvedCredentials::Explicit {
                 server: "https://hub-b.example".into(),
                 token: "pbx_hub_b_explicit".into(),
@@ -1019,7 +1237,7 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "credentials.json must have 0600 mode");
         }
-        let loaded = load_credentials(&dir).unwrap();
+        let loaded = load_credentials(&dir).unwrap().unwrap();
         assert_eq!(loaded.server, "http://127.0.0.1:7740");
         assert_eq!(loaded.token, "pbx_test_secret");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1517,6 +1735,143 @@ mod tests {
             matches!(bomb_err, RequestError::TransientTransport(_))
                 && bomb_err.to_string().contains("byte limit"),
             "gzip bomb must fail with byte limit error, got: {bomb_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pb5_load_credentials_file_rejects_symlinks_and_loose_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let payload = serde_json::json!({
+            "server": "https://hub.example.test",
+            "token": "pbx_cli_unit_secret",
+            "scope": "agent"
+        })
+        .to_string();
+
+        // 1. 0644 file must be rejected with chmod 600 guidance and zero token leak.
+        let path_644 = root.path().join("creds-644.json");
+        std::fs::write(&path_644, &payload).unwrap();
+        std::fs::set_permissions(&path_644, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err_644 = load_credentials_file_checked(&path_644).unwrap_err();
+        assert!(err_644.contains("chmod 600"), "expected chmod 600 guidance, got: {err_644}");
+        assert!(!err_644.contains("pbx_cli_unit_secret"), "error must never leak token");
+        assert!(
+            load_credentials_file(&path_644).is_err(),
+            "0644 credentials file must fail closed"
+        );
+
+        // 2. 0666 file must be rejected with chmod 600 guidance.
+        let path_666 = root.path().join("creds-666.json");
+        std::fs::write(&path_666, &payload).unwrap();
+        std::fs::set_permissions(&path_666, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err_666 = load_credentials_file_checked(&path_666).unwrap_err();
+        assert!(err_666.contains("chmod 600"), "expected chmod 600 guidance, got: {err_666}");
+        assert!(
+            load_credentials_file(&path_666).is_err(),
+            "0666 credentials file must fail closed"
+        );
+
+        // 3. Valid 0600 regular file must load cleanly.
+        let path_600 = root.path().join("creds-600.json");
+        std::fs::write(&path_600, &payload).unwrap();
+        std::fs::set_permissions(&path_600, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = load_credentials_file(&path_600)
+            .unwrap()
+            .expect("0600 regular file must load");
+        assert_eq!(loaded.server, "https://hub.example.test");
+        assert_eq!(loaded.token, "pbx_cli_unit_secret");
+
+        // 4. Symlink to a valid 0600 file must be rejected.
+        let sym_path = root.path().join("creds-sym.json");
+        std::os::unix::fs::symlink(&path_600, &sym_path).unwrap();
+        let err_sym = load_credentials_file_checked(&sym_path).unwrap_err();
+        assert!(err_sym.contains("symlink"), "expected symlink refusal, got: {err_sym}");
+        assert!(
+            load_credentials_file(&sym_path).is_err(),
+            "symlinked credentials file must fail closed"
+        );
+
+        // 5. Dangling symlink must be rejected.
+        let dangling_path = root.path().join("creds-dangling.json");
+        std::os::unix::fs::symlink(root.path().join("missing.json"), &dangling_path).unwrap();
+        let err_dangling = load_credentials_file_checked(&dangling_path).unwrap_err();
+        assert!(err_dangling.contains("symlink"), "expected symlink refusal, got: {err_dangling}");
+
+        // 6. Directory at credentials path must be rejected.
+        let dir_path = root.path().join("creds-dir");
+        std::fs::create_dir(&dir_path).unwrap();
+        let err_dir = load_credentials_file_checked(&dir_path).unwrap_err();
+        assert!(err_dir.contains("non-regular"), "expected non-regular refusal, got: {err_dir}");
+        assert!(
+            load_credentials_file(&dir_path).is_err(),
+            "directory at credentials path must fail closed"
+        );
+
+        // 7. save_credentials cleans up temp file when rename fails (target is a directory).
+        let fail_dir = root.path().join("save-fail");
+        ensure_private_dir(&fail_dir).unwrap();
+        std::fs::create_dir(fail_dir.join("credentials.json")).unwrap();
+        assert!(save_credentials(&fail_dir, "http://127.0.0.1:7740", "pbx_tmp_secret", "agent").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&fail_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp credentials files must be removed on rename error: {leftovers:?}");
+
+        // 8. Oversized 0600 credentials file (> 64 KiB) must be rejected.
+        let oversized_path = root.path().join("creds-oversized.json");
+        let oversized_payload = serde_json::json!({
+            "server": "https://hub.example.test",
+            "token": "pbx_cli_unit_secret",
+            "pad": "x".repeat(70_000),
+        })
+        .to_string();
+        std::fs::write(&oversized_path, oversized_payload).unwrap();
+        std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err_oversized = load_credentials_file_checked(&oversized_path).unwrap_err();
+        assert!(
+            err_oversized.contains("oversized"),
+            "expected oversized credentials refusal, got: {err_oversized}"
+        );
+
+        // 9. ensure_private_dir and save_credentials reject trailing-slash symlink dirs and shared /tmp.
+        let real_target = root.path().join("real-trailing-dir");
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_dir = root.path().join("sym-trailing-dir");
+        std::os::unix::fs::symlink(&real_target, &sym_dir).unwrap();
+        let sym_with_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+
+        let err_trailing = ensure_private_dir(&sym_with_slash).unwrap_err();
+        assert_eq!(
+            err_trailing.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "trailing-slash symlink dir must fail with InvalidInput, got: {err_trailing}"
+        );
+        assert_eq!(
+            std::fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "trailing-slash symlink target permissions must remain untouched"
+        );
+        let err_save_trailing =
+            save_credentials(&sym_with_slash, "http://127.0.0.1:7740", "tok-trailing", "agent")
+                .unwrap_err();
+        assert_eq!(err_save_trailing.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let err_tmp = ensure_private_dir(Path::new("/tmp")).unwrap_err();
+        assert_eq!(
+            err_tmp.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "shared sticky /tmp must be refused with PermissionDenied, got: {err_tmp}"
         );
     }
 }

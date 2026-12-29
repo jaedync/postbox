@@ -17,7 +17,7 @@ use postbox_core::{Config, Target};
 use postbox_server::events::ResponseEventKind;
 use postbox_server::federation::TokenScope;
 use postbox_server::lan_access::LanPolicy;
-use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState, ServerMode};
+use postbox_server::{now_secs, router, unix_rpc_call, AppState, ServerMode};
 use postbox_store::Store;
 
 use crate::client::{
@@ -416,7 +416,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_data_dir = cli.data_dir.is_some();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     let sock_path = data_dir.join("local.sock");
-    let (server_url, bearer) =
+    let resolved_creds =
         resolve_server_and_token(cli.server.as_deref(), cli.token.as_deref(), &data_dir);
 
     match cli.cmd {
@@ -501,9 +501,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout_secs,
             no_poll,
         } => {
-            let target_server = server
-                .map(|s| s.trim_end_matches('/').to_string())
-                .unwrap_or(server_url);
+            let target_server = match server {
+                Some(s) => s.trim_end_matches('/').to_string(),
+                None => resolved_creds?.0,
+            };
             run_login(
                 &data_dir,
                 &target_server,
@@ -521,6 +522,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             principal,
             yes,
         } => {
+            let (server_url, bearer) = resolved_creds?;
             run_approve(
                 &server_url,
                 bearer.as_deref(),
@@ -532,7 +534,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         }
         Cmd::Token { action } => {
-            run_token_cmd(action, &data_dir, &server_url, bearer.as_deref()).await?;
+            run_token_cmd(action, &data_dir, resolved_creds).await?;
         }
         Cmd::Password { action } => {
             run_password_cmd(
@@ -553,10 +555,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .exit();
             }
+            let (server_url, bearer) = resolved_creds?;
             let action = action.unwrap_or(ThreadCmd::List(list));
             run_thread_cmd(action, &server_url, bearer.as_deref()).await?;
         }
         Cmd::Search { query, limit } => {
+            let (server_url, bearer) = resolved_creds?;
             let path = format!(
                 "/api/search?q={}&limit={}",
                 url_encode(&query),
@@ -571,6 +575,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             slug,
             body,
         } => {
+            let (server_url, bearer) = resolved_creds?;
             run_ask_human(&server_url, bearer.as_deref(), &title, &form, slug, body).await?;
         }
         Cmd::Publish {
@@ -590,6 +595,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json,
             summary,
         } => {
+            let (server_url, bearer) = resolved_creds?;
             let create_thread = thread.is_none() && !no_thread;
             run_publish(
                 &server_url,
@@ -619,15 +625,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         }
         Cmd::Check { id, file } => {
+            let (server_url, bearer) = resolved_creds?;
             run_check(&server_url, bearer.as_deref(), &id, file.as_deref()).await?;
         }
         Cmd::Trash { action } => {
+            let (server_url, bearer) = resolved_creds?;
             run_trash_cmd(action, &server_url, bearer.as_deref()).await?;
         }
         Cmd::Backup { dest_path } => {
             run_backup(&data_dir, &dest_path)?;
         }
         Cmd::Watch(opts) => {
+            let (server_url, bearer) = resolved_creds?;
             match watch::run_watch(&server_url, bearer.as_deref(), opts).await {
                 Ok(watch::WatchExit::Matched) => {}
                 Ok(watch::WatchExit::AskFailed) => {
@@ -640,6 +649,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Cmd::Doctor { json, remote } => {
+            let (server_url, bearer) = resolved_creds
+                .unwrap_or_else(|_| (crate::client::DEFAULT_SERVER_URL.to_string(), None));
             if let Err(e) =
                 doctor::run_doctor(&data_dir, &server_url, bearer.as_deref(), remote, json).await
             {
@@ -803,6 +814,18 @@ async fn run_serve(
         AppState::new_with_lan_policy(store, server_mode, Some(paintings_dir), passwordless_lan, policy);
     enforce_private_open_sqlite_permissions(&db_path)?;
 
+    let active_unix_socket = match mode {
+        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| data_dir.join("local.sock"))),
+        ServeMode::Hub => explicit_unix_socket,
+    };
+
+    let bound_unix_listener = match active_unix_socket.as_deref() {
+        Some(unix_path) => Some(postbox_server::bind_unix_socket(unix_path).map_err(|e| {
+            format!("failed to bind unix socket {}: {e}", unix_path.display())
+        })?),
+        None => None,
+    };
+
     postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -848,16 +871,10 @@ async fn run_serve(
         }
     });
 
-    let active_unix_socket = match mode {
-        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| data_dir.join("local.sock"))),
-        ServeMode::Hub => explicit_unix_socket,
-    };
-
-    if let Some(ref unix_path) = active_unix_socket {
+    if let Some(unix_listener) = bound_unix_listener {
         let unix_state = Arc::clone(&state);
-        let sock = unix_path.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_unix_socket(unix_state, sock).await {
+            if let Err(e) = postbox_server::serve_unix_listener(unix_state, unix_listener).await {
                 tracing::error!("unix socket error: {e}");
             }
         });
@@ -2144,8 +2161,7 @@ async fn run_approve(
 async fn run_token_cmd(
     action: TokenCmd,
     data_dir: &Path,
-    server: &str,
-    bearer: Option<&str>,
+    resolved_creds: Result<(String, Option<String>), String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         TokenCmd::Bootstrap {
@@ -2203,20 +2219,23 @@ async fn run_token_cmd(
             label,
             principal,
         } => {
+            let (server, bearer) = resolved_creds?;
             let mut body = serde_json::json!({ "scope": scope, "label": label });
             if let Some(p) = principal {
                 body["principal_id"] = serde_json::json!(p);
             }
-            let out = api_json("POST", server, "/api/tokens", bearer, Some(body)).await?;
+            let out = api_json("POST", &server, "/api/tokens", bearer.as_deref(), Some(body)).await?;
             print_json(&out)?;
         }
         TokenCmd::List => {
-            let out = api_json("GET", server, "/api/tokens", bearer, None).await?;
+            let (server, bearer) = resolved_creds?;
+            let out = api_json("GET", &server, "/api/tokens", bearer.as_deref(), None).await?;
             print_json(&out)?;
         }
         TokenCmd::Revoke { id } => {
+            let (server, bearer) = resolved_creds?;
             let path = format!("/api/tokens/{}", url_encode(&id));
-            let out = api_json("DELETE", server, &path, bearer, None).await?;
+            let out = api_json("DELETE", &server, &path, bearer.as_deref(), None).await?;
             print_json(&out)?;
         }
     }

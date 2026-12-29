@@ -277,6 +277,206 @@ export function credentialSearchPaths({ env = process.env, homedir = os.homedir(
   return unique;
 }
 
+const MAX_CREDENTIALS_FILE_BYTES = 64 * 1024;
+
+function stripTrailingSlashes(dirPath) {
+  if (typeof dirPath !== "string" || dirPath.length <= 1) {
+    return dirPath;
+  }
+  if (process.platform === "win32") {
+    return dirPath.replace(/[\\/]+$/, "") || dirPath[0];
+  }
+  return dirPath.replace(/\/+$/, "") || "/";
+}
+
+function currentUnixUid() {
+  if (typeof process.geteuid === "function") return process.geteuid();
+  if (typeof process.getuid === "function") return process.getuid();
+  return null;
+}
+
+function readFdBoundedUtf8(fd, filePath, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.allocUnsafe(8192);
+  while (true) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (exceeds ${maxBytes} bytes).`,
+      );
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+function ensurePrivateDirSync(dir) {
+  const normalized = stripTrailingSlashes(dir);
+  let preStat = null;
+  try {
+    preStat = fs.lstatSync(normalized);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (preStat) {
+    if (preStat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink data directory ${normalized}`);
+    }
+    if (!preStat.isDirectory()) {
+      throw new Error(`${normalized} exists and is not a directory`);
+    }
+  } else {
+    const parent = path.dirname(normalized);
+    if (parent && parent !== normalized) {
+      fs.mkdirSync(parent, { recursive: true });
+    }
+    try {
+      fs.mkdirSync(normalized, { mode: 0o700 });
+    } catch (err) {
+      if (!err || err.code !== "EEXIST") {
+        throw err;
+      }
+    }
+  }
+
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const dirFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_DIRECTORY ?? 0) |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_CLOEXEC ?? 0);
+
+  let fd;
+  try {
+    fd = fs.openSync(normalized, dirFlags);
+  } catch (err) {
+    if (err && (err.code === "ELOOP" || err.code === "EMLINK")) {
+      throw new Error(`Refusing symlink data directory ${normalized}`);
+    }
+    if (err && err.code === "ENOTDIR") {
+      try {
+        if (fs.lstatSync(normalized).isSymbolicLink()) {
+          throw new Error(`Refusing symlink data directory ${normalized}`);
+        }
+      } catch (statErr) {
+        if (statErr?.message?.startsWith("Refusing symlink")) {
+          throw statErr;
+        }
+      }
+    }
+    throw err;
+  }
+
+  try {
+    const dirStat = fs.fstatSync(fd);
+    if (!dirStat.isDirectory()) {
+      throw new Error(`${normalized} is not a directory`);
+    }
+    const expectedUid = currentUnixUid();
+    const isSharedSticky = (dirStat.mode & 0o1002) === 0o1002;
+    if (isSharedSticky || (expectedUid !== null && dirStat.uid !== expectedUid)) {
+      throw new Error(
+        `Refusing data directory ${normalized} owned by uid ${dirStat.uid} (expected uid ${expectedUid})`,
+      );
+    }
+    if ((dirStat.mode & 0o077) !== 0) {
+      fs.fchmodSync(fd, 0o700);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readPrivateCredentialsFile(filePath, warn) {
+  if (process.platform === "win32") {
+    let stat;
+    try {
+      stat = fs.lstatSync(filePath);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return null;
+      warn(`cannot stat credentials file ${filePath}: ${err.message}`);
+      return null;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing symlink credentials file ${filePath}. Replace it with a regular 0600 file.`,
+      );
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Refusing non-regular credentials file ${filePath}.`);
+    }
+    if (stat.size > MAX_CREDENTIALS_FILE_BYTES) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (${stat.size} bytes; max ${MAX_CREDENTIALS_FILE_BYTES} bytes).`,
+      );
+    }
+    const fd = fs.openSync(filePath, "r");
+    try {
+      return readFdBoundedUtf8(fd, filePath, MAX_CREDENTIALS_FILE_BYTES);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0) |
+    (fs.constants.O_CLOEXEC ?? 0);
+
+  let fd;
+  try {
+    fd = fs.openSync(filePath, openFlags);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    if (err && (err.code === "ELOOP" || err.code === "EMLINK")) {
+      throw new Error(
+        `Refusing symlink credentials file ${filePath}. Replace it with a regular 0600 file.`,
+      );
+    }
+    if (err && err.code === "ENXIO") {
+      throw new Error(`Refusing non-regular credentials file ${filePath}.`);
+    }
+    warn(`cannot open credentials file ${filePath}: ${err.message}`);
+    return null;
+  }
+
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Refusing non-regular credentials file ${filePath}.`);
+    }
+    const expectedUid = currentUnixUid();
+    if (expectedUid !== null && stat.uid !== expectedUid) {
+      throw new Error(
+        `Refusing credentials file ${filePath} owned by uid ${stat.uid} (expected uid ${expectedUid}).`,
+      );
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
+      throw new Error(
+        `Refusing credentials file ${filePath} with permissions ${octal} (looser than 0600). Run: chmod 600 "${filePath}"`,
+      );
+    }
+    if (stat.size > MAX_CREDENTIALS_FILE_BYTES) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (${stat.size} bytes; max ${MAX_CREDENTIALS_FILE_BYTES} bytes).`,
+      );
+    }
+    return readFdBoundedUtf8(fd, filePath, MAX_CREDENTIALS_FILE_BYTES);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function loadSavedCredentials({
   env = process.env,
   homedir = os.homedir(),
@@ -295,24 +495,12 @@ export function loadSavedCredentials({
     : credentialSearchPaths({ env, homedir });
 
   for (const filePath of candidates) {
-    let stat;
-    try {
-      stat = fs.statSync(filePath);
-    } catch (err) {
-      if (err && err.code === "ENOENT") continue;
-      warn(`cannot stat credentials file ${filePath}: ${err.message}`);
-      continue;
-    }
-    if (!stat.isFile()) continue;
-
-    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-      const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
-      warn(`credentials file ${filePath} has permissions ${octal} (looser than 0600)`);
-    }
+    const raw = readPrivateCredentialsFile(filePath, warn);
+    if (raw === null) continue;
 
     let parsed;
     try {
-      parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      parsed = JSON.parse(raw);
     } catch {
       warn(`ignoring invalid JSON in credentials file ${filePath}`);
       continue;
@@ -332,20 +520,58 @@ export function loadSavedCredentials({
 }
 
 export function writeCredentialsAtomic(filePath, { server, token, scope = "agent" }) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dir = stripTrailingSlashes(path.dirname(filePath));
+  ensurePrivateDirSync(dir);
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Refusing symlink credentials file ${filePath}`);
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
   const tmpPath = path.join(
     dir,
     `.credentials.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
   );
   const payload = `${JSON.stringify({ server: server.replace(/\/+$/, ""), token, scope }, null, 2)}\n`;
-  fs.writeFileSync(tmpPath, payload, { mode: 0o600, flag: "wx" });
-  if (process.platform !== "win32") {
-    fs.chmodSync(tmpPath, 0o600);
-  }
-  fs.renameSync(tmpPath, filePath);
-  if (process.platform !== "win32") {
-    fs.chmodSync(filePath, 0o600);
+  let fd = null;
+  try {
+    const createFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_CLOEXEC ?? 0);
+    fd = fs.openSync(tmpPath, createFlags, 0o600);
+    fs.writeFileSync(fd, payload, "utf8");
+    if (process.platform !== "win32") {
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (closeErr) {
+        process.stderr.write(
+          `[postbox-mcp] failed to close temp credentials fd ${tmpPath}: ${closeErr?.message ?? closeErr}\n`,
+        );
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (cleanupErr) {
+      if (cleanupErr?.code !== "ENOENT") {
+        process.stderr.write(
+          `[postbox-mcp] failed to remove temp credentials file ${tmpPath}: ${cleanupErr?.message ?? cleanupErr}\n`,
+        );
+      }
+    }
+    throw err;
   }
 }
 
@@ -1176,22 +1402,37 @@ export async function ensurePostboxConnection(options = {}) {
 
   let state = transitionDaemonState(createDaemonState(), { type: "RESOLVE" });
   const explicitDataDir = nonEmpty(options.dataDir);
-  const dataDir = explicitDataDir ?? defaultDataDir({ env, homedir });
+  const dataDir = stripTrailingSlashes(explicitDataDir ?? defaultDataDir({ env, homedir }));
   const localCredsPath = path.join(dataDir, "credentials.json");
-  const dataDirCreds = explicitDataDir
-    ? loadSavedCredentials({
-        env,
-        homedir,
-        credentialsPath: localCredsPath,
-        onWarning,
-      })
-    : null;
-  const savedAny = dataDirCreds ?? loadSavedCredentials({ env, homedir, onWarning });
+
+  try {
+    if (fs.lstatSync(dataDir).isSymbolicLink()) {
+      throw new Error(`Refusing symlink data directory ${dataDir}`);
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
 
   // 1. Explicit remote/external server override (`POSTBOX_URL` / `POSTBOX_SERVER` or `options.serverUrl`).
   const explicitServer =
     nonEmpty(options.serverUrl) ?? nonEmpty(env.POSTBOX_URL) ?? nonEmpty(env.POSTBOX_SERVER);
   const explicitToken = nonEmpty(options.token) ?? nonEmpty(env.POSTBOX_TOKEN);
+
+  const needsSavedCreds = !explicitServer || !explicitToken;
+  const dataDirCreds =
+    needsSavedCreds && explicitDataDir
+      ? loadSavedCredentials({
+          env,
+          homedir,
+          credentialsPath: localCredsPath,
+          onWarning,
+        })
+      : null;
+  const savedAny = needsSavedCreds
+    ? (dataDirCreds ?? loadSavedCredentials({ env, homedir, onWarning }))
+    : null;
 
   if (explicitServer) {
     const serverUrl = explicitServer.replace(/\/+$/, "");
@@ -1239,13 +1480,7 @@ export async function ensurePostboxConnection(options = {}) {
   }
 
   // 3. Auto-hosted local mode (zero manual setup).
-  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    const dirStat = fs.lstatSync(dataDir);
-    if (dirStat.isDirectory() && (dirStat.mode & 0o077) !== 0) {
-      fs.chmodSync(dataDir, 0o700);
-    }
-  }
+  ensurePrivateDirSync(dataDir);
 
   const localCreds =
     dataDirCreds ??
@@ -1345,7 +1580,15 @@ export async function ensurePostboxConnection(options = {}) {
 
   const binary = resolveBin();
   const logPath = path.join(dataDir, "postbox.log");
-  const logFd = fs.openSync(logPath, "a", 0o600);
+  const logFlags =
+    process.platform === "win32"
+      ? "a"
+      : fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_APPEND |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_CLOEXEC ?? 0);
+  const logFd = fs.openSync(logPath, logFlags, 0o600);
   let child;
   try {
     child = spawn(binary, ["--data-dir", dataDir, "serve", "--local", "--addr", localAddr], {

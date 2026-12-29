@@ -108,7 +108,7 @@ pub fn resolve_human_credentials(
     token_flag: Option<&str>,
     data_dir: &Path,
     explicit_data_dir: bool,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     resolve_human_credentials_from(
         server_flag,
         token_flag,
@@ -124,31 +124,37 @@ fn resolve_human_credentials_from(
     data_dir: &Path,
     explicit_data_dir: bool,
     env_lookup: impl Fn(&str) -> Option<String>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     let explicit_server = non_empty_trimmed(server_flag)
         .or_else(|| env_non_empty(&env_lookup, "POSTBOX_SERVER"))
         .or_else(|| env_non_empty(&env_lookup, "POSTBOX_URL"));
     let explicit_token =
         non_empty_trimmed(token_flag).or_else(|| env_non_empty(&env_lookup, "POSTBOX_TOKEN"));
 
-    let primary_creds = load_credentials(data_dir);
-    let data_dir_owner = load_credentials_file(&data_dir.join("owner-credentials.json"));
+    if let (Some(server), Some(tok)) = (&explicit_server, &explicit_token) {
+        return Ok((server.trim_end_matches('/').to_string(), Some(tok.clone())));
+    }
+
+    let primary_creds = load_credentials(data_dir)?;
+    let data_dir_owner = load_credentials_file(&data_dir.join("owner-credentials.json"))?;
     if let Some(tok) = explicit_token {
-        let xdg_server = if !explicit_data_dir {
-            xdg_config_postbox_dir(&env_lookup).and_then(|cfg_dir| {
-                ["owner-credentials.json", "credentials.json"]
-                    .into_iter()
-                    .find_map(|name| load_credentials_file(&cfg_dir.join(name)).map(|c| c.server))
-            })
-        } else {
-            None
-        };
+        let mut xdg_server = None;
+        if !explicit_data_dir
+            && let Some(cfg_dir) = xdg_config_postbox_dir(&env_lookup)
+        {
+            for name in ["owner-credentials.json", "credentials.json"] {
+                if let Some(creds) = load_credentials_file(&cfg_dir.join(name))? {
+                    xdg_server = Some(creds.server);
+                    break;
+                }
+            }
+        }
         let server = explicit_server
             .or_else(|| primary_creds.map(|c| c.server))
             .or_else(|| data_dir_owner.map(|c| c.server))
             .or(xdg_server)
             .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
-        return (server.trim_end_matches('/').to_string(), Some(tok));
+        return Ok((server.trim_end_matches('/').to_string(), Some(tok)));
     }
 
     let matches_target = |creds: &SavedCredentials| -> bool {
@@ -176,7 +182,7 @@ fn resolve_human_credentials_from(
         && let Some(cfg_dir) = xdg_config_postbox_dir(&env_lookup)
     {
         for name in ["owner-credentials.json", "credentials.json"] {
-            if let Some(candidate) = load_credentials_file(&cfg_dir.join(name))
+            if let Some(candidate) = load_credentials_file(&cfg_dir.join(name))?
                 && matches_target(&candidate)
                 && is_human_creds(&candidate)
             {
@@ -197,7 +203,7 @@ fn resolve_human_credentials_from(
         .or_else(|| chosen.as_ref().map(|c| c.server.clone()))
         .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
     let token = chosen.map(|c| c.token);
-    (server.trim_end_matches('/').to_string(), token)
+    Ok((server.trim_end_matches('/').to_string(), token))
 }
 
 /// Read one bounded password line from stdin, stripping only a single trailing `\r\n` or `\n`.
@@ -402,13 +408,13 @@ pub async fn run_password_cmd(
                 return Ok(());
             }
             let (server, bearer) =
-                resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir);
+                resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir)?;
             let token = bearer.ok_or("Password removal requires a human token. Set POSTBOX_TOKEN or save human credentials.")?;
             run_password_remove_remote(&server, &token, password_stdin).await
         }
         PasswordCmd::Status => {
             let (server, bearer) =
-                resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir);
+                resolve_human_credentials(server_flag, token_flag, data_dir, explicit_data_dir)?;
             let token = bearer.ok_or(
                 "human bearer token required; pass --token, set POSTBOX_TOKEN, or save matching human credentials",
             )?;
@@ -444,7 +450,7 @@ pub async fn run_password_cmd(
                     token_flag,
                     data_dir,
                     explicit_data_dir,
-                );
+                )?;
                 let token = bearer.ok_or(
                     "human bearer token required; pass --token, set POSTBOX_TOKEN, or run with --local-db --data-dir <dir>",
                 )?;
@@ -635,31 +641,37 @@ mod tests {
         assert_eq!(next, "next-line");
     }
 
+    fn write_private_test_creds(path: &Path, body: serde_json::Value) {
+        std::fs::write(path, body.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn resolve_human_credentials_prefers_owner_file_over_agent_credentials() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("credentials.json"),
+        write_private_test_creds(
+            &dir.path().join("credentials.json"),
             serde_json::json!({
                 "server": "http://127.0.0.1:7740",
                 "token": "pbx_agent_tok",
                 "scope": "agent"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("owner-credentials.json"),
+            }),
+        );
+        write_private_test_creds(
+            &dir.path().join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://hub.example.test",
                 "token": "pbx_human_tok",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
-        let (srv, tok) = resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
+        let (srv, tok) =
+            resolve_human_credentials_from(None, None, dir.path(), true, |_| None).unwrap();
         assert_eq!(srv, "https://hub.example.test");
         assert_eq!(tok.as_deref(), Some("pbx_human_tok"));
 
@@ -670,7 +682,8 @@ mod tests {
             dir.path(),
             true,
             |_| None,
-        );
+        )
+        .unwrap();
         assert_eq!(srv2, "http://127.0.0.1:9000");
         assert_eq!(tok2.as_deref(), Some("pbx_explicit"));
     }
@@ -678,26 +691,22 @@ mod tests {
     #[test]
     fn resolve_human_credentials_blocks_cross_server_token_leak_and_empty_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("credentials.json"),
+        write_private_test_creds(
+            &dir.path().join("credentials.json"),
             serde_json::json!({
                 "server": "http://127.0.0.1:7740",
                 "token": "pbx_local_agent",
                 "scope": "agent"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("owner-credentials.json"),
+            }),
+        );
+        write_private_test_creds(
+            &dir.path().join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://hub.example.test",
                 "token": "pbx_hub_human",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
         // Explicit --server for a different host MUST NOT auto-load any saved token.
         let (srv_other, tok_other) = resolve_human_credentials_from(
@@ -706,7 +715,8 @@ mod tests {
             dir.path(),
             true,
             |_| None,
-        );
+        )
+        .unwrap();
         assert_eq!(srv_other, "https://other.example.test");
         assert_eq!(tok_other, None);
 
@@ -714,7 +724,8 @@ mod tests {
         let (srv_env_other, tok_env_other) =
             resolve_human_credentials_from(None, None, dir.path(), true, |k| {
                 (k == "POSTBOX_SERVER").then(|| "http://127.0.0.1:9999".into())
-            });
+            })
+            .unwrap();
         assert_eq!(srv_env_other, "http://127.0.0.1:9999");
         assert_eq!(tok_env_other, None);
 
@@ -725,24 +736,23 @@ mod tests {
             dir.path(),
             true,
             |_| None,
-        );
+        )
+        .unwrap();
         assert_eq!(srv_same, "https://HUB.EXAMPLE.TEST:443");
         assert_eq!(tok_same.as_deref(), Some("pbx_hub_human"));
 
         // Empty saved token is rejected by both loader and is_human_creds.
         let empty_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            empty_dir.path().join("owner-credentials.json"),
+        write_private_test_creds(
+            &empty_dir.path().join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://hub.example.test",
                 "token": "   ",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         let (_, empty_tok) =
-            resolve_human_credentials_from(None, None, empty_dir.path(), true, |_| None);
+            resolve_human_credentials_from(None, None, empty_dir.path(), true, |_| None).unwrap();
         assert_eq!(empty_tok, None);
         assert!(!is_human_creds(&SavedCredentials {
             server: "https://hub.example.test".into(),
@@ -754,18 +764,17 @@ mod tests {
     #[test]
     fn resolve_human_credentials_falls_back_to_agent_when_no_owner_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("credentials.json"),
+        write_private_test_creds(
+            &dir.path().join("credentials.json"),
             serde_json::json!({
                 "server": "http://127.0.0.1:7740",
                 "token": "pbx_agent_only",
                 "scope": "agent"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
-        let (srv, tok) = resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
+        let (srv, tok) =
+            resolve_human_credentials_from(None, None, dir.path(), true, |_| None).unwrap();
         assert_eq!(srv, "http://127.0.0.1:7740");
         assert_eq!(tok.as_deref(), Some("pbx_agent_only"));
     }
@@ -776,30 +785,64 @@ mod tests {
         let xdg = dir.path().join("xdg-config");
         let cfg_postbox = xdg.join("postbox");
         std::fs::create_dir_all(&cfg_postbox).unwrap();
-        std::fs::write(
-            cfg_postbox.join("owner-credentials.json"),
+        write_private_test_creds(
+            &cfg_postbox.join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://xdg-hub.example.test",
                 "token": "pbx_xdg_owner",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
 
         let xdg_str = xdg.to_string_lossy().into_owned();
         let (srv, tok) = resolve_human_credentials_from(None, None, &data_dir, false, |k| {
             (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
-        });
+        })
+        .unwrap();
         assert_eq!(srv, "https://xdg-hub.example.test");
         assert_eq!(tok.as_deref(), Some("pbx_xdg_owner"));
 
         // When --data-dir is explicit, XDG owner file is NOT read.
         let (_, tok_isolated) = resolve_human_credentials_from(None, None, &data_dir, true, |k| {
             (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
-        });
+        })
+        .unwrap();
         assert_eq!(tok_isolated, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_human_credentials_fails_closed_on_0644_unless_explicit_server_and_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let creds_path = dir.path().join("credentials.json");
+        std::fs::write(
+            &creds_path,
+            serde_json::json!({
+                "server": "https://hub.example.test",
+                "token": "tok-insecure",
+                "scope": "human"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = resolve_human_credentials_from(None, None, dir.path(), true, |_| None).unwrap_err();
+        assert!(err.contains("chmod 600"), "expected chmod 600 refusal, got: {err}");
+
+        let (srv, tok) = resolve_human_credentials_from(
+            Some("https://hub.example.test/"),
+            Some("tok-explicit"),
+            dir.path(),
+            true,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(srv, "https://hub.example.test");
+        assert_eq!(tok.as_deref(), Some("tok-explicit"));
     }
 }

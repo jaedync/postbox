@@ -111,7 +111,7 @@ test("credentialSearchPaths orders XDG_DATA_HOME, ~/.local/share, and ~/.config 
   ]);
 });
 
-test("loadSavedCredentials resolves priority order, warns on loose POSIX permissions, and handles corrupt files", (t) => {
+test("loadSavedCredentials resolves priority order, rejects loose POSIX permissions and symlinks, and handles corrupt files", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-creds-unit-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -167,25 +167,94 @@ test("loadSavedCredentials resolves priority order, warns on loose POSIX permiss
   assert.equal(afterCorrupt.token, "tok-local-share");
   assert.ok(warningsCorrupt.some((w) => /invalid|parse|corrupt/i.test(w)));
 
-  // 5. Loose permissions (0644) warn without crashing and never leak token.
-  writeCreds(xdgCreds, { server: "http://127.0.0.1:7742", token: secretToken }, 0o644);
-  const warningsPerm = [];
-  const fromLoose = loadSavedCredentials({
-    env: { XDG_DATA_HOME: xdgDir },
-    homedir: homeDir,
-    onWarning: (w) => warningsPerm.push(w),
-  });
-  assert.equal(fromLoose.server, "http://127.0.0.1:7742");
-  assert.equal(fromLoose.token, secretToken);
+  // 5. Loose permissions (0644 and 0666) and symlinks must be rejected without leaking token.
   if (process.platform !== "win32") {
-    assert.ok(
-      warningsPerm.some((w) => /0600|permission/i.test(w)),
-      `expected permission warning, got: ${JSON.stringify(warningsPerm)}`,
+    writeCreds(xdgCreds, { server: "http://127.0.0.1:7742", token: secretToken }, 0o644);
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      (err) => {
+        assert.match(err.message, /chmod 600/i);
+        assert.ok(!err.message.includes(secretToken), "error must never leak token");
+        return true;
+      },
     );
-    assert.ok(
-      warningsPerm.every((w) => !w.includes(secretToken)),
-      "permission warning must never leak token",
+
+    writeCreds(xdgCreds, { server: "http://127.0.0.1:7742", token: secretToken }, 0o666);
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      (err) => {
+        assert.match(err.message, /chmod 600/i);
+        assert.ok(!err.message.includes(secretToken), "error must never leak token");
+        return true;
+      },
     );
+
+    // Symlinked credentials.json pointing to a valid 0600 file must be rejected.
+    fs.unlinkSync(xdgCreds);
+    fs.symlinkSync(localShareCreds, xdgCreds);
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      /symlink/i,
+    );
+
+    // Dangling symlink must also be rejected.
+    fs.unlinkSync(xdgCreds);
+    fs.symlinkSync(path.join(root, "missing-creds.json"), xdgCreds);
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      /symlink/i,
+    );
+
+    // Non-regular directory at credentials.json must be rejected.
+    fs.unlinkSync(xdgCreds);
+    fs.mkdirSync(xdgCreds, { mode: 0o700 });
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      /non-regular/i,
+    );
+    fs.rmdirSync(xdgCreds);
+
+    // Oversized 0600 credentials.json (> 64 KiB) must be rejected.
+    writeCreds(
+      xdgCreds,
+      { server: "http://127.0.0.1:7742", token: secretToken, pad: "x".repeat(70_000) },
+      0o600,
+    );
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      /oversized|65536/i,
+    );
+    fs.unlinkSync(xdgCreds);
   }
 });
 

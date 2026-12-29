@@ -1755,8 +1755,9 @@ async fn cli_password_set_remote_http_hub_bootstrap_and_owner_credentials() {
 
     // 5. Human token resolves from owner-credentials.json when credentials.json holds an agent token.
     let cred_dir = TempDir::new("postbox-pw-creds");
+    let agent_creds_path = cred_dir.path().join("credentials.json");
     std::fs::write(
-        cred_dir.path().join("credentials.json"),
+        &agent_creds_path,
         serde_json::json!({
             "server": url,
             "token": agent_tok,
@@ -1765,8 +1766,9 @@ async fn cli_password_set_remote_http_hub_bootstrap_and_owner_credentials() {
         .to_string(),
     )
     .unwrap();
+    let owner_creds_path = cred_dir.path().join("owner-credentials.json");
     std::fs::write(
-        cred_dir.path().join("owner-credentials.json"),
+        &owner_creds_path,
         serde_json::json!({
             "server": url,
             "token": human_tok,
@@ -1775,6 +1777,14 @@ async fn cli_password_set_remote_http_hub_bootstrap_and_owner_credentials() {
         .to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent_creds_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::fs::set_permissions(&owner_creds_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
 
     let pw = "hub-cli-bootstrap-secret-42";
     let mut child = Command::new(bin)
@@ -3896,8 +3906,9 @@ async fn q1_cli_never_sends_saved_token_to_different_server() {
         }
     });
 
+    let hub_a_creds = dir.path().join("credentials.json");
     std::fs::write(
-        dir.path().join("credentials.json"),
+        &hub_a_creds,
         serde_json::json!({
             "server": "http://hub-a.example",
             "token": "TOKEN-OF-HUB-A",
@@ -3906,6 +3917,11 @@ async fn q1_cli_never_sends_saved_token_to_different_server() {
         .to_string(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hub_a_creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     // 1. Explicit `--server` for a different hub must never send hub A's saved token.
     let out_approve = tokio::process::Command::new(bin)
