@@ -5,6 +5,16 @@ import test from "node:test";
 import register, { deriveSessionDisplayName } from "../src/index.mjs";
 import { fakeClient, waitUntil } from "./helpers/fake_hub.mjs";
 
+// The host's label overrides the tab and folder names under test.
+test.beforeEach((t) => {
+  for (const key of ["POSTBOX_NAME", "HERDR_TAB_NAME", "HERDR_SESSION_NAME"]) {
+    const saved = process.env[key];
+    if (saved === undefined) continue;
+    delete process.env[key];
+    t.after(() => { process.env[key] = saved; });
+  }
+});
+
 function start({ readTabLabel, sessionName = undefined }) {
   const hooks = {};
   const registers = [];
