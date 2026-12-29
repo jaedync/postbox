@@ -1669,7 +1669,7 @@ pub fn bind_unix_socket(sock_path: &Path) -> std::io::Result<UnixListener> {
             Mode::empty(),
         )
         .map_err(|e| match e {
-            rustix::io::Errno::LOOP => std::io::Error::new(
+            rustix::io::Errno::LOOP | rustix::io::Errno::MLINK => std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
                     "refusing symlink unix socket parent directory {}",

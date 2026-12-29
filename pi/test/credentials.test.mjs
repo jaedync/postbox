@@ -238,6 +238,23 @@ test("loadSavedCredentials resolves priority order, rejects loose POSIX permissi
       /non-regular/i,
     );
     fs.rmdirSync(xdgCreds);
+
+    // Oversized 0600 credentials.json (> 64 KiB) must be rejected.
+    writeCreds(
+      xdgCreds,
+      { server: "http://127.0.0.1:7742", token: secretToken, pad: "x".repeat(70_000) },
+      0o600,
+    );
+    assert.throws(
+      () =>
+        loadSavedCredentials({
+          env: { XDG_DATA_HOME: xdgDir },
+          homedir: homeDir,
+          onWarning: () => {},
+        }),
+      /oversized|65536/i,
+    );
+    fs.unlinkSync(xdgCreds);
   }
 });
 

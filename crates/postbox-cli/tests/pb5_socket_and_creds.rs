@@ -175,6 +175,10 @@ async fn pb5_cli_refuses_insecure_and_symlinked_credentials_json() {
         .unwrap();
     let stderr_644 = String::from_utf8_lossy(&out_644.stderr);
     assert!(
+        !out_644.status.success(),
+        "0644 credentials.json must fail closed with non-zero exit"
+    );
+    assert!(
         stderr_644.contains("chmod 600"),
         "expected chmod 600 error on stderr for 0644 credentials.json, got: {stderr_644}"
     );
@@ -183,7 +187,50 @@ async fn pb5_cli_refuses_insecure_and_symlinked_credentials_json() {
         "stderr must never leak credential token"
     );
 
-    // 2. 0666 credentials.json must be rejected.
+    // 1b. 0644 credentials.json with no --server/--token must also fail closed without fallback.
+    let out_644_no_flags = Command::new(bin)
+        .args(["--data-dir", dir_644.path().to_str().unwrap(), "threads"])
+        .env_remove("POSTBOX_SERVER")
+        .env_remove("POSTBOX_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out_644_no_flags.status.success(),
+        "0644 credentials.json without flags must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_644_no_flags.stderr).contains("chmod 600"),
+        "expected chmod 600 error without flags"
+    );
+
+    // 1c. password status against 0644 credentials.json without explicit creds must fail closed.
+    let out_pw_644 = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir_644.path().to_str().unwrap(),
+            "--server",
+            &server_url,
+            "password",
+            "status",
+        ])
+        .env_remove("POSTBOX_SERVER")
+        .env_remove("POSTBOX_URL")
+        .env_remove("POSTBOX_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out_pw_644.status.success(),
+        "password status with 0644 credentials.json must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_pw_644.stderr).contains("chmod 600"),
+        "expected chmod 600 error on password status stderr, got: {}",
+        String::from_utf8_lossy(&out_pw_644.stderr)
+    );
+
+    // 2. 0666 credentials.json must fail closed.
     let dir_666 = tempfile::tempdir().unwrap();
     let creds_666 = dir_666.path().join("credentials.json");
     std::fs::write(&creds_666, &payload).unwrap();
@@ -204,11 +251,15 @@ async fn pb5_cli_refuses_insecure_and_symlinked_credentials_json() {
         .unwrap();
     let stderr_666 = String::from_utf8_lossy(&out_666.stderr);
     assert!(
+        !out_666.status.success(),
+        "0666 credentials.json must fail closed with non-zero exit"
+    );
+    assert!(
         stderr_666.contains("chmod 600"),
         "expected chmod 600 error on stderr for 0666 credentials.json, got: {stderr_666}"
     );
 
-    // 3. Symlinked credentials.json pointing to a 0600 file must be rejected.
+    // 3. Symlinked credentials.json pointing to a 0600 file must fail closed.
     let dir_sym = tempfile::tempdir().unwrap();
     let real_file = dir_sym.path().join("real-creds.json");
     std::fs::write(&real_file, &payload).unwrap();
@@ -230,18 +281,70 @@ async fn pb5_cli_refuses_insecure_and_symlinked_credentials_json() {
         .unwrap();
     let stderr_sym = String::from_utf8_lossy(&out_sym.stderr);
     assert!(
+        !out_sym.status.success(),
+        "symlinked credentials.json must fail closed with non-zero exit"
+    );
+    assert!(
         stderr_sym.to_ascii_lowercase().contains("symlink"),
         "expected symlink error on stderr for symlinked credentials.json, got: {stderr_sym}"
     );
 
-    // None of the insecure runs may have attached the saved bearer token.
+    // None of the insecure runs may have issued ANY HTTP request to the server.
     {
         let reqs = received_reqs.lock().unwrap();
         assert!(
-            reqs.iter().all(|r| !r.contains("pbx_pb5_secret_never_load")),
-            "insecure credentials.json token must never be sent: {reqs:?}"
+            reqs.is_empty(),
+            "fail-closed CLI must send zero HTTP requests when credentials.json is rejected: {reqs:?}"
         );
     }
+
+    // 3b. When BOTH --server and --token are explicit, 0644 credentials.json is NOT read.
+    let out_explicit = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir_644.path().to_str().unwrap(),
+            "--server",
+            &server_url,
+            "--token",
+            "tok-explicit-bypass",
+            "threads",
+        ])
+        .env_remove("POSTBOX_SERVER")
+        .env_remove("POSTBOX_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_explicit.status.success(),
+        "explicit --server and --token must bypass credentials.json: {}",
+        String::from_utf8_lossy(&out_explicit.stderr)
+    );
+    let out_pw_explicit = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir_644.path().to_str().unwrap(),
+            "--server",
+            &server_url,
+            "--token",
+            "tok-explicit-pw-bypass",
+            "password",
+            "status",
+        ])
+        .env_remove("POSTBOX_SERVER")
+        .env_remove("POSTBOX_URL")
+        .env_remove("POSTBOX_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_pw_explicit.status.success(),
+        "explicit --server and --token must bypass credentials.json in password status: {}",
+        String::from_utf8_lossy(&out_pw_explicit.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_pw_explicit.stderr).contains("chmod 600"),
+        "password status with explicit creds must not read or complain about credentials.json"
+    );
 
     // 4. Valid 0600 regular credentials.json MUST load and send the bearer token.
     let dir_600 = tempfile::tempdir().unwrap();

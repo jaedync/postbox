@@ -269,10 +269,30 @@ function emitWarning(onWarning, message) {
   }
 }
 
+const MAX_CREDENTIALS_FILE_BYTES = 64 * 1024;
+
 function currentUnixUid() {
   if (typeof process.geteuid === "function") return process.geteuid();
   if (typeof process.getuid === "function") return process.getuid();
   return null;
+}
+
+function readFdBoundedUtf8(fd, filePath, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.allocUnsafe(8192);
+  while (true) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (exceeds ${maxBytes} bytes).`,
+      );
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 function readPrivateCredentialsFile(filePath, onWarning) {
@@ -295,11 +315,22 @@ function readPrivateCredentialsFile(filePath, onWarning) {
     if (!stat.isFile()) {
       throw new Error(`Refusing non-regular credentials file ${filePath}.`);
     }
+    if (stat.size > MAX_CREDENTIALS_FILE_BYTES) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (${stat.size} bytes; max ${MAX_CREDENTIALS_FILE_BYTES} bytes).`,
+      );
+    }
+    let fd;
     try {
-      return fs.readFileSync(filePath, "utf8");
+      fd = fs.openSync(filePath, "r");
     } catch (err) {
       emitWarning(onWarning, `Could not read credentials file ${filePath}: ${err.message}`);
       return null;
+    }
+    try {
+      return readFdBoundedUtf8(fd, filePath, MAX_CREDENTIALS_FILE_BYTES);
+    } finally {
+      fs.closeSync(fd);
     }
   }
 
@@ -347,7 +378,12 @@ function readPrivateCredentialsFile(filePath, onWarning) {
         `Refusing credentials file ${filePath} with permissions ${octal} (looser than 0600). Run: chmod 600 "${filePath}"`,
       );
     }
-    return fs.readFileSync(fd, "utf8");
+    if (stat.size > MAX_CREDENTIALS_FILE_BYTES) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (${stat.size} bytes; max ${MAX_CREDENTIALS_FILE_BYTES} bytes).`,
+      );
+    }
+    return readFdBoundedUtf8(fd, filePath, MAX_CREDENTIALS_FILE_BYTES);
   } finally {
     fs.closeSync(fd);
   }

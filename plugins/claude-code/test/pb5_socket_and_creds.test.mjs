@@ -74,6 +74,20 @@ test("PB-M5: MCP loadSavedCredentials rejects 0644, 0666, symlinked, and non-reg
     /non-regular/i,
   );
 
+  // 5b. Oversized 0600 credentials.json (> 64 KiB) must be rejected before reading.
+  const oversizedCreds = path.join(root, "oversized", "credentials.json");
+  fs.mkdirSync(path.dirname(oversizedCreds), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    oversizedCreds,
+    JSON.stringify({ server: "https://hub.example.test", token: testTok, pad: "x".repeat(70_000) }),
+    { mode: 0o600 },
+  );
+  fs.chmodSync(oversizedCreds, 0o600);
+  assert.throws(
+    () => loadSavedCredentials({ credentialsPath: oversizedCreds, onWarning: () => {} }),
+    /oversized|65536/i,
+  );
+
   // 6. Valid 0600 regular credentials.json loads cleanly.
   const loaded = loadSavedCredentials({ credentialsPath: realCreds, onWarning: () => {} });
   assert.equal(loaded.server, "https://hub.example.test");
@@ -130,6 +144,52 @@ test("PB-M5: MCP ensurePostboxConnection rejects symlinked dataDir and insecure 
         onWarning: () => {},
       }),
     /symlink/i,
+  );
+
+  // 1c. Trailing-slash symlink dataDir (symDataDir + "/") must also be rejected without chmodding target.
+  await assert.rejects(
+    () =>
+      ensurePostboxConnection({
+        dataDir: `${symDataDir}/`,
+        env: { XDG_DATA_HOME: path.join(root, "empty-xdg-trailing") },
+        homedir: path.join(root, "empty-home-trailing"),
+        binPath: fakeBin,
+        onWarning: () => {},
+      }),
+    /symlink/i,
+  );
+  assert.equal(
+    fs.statSync(realDir).mode & 0o777,
+    0o755,
+    "trailing-slash symlink target dataDir permissions must remain untouched",
+  );
+
+  // 1d. Symlinked default $XDG_DATA_HOME/postbox containing valid 0600 remote credentials must be rejected.
+  const xdgSymRoot = path.join(root, "xdg-default-sym");
+  fs.mkdirSync(xdgSymRoot, { recursive: true, mode: 0o700 });
+  const defaultRealDir = path.join(root, "default-real-postbox");
+  fs.mkdirSync(defaultRealDir, { mode: 0o755 });
+  fs.chmodSync(defaultRealDir, 0o755);
+  writeCreds(
+    path.join(defaultRealDir, "credentials.json"),
+    { server: "https://hub.example.test", token: "tok-default-symlink-dir", scope: "agent" },
+    0o600,
+  );
+  fs.symlinkSync(defaultRealDir, path.join(xdgSymRoot, "postbox"));
+  await assert.rejects(
+    () =>
+      ensurePostboxConnection({
+        env: { XDG_DATA_HOME: xdgSymRoot },
+        homedir: path.join(root, "empty-home-default-sym"),
+        binPath: fakeBin,
+        onWarning: () => {},
+      }),
+    /symlink/i,
+  );
+  assert.equal(
+    fs.statSync(defaultRealDir).mode & 0o777,
+    0o755,
+    "default symlinked XDG_DATA_HOME/postbox target permissions must remain untouched",
   );
 
   // 2. Insecure 0644 credentials.json in dataDir must fail closed and never be overwritten.
@@ -200,6 +260,19 @@ test("PB-M5: writeCredentialsAtomic cleans temp file on rename failure and rejec
       writeCredentialsAtomic(path.join(symWriteDir, "credentials.json"), {
         server: "http://127.0.0.1:7740",
         token: "pbx_secret_sym_test",
+        scope: "agent",
+      }),
+    /symlink/i,
+  );
+  assert.equal(fs.readdirSync(realTargetDir).length, 0);
+  assert.equal(fs.statSync(realTargetDir).mode & 0o777, 0o755);
+
+  // 3. Trailing-slash symlink parent directory must also be rejected without touching target directory.
+  assert.throws(
+    () =>
+      writeCredentialsAtomic(`${symWriteDir}//credentials.json`, {
+        server: "http://127.0.0.1:7740",
+        token: "tok-trailing-sym-write",
         scope: "agent",
       }),
     /symlink/i,

@@ -277,16 +277,47 @@ export function credentialSearchPaths({ env = process.env, homedir = os.homedir(
   return unique;
 }
 
+const MAX_CREDENTIALS_FILE_BYTES = 64 * 1024;
+
+function stripTrailingSlashes(dirPath) {
+  if (typeof dirPath !== "string" || dirPath.length <= 1) {
+    return dirPath;
+  }
+  if (process.platform === "win32") {
+    return dirPath.replace(/[\\/]+$/, "") || dirPath[0];
+  }
+  return dirPath.replace(/\/+$/, "") || "/";
+}
+
 function currentUnixUid() {
   if (typeof process.geteuid === "function") return process.geteuid();
   if (typeof process.getuid === "function") return process.getuid();
   return null;
 }
 
+function readFdBoundedUtf8(fd, filePath, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.allocUnsafe(8192);
+  while (true) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (exceeds ${maxBytes} bytes).`,
+      );
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 function ensurePrivateDirSync(dir) {
+  const normalized = stripTrailingSlashes(dir);
   let preStat = null;
   try {
-    preStat = fs.lstatSync(dir);
+    preStat = fs.lstatSync(normalized);
   } catch (err) {
     if (!err || err.code !== "ENOENT") {
       throw err;
@@ -294,18 +325,18 @@ function ensurePrivateDirSync(dir) {
   }
   if (preStat) {
     if (preStat.isSymbolicLink()) {
-      throw new Error(`Refusing symlink data directory ${dir}`);
+      throw new Error(`Refusing symlink data directory ${normalized}`);
     }
     if (!preStat.isDirectory()) {
-      throw new Error(`${dir} exists and is not a directory`);
+      throw new Error(`${normalized} exists and is not a directory`);
     }
   } else {
-    const parent = path.dirname(dir);
-    if (parent && parent !== dir) {
+    const parent = path.dirname(normalized);
+    if (parent && parent !== normalized) {
       fs.mkdirSync(parent, { recursive: true });
     }
     try {
-      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.mkdirSync(normalized, { mode: 0o700 });
     } catch (err) {
       if (!err || err.code !== "EEXIST") {
         throw err;
@@ -325,15 +356,15 @@ function ensurePrivateDirSync(dir) {
 
   let fd;
   try {
-    fd = fs.openSync(dir, dirFlags);
+    fd = fs.openSync(normalized, dirFlags);
   } catch (err) {
     if (err && (err.code === "ELOOP" || err.code === "EMLINK")) {
-      throw new Error(`Refusing symlink data directory ${dir}`);
+      throw new Error(`Refusing symlink data directory ${normalized}`);
     }
     if (err && err.code === "ENOTDIR") {
       try {
-        if (fs.lstatSync(dir).isSymbolicLink()) {
-          throw new Error(`Refusing symlink data directory ${dir}`);
+        if (fs.lstatSync(normalized).isSymbolicLink()) {
+          throw new Error(`Refusing symlink data directory ${normalized}`);
         }
       } catch (statErr) {
         if (statErr?.message?.startsWith("Refusing symlink")) {
@@ -347,13 +378,13 @@ function ensurePrivateDirSync(dir) {
   try {
     const dirStat = fs.fstatSync(fd);
     if (!dirStat.isDirectory()) {
-      throw new Error(`${dir} is not a directory`);
+      throw new Error(`${normalized} is not a directory`);
     }
     const expectedUid = currentUnixUid();
     const isSharedSticky = (dirStat.mode & 0o1002) === 0o1002;
     if (isSharedSticky || (expectedUid !== null && dirStat.uid !== expectedUid)) {
       throw new Error(
-        `Refusing data directory ${dir} owned by uid ${dirStat.uid} (expected uid ${expectedUid})`,
+        `Refusing data directory ${normalized} owned by uid ${dirStat.uid} (expected uid ${expectedUid})`,
       );
     }
     if ((dirStat.mode & 0o077) !== 0) {
@@ -382,7 +413,17 @@ function readPrivateCredentialsFile(filePath, warn) {
     if (!stat.isFile()) {
       throw new Error(`Refusing non-regular credentials file ${filePath}.`);
     }
-    return fs.readFileSync(filePath, "utf8");
+    if (stat.size > MAX_CREDENTIALS_FILE_BYTES) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (${stat.size} bytes; max ${MAX_CREDENTIALS_FILE_BYTES} bytes).`,
+      );
+    }
+    const fd = fs.openSync(filePath, "r");
+    try {
+      return readFdBoundedUtf8(fd, filePath, MAX_CREDENTIALS_FILE_BYTES);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   const openFlags =
@@ -425,7 +466,12 @@ function readPrivateCredentialsFile(filePath, warn) {
         `Refusing credentials file ${filePath} with permissions ${octal} (looser than 0600). Run: chmod 600 "${filePath}"`,
       );
     }
-    return fs.readFileSync(fd, "utf8");
+    if (stat.size > MAX_CREDENTIALS_FILE_BYTES) {
+      throw new Error(
+        `Refusing oversized credentials file ${filePath} (${stat.size} bytes; max ${MAX_CREDENTIALS_FILE_BYTES} bytes).`,
+      );
+    }
+    return readFdBoundedUtf8(fd, filePath, MAX_CREDENTIALS_FILE_BYTES);
   } finally {
     fs.closeSync(fd);
   }
@@ -474,7 +520,7 @@ export function loadSavedCredentials({
 }
 
 export function writeCredentialsAtomic(filePath, { server, token, scope = "agent" }) {
-  const dir = path.dirname(filePath);
+  const dir = stripTrailingSlashes(path.dirname(filePath));
   ensurePrivateDirSync(dir);
   try {
     if (fs.lstatSync(filePath).isSymbolicLink()) {
@@ -1356,8 +1402,18 @@ export async function ensurePostboxConnection(options = {}) {
 
   let state = transitionDaemonState(createDaemonState(), { type: "RESOLVE" });
   const explicitDataDir = nonEmpty(options.dataDir);
-  const dataDir = explicitDataDir ?? defaultDataDir({ env, homedir });
+  const dataDir = stripTrailingSlashes(explicitDataDir ?? defaultDataDir({ env, homedir }));
   const localCredsPath = path.join(dataDir, "credentials.json");
+
+  try {
+    if (fs.lstatSync(dataDir).isSymbolicLink()) {
+      throw new Error(`Refusing symlink data directory ${dataDir}`);
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
 
   // 1. Explicit remote/external server override (`POSTBOX_URL` / `POSTBOX_SERVER` or `options.serverUrl`).
   const explicitServer =
@@ -1365,17 +1421,6 @@ export async function ensurePostboxConnection(options = {}) {
   const explicitToken = nonEmpty(options.token) ?? nonEmpty(env.POSTBOX_TOKEN);
 
   const needsSavedCreds = !explicitServer || !explicitToken;
-  if (explicitDataDir) {
-    try {
-      if (fs.lstatSync(dataDir).isSymbolicLink()) {
-        throw new Error(`Refusing symlink data directory ${dataDir}`);
-      }
-    } catch (err) {
-      if (!err || err.code !== "ENOENT") {
-        throw err;
-      }
-    }
-  }
   const dataDirCreds =
     needsSavedCreds && explicitDataDir
       ? loadSavedCredentials({
