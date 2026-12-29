@@ -555,6 +555,63 @@ fn cli_token_bootstrap_creates_human_token_and_guards_duplicates() {
 }
 
 #[cfg(unix)]
+fn backup_to_data_path(data: &Path, dest: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_postbox"))
+        .arg("backup").arg(dest).arg("--data-dir").arg(data).output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_preserves_the_active_serve_lock_inode() {
+    use rustix::fs::{flock, FlockOperation::NonBlockingLockExclusive};
+    use std::fs::File;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let path = data.join("serve.lock");
+    let lock = File::create_new(&path).unwrap();
+    flock(&lock, NonBlockingLockExclusive).unwrap();
+    symlink(data, data.join("alias")).unwrap();
+    for target in [path.clone(), data.join("alias/serve.lock")] {
+        let out = backup_to_data_path(data, &target);
+        let reopened = File::open(&path).unwrap();
+        assert_eq!(
+            reopened.metadata().unwrap().ino(),
+            lock.metadata().unwrap().ino(),
+            "backup replaced the locked inode"
+        );
+        assert_eq!(flock(&reopened, NonBlockingLockExclusive), Err(rustix::io::Errno::WOULDBLOCK));
+        assert!(!out.status.success(), "accepted {target:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_reserves_local_socket_and_lock_names_before_creation() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let _store = Store::open(data.join("postbox.db"), Config::default()).unwrap();
+    let alias = data.join("alias");
+    symlink(data, &alias).unwrap();
+    for name in ["local.sock", "serve.lock"] {
+        let path = data.join(name);
+        for target in [path.clone(), alias.join(name), alias.join(name).join("copy.db")] {
+            assert!(!backup_to_data_path(data, &target).status.success(), "accepted {target:?}");
+            assert!(!path.exists());
+        }
+        let other = data.join("archives").join(name);
+        assert!(backup_to_data_path(data, &other).status.success());
+    }
+    let socket = data.join("local.sock");
+    std::fs::write(&socket, b"reserved").unwrap();
+    assert!(!backup_to_data_path(data, &socket).status.success());
+    assert_eq!(std::fs::read(socket).unwrap(), b"reserved");
+}
+
+#[cfg(unix)]
 #[test]
 fn backup_blocks_wal_shm_and_symlinks_and_preserves_readonly_source() {
     use postbox_store::rusqlite::{Connection, OpenFlags};
@@ -565,11 +622,7 @@ fn backup_blocks_wal_shm_and_symlinks_and_preserves_readonly_source() {
     let data = dir.path();
     let src = data.join("postbox.db");
     let dest = data.join("backups/copy.db");
-    let backup = |from: &Path, to: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_postbox"))
-            .arg("backup").arg(to).arg("--data-dir").arg(from).output().unwrap()
-    };
-    let refuse = |to: &Path| assert!(!backup(data, to).status.success(), "accepted {to:?}");
+    let refuse = |to: &Path| assert!(!backup_to_data_path(data, to).status.success(), "accepted {to:?}");
     refuse(&dest);
     assert!(!src.exists());
     let db = Connection::open(&src).unwrap();
@@ -610,11 +663,11 @@ fn backup_blocks_wal_shm_and_symlinks_and_preserves_readonly_source() {
     let linked = data.join("linked");
     fs::create_dir(&linked).unwrap();
     symlink(&src, linked.join("postbox.db")).unwrap();
-    assert!(!backup(&linked, &dest).status.success());
+    assert!(!backup_to_data_path(&linked, &dest).status.success());
     assert!(!dest.exists());
 
     let snapshot = || {
-        let out = backup(data, &dest);
+        let out = backup_to_data_path(data, &dest);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let meta = fs::metadata(&dest).unwrap();
@@ -639,7 +692,7 @@ fn backup_blocks_wal_shm_and_symlinks_and_preserves_readonly_source() {
     fs::create_dir(&broken).unwrap();
     fs::write(broken.join("postbox.db"), b"not a database").unwrap();
     let previous = fs::read(&dest).unwrap();
-    assert!(!backup(&broken, &dest).status.success());
+    assert!(!backup_to_data_path(&broken, &dest).status.success());
     assert_eq!(fs::read(&dest).unwrap(), previous);
     for entry in fs::read_dir(dest.parent().unwrap()).unwrap() {
         assert!(!entry.unwrap().file_name().to_string_lossy().starts_with(".postbox-backup-"));

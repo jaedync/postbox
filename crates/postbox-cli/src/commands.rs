@@ -146,9 +146,14 @@ fn check_destination(dest: &Path) -> BackupResult<&OsStr> {
 }
 
 fn backup_parent(src: &Path, data_dir: &Path, dest: &Path, name: &OsStr) -> BackupResult<PathBuf> {
-    let databases = [src.canonicalize()?, data_dir.canonicalize()?.join("postbox.db")];
+    let data = data_dir.canonicalize()?;
+    let databases = [src.canonicalize()?, data.join("postbox.db")];
     let check = |parent: &Path| -> BackupResult<()> {
         let target = parent.join(name);
+        // The server locks an inode. Replacing its path would let a second server acquire a new lock.
+        if target.starts_with(data.join("serve.lock")) || target.starts_with(data.join("local.sock")) {
+            return Err("backup destination must not use serve.lock or local.sock in the data directory".into());
+        }
         for db in &databases {
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let mut reserved = db.as_os_str().to_owned();
