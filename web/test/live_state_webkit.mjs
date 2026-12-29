@@ -418,4 +418,143 @@ for (const profile of profiles) {
     await page.locator(card('c')).waitFor();
     assert.equal(refreshes(), before + 1, 'one refresh covers both events');
   });
+
+  scenario('a live reaction during an in-flight timeline load retries and shows the reaction', async (hub) => {
+    const { page, data } = hub;
+    await page.waitForTimeout(300);
+    await hub.tapTopic('review-2');
+    await page.locator('.forum-post').first().waitFor();
+    await page.waitForTimeout(150);
+    const first = Promise.withResolvers();
+    let calls = 0;
+    hub.answers.set('/api/threads/review-2/timeline', async () => {
+      calls += 1;
+      if (calls === 1) {
+        const snapshot = structuredClone(data.timelines['review-2']);
+        await first.promise;
+        return json(200, snapshot);
+      }
+      return null;
+    });
+    // Start a live refresh of the already-loaded thread, hold its timeline fetch, then mutate reactions mid-flight.
+    const started = page.waitForRequest('**/api/threads/review-2/timeline');
+    await hub.emit(['thread_updated', { thread_id: 'review-2' }]);
+    await started;
+    const refreshed = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/threads');
+    data.timelines['review-2'].messages[0].reactions = [{ emoji: '🚀', count: 1, handles: ['reviewer-1'], reacted: false }];
+    await hub.emit(['message_reaction', { thread_id: 'review-2', message_id: data.timelines['review-2'].messages[0].id }]);
+    await (await refreshed).finished();
+    await hub.drawn();
+    first.resolve();
+    await page.locator('.reaction-pill', { hasText: '🚀' }).waitFor();
+    assert.ok(calls >= 2, 'timeline retried after stale in-flight load');
+  });
+
+  scenario('a live event during an opening post link retries instead of reporting post unavailable', async (hub) => {
+    const { page, data } = hub;
+    const targetMsg = data.timelines['review-2'].messages[0];
+    const first = Promise.withResolvers();
+    let calls = 0;
+    hub.answers.set('/api/threads/review-2/timeline', async () => {
+      calls += 1;
+      if (calls === 1) {
+        const snapshot = structuredClone(data.timelines['review-2']);
+        await first.promise;
+        return json(200, snapshot);
+      }
+      return null;
+    });
+    await page.evaluate((id) => { location.hash = `#/thread/review-2/post/${id}`; }, targetMsg.id);
+    await page.waitForFunction(() => location.hash.includes('/post/'));
+    await page.waitForTimeout(100);
+    await hub.emit(['thread_updated', { thread_id: 'review-2' }]);
+    first.resolve();
+    await page.locator(`.forum-post[data-message-id="${targetMsg.id}"].linked-post`).waitFor();
+    assert.equal(await hub.notice.getByText('Post unavailable.').count(), 0);
+    assert.ok(calls >= 2, 'opening post link retried after stale in-flight timeline load');
+  });
+
+  scenario('resync refreshes fleet peers outside Agents', async (hub) => {
+    const { page } = hub;
+    const peersReq = page.waitForResponse('**/api/peers');
+    await hub.emit(['resync', {}]);
+    await peersReq;
+  });
+
+  scenario('opening Settings within the freshness window refreshes password status', async (hub) => {
+    const { page } = hub;
+    // Wait for initial stream-open refresh to finish before opening Settings.
+    await page.waitForTimeout(300);
+    let asked = 0;
+    page.on('request', (req) => { if (new URL(req.url()).pathname === '/api/auth/password/status') asked += 1; });
+    await hub.settings();
+    await page.waitForFunction(() => document.querySelectorAll('#settings-status-slot, #settings-tokens-slot').length > 0);
+    await page.waitForTimeout(150);
+    assert.ok(asked >= 1, 'opening Settings must fetch fresh password status');
+  });
+
+  scenario('removing a focused field does not leave the Agents carousel paused forever', async (hub) => {
+    const { page, data } = hub;
+    const idleAt = now() - 7200;
+    data.peers = Array.from({ length: 12 }, (_, i) => ({
+      address: `idle-${i}@bench`, name: `idle-${i}`, handle: `idle-${i}`,
+      status: 'online', live: true, listening: true, last_activity_at: idleAt, model: 'm',
+    }));
+    await page.evaluate(() => { location.hash = '#/agents'; });
+    const strip = page.locator('.fleet-strip-wrap');
+    await strip.waitFor();
+    await page.waitForFunction(() => document.querySelector('.fleet-strip-wrap')?.dataset.carouselPhase === 'IdleDrift');
+    await page.evaluate(() => {
+      const temp = document.createElement('input');
+      document.body.append(temp);
+      temp.focus();
+      // Remove while focused without triggering focusout.
+      temp.remove();
+    });
+    await page.waitForFunction(() => document.querySelector('.fleet-strip-wrap')?.dataset.carouselPhase === 'IdleDrift', { timeout: 3000 });
+  });
+
+  scenario('switching topics right after scrolling to the bottom flushes the read mark of the first topic', async (hub) => {
+    const { page, data } = hub;
+    const t2 = data.threads.find((t) => t.id === 'review-2');
+    t2.unread_for_human = true;
+    // Add enough messages so the stream must scroll to reach the newest post.
+    const base = data.timelines['review-2'].messages[0];
+    data.timelines['review-2'].messages = Array.from({ length: 30 }, (_, i) => ({
+      ...base, id: `m-scroll-${i}`, body: `Scrollable message ${i} with enough text to wrap on a narrow phone viewport.`, created_at: now() - 60 + i,
+    }));
+    t2.message_count = 30;
+    await hub.tapTopic('review-2');
+    await page.locator('.forum-post[data-message-id="m-scroll-29"]').waitFor();
+    // Scroll #forum-stream up into older posts so a new post arriving at the bottom stays off-screen and unread.
+    await page.evaluate(() => {
+      const stream = document.querySelector('#forum-stream');
+      stream.scrollTop = 0;
+      stream.dispatchEvent(new Event('scroll', { bubbles: false }));
+    });
+    await page.waitForTimeout(150);
+    data.timelines['review-2'].messages.push({
+      ...base, id: 'm-scroll-30', body: 'Newest unread message', created_at: now() + 2,
+    });
+    t2.message_count = 31;
+    t2.updated_at = now() + 2;
+    await hub.emit(['thread_reply', { thread_id: 'review-2' }]);
+    await page.locator('.forum-post[data-message-id="m-scroll-30"]').waitFor();
+    const readBodies = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/threads/review-2/read') {
+        readBodies.push(req.postDataJSON?.() ?? null);
+      }
+    });
+    await page.evaluate(() => {
+      const stream = document.querySelector('#forum-stream');
+      stream.scrollTop = stream.scrollHeight;
+      stream.dispatchEvent(new Event('scroll', { bubbles: false }));
+      // Switch away immediately before the 90 ms readingRest timer fires.
+      location.hash = '#/settings';
+    });
+    await page.locator('#settings-signout-btn').waitFor();
+    await page.waitForTimeout(150);
+    assert.ok(readBodies.some((body) => body?.last_read_message_id === 'm-scroll-30'), `expected read flush for m-scroll-30, got ${JSON.stringify(readBodies)}`);
+  });
 }

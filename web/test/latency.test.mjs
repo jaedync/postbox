@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { createFieldFit } from '../src/agents-view.js';
 import { setAvatarPhotos } from '../src/avatars.js';
 import { draftFor, dropDrafts, hasDrafts, saveDraft } from '../src/decisions.js';
-import { chosenThreadId, createInitialState, listedThreads, reduce, visibleThreads } from '../src/state.js';
+import { activeThreadOf, chosenThreadId, createInitialState, hasPinnedThread, listedThreads, reduce, visibleThreads } from '../src/state.js';
 import { createFrameTask, createScrollRest, createTypingTask } from '../src/tap-guard.js';
 
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
@@ -87,6 +87,11 @@ test('a scroll starts its work one time, at rest or after the longest wait', () 
   rest.stop();
   time.move(1000);
   assert.equal(runs, all, 'a pane that went away starts no work');
+  rest.scrolled();
+  assert.equal(rest.flush(), true, 'switching away flushes pending scroll work at once');
+  assert.equal(runs, all + 1);
+  assert.equal(time.waits(), 0);
+  assert.equal(rest.flush(), false, 'a second flush runs nothing');
 });
 
 test('property: the last scroll event always gets its work, and no scroll waits longer than the limit', () => {
@@ -176,6 +181,35 @@ test('the message field reads its height one time for each fit, and goes to auto
   assert.deepEqual(heights.slice(-2), ['auto', '24px']);
 });
 
+test('the message field shrinks after a restored multiline draft clears or becomes a longer single line', () => {
+  const heights = [];
+  const restored = {
+    isConnected: true, value: 'a\nb\nc\nd', lines: 4,
+    get scrollHeight() { return 24 * this.lines; },
+    style: { set height(value) { heights.push(value); } },
+  };
+  const fitRestored = createFieldFit(restored);
+  fitRestored();
+  assert.deepEqual(heights, ['96px']);
+  restored.value = '';
+  restored.lines = 1;
+  fitRestored();
+  assert.deepEqual(heights.slice(-2), ['auto', '24px'], 'clearing a restored multiline draft shrinks to one line');
+
+  const pastedHeights = [];
+  const pasted = {
+    isConnected: true, value: 'a\nb\nc\nd', lines: 4,
+    get scrollHeight() { return 24 * this.lines; },
+    style: { set height(value) { pastedHeights.push(value); } },
+  };
+  const fitPasted = createFieldFit(pasted);
+  fitPasted();
+  pasted.value = '1234567890';
+  pasted.lines = 1;
+  fitPasted();
+  assert.deepEqual(pastedHeights.slice(-2), ['auto', '24px'], 'replacing 4 lines with a longer 1-line paste shrinks to one line');
+});
+
 test('a key in a form serializes no question again, and a changed question still drops its answer', () => {
   dropDrafts();
   let serialized = 0;
@@ -208,6 +242,32 @@ test('a topic leaves the list with the press, and a refusal puts it back in its 
     const refused = reduce(after, { type: 'THREAD_STAYED', id: 't1', entry: after.leaving.t1 });
     assert.deepEqual(shown(refused), ['t0', 't1', 't2', 't3'], effect);
     assert.deepEqual(refused.leaving, {});
+  }
+});
+
+test('a held after-send topic advances on optimistic leave and restores on refusal', () => {
+  for (const effect of ['snooze', 'trash']) {
+    let state = reduce(inbox(2), { type: 'SELECT_THREAD', id: 't0' });
+    state = reduce(state, { type: 'AFTER_SEND_HOLD', threadId: 't0' });
+    assert.equal(activeThreadOf(state)?.id, 't0');
+    const after = reduce(state, { type: 'THREADS_LEAVING', ids: ['t0'], effect });
+    assert.equal(activeThreadOf(after)?.id, 't1', `${effect} advances off the held topic`);
+    assert.equal(after.activeThreadId, 't1', `${effect} updates activeThreadId`);
+    const refused = reduce(after, { type: 'THREAD_STAYED', id: 't0', entry: after.leaving.t0 });
+    assert.equal(activeThreadOf(refused)?.id, 't0', `${effect} refusal restores the held topic`);
+
+    let solo = reduce(inbox(1), { type: 'SELECT_THREAD', id: 't0' });
+    solo = reduce(solo, { type: 'AFTER_SEND_HOLD', threadId: 't0' });
+    assert.equal(hasPinnedThread(solo), true);
+    const soloAfter = reduce(solo, { type: 'THREADS_LEAVING', ids: ['t0'], effect });
+    assert.equal(activeThreadOf(soloAfter), null, `solo ${effect} clears active held topic`);
+    assert.equal(hasPinnedThread(soloAfter), false);
+    const soloRefused = reduce(soloAfter, { type: 'THREAD_STAYED', id: 't0', entry: soloAfter.leaving.t0 });
+    assert.equal(activeThreadOf(soloRefused)?.id, 't0', `solo ${effect} refusal restores held topic`);
+    assert.equal(hasPinnedThread(soloRefused), true);
+
+    const bound = { ...inbox(1), linkHold: { tag: 'Bound', threadId: 't0', visit: 1 } };
+    assert.equal(hasPinnedThread(bound), true, 'a bound link keeps the only Inbox topic pinned');
   }
 });
 

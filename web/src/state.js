@@ -605,7 +605,7 @@ export function activeThreadOf(state) {
   }
   if (state.view.tag === "Mail") {
     const heldId = heldThreadId(state);
-    if (heldId) {
+    if (heldId && !state.leaving?.[heldId]) {
       const held = state.threads.find((t) => t.id === heldId && t.trashed_at == null);
       if (held) return held;
     }
@@ -618,6 +618,14 @@ export function activeThreadOf(state) {
     return list[clampIndex(state.selectedIndex, list.length)] || list[0] || null;
   }
   return null;
+}
+
+/** True when the open topic is pinned by an active after-send hold or a bound/target link. */
+export function hasPinnedThread(state, active = activeThreadOf(state)) {
+  if (!active) return false;
+  const heldId = heldThreadId(state);
+  if (heldId && !state.leaving?.[heldId]) return true;
+  return (state.linkHold.tag === 'Bound' || state.linkHold.tag === 'Target') && state.linkHold.threadId === active.id;
 }
 
 function clampIndex(index, length) {
@@ -643,7 +651,7 @@ function holdChosenReader(state, threads, afterSend) {
 function syncQueueSelection(next, preferActiveId = true) {
   const list = visibleThreads(next);
   const heldId = heldThreadId(next);
-  if (heldId) {
+  if (heldId && !next.leaving?.[heldId]) {
     const heldExists = next.threads.some((t) => t.id === heldId && t.trashed_at == null);
     if (heldExists) {
       const heldIdx = list.findIndex((t) => t.id === heldId);

@@ -170,6 +170,14 @@ export function createScrollRest(run, {
       first = last;
       timer = setTimer(check, restMs);
     },
+    /** Runs pending scroll work at once (for example before switching views). Returns false when none waits. */
+    flush() {
+      if (timer === null) return false;
+      clearTimer(timer);
+      timer = null;
+      run();
+      return true;
+    },
     stop() {
       if (timer !== null) clearTimer(timer);
       timer = null;

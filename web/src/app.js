@@ -58,6 +58,7 @@ import {
   clampListWidth,
   createInitialState,
   formatDeliveryStatus,
+  hasPinnedThread,
   heldThreadId,
   hasUnreadMail,
   createLiveRefresh,
@@ -1053,7 +1054,7 @@ const attention = createAttention();
 // The count must match the "Needs you" rows. Before the first list it stays plain.
 function syncAttention(reconcile = false) {
   if (isSignedOut(state)) attention.update(null, { reconcile });
-  else if (threadsLoadedOnce) attention.update(state.threads.filter(isRequest).length, { reconcile });
+  else if (threadsLoadedOnce) attention.update(listedThreads(state).filter(isRequest).length, { reconcile });
 }
 
 const calm = createCalmController({
@@ -1454,6 +1455,14 @@ function dispatch(action) {
     }
   }
 
+  if (action.type === "SYNC_AUTH_REQUIRED") {
+    readingRest.stop();
+    scrolledStream = null;
+  } else if (viewChanged || (mountedDetail && activeThreadOf(next)?.id !== mountedDetail.threadId)) {
+    readingRest.flush();
+    scrolledStream = null;
+  }
+
   // Keep the address of an opened link for Back and Forward. Only accepted
   // navigation away from the link may retire its request and replace its URL.
   const backToList = action.type === 'CLOSE_OR_BACK' && next.view !== prev.view;
@@ -1610,6 +1619,7 @@ function dispatch(action) {
   }
   if (state.view.tag === "Settings" && prev.view.tag !== "Settings") {
     void loadAdminConsoleData();
+    void refreshPasswordStatus();
   }
   if (state.view.tag === "Agents" && prev.view.tag !== "Agents") {
     void refreshActivity();
@@ -1631,7 +1641,7 @@ function dispatch(action) {
 function syncCalm() {
   const counts = mailFilterCounts(listedThreads(state), state.trashedThreads);
   const filter = activeMailFilter(state);
-  const hasHeldThread = Boolean(heldThreadId(state) && activeThreadOf(state));
+  const hasHeldThread = hasPinnedThread(state);
   const shouldShow =
     state.view.tag === "Mail" &&
     filter === "inbox" &&
@@ -1898,9 +1908,11 @@ async function ensureThreadArtifact(threadId) {
       current;
     if (latest === current && !state.threads.includes(latest) && !state.trashedThreads.includes(latest)) return;
     if (state.sync.tag === "AuthRequired") return;
+    const stillNeeded = () =>
+      activeThreadOf(state)?.id === threadId || (postLink.tag === 'Opening' && postLink.target.threadId === threadId);
     if (supersededLoad(current, latest)) {
       messagesLoadedFor.delete(threadId);
-      retryCurrent = activeThreadOf(state)?.id === threadId;
+      retryCurrent = stillNeeded();
       return;
     }
     if (latest.artifact_id && latest.artifact_id !== artifactId) return;
@@ -1908,11 +1920,12 @@ async function ensureThreadArtifact(threadId) {
     const timeline = (response?.thread_id == null || response.thread_id === threadId) &&
       acceptsTimeline(current, latest, response?.messages) ? response : null;
     if (timeline) {
-      // An event that came during the request asks for the posts again at the next list.
+      // An event that arrived during this fetch marked the timeline stale: retry once the lock clears.
       if (!staleTimelines.has(threadId)) messagesLoadedFor.add(threadId);
+      else retryCurrent = stillNeeded();
       messagesFailedFor.delete(threadId);
     }
-    else if (response && current !== latest) retryCurrent = activeThreadOf(state)?.id === threadId;
+    else if (response && current !== latest) retryCurrent = stillNeeded();
     const hydratedMessages = timeline?.messages ?? null;
     const hydratedEvents = Array.isArray(timeline?.events) ? timeline.events : null;
     const hydratedReads = Array.isArray(timeline?.reads) ? timeline.reads : null;
@@ -2055,15 +2068,19 @@ function moveScreen(prev, action) {
  * its own screen closes too. An opened link keeps its topic on the screen until the hub accepts the command.
  */
 function sendAway(ids, effect, { endsSelection = false } = {}) {
-  const closes = state.view.tag === 'Thread' && ids.includes(state.view.id) &&
+  const boundId = state.linkHold.tag === 'Bound' ? state.linkHold.threadId : null;
+  const linkedId = postLink.tag !== 'Idle' ? postLink.target?.threadId : null;
+  const optimistic = ids.filter(id => id !== boundId && id !== linkedId);
+  if (optimistic.length === 0) return { stay: () => {} };
+  const closes = state.view.tag === 'Thread' && optimistic.includes(state.view.id) &&
     state.linkHold.tag === 'None' && postLink.tag === 'Idle';
   closeRowGap = true;
-  dispatch({ type: 'THREADS_LEAVING', ids, effect, endsSelection });
+  dispatch({ type: 'THREADS_LEAVING', ids: optimistic, effect, endsSelection });
   closeRowGap = false;
   const entries = state.leaving;
   if (closes) dispatch({ type: 'CLOSE_OR_BACK' });
   // The hub refused: the topic comes back to its place.
-  return { stay: (id) => dispatch({ type: 'THREAD_STAYED', id, entry: entries[id] }) };
+  return { stay: (id) => { if (entries[id]) dispatch({ type: 'THREAD_STAYED', id, entry: entries[id] }); } };
 }
 
 let commandsRunning = new Set();
@@ -2404,6 +2421,7 @@ async function refreshViewer() {
 }
 
 async function refreshPasswordStatus() {
+  passwordReadAt = performance.now();
   const read = passwordReads.start();
   try {
     const status = await api.getPasswordStatus();
@@ -2458,6 +2476,11 @@ function forgetOldTimelines(rows, live) {
     const [before, after] = [shown.get(id), next.get(id)];
     const same = before && after && before.updated_at === after.updated_at && before.message_count === after.message_count;
     if (staleTimelines.has(id) || !same) messagesLoadedFor.delete(id);
+  }
+  for (const id of artifactLoadsInFlight) {
+    const [before, after] = [shown.get(id), next.get(id)];
+    const same = before && after && before.updated_at === after.updated_at && before.message_count === after.message_count;
+    if (!same) staleTimelines.add(id);
   }
 }
 
@@ -2740,6 +2763,7 @@ function reconnectEvents() {
         }
       }
       const needsActivity =
+        eventName === "resync" ||
         eventName === "peer_activity" ||
         eventName === "peer_message" ||
         eventName === "peer_updated" ||
@@ -3649,12 +3673,9 @@ function iconButton(label, art, run, cls = "") {
   button.type = "button";
   button.title = label;
   button.append(icon(...art), el("span", "sr-only", label));
-  button.addEventListener("click", (event) => run(button, event));
+  button.addEventListener("click", () => run(button));
   return button;
 }
-
-// The next topic is on the screen with the press, so the second click of a double-click would act on it.
-const isSecondClick = event => event.detail > 1;
 
 async function copyText(text, done, otherWay = "Copy the address from the address bar.") {
   try {
@@ -4291,8 +4312,8 @@ function buildThreadCommandsContent(cmdGroup, thread, isTrashed) {
     }
   } else {
     btns.push(
-      iconButton("Snooze", MAIL_FILTER_ICONS.snoozed, (_, event) => { if (!isSecondClick(event)) void runThreadCommand(thread.id, "snooze"); }, "thread-snooze-btn"),
-      iconButton("Trash", MAIL_FILTER_ICONS.trash, (_, event) => { if (!isSecondClick(event)) void runTrashThreads([thread.id]); }, "thread-trash-btn"),
+      iconButton("Snooze", MAIL_FILTER_ICONS.snoozed, () => void runThreadCommand(thread.id, "snooze"), "thread-snooze-btn"),
+      iconButton("Trash", MAIL_FILTER_ICONS.trash, () => void runTrashThreads([thread.id]), "thread-trash-btn"),
     );
   }
   if (isStageThread(thread)) btns.unshift(iconButton("Full screen", STAGE_ICONS.full, () => activeStage?.stage.enter(), "stage-full-btn"));
@@ -4980,7 +5001,7 @@ function renderWorkspaceQueueOrThread() {
   const filter = activeMailFilter(state);
   const list = visibleThreads(state);
   const active = activeThreadOf(state);
-  const hasHeldThread = Boolean(heldThreadId(state) && active);
+  const hasHeldThread = hasPinnedThread(state, active);
   const inboxZero =
     filter === "inbox" &&
     list.length === 0 &&
@@ -5280,7 +5301,7 @@ function renderTokensSlot(slot) {
     dismissBtn.type = "button";
     dismissBtn.addEventListener("click", () => {
       mintedSecret = null;
-      renderTokensSlot(slot);
+      drawAdminSlot(slot, renderTokensSlot);
       uiVersion.flushPendingIfIdle();
     });
     actions.append(copyBtn, dismissBtn);

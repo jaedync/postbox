@@ -193,3 +193,32 @@ test('the handle between the panes shows the focus', async (t) => {
   const ring = await page.locator('#pane-resizer').evaluate((n) => { const s = getComputedStyle(n); return [document.activeElement === n, s.outlineStyle, s.outlineWidth]; });
   assert.deepEqual(ring, [true, 'solid', '2px']);
 });
+
+test('desktop: a bound link on the only Inbox topic stays visible while Trash or Snooze is in flight', async (t) => {
+  const server = await startServer(t, '--mode', 'local');
+  const topic = await server.post('/api/threads', { slug: 'only-bound', title: 'Bound solo', initial_phase: 'inbox', body: 'Bound solo body' });
+  const boundId = topic.id ?? topic.thread.id;
+  const { page } = await freshBrowser(t, server, 'desktop', { path: `/#/thread/${boundId}` });
+  await page.locator('.thread-detail-title').filter({ hasText: 'Bound solo' }).waitFor();
+  // Remove any other inbox topics via the browser session so only Bound solo remains in Inbox.
+  await page.evaluate(async (keepId) => {
+    const rows = await (await fetch('/api/threads')).json();
+    for (const row of rows) {
+      if (row.id !== keepId) await fetch(`/api/threads/${encodeURIComponent(row.id)}/trash`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    }
+  }, boundId);
+  await page.waitForFunction(() => document.querySelectorAll('.thread-list .thread-row').length === 1);
+  let refuse;
+  const refused = new Promise((resolve) => { refuse = resolve; });
+  await page.route(`**/api/threads/${boundId}/trash`, async (route) => {
+    await refused;
+    await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"The hub is busy."}' });
+  });
+  await page.locator('.thread-trash-btn').click();
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('.workspace-pane.is-calm').count(), 0, 'bound link must not be wiped by Calm while in flight');
+  assert.equal(await page.locator('.thread-detail-title').filter({ hasText: 'Bound solo' }).isVisible(), true);
+  refuse();
+  await page.getByText('The hub is busy.').first().waitFor();
+  assert.equal(await page.locator('.thread-detail-title').filter({ hasText: 'Bound solo' }).isVisible(), true);
+});

@@ -1887,7 +1887,11 @@ function attachFleetCarousel(
   const everySecond = () => {
     if (cState.phase === "Disposed") return;
     if (!stripWrap.isConnected) return cleanup();
-    if (!document.hidden) {
+    if (typeof document === "undefined" || !document.hidden) {
+      // Removing a focused field skips focusout in browsers; reconcile stale typing pauses here.
+      if (activePauseReasons.has("typing") && (typeof document === "undefined" || !isField(document.activeElement))) {
+        resume("typing");
+      }
       refreshActivityStats();
       syncCarouselBounds();
     }
@@ -1961,24 +1965,38 @@ function setClassToggle(node, cls, active) {
 
 const SIZES_FIELDS = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content') === true;
 
+function newlineCount(text) {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
 /**
- * Gives a field the height of its text. Only text that gets shorter can need a smaller field, and only a field
- * of more than one line can get smaller, so most keys read the layout one time and write nothing.
+ * Gives a field the height of its text. Resets to auto only when cleared, when the newline count drops,
+ * or when text shortens past one line, so plain typing reads layout once and writes nothing.
  */
 export function createFieldFit(input) {
   let length = 0;
-  let line = 0; // The height of one line.
+  let lines = 0;
+  let line = 0; // Measured only when empty so a restored multiline draft cannot lock height.
   let fitted = 0;
   return () => {
     if (!input.style || !input.isConnected) return;
-    const shorter = input.value.length < length;
-    length = input.value.length;
-    if (shorter && fitted > line) {
+    const value = String(input.value ?? '');
+    const nextLength = value.length;
+    const nextLines = newlineCount(value);
+    const shorter = nextLength < length;
+    const fewerLines = nextLines < lines;
+    length = nextLength;
+    lines = nextLines;
+    if (fitted > 0 && (nextLength === 0 || fewerLines || (shorter && (!line || fitted > line)))) {
       input.style.height = 'auto';
       fitted = 0;
     }
     const wanted = input.scrollHeight;
-    if (!line || !length) line = wanted;
+    if (nextLength === 0) line = wanted;
     if (wanted === fitted) return;
     fitted = wanted;
     input.style.height = wanted + 'px';
