@@ -1,4 +1,4 @@
-// c0876ef675e47aac0f921afd29f2a8b78eeba12c. Paths start at crates/postbox-store/src/.
+// 38a162043993c046920dfdde0008a9b1ffd35e11. Paths start at crates/postbox-store/src/.
 // Server = crates/postbox-server/src/, Core = crates/postbox-core/src/.
 module deliveryApprovalScopes {
   type Fixture = Scope | Archive | Receipts | Combined | Legacy

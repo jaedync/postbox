@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "86b4fcb0ecebc3c045d21a55b0aef5a62b171a65",
+  "syncCommit": "38a162043993c046920dfdde0008a9b1ffd35e11",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -41,11 +41,11 @@
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
-      "what": "request_host_matches and verify_cookie_csrf (:97-237), auth_scope_middleware (:269-371), mint_event_ticket PB-FV01 generation check (:374-419), revoke_token (:936-960)"
+      "what": "request_host_matches and verify_cookie_csrf (:102-242), auth_scope_middleware (:274-376), mint_event_ticket PB-FV01 generation check (:379-424), revoke_token (:1098-1122)"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:378-386), mint_event_ticket (:876-913), resolve_event_ticket (:917-941)"
+      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:380-388), mint_event_ticket (:878-915), resolve_event_ticket (:919-943)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -123,7 +123,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:383-417 and federation/state.rs:664 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:878-915 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",

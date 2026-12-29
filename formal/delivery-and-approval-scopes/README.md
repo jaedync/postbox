@@ -4,7 +4,7 @@ A thread can hold multiple form artifacts, revisions, and human answers.
 Each answer must keep its delivery stage and pickup agent when the newest live form changes.
 Approval scopes must grant consent only for complete, revision-bound answers inside the current gate.
 
-At `c0876ef`, the model of the current implementation satisfies 16 of 20 safety invariants.
+At `38a1620`, the model of the current implementation satisfies 16 of 20 safety invariants.
 Four checks confirm three live findings (`F1`, `F2`, and `F3`), and three on-disk Rust tests reproduce them.
 The `fixed` model variant enables all three proposed fixes and satisfies all 20 invariants.
 
@@ -41,7 +41,7 @@ The first 34 mutants start from `at-sync`, and the last four start from `fixed`.
 | `withdrawalAfterRestore` | After restore, a matching withdrawal during trash must have cleared the approval. | `discard-hidden` |
 | `sameSecondReask` | Backfill keeps `pending: true` when a legacy ask shares the second of an accepted answer. | `trust-tie` |
 
-## Live findings at `c0876ef`
+## Live findings at `38a1620`
 
 Store source paths start at `crates/postbox-store/src/`.
 Three separate on-disk tests in [delivery_approval_scopes_model.rs](../../crates/postbox-server/tests/delivery_approval_scopes_model.rs) reproduce every finding.
@@ -132,7 +132,7 @@ The model excludes purge, expiry, other answer writers, SQLite contention, authe
 
 ## Verification record
 
-Verification at `c0876ef` used Quint `0.33.1`, TLC with one worker, an isolated loopback endpoint, and 2 GiB heaps.
+Verification at `38a1620` used Quint `0.33.1`, TLC with one worker, an isolated loopback endpoint, and 2 GiB heaps.
 All 44 manifest checks matched expectations. Each of the 38 model mutants violated its target invariant.
 
 | TLC check | Outcome | Distinct states | Depth |

@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "78dca3d0cf979c9f5df656a0a35b5df146a3df4b",
+  "syncCommit": "38a162043993c046920dfdde0008a9b1ffd35e11",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -23,7 +23,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/types.rs",
-      "what": "247-284,385-401,481-507,555-578: presence and remote transport"
+      "what": "247-284,387-403,483-509,557-580: presence and remote transport"
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
@@ -31,7 +31,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "241-310,654-704: peer resolution, clock snapshots, active keys"
+      "what": "243-312,656-706: peer resolution, clock snapshots, active keys"
     },
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -387,7 +387,7 @@
     {
       "name": "mutant-local-remote",
       "base": "strict-unknown-policy",
-      "mirrors": "federation/state.rs:248-258 selects local delivery for a remote route",
+      "mirrors": "federation/state.rs:250-260 selects local delivery for a remote route",
       "replace": [
         {
           "from": "if (w.fixture == Remote) Forward",

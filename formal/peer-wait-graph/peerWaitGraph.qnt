@@ -1,4 +1,4 @@
-// Paths below start at crates/postbox-server/src unless noted. Line numbers: 78dca3d.
+// Paths below start at crates/postbox-server/src unless noted. Line numbers: 38a1620.
 module peerWaitGraph {
   // Disjoint fixtures share one engine. Graph includes two independent A -> B IDs.
   type Fixture = Graph | Self | Timers | OfflineGap | StaleGap | Local | Remote | Missing | Clash | Inbound | ReturnGap
@@ -11,7 +11,7 @@ module peerWaitGraph {
   pure val PRUNE = 300
   pure val DEFAULT_MS = 30000 // liveness.rs:21-24,332-343
   pure val MAX_MS = 300000
-  // Live protocol defaults at syncCommit (78dca3d). Mutants toggle these flags.
+  // Live protocol defaults at syncCommit (38a1620). Mutants toggle these flags.
   pure val RETURN_OK = false // Success uses the same lock boundary as refusal.
   pure val RESERVE_RETURN = true // F5: federation/relay.rs:1131-1146,1160-1174
   pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:701-782
@@ -120,7 +120,7 @@ module peerWaitGraph {
     remember(removed, i, a)
   }
 
-  // federation/state.rs:241-284, relay.rs:167-184,622-648. A short reference
+  // federation/state.rs:243-286, relay.rs:167-184,622-648. A short reference
   // resolves to b@node, except for Clash. Missing has no durable fallback.
   pure def resolve(w: State): Route =
     if (w.fixture == Clash) Ambiguous
@@ -135,7 +135,7 @@ module peerWaitGraph {
   }
 
   // One mutex region in register_ask (liveness.rs:353-408,219-232).
-  // resolve_liveness_peer (federation/state.rs:286-310) gives canonical endpoints.
+  // resolve_liveness_peer (federation/state.rs:288-312) gives canonical endpoints.
   pure def insert(w: State, i: int, p: Pair): State = {
     val a = { ...NONE, phase: Pending, at: w.now, deadline: w.now + ttl(rawMs(w.fixture, i)) }
     { ...w, asks: w.asks.set(i, a), edges: w.edges.set(i, p), adj: w.adj.setBy(p, n => n + 1),
@@ -243,7 +243,7 @@ module peerWaitGraph {
     else commit(finish(s, i, failure(Cancelled, s.now)), Completed, true),
   }
 
-  // PeerEvent::Tick (federation/types.rs:262-284,385-401). A configured remote
+  // PeerEvent::Tick (federation/types.rs:262-284,387-403). A configured remote
   // route stays online. Removed and missing peers have no snapshot entry.
   pure def tickPeer(w: State, t: int): Presence = {
     val age = t - w.seen
@@ -262,7 +262,7 @@ module peerWaitGraph {
       finish(w, i, failure(unavailable(status), w.now))
     else w
   }
-  // federation/state.rs:654-704, peers.rs:77-148, liveness.rs:954-1019.
+  // federation/state.rs:656-706, peers.rs:77-148, liveness.rs:954-1019.
   // Only Local has a SQLite handle under test. Traffic protects both endpoints
   // (crates/postbox-store/src/forum.rs:429-446,1125-1199), even after resolution.
   pure def sweep(w: State, t: int, p: Presence): State = {
@@ -315,7 +315,7 @@ module peerWaitGraph {
     else if (s.inbound == Sending) commit(s, Busy, true)
     else commit({ ...s, inbound: Sending }, InFlight, true),
   }
-  // federation/relay.rs:1130-1188; federation/types.rs:481-507. HTTP 503
+  // federation/relay.rs:1130-1188; federation/types.rs:483-509. HTTP 503
   // restores the route. On success record_remote_replied (liveness.rs:412-432)
   // retains the answer without waiting on a local receiver.
   action retryReturn = all {
