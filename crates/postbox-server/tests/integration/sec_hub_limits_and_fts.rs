@@ -11,7 +11,7 @@ use postbox_core::{Command, Config, Principal};
 use postbox_server::{router, AppState};
 use postbox_store::Store;
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 use crate::file_support::{base, Hub};
@@ -360,9 +360,8 @@ async fn m1_event_subscriptions_enforce_per_principal_cap_and_release_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m1_concurrent_uploads_enforce_semaphore_cap_with_503_retry_after() {
     let hub = Arc::new(Hub::new());
-    let release = Arc::new(Notify::new());
-    let all_started = Arc::new(Notify::new());
-    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_tx, release_rx) = watch::channel(false);
+    let (started_tx, mut started_rx) = watch::channel(0usize);
 
     // Fill all 16 concurrent upload slots with paused streaming PUT /api/blobs/{sha} requests.
     let mut handles = Vec::new();
@@ -371,15 +370,15 @@ async fn m1_concurrent_uploads_enforce_semaphore_cap_with_503_retry_after() {
         let sha = content_hash_hex(&payload);
         let uri = format!("/api/blobs/{sha}?offset=0&size={}", payload.len());
         let hub_c = Arc::clone(&hub);
-        let release_c = Arc::clone(&release);
-        let all_started_c = Arc::clone(&all_started);
-        let started_c = Arc::clone(&started);
+        let mut release_c = release_rx.clone();
+        let started_c = started_tx.clone();
         handles.push(tokio::spawn(async move {
             let stream = futures::stream::once(async move {
-                if started_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 16 {
-                    all_started_c.notify_waiters();
-                }
-                release_c.notified().await;
+                started_c.send_modify(|n| *n += 1);
+                release_c
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("release watch channel open");
                 Ok::<_, std::io::Error>(axum::body::Bytes::from(payload))
             });
             let req = Request::builder()
@@ -392,13 +391,10 @@ async fn m1_concurrent_uploads_enforce_semaphore_cap_with_503_retry_after() {
         }));
     }
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while started.load(std::sync::atomic::Ordering::SeqCst) < 16 {
-            all_started.notified().await;
-        }
-    })
-    .await
-    .expect("expected 16 active uploads to start");
+    tokio::time::timeout(Duration::from_secs(2), started_rx.wait_for(|n| *n == 16))
+        .await
+        .expect("expected 16 active uploads to start")
+        .expect("started watch channel open");
 
     // 17th concurrent upload via PUT /api/blobs/{sha} MUST return 503 + Retry-After immediately.
     let extra_data = b"extra-upload-blocked";
@@ -432,7 +428,7 @@ async fn m1_concurrent_uploads_enforce_semaphore_cap_with_503_retry_after() {
     assert!(over_drop.headers.contains_key("retry-after"));
 
     // Release all paused uploads and confirm every slot frees cleanly.
-    release.notify_waiters();
+    release_tx.send_replace(true);
     for h in handles {
         let reply = h.await.unwrap();
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
@@ -769,24 +765,23 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
     let done_sha = hub.upload(done_bytes).await;
 
     // Occupy 15 of the 16 concurrent upload slots with paused streaming uploads.
-    let release_15 = Arc::new(Notify::new());
-    let all_15_started = Arc::new(Notify::new());
-    let started_15 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_15_tx, release_15_rx) = watch::channel(false);
+    let (started_15_tx, mut started_15_rx) = watch::channel(0usize);
     let mut active_15 = Vec::new();
     for i in 0..15usize {
         let payload = format!("l3-slot-{i:04}-payload").into_bytes();
         let sha = content_hash_hex(&payload);
         let uri = format!("/api/blobs/{sha}?offset=0&size={}", payload.len());
         let hub_c = Arc::clone(&hub);
-        let release_c = Arc::clone(&release_15);
-        let all_c = Arc::clone(&all_15_started);
-        let started_c = Arc::clone(&started_15);
+        let mut release_c = release_15_rx.clone();
+        let started_c = started_15_tx.clone();
         active_15.push(tokio::spawn(async move {
             let stream = futures::stream::once(async move {
-                if started_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 15 {
-                    all_c.notify_waiters();
-                }
-                release_c.notified().await;
+                started_c.send_modify(|n| *n += 1);
+                release_c
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("release_15 watch channel open");
                 Ok::<_, std::io::Error>(axum::body::Bytes::from(payload))
             });
             let req = Request::builder()
@@ -798,29 +793,27 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
             hub_c.send(req).await
         }));
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while started_15.load(std::sync::atomic::Ordering::SeqCst) < 15 {
-            all_15_started.notified().await;
-        }
-    })
-    .await
-    .expect("expected 15 active uploads");
+    tokio::time::timeout(Duration::from_secs(2), started_15_rx.wait_for(|n| *n == 15))
+        .await
+        .expect("expected 15 active uploads")
+        .expect("started_15 watch channel open");
 
     // Start a 16th upload targeting the ALREADY-COMPLETE blob whose body pauses during drain().
     // Because `put_part` must drop both the hash lock and the upload semaphore permit BEFORE
     // calling `drain(body).await`, the 16th slot MUST become available immediately once draining starts.
-    let drain_started = Arc::new(Notify::new());
-    let drain_release = Arc::new(Notify::new());
+    let (drain_started_tx, mut drain_started_rx) = watch::channel(false);
+    let (drain_release_tx, mut drain_release_rx) = watch::channel(false);
     let drain_task = {
         let hub_c = Arc::clone(&hub);
-        let started_c = Arc::clone(&drain_started);
-        let release_c = Arc::clone(&drain_release);
         let sha = done_sha.clone();
         let len = done_bytes.len();
         tokio::spawn(async move {
             let stream = futures::stream::once(async move {
-                started_c.notify_waiters();
-                release_c.notified().await;
+                drain_started_tx.send_replace(true);
+                drain_release_rx
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("drain_release watch channel open");
                 Ok::<_, std::io::Error>(axum::body::Bytes::from_static(done_bytes))
             });
             let req = Request::builder()
@@ -832,9 +825,10 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
             hub_c.send(req).await
         })
     };
-    tokio::time::timeout(Duration::from_secs(2), drain_started.notified())
+    tokio::time::timeout(Duration::from_secs(2), drain_started_rx.wait_for(|s| *s))
         .await
-        .expect("AlreadyComplete handler should start draining body");
+        .expect("AlreadyComplete handler should start draining body")
+        .expect("drain_started watch channel open");
 
     // While the AlreadyComplete body drain is stalled, a new upload MUST acquire the 16th slot
     // (NOT fail with 503 TooManyUploads) AND a second upload for the same hash with Expect must not
@@ -861,17 +855,18 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
     );
 
     // Same check for `OffsetMismatch` early error path with a stalled drain(body).
-    let mismatch_started = Arc::new(Notify::new());
-    let mismatch_release = Arc::new(Notify::new());
+    let (mismatch_started_tx, mut mismatch_started_rx) = watch::channel(false);
+    let (mismatch_release_tx, mut mismatch_release_rx) = watch::channel(false);
     let mismatch_task = {
         let hub_c = Arc::clone(&hub);
-        let started_c = Arc::clone(&mismatch_started);
-        let release_c = Arc::clone(&mismatch_release);
         let missing_sha = content_hash_hex(b"offset-mismatch-drain-check");
         tokio::spawn(async move {
             let stream = futures::stream::once(async move {
-                started_c.notify_waiters();
-                release_c.notified().await;
+                mismatch_started_tx.send_replace(true);
+                mismatch_release_rx
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("mismatch_release watch channel open");
                 Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"ignored"))
             });
             let req = Request::builder()
@@ -883,25 +878,27 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
             hub_c.send(req).await
         })
     };
-    tokio::time::timeout(Duration::from_secs(2), mismatch_started.notified())
+    tokio::time::timeout(Duration::from_secs(2), mismatch_started_rx.wait_for(|s| *s))
         .await
-        .expect("OffsetMismatch handler should start draining body");
+        .expect("OffsetMismatch handler should start draining body")
+        .expect("mismatch_started watch channel open");
 
     // Now fill the 16th slot with a real active upload to test `PUT /api/artifacts/{id}/poster`
     // returning 503 + `Retry-After: 2` when all 16 upload permits are genuinely occupied.
-    let slot16_started = Arc::new(Notify::new());
-    let slot16_release = Arc::new(Notify::new());
+    let (slot16_started_tx, mut slot16_started_rx) = watch::channel(false);
+    let (slot16_release_tx, mut slot16_release_rx) = watch::channel(false);
     let slot16_task = {
         let hub_c = Arc::clone(&hub);
-        let started_c = Arc::clone(&slot16_started);
-        let release_c = Arc::clone(&slot16_release);
         let payload = b"slot-16-poster-saturation".to_vec();
         let sha = content_hash_hex(&payload);
         let uri = format!("/api/blobs/{sha}?offset=0&size={}", payload.len());
         tokio::spawn(async move {
             let stream = futures::stream::once(async move {
-                started_c.notify_waiters();
-                release_c.notified().await;
+                slot16_started_tx.send_replace(true);
+                slot16_release_rx
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("slot16_release watch channel open");
                 Ok::<_, std::io::Error>(axum::body::Bytes::from(payload))
             });
             let req = Request::builder()
@@ -913,9 +910,10 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
             hub_c.send(req).await
         })
     };
-    tokio::time::timeout(Duration::from_secs(2), slot16_started.notified())
+    tokio::time::timeout(Duration::from_secs(2), slot16_started_rx.wait_for(|s| *s))
         .await
-        .expect("16th active upload should acquire permit even while OffsetMismatch is draining");
+        .expect("16th active upload should acquire permit even while OffsetMismatch is draining")
+        .expect("slot16_started watch channel open");
 
     // With all 16 permits held, `PUT /api/artifacts/{id}/poster` (`store_bytes`) MUST return 503 + Retry-After: 2.
     let png = b"\x89PNG\r\n\x1a\nposter-saturation-check";
@@ -939,10 +937,10 @@ async fn r1_l3_upload_permit_released_before_drain_and_poster_503_retry_after() 
     assert_eq!(poster_reply.json()["code"], "too_many_uploads");
 
     // Cleanly release all paused tasks.
-    drain_release.notify_waiters();
-    mismatch_release.notify_waiters();
-    slot16_release.notify_waiters();
-    release_15.notify_waiters();
+    drain_release_tx.send_replace(true);
+    mismatch_release_tx.send_replace(true);
+    slot16_release_tx.send_replace(true);
+    release_15_tx.send_replace(true);
 
     assert_eq!(drain_task.await.unwrap().status, StatusCode::OK);
     assert_eq!(mismatch_task.await.unwrap().status, StatusCode::CONFLICT);
