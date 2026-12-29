@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
+  "syncCommit": "f3550dddd858a5dec1ed9c4b375d67382b406598",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -51,7 +51,7 @@
     },
     {
       "path": "crates/postbox-store/src/forum.rs",
-      "what": "429-480,1130-1204: traffic references, pruning and lookup"
+      "what": "457-536,1261-1314: traffic references, pruning and lookup"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -317,7 +317,7 @@
     {
       "name": "mutant-prune-referenced",
       "base": "at-sync",
-      "mirrors": "postbox-store/src/forum.rs:447-450 ignores peer traffic",
+      "mirrors": "postbox-store/src/forum.rs:476-481 ignores peer traffic",
       "replace": [
         {
           "from": "t - w.touched < PRUNE or w.traffic",

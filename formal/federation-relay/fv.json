@@ -30,7 +30,7 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
+  "syncCommit": "f3550dddd858a5dec1ed9c4b375d67382b406598",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -78,7 +78,7 @@
     },
     {
       "path": "crates/postbox-store/src/activity.rs",
-      "what": "635-743,843-855,900-997,1015-1025,1118-1120: message and reply rows, failure and lookup"
+      "what": "781-912,1060-1072,1117-1208,1226-1236,1329-1331: message and reply rows, failure and lookup"
     },
     {
       "path": "crates/postbox-server/src/federation/mod.rs",
@@ -86,7 +86,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "890-900,923-1045: SQLite journal head, publication transaction and replay window"
+      "what": "991-1001,1024-1146: SQLite journal head, publication transaction and replay window"
     }
   ],
   "checks": [

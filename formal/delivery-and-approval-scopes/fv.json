@@ -23,15 +23,15 @@
     "withdrawalAfterRestore",
     "sameSecondReask"
   ],
-  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
+  "syncCommit": "f3550dddd858a5dec1ed9c4b375d67382b406598",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "14-74,76-295,297-384,386-644,646-774,776-997,1201-1248: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
+      "what": "14-74,76-295,297-384,386-644,646-774,776-997,1289-1336: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
     },
     {
       "path": "crates/postbox-store/src/trash.rs",
-      "what": "64-103,216-229,233-329,369-471: soft trash and restore for threads and forms"
+      "what": "64-103,216-229,233-333,374-480: soft trash and restore for threads and forms"
     },
     {
       "path": "crates/postbox-store/src/artifacts/publish.rs",
@@ -43,7 +43,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "444-492,830-883,1466-1599,1748-1752,1778-1893: thread creation, commands, transactions and views"
+      "what": "525-573,911-984,1646-1779,2020-2024,2050-2206: thread creation, commands, transactions and views"
     },
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -171,7 +171,7 @@
     {
       "name": "mutant-keep-trash",
       "base": "at-sync",
-      "mirrors": "trash.rs:460 leaves the trash timestamp on restore",
+      "mirrors": "trash.rs:469 leaves the trash timestamp on restore",
       "replace": [
         {
           "from": "life: newLife",
@@ -185,7 +185,7 @@
     {
       "name": "mutant-keep-thread",
       "base": "at-sync",
-      "mirrors": "trash.rs:272 leaves the thread active",
+      "mirrors": "trash.rs:275 leaves the thread active",
       "replace": [
         {
           "from": "thread: newLife",
