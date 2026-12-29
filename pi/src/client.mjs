@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { isDeliveryId, validDeliveryIds, validPickup } from "./forum.mjs";
 import { publishPaths } from "./publish_files.mjs";
@@ -14,6 +15,7 @@ import { initialReplay, readReplayPage, transitionReplay } from "./replay.mjs";
 
 import {
   DEFAULT_BACKOFF,
+  computeBackoffDelay,
   createConnectionState,
   matchesSelfIdentity,
   normalizeSelfSet,
@@ -1246,8 +1248,24 @@ export class PostboxWatcher extends EventEmitter {
     if (entry.state.phase !== "Active") return;
     this.#mergeReply(entry, { type: "OPEN", cursor: this.#state.cursor });
     const { signal } = entry.controller;
+    let failures = 0;
+    const replayError = async err => {
+      if (!failures) this.emit("replay_error", err, entry.id);
+      if (signal.aborted) return;
+      if (!entry.replay.spilled) {
+        this.#mergeReply(entry, { type: "DRAIN" });
+        return;
+      }
+      // Neither an error nor an invalid page proves coverage. Keep the last
+      // verified cursor and a single reader until reset, cancellation or success.
+      try {
+        await delay(computeBackoffDelay(++failures, this.#backoff), undefined, { signal });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    };
     // A reset replaces the signal. Ignore any result from the old journal.
-    while (entry.replay.phase === "Replaying" && entry.state.phase === "Active") {
+    while (!signal.aborted && entry.replay.phase === "Replaying" && entry.state.phase === "Active") {
       const useBatched = this.#batchedReplay;
       const params = useBatched
         ? buildFilterSearchParams(entry.target, entry.replay.after)
@@ -1267,12 +1285,12 @@ export class PostboxWatcher extends EventEmitter {
           this.#batchedReplay = false;
           continue;
         }
-        this.emit("replay_error", err, entry.id);
-        this.#mergeReply(entry, { type: "DRAIN" });
-        return;
+        await replayError(err);
+        continue;
       }
       if (signal.aborted) return;
       if (result.missed > 0) this.emit("replay_error", new Error("Replay window expired"), entry.id);
+      const before = entry.replay.after;
       if (Array.isArray(result.events)) {
         const events = result.events;
         let ordered = true;
@@ -1282,25 +1300,13 @@ export class PostboxWatcher extends EventEmitter {
             break;
           }
         }
-        if (!ordered) {
-          this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
-          this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
-          return;
+        const repeats = !result.cursor_reset && events.length > 0 && events[0].seq <= entry.replay.after;
+        if (!ordered || repeats || (result.has_more && !events.length)) {
+          await replayError(new Error("Replay cursor did not advance"));
+          continue;
         }
         if (result.cursor_reset) {
           this.#rebaseEntry(entry, events.length > 0 ? events[0].seq - 1 : result.last_seq);
-        } else if (events.length > 0 && events[0].seq <= entry.replay.after) {
-          this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
-          this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
-          return;
-        }
-        if (
-          result.has_more &&
-          (events.length === 0 || (!result.cursor_reset && events[events.length - 1].seq <= entry.replay.after))
-        ) {
-          this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
-          this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
-          return;
         }
         this.#mergeReply(entry, {
           type: "BATCH",
@@ -1308,21 +1314,21 @@ export class PostboxWatcher extends EventEmitter {
           lastSeq: result.last_seq,
           hasMore: result.has_more,
         });
-        continue;
-      }
-      if (result.timeout) {
+      } else if (result.timeout) {
         if (result.cursor_reset) this.#rebaseEntry(entry, result.last_seq);
         this.#mergeReply(entry, { type: "DRAIN", lastSeq: result.last_seq });
-        continue;
+      } else {
+        if (result.cursor_reset) {
+          this.#rebaseEntry(entry, result.event.seq - 1);
+        } else if (result.event.seq <= before) {
+          await replayError(new Error("Replay cursor did not advance"));
+          continue;
+        }
+        this.#mergeReply(entry, { type: "PAGE", payload: result.event });
       }
-      if (result.cursor_reset) {
-        this.#rebaseEntry(entry, result.event.seq - 1);
-      } else if (result.event.seq <= entry.replay.after) {
-        this.emit("replay_error", new Error("Replay cursor did not advance"), entry.id);
-        this.#mergeReply(entry, { type: "DRAIN" });
-        return;
-      }
-      this.#mergeReply(entry, { type: "PAGE", payload: result.event });
+      if (!result.cursor_reset && entry.replay.phase === "Replaying" && entry.replay.after <= before) {
+        await replayError(new Error("Replay cursor did not advance"));
+      } else failures = 0;
     }
     return null;
   }
@@ -1332,6 +1338,11 @@ export class PostboxWatcher extends EventEmitter {
       entry.state, { type: "CURSOR_RESET", headSeq }, entry.once,
     ).state;
     if (entry.since !== null && entry.since > headSeq) entry.since = headSeq;
+    // A replay response can announce a new journal before the SSE reset arrives.
+    // Its lower head cannot cover a spill from the old sequence space.
+    if (entry.replay.spilled) {
+      this.#mergeReply(entry, { type: "REBASE", after: headSeq });
+    }
   }
 
   #rebaseSubscriptions(headSeq) {

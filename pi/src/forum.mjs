@@ -39,6 +39,7 @@ export function effectiveForumPhase(batch, volatile = null) {
       : "AwaitingPickup";
   }
   if (batch.phase === "Ready") {
+    if (batch.supersededBy) return "Retained";
     return volatile?.batchPhase?.get(batch.id) ?? "Ready";
   }
   return batch.phase;
@@ -57,7 +58,7 @@ export function forumSchedule(pending, volatile = null) {
   for (const [seq, wake] of pending) {
     const batch = wake.forum;
     const phase = effectiveForumPhase(batch, volatile);
-    if (!batch || phase === "Retained") continue;
+    if (!batch || phase === "Retained" || volatile?.afterAbort?.has(wake)) continue;
     const key = forumKey(wake.event);
     if (phase !== "Waiting") {
       running.add(key);
