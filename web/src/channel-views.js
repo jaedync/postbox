@@ -52,10 +52,9 @@ export function sideRows(ctx, { detail = false } = {}) {
 
 export const levelOf = (ctx, thread) => attentionOf(thread, ctx.viewer, seenAtOf(channelOf(thread, ctx.data.directory), ctx.data.directory));
 
-/** The posts of a channel, oldest first. A post that the hub took only in part is still in its box, not here. */
+/** The posts of a channel, oldest first. */
 export function postsOf(ctx, name) {
-  const unsent = new Set([...ctx.ui.drafts.values()].map((draft) => draft.thread?.id).filter(Boolean));
-  return ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name && !unsent.has(thread.id)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+  return ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
 }
 
 export function flowRows(ctx, name, { limit, firstNew }) {
@@ -63,7 +62,7 @@ export function flowRows(ctx, name, { limit, firstNew }) {
   const threads = all.slice(-limit);
   const from = all.length > threads.length ? threads[0].created_at : 0;
   const talk = talkOf(ctx.data.talk, ctx.homes, name).filter((item) => item.at >= from);
-  const rows = channelTimeline({ threads, talk, firstNew }).map((row, at, list) => {
+  const rows = channelTimeline({ threads, talk, firstNew, alone: (thread) => levelOf(ctx, thread) === ATTENTION.needs }).map((row, at, list) => {
     if (row.type === 'day') return { ...row, sig: dayLabel(row.at, ctx.now()), build: () => renderDay(dayLabel(row.at, ctx.now())) };
     if (row.type === 'new') return { ...row, sig: '', build: renderNew };
     if (row.type === 'talk') return { ...row, sig: row.items.length + ':' + Boolean(row.items.at(-1).reply), build: () => renderTalk(ctx, row) };
@@ -72,7 +71,8 @@ export function flowRows(ctx, name, { limit, firstNew }) {
     const options = { unread, compact: false, after: before?.type };
     return { ...row, sig: postSig(ctx, row.thread, options), build: () => renderPost(ctx, row.thread, options) };
   }).flatMap((row) => (row.earlier?.length ? [row, noticeRow(ctx, row)] : [row]));
-  const loading = threads.some((thread) => ctx.store.messages(thread).value === null || (thread.artifact_id && !ctx.store.file(thread).sig && !ctx.store.file(thread).error));
+  const waits = (entry) => !entry.value && !entry.error;
+  const loading = threads.some((thread) => waits(ctx.store.messages(thread)) || (thread.artifact_id && waits(ctx.store.file(thread))));
   return { rows, loading, more: all.length - threads.length, total: all.length };
 }
 

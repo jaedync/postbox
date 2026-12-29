@@ -44,16 +44,20 @@ export function transitionLink(link, event) {
  */
 export async function sendPost(api, draft, { title, channel, deliver }) {
   if (draft.thread && draft.thread.title !== title) {
-    const { id } = draft.thread;
+    await api.trashThread(draft.thread.id).catch((error) => { if (error?.status !== 404) throw error; });
     draft.thread = null;
-    await api.trashThread(id);
   }
   draft.thread ??= { id: (await api.createThread({ title })).id, title, placed: channel === GENERAL };
-  if (!draft.thread.placed) {
-    await api.placeThread(draft.thread.id, channel);
-    draft.thread.placed = true;
+  try {
+    if (!draft.thread.placed) {
+      await api.placeThread(draft.thread.id, channel);
+      draft.thread.placed = true;
+    }
+    await deliver(draft.thread.id);
+  } catch (error) {
+    if (error?.status === 404) draft.thread = null; // The thread or its channel is gone.
+    throw error;
   }
-  await deliver(draft.thread.id);
   const { id } = draft.thread;
   draft.thread = null;
   return id;
@@ -176,7 +180,13 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
       onChange('data');
       stop = api.subscribeEvents({
         // The lists came before the stream, so a change between the two shows only after one more load.
-        onLive: () => { move('live'); retryNow(); refresh(); },
+        // Each event says that the stream is live, and only `opened` says that it is a new stream.
+        onLive: (_, { opened = false } = {}) => {
+          move('live');
+          if (!opened) return;
+          retryNow();
+          refresh();
+        },
         onReconnecting: () => move('lost'),
         onOffline: () => move('lost'),
         onAuthRequired: () => move('refused'),

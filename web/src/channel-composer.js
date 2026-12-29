@@ -43,6 +43,7 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   const draft = drafts.get(id) ?? { text: '', chosen: null, thread: null };
   drafts.set(id, draft);
   let state = 'Editing';
+  let to = { tag: 'Nobody', why: 'none' }; // The agent that the box shows. The post goes to it, also when newer data names another one.
   let names = { items: [], at: 0, start: 0 };
 
   const input = el('textarea', 'composer-input');
@@ -66,7 +67,7 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   }
 
   function sync() {
-    const to = recipient();
+    if (state !== 'Sending') to = recipient();
     const { lead, name } = recipientText(to);
     target.replaceChildren(...[to.tag === 'Agent' ? face({ handle: to.handle, via: 'agent' }, 18) : icon(...ART.bell), el('span', 'goes-lead', lead), name ? el('strong', null, name) : null].filter(Boolean));
     target.dataset.to = to.why === 'none' ? 'None' : to.tag;
@@ -135,7 +136,6 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
     const text = input.value.trim();
     const next = transitionComposer(state, 'send');
     if (next === state || onlyNames(text)) return;
-    const to = recipient();
     state = next;
     sync();
     try {

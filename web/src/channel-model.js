@@ -48,6 +48,9 @@ export function attentionOf(thread, viewer, seenAt = 0) {
   return takesPart(thread) ? ATTENTION.news : ATTENTION.quiet;
 }
 
+/** A post is three writes. A thread that has no text and no file yet is not a post: its writer has the words in a box. */
+export const isPosted = (thread) => thread.message_count > 0 || Boolean(thread.artifact_id) || isRequest(thread);
+
 export function mentionsIn(text) {
   const found = [];
   for (const [, name] of String(text).matchAll(/(?:^|[^\w@/.])@([a-z0-9][\w.-]{0,79})/gi)) {
@@ -190,11 +193,11 @@ function noticeKey(thread) {
 }
 
 /** Each notice of a day once, at the place of its newest post, with the earlier ones in it. */
-function foldNotices(threads) {
+function foldNotices(threads, alone) {
   const newest = new Map();
   const folded = [];
   for (const thread of [...threads].sort((a, b) => b.created_at - a.created_at)) {
-    const key = noticeKey(thread);
+    const key = alone(thread) ? null : noticeKey(thread);
     const slot = key && dayKey(thread.created_at) + ' ' + key;
     if (slot && newest.has(slot)) {
       newest.get(slot).earlier.push(thread);
@@ -219,10 +222,10 @@ function foldTalk(talk) {
 
 /**
  * The rows of a channel, oldest first: a line for each day, the line for new posts, the posts, and one line
- * for each day of talk between agents.
+ * for each day of talk between agents. A post that is `alone` is never folded with others.
  */
-export function channelTimeline({ threads, talk = [], firstNew = null }) {
-  const posts = foldNotices(threads);
+export function channelTimeline({ threads, talk = [], firstNew = null, alone = () => false }) {
+  const posts = foldNotices(threads, alone);
   let newAt = threads.find((thread) => thread.id === firstNew)?.created_at ?? Infinity;
   const all = [...posts, ...foldTalk(talk)].sort((a, b) => a.at - b.at || (a.thread ? 0 : 1) - (b.thread ? 0 : 1));
   const rows = [];
@@ -343,13 +346,12 @@ export function talkOf(items, homes, name) {
   return items.filter((item) => homeOf(item) === name);
 }
 
-/** When each agent wrote last. A thread has one time for all its writers, and it names the newest one first. */
-function postTimes(threads) {
+/** When each agent wrote last in its channel. A thread has one time, so it counts only for its newest agent. */
+function postTimes(threads, homes, directory) {
   const times = new Map();
   for (const thread of threads) {
-    [...(thread.contributors ?? []), thread.artifact_author].forEach((person, at) => {
-      if (isAgent(person)) times.set(person.handle, Math.max(times.get(person.handle) ?? 0, lastAt(thread) - at / 1000));
-    });
+    const writer = (thread.contributors ?? []).find(isAgent) ?? thread.artifact_author;
+    if (isAgent(writer) && homes.get(writer.handle) === channelOf(thread, directory)) times.set(writer.handle, Math.max(times.get(writer.handle) ?? 0, lastAt(thread)));
   }
   return times;
 }
@@ -367,7 +369,7 @@ const STATE_ORDER = { Working: 0, Silent: 1, Idle: 2, Offline: 3 };
 export function agentRows({ peers, directory, threads, now }) {
   const works = new Map(directory.work.map((work) => [work.handle, work]));
   const homes = homesOf({ directory, threads: threads.filter((thread) => now - lastAt(thread) <= RECENT_MEMBER_SECS) });
-  const posted = postTimes(threads);
+  const posted = postTimes(threads, homes, directory);
   const rows = new Map();
   for (const peer of peers) {
     if (!peer.handle || peer.status === 'offline') continue;

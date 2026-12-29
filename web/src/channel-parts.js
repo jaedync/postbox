@@ -96,10 +96,15 @@ function keepForm(old, fresh) {
   return true;
 }
 
-/** Children keep their node while their signature stays the same. */
+/**
+ * Children keep their node while their signature stays the same. A node that moves loses the focus, so the others
+ * move around the node that has it.
+ */
 const signatures = new WeakMap();
 export function reconcile(host, rows, build) {
   const have = new Map([...host.children].map((node) => [node.dataset.key, node]));
+  const wanted = new Set(rows.map((row) => row.key));
+  for (const [key, node] of have) if (!wanted.has(key)) node.remove();
   let at = host.firstElementChild;
   for (const row of rows) {
     const old = have.get(row.key);
@@ -117,10 +122,12 @@ export function reconcile(host, rows, build) {
         old.replaceWith(node);
       }
     }
+    if (node !== at && node.parentNode === host && node.contains(document.activeElement)) {
+      while (at !== node) { const next = at.nextElementSibling; at.remove(); at = next; }
+    }
     if (node === at) at = at.nextElementSibling;
     else host.insertBefore(node, at);
   }
-  for (const node of have.values()) node.remove();
 }
 
 function timeNode(at, cls = 'post-time') {
@@ -304,7 +311,7 @@ export function formCard(ctx, thread, { inPane = false, short = false } = {}) {
   if (inPane || short || !fitsInline(artifact)) {
     const started = Object.keys(draftFor(artifact).values).length > 0;
     const count = artifact.fields.length;
-    const lead = stripMarkdownPreview(artifact.description ?? '').slice(0, 200) || artifact.fields.slice(0, 2).map((field) => field.label).join(' · ');
+    const lead = stripMarkdownPreview(artifact.description ?? '').slice(0, 600) || artifact.fields.slice(0, 2).map((field) => field.label).join(' · ');
     card.classList.add('is-short');
     card.append(el('p', 'form-lead', lead), el('div', 'form-foot', el('span', 'file-facts', count === 1 ? '1 question' : count + ' questions'),
       button('btn btn-primary', started ? 'Continue' : 'Answer', () => ctx.openThread(thread, 'file'))));

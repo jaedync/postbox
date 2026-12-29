@@ -5,7 +5,7 @@ import { createApiClient } from './api.js';
 import { createAttention } from './attention.js';
 import { createChannelData, sendPost } from './channel-data.js';
 import { createComposer } from './channel-composer.js';
-import { GENERAL, agentRows, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
+import { GENERAL, agentRows, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
@@ -162,7 +162,7 @@ export function startChannels(api) {
   }
 
   function derive() {
-    const data = store.get();
+    const data = { ...store.get(), threads: store.get().threads.filter(isPosted) };
     const now = ctx.now();
     const agents = agentRows({ peers: data.peers, directory: data.directory, threads: data.threads, now });
     Object.assign(ctx, { data, viewer: data.me, threads: data.threads, agents, agentsByName: new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent])), homes: homesOf(data) });
@@ -310,12 +310,13 @@ export function startChannels(api) {
     keepPlace(() => reconcile(list, all, (row) => row.build()));
     if (shown.opening && !loading) { shown.opening = false; shown.pinned &&= !shown.long; }
     if (shown.goal && !loading) shown.goal = null;
+    shown.loaded = !loading;
     drawNews(place.name);
     drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
       context: () => ({ agents: ctx.agents, lead: ctx.channels.find((row) => row.name === place.name)?.lead ?? null, home: place.name, near: (agent) => agent.channel === place.name }),
       send: async (text, to, draft) => {
         await sendPost(api, draft, { title: titleFrom(text), channel: place.name, deliver: (id) => deliver(id, text, to) });
-        if (shown.key === scrollKey()) shown.pinned = true;
+        if (shown.key === 'Channel:' + place.name) shown.pinned = true; // The reader can be in another channel by now.
         store.refresh(['directory', 'threads']);
       },
     });
@@ -348,9 +349,11 @@ export function startChannels(api) {
     draw();
   }
 
+  /** A long text can stand above the form of a post, and the reader wants the form. */
   function showGoal() {
     const node = postNode(shown.goal);
-    if (node) dom.flow.scrollTop += node.getBoundingClientRect().top - dom.flow.getBoundingClientRect().top - 56;
+    const card = node?.querySelector('.form-card');
+    if (node) dom.flow.scrollTop += (card ?? node).getBoundingClientRect().top - dom.flow.getBoundingClientRect().top - (card ? 128 : 56);
   }
 
   const postNode = (id) => dom['flow-list'].querySelector(`:scope > [data-key="${CSS.escape(id)}"]`);
@@ -402,10 +405,13 @@ export function startChannels(api) {
     }, icon(...ART.reply), el('span', null, text)));
   }
 
+  /** One box for each conversation. It lives as long as the page, so a post that is on its way knows its box. */
+  const boxes = new Map();
   function drawDock(slot, host, id, placeholder, wiring) {
     host.hidden = false;
     if (docks[slot]?.id !== id) {
-      docks[slot] = createComposer({ id, placeholder, drafts: ui.drafts, ...wiring, onError: (error) => notice(error?.shown ? error.message : 'The post was not sent. The text is still in the box. Try again.', true) });
+      docks[slot] = boxes.get(id) ?? createComposer({ id, placeholder, drafts: ui.drafts, ...wiring, onError: (error) => notice(error?.shown ? error.message : 'The post was not sent. The text is still in the box. Try again.', true) });
+      boxes.set(id, docks[slot]);
       host.replaceChildren(docks[slot].node);
       docks[slot].grow();
     }
@@ -440,12 +446,18 @@ export function startChannels(api) {
     if (store.get().link === 'Loading') return;
     seenTimer = setTimeout(() => {
       if (document.hidden) return;
-      if (view.place.tag === 'Channel' && shown?.pinned && !ui.full && !(ctx.phone() && view.pane.tag !== 'None')) markSeen(view.place.name, { quiet: true });
+      if (view.place.tag === 'Channel' && shown?.loaded && !ui.full && !(ctx.phone() && view.pane.tag !== 'None')) {
+        if (shown.pinned) markSeen(view.place.name, { quiet: true });
+        for (const thread of postsOf(ctx, view.place.name)) if (callsHere(thread)) markThread({ id: thread.id, tab: 'replies' });
+      }
       const body = dom['pane-body'];
       const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < NEAR_END;
       if (view.pane.tag === 'Thread' && (atEnd || view.pane.tab === 'file')) markThread(view.pane);
     }, SEEN_AFTER_MS);
   }
+
+  /** A post that names the reader and has no replies is read when it is in view. */
+  const callsHere = (thread) => levelOf(ctx, thread) === 'Needs' && !isRequest(thread) && replyCount(thread) === 0 && whereIs(thread.id, '.post-body') === 'Here';
 
   function markSeen(name, { quiet = false } = {}) {
     const here = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name);
@@ -462,7 +474,7 @@ export function startChannels(api) {
     const thread = store.thread(id);
     if (!thread || marking.has(id)) return;
     const messages = store.messages(thread).value;
-    const reads = tab === 'file' && !file && thread.artifact_unread === true ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
+    const reads = tab === 'file' && !file && thread.artifact_unread === true && store.file(thread).value ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
       : tab === 'replies' && thread.unread_for_human && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => store.patchThread(id, { unread_for_human: false })) : null;
     if (!reads) return;
     marking.add(id);
@@ -520,8 +532,7 @@ export function startChannels(api) {
       if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
       else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      const lead = ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => { await deliver(thread.id, text, to); paneToEnd = true; } });
+      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead: ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => { await deliver(thread.id, text, to); paneToEnd = true; } });
     }
   }
 

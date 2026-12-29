@@ -286,3 +286,57 @@ test('iPad Pro 11: an address of an older file shows that file, and Back goes to
   await pane.waitFor({ state: 'hidden' });
   assert.deepEqual(faults, []);
 });
+
+test('iPhone 15: a slow post goes out one time, also when the reader leaves its channel and comes back', async (t) => {
+  const h = await hub(t);
+  await h.agent('builder');
+  for (const name of ['infra', 'site']) await h.person('POST', '/api/channels', { name, purpose: '' });
+  const { page, faults } = await open(t, h, 'iPhone 15');
+  await page.route('**/api/threads/*/messages', async (route) => { if (route.request().method() === 'POST') await new Promise((resolve) => setTimeout(resolve, 1500)); await route.continue(); });
+  const go = (name) => page.evaluate((to) => { location.hash = '#/c/' + to; }, name);
+  await go('infra');
+  const box = page.locator('#dock .composer-input');
+  await box.fill('Slow post');
+  await page.locator('#dock .composer-send').tap();
+  await go('site');
+  await page.getByRole('heading', { name: '#site' }).first().waitFor();
+  assert.equal(await box.inputValue(), '');
+  await go('infra');
+  await page.getByRole('heading', { name: '#infra' }).first().waitFor();
+  assert.equal(await page.locator('#dock .composer-send').isDisabled(), true, 'the post is still on its way');
+  await page.locator('.post').getByText('Slow post').waitFor();
+  assert.equal(await box.inputValue(), '');
+  const threads = await h.person('GET', '/api/threads');
+  assert.equal((threads.threads ?? threads).filter((thread) => thread.title === 'Slow post').length, 1);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: rows that come, go and move keep their order, and the row with the focus keeps it', async (t) => {
+  const h = await hub(t);
+  const { page, faults } = await open(t, h, 'iPhone 15');
+  const result = await page.evaluate(async () => {
+    const { reconcile } = await import(document.querySelector('script[type="module"]').src.replace('channels.js', 'channel-parts.js'));
+    const host = document.body.appendChild(document.createElement('div'));
+    const build = (row) => { const node = document.createElement('div'); node.append(document.createElement('input')); return node; };
+    let seed = 7;
+    const random = (below) => { seed = (seed * 48271) % 2147483647; return seed % below; };
+    const wrong = [];
+    let rows = [];
+    for (let turn = 0; turn < 2000; turn += 1) {
+      const keep = rows.filter(() => random(5) > 0);
+      for (let n = random(4); n > 0; n -= 1) keep.splice(random(keep.length + 1), 0, { key: 'k' + turn + '-' + n, sig: 0 });
+      if (keep.length > 1 && random(2)) keep.splice(random(keep.length), 0, ...keep.splice(random(keep.length), 1));
+      rows = keep.slice(0, 12).map((row) => ({ ...row, sig: random(6) ? row.sig : row.sig + 1 }));
+      const had = host.contains(document.activeElement) ? document.activeElement.parentElement : null;
+      const stays = had && rows.some((row) => row.key === had.dataset.key && row.sig === had.sig);
+      reconcile(host, rows, (row) => Object.assign(build(row), { sig: row.sig }));
+      if ([...host.children].map((node) => node.dataset.key).join() !== rows.map((row) => row.key).join()) wrong.push('order ' + turn);
+      if (stays && document.activeElement !== had.firstElementChild) wrong.push('focus ' + turn);
+      if (host.children.length && random(3) === 0) host.children[random(host.children.length)].firstElementChild.focus();
+    }
+    host.remove();
+    return wrong;
+  });
+  assert.deepEqual(result, []);
+  assert.deepEqual(faults, []);
+});

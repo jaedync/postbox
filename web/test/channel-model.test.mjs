@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   homesOf, talkOf,
   ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  onlyNames, openingOf, receiptOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
+  isPosted, onlyNames, openingOf, receiptOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -152,6 +152,13 @@ test('notices that differ only in their numbers take one place, and a post with 
   assert.ok(rows.findIndex((row) => row.type === 'new') < rows.findIndex((row) => row.key === 'talk'), 'the line for new posts stays where the first new post was');
 });
 
+test('a notice that waits for the reader is not folded', () => {
+  const notice = (id, title, at) => thread(id, { title, created_at: NOW - at, contributors: [bot('watcher')] });
+  const posts = [notice('n1', 'PR #543 unreviewed', 400), notice('n2', 'PR #544 unreviewed', 300), notice('n3', 'PR #545 unreviewed', 100)];
+  const rows = channelTimeline({ threads: posts, alone: (item) => item.id === 'n1' });
+  assert.deepEqual(rows.filter((row) => row.type === 'post').map((row) => [row.key, row.earlier.length]), [['n1', 0], ['n3', 1]]);
+});
+
 test('progress has steps, a percentage or only a note', () => {
   assert.deepEqual(parseProgress('4/9 Run the checks'), { done: 4, total: 9, note: 'Run the checks' });
   assert.deepEqual(parseProgress('40%: Build'), { done: 40, total: 100, note: 'Build' });
@@ -225,10 +232,18 @@ test('without a default agent, a post goes to the agent that wrote last in the c
   assert.deepEqual(recipientFor({ agents: home, home: 'postbox', chosen: 'nobody' }), { tag: 'Nobody', why: 'chosen' });
 });
 
-test('of two agents in one thread, the one that wrote later is the newer one', () => {
-  const peers = ['mira', 'otto'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
-  const rows = agentRows({ peers, directory: directory({ t: 'postbox' }), threads: [thread('t', { contributors: [bot('otto'), owner, bot('mira')], artifact_author: bot('mira') })], now: NOW });
+test('only the newest writer of a thread in the channel counts as the agent that wrote last', () => {
+  const peers = ['alpha', 'mira', 'otto'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
+  const place = directory({ t: 'postbox', far: 'infra' }, { work: [{ handle: 'alpha', channel: 'postbox', state: 'idle', at: NOW }] });
+  const threads = [thread('t', { updated_at: NOW - 50, contributors: [owner, bot('otto'), bot('mira')], artifact_author: bot('mira') }), thread('far', { updated_at: NOW, contributors: [bot('alpha')] })];
+  const rows = agentRows({ peers, directory: place, threads, now: NOW });
   assert.equal(recipientFor({ agents: rows, home: 'postbox' }).handle, 'otto');
+});
+
+test('a thread without a text and without a file is a post that did not finish', () => {
+  assert.equal(isPosted(thread('t', { message_count: 0 })), false);
+  assert.equal(isPosted(thread('t')), true);
+  assert.equal(isPosted(form('f')), true);
 });
 
 test('a name alone is not a post', () => {

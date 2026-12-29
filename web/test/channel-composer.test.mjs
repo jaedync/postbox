@@ -52,6 +52,19 @@ test('a second try of a post goes on with the same thread, and new words take a 
   assert.deepEqual(calls, ['create three', 'post t3'], 'general holds the threads without a place');
 });
 
+test('an unfinished post keeps its thread until that thread is in the trash, and a thread that is gone is no obstacle', async () => {
+  const gone = Object.assign(new Error('gone'), { status: 404 });
+  let trash = new Error('down');
+  let made = 0;
+  const api = { createThread: async () => ({ id: 't' + ++made }), placeThread: async () => {}, trashThread: async () => { if (trash) throw trash; } };
+  const draft = { thread: { id: 'old', title: 'one', placed: true } };
+  await assert.rejects(sendPost(api, draft, { title: 'two', channel: 'infra', deliver: async () => {} }));
+  assert.equal(draft.thread.id, 'old', 'the empty thread is still there, so the next try takes it away');
+  trash = gone;
+  await assert.rejects(sendPost(api, draft, { title: 'two', channel: 'infra', deliver: async () => { throw gone; } }));
+  assert.equal(draft.thread, null, 'another page took the thread away, so the next try makes a new one');
+});
+
 test('a file that did not load loads again, and the page never takes the failure for the file', async () => {
   let tries = 0;
   const raw = { artifact: { id: 'a', title: 'A', current_rev: 1, kind: 'markdown' }, revision: { rev: 1, kind: 'markdown', body: 'Text' } };
@@ -73,10 +86,13 @@ test('the lists load again when the event stream starts, so an event before it i
   const store = createChannelData(api, { onChange: () => {}, onError: () => {} });
   await store.start();
   assert.equal(lists, 1);
-  live({}, {});
+  live({}, { opened: true, reconnected: false });
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.equal(lists, 2);
   assert.equal(store.get().link, 'Live');
+  live({}, { reconnected: false });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(lists, 2, 'an event on an open stream loads only what it can change');
 });
 
 test('an event reloads only the parts that it can change, and an unknown one reloads all', () => {
