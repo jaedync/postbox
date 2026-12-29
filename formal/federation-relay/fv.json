@@ -50,11 +50,11 @@
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "77-107,242-289,303-388,397-435,515-531,541-547,599-632,686-687,689-748,1410-1590,1595-1657: inbox, directory, disconnect and route removal"
+      "what": "77-107,242-289,303-388,397-435,516-532,542-548,609-642,697-698,700-759,1533-1713,1718-1781: inbox, directory, disconnect and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "177-191,207-313,342-373,656-692: inbox, expiry, resolution, route reload and snapshots"
+      "what": "177-191,207-313,351-382,665-701: inbox, expiry, resolution, route reload and snapshots"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -62,7 +62,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "53-58,173-276,1566-1607: wall clock, hub construction and HTTP router"
+      "what": "53-58,173-276,1570-1611: wall clock, hub construction and HTTP router"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -599,7 +599,7 @@
     {
       "name": "mutant-orphan-wait",
       "base": "fixed",
-      "mirrors": "peers.rs:1616: orphan wait",
+      "mirrors": "peers.rs:1740: orphan wait",
       "replace": [
         {
           "from": "val fails = s.life == Waiting",
@@ -627,7 +627,7 @@
     {
       "name": "mutant-retarget-flight",
       "base": "fixed",
-      "mirrors": "peers.rs:632: also replace the captured endpoint of an active POST on registration",
+      "mirrors": "peers.rs:642: also replace the captured endpoint of an active POST on registration",
       "replace": [
         {
           "from": "{ ...s, link:Second }",

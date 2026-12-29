@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/postbox-store/src/artifacts/publish.rs",
-      "what": "191-313,315-456,496-636,770-804: creation order, revisions, approval invalidation and synchronization"
+      "what": "191-313,315-457,497-637,771-805: creation order, revisions, approval invalidation and synchronization"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -60,7 +60,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "749-779,1034-1224: status mapping and claim pickup"
+      "what": "752-782,1037-1227: status mapping and claim pickup"
     },
     {
       "path": "crates/postbox-server/src/trash_api.rs",
@@ -326,7 +326,7 @@
     {
       "name": "mutant-revision-keeps-approval",
       "base": "at-sync",
-      "mirrors": "artifacts/publish.rs:595 omits clear_thread_approval_on_tx on new artifact revisions",
+      "mirrors": "artifacts/publish.rs:596 omits clear_thread_approval_on_tx on new artifact revisions",
       "replace": [
         {
           "from": "pure val CLEAR_APPROVAL_ON_REVISION = true",

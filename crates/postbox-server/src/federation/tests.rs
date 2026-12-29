@@ -1517,3 +1517,537 @@ fn pb1_property_device_start_limiter_and_poll_expiry_invariants() {
         }
     }
 }
+
+#[tokio::test]
+async fn r1_h1_release_and_transfer_hold_inbox_gate_when_purging_inboxes() {
+    use axum::{extract::State, http::HeaderMap, Json};
+    use postbox_store::Store;
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, human_tok) = store.issue_scoped_token("human", "owner", "owner", 1).unwrap();
+    let (_, agent1_tok) = store.issue_scoped_token("agent", "agent-1", "a1", 2).unwrap();
+    let (_, agent2_tok) = store.issue_scoped_token("agent", "agent-2", "a2", 3).unwrap();
+    let state = AppState::new(store);
+    let bearer = |tok: &str| {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        h
+    };
+
+    let _ = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent1_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "gated@host-a" })).unwrap()),
+    )
+    .await
+    .unwrap();
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        inner.push_inbox(
+            "gated@host-a".into(),
+            RelayMessage {
+                id: "m-xfer".into(),
+                correlation_id: "c-xfer".into(),
+                from: "owner@host-a".into(),
+                to: "gated@host-a".into(),
+                text: "for agent-1".into(),
+                thread_id: None,
+                kind: "send".into(),
+                at: 10,
+            },
+        );
+    }
+
+    // Hold state.inbox_gate -> transfer_peer must reach the DB write, then wait on inbox_gate
+    // without purging inner.inboxes until the gate is dropped.
+    let gate = state.inbox_gate.lock().await;
+    let mut xfer = std::pin::pin!(peers::transfer_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&human_tok),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "peer": "gated@host-a",
+                "principal_id": "agent-2"
+            }))
+            .unwrap()
+        ),
+    ));
+    let mut completed_early = false;
+    for _ in 0..200 {
+        if !poll_fn(|cx| Poll::Ready(xfer.as_mut().poll(cx).is_pending())).await {
+            completed_early = true;
+            break;
+        }
+        if state
+            .store
+            .lock()
+            .unwrap()
+            .lookup_peer_owner("gated@host-a")
+            .unwrap()
+            .as_deref()
+            == Some("agent-2")
+        {
+            // DB step finished; one more poll proves it is parked specifically on inbox_gate.
+            assert!(
+                poll_fn(|cx| Poll::Ready(xfer.as_mut().poll(cx).is_pending())).await,
+                "transfer_peer must remain Pending on state.inbox_gate after DB transfer"
+            );
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !completed_early,
+        "transfer_peer must wait on state.inbox_gate before purging inner.inboxes"
+    );
+    assert_eq!(
+        state
+            .federation
+            .inner
+            .lock()
+            .unwrap()
+            .inboxes
+            .get("gated@host-a")
+            .map(|q| q.len())
+            .unwrap_or(0),
+        1,
+        "queued inbox message must not be purged while state.inbox_gate is held"
+    );
+    drop(gate);
+    let _ = xfer.await.unwrap();
+    assert!(
+        !state
+            .federation
+            .inner
+            .lock()
+            .unwrap()
+            .inboxes
+            .contains_key("gated@host-a"),
+        "transfer_peer must purge inbox once state.inbox_gate is acquired"
+    );
+
+    // Re-register under agent-2 and verify release_peer also waits on state.inbox_gate.
+    let _ = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent2_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "gated@host-a" })).unwrap()),
+    )
+    .await
+    .unwrap();
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        inner.push_inbox(
+            "gated@host-a".into(),
+            RelayMessage {
+                id: "m-rel".into(),
+                correlation_id: "c-rel".into(),
+                from: "owner@host-a".into(),
+                to: "gated@host-a".into(),
+                text: "for agent-2".into(),
+                thread_id: None,
+                kind: "send".into(),
+                at: 11,
+            },
+        );
+    }
+
+    let gate = state.inbox_gate.lock().await;
+    let mut rel = std::pin::pin!(peers::release_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&human_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "gated@host-a" })).unwrap()),
+    ));
+    let mut completed_early = false;
+    for _ in 0..200 {
+        if !poll_fn(|cx| Poll::Ready(rel.as_mut().poll(cx).is_pending())).await {
+            completed_early = true;
+            break;
+        }
+        if state
+            .store
+            .lock()
+            .unwrap()
+            .lookup_peer_owner("gated@host-a")
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                poll_fn(|cx| Poll::Ready(rel.as_mut().poll(cx).is_pending())).await,
+                "release_peer must remain Pending on state.inbox_gate after DB release"
+            );
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !completed_early,
+        "release_peer must wait on state.inbox_gate before purging inner.inboxes"
+    );
+    assert_eq!(
+        state
+            .federation
+            .inner
+            .lock()
+            .unwrap()
+            .inboxes
+            .get("gated@host-a")
+            .map(|q| q.len())
+            .unwrap_or(0),
+        1,
+        "queued inbox message must not be purged while state.inbox_gate is held"
+    );
+    drop(gate);
+    let _ = rel.await.unwrap();
+    assert!(
+        !state
+            .federation
+            .inner
+            .lock()
+            .unwrap()
+            .inboxes
+            .contains_key("gated@host-a"),
+        "release_peer must purge inbox once state.inbox_gate is acquired"
+    );
+}
+
+#[tokio::test]
+async fn r1_h1_peer_ownership_gate_serializes_all_ownership_mutations() {
+    use axum::{
+        body::Body,
+        extract::{Path as AxumPath, State},
+        http::{header, HeaderMap, Request, StatusCode},
+        Json,
+    };
+    use postbox_store::Store;
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    use tower::ServiceExt;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, human_tok) = store.issue_scoped_token("human", "owner", "owner", 1).unwrap();
+    let (_, agent1_tok) = store.issue_scoped_token("agent", "agent-1", "a1", 2).unwrap();
+    let (_, agent2_tok) = store.issue_scoped_token("agent", "agent-2", "a2", 3).unwrap();
+    let state = AppState::new(store);
+    state.federation.set_allow_local_federation(true);
+    let app = crate::router(state.clone());
+    let bearer = |tok: &str| {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        h
+    };
+
+    // Seed one steady-state peer for fast-path heartbeat check, and one remote route for remove_remote_route.
+    let _ = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent1_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "steady@host-a" })).unwrap()),
+    )
+    .await
+    .unwrap();
+    let _ = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&human_tok),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "peer": "rem@host-r",
+                "endpoint": "http://127.0.0.1:19995"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 1. Hold peer_ownership_gate -> steady-state fast-path heartbeat MUST still complete immediately.
+    {
+        let _gate = state.federation.peer_ownership_gate.lock().await;
+        let fast_hb = peers::heartbeat_peer(
+            State(state.clone()),
+            CachedAuth(None),
+            bearer(&agent1_tok),
+            axum::body::Bytes::from_static(br#"{"peer":"steady@host-a"}"#),
+        )
+        .await
+        .expect("steady-state fast-path heartbeat must not block on peer_ownership_gate");
+        assert_eq!(fast_hb.0["status"], "online");
+    }
+
+    // 2. register_peer blocks while peer_ownership_gate is held.
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut reg_fut = std::pin::pin!(peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent1_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "reg-gate@host-a" })).unwrap()),
+    ));
+    assert!(
+        poll_fn(|cx| Poll::Ready(reg_fut.as_mut().poll(cx).is_pending())).await,
+        "register_peer must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let _ = reg_fut.await.unwrap();
+
+    // 3. transfer_peer blocks while peer_ownership_gate is held and bumps offline_epoch on teardown.
+    let epoch_before = state.federation.inner.lock().unwrap().offline_epoch;
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut xfer_fut = std::pin::pin!(peers::transfer_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&human_tok),
+        Json(
+            serde_json::from_value(serde_json::json!({
+                "peer": "reg-gate@host-a",
+                "principal_id": "agent-2"
+            }))
+            .unwrap()
+        ),
+    ));
+    assert!(
+        poll_fn(|cx| Poll::Ready(xfer_fut.as_mut().poll(cx).is_pending())).await,
+        "transfer_peer must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let _ = xfer_fut.await.unwrap();
+    assert!(
+        state.federation.inner.lock().unwrap().offline_epoch > epoch_before,
+        "transfer_peer teardown must bump offline_epoch"
+    );
+
+    // 4. release_peer blocks while peer_ownership_gate is held.
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut rel_fut = std::pin::pin!(peers::release_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&human_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "reg-gate@host-a" })).unwrap()),
+    ));
+    assert!(
+        poll_fn(|cx| Poll::Ready(rel_fut.as_mut().poll(cx).is_pending())).await,
+        "release_peer must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let _ = rel_fut.await.unwrap();
+
+    // 5. remove_remote_route blocks while peer_ownership_gate is held.
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut rm_fut = std::pin::pin!(peers::remove_remote_route(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&human_tok),
+        AxumPath("rem@host-r".to_string()),
+    ));
+    assert!(
+        poll_fn(|cx| Poll::Ready(rm_fut.as_mut().poll(cx).is_pending())).await,
+        "remove_remote_route must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let _ = rm_fut.await.unwrap();
+
+    // 6. Slow-path heartbeat_peer ownership claim blocks while peer_ownership_gate is held.
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut hb_fut = std::pin::pin!(peers::heartbeat_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent2_tok),
+        axum::body::Bytes::from_static(br#"{"peer":"agent-2@host-a"}"#),
+    ));
+    assert!(
+        poll_fn(|cx| Poll::Ready(hb_fut.as_mut().poll(cx).is_pending())).await,
+        "slow-path heartbeat_peer must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let _ = hb_fut.await.unwrap();
+
+    // 7. HTTP POST /api/rpc Register (authorize_rpc_register + register_rpc_peer) blocks on peer_ownership_gate.
+    let rpc_req = Request::builder()
+        .method("POST")
+        .uri("/api/rpc")
+        .header(header::AUTHORIZATION, format!("Bearer {agent2_tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "op": "register",
+                "id": "rpc-1",
+                "name": "agent-2",
+                "machine": "host-b",
+                "cwd": "."
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut rpc_fut = std::pin::pin!(app.clone().oneshot(rpc_req));
+    assert!(
+        poll_fn(|cx| Poll::Ready(rpc_fut.as_mut().poll(cx).is_pending())).await,
+        "HTTP POST /api/rpc Register must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let rpc_resp = rpc_fut.await.unwrap();
+    assert_eq!(rpc_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn r1_h1_concurrent_ownership_mutations_preserve_store_memory_and_remote_route_invariants() {
+    use axum::{
+        body::Body,
+        extract::{Path as AxumPath, State},
+        http::{header, HeaderMap, Request},
+        Json,
+    };
+    use postbox_store::Store;
+    use tower::ServiceExt;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, human_tok) = store.issue_scoped_token("human", "owner", "owner", 1).unwrap();
+    let (_, agent1_tok) = store.issue_scoped_token("agent", "agent-1", "a1", 2).unwrap();
+    let (_, agent2_tok) = store.issue_scoped_token("agent", "agent-2", "a2", 3).unwrap();
+    let state = AppState::new(store);
+    state.federation.set_allow_local_federation(true);
+    let app = crate::router(state.clone());
+    let bearer = |tok: &str| {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        h
+    };
+
+    for round in 0..20usize {
+        let peer = "race@host-a";
+        let rpc_req = Request::builder()
+            .method("POST")
+            .uri("/api/rpc")
+            .header(header::AUTHORIZATION, format!("Bearer {agent1_tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "op": "register",
+                    "id": format!("r-{round}"),
+                    "name": "race",
+                    "machine": "host-a",
+                    "cwd": "."
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let target_owner = if round % 2 == 0 { "agent-2" } else { "agent-1" };
+        let (_, _, _, _, _) = tokio::join!(
+            peers::register_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&agent1_tok),
+                Json(serde_json::from_value(serde_json::json!({ "peer": peer })).unwrap()),
+            ),
+            peers::transfer_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "peer": peer,
+                        "principal_id": target_owner
+                    }))
+                    .unwrap()
+                ),
+            ),
+            peers::release_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                Json(serde_json::from_value(serde_json::json!({ "peer": peer })).unwrap()),
+            ),
+            peers::heartbeat_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&agent2_tok),
+                axum::body::Bytes::from_static(br#"{"peer":"race@host-a"}"#),
+            ),
+            app.clone().oneshot(rpc_req),
+        );
+
+        // Hard invariant after every concurrent round: in-memory LocalUnix owner == SQLite owner.
+        let mem_owner = state
+            .federation
+            .inner
+            .lock()
+            .unwrap()
+            .peers
+            .get(peer)
+            .map(|r| (r.transport, r.owner_principal_id.clone()));
+        let db_owner = state.store.lock().unwrap().lookup_peer_owner(peer).unwrap();
+        if let Some((PeerTransport::LocalUnix, owner)) = mem_owner {
+            assert_eq!(
+                db_owner.as_deref(),
+                Some(owner.as_str()),
+                "round {round}: in-memory peer owner `{owner}` diverged from SQLite `{db_owner:?}`"
+            );
+        }
+
+        // Also race RemoteHttp registration against release/transfer/remove_remote_route.
+        let rpeer = "race-rem@host-r";
+        let (_, _, _, _) = tokio::join!(
+            peers::register_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "peer": rpeer,
+                        "endpoint": "http://127.0.0.1:19996"
+                    }))
+                    .unwrap()
+                ),
+            ),
+            peers::release_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                Json(serde_json::from_value(serde_json::json!({ "peer": rpeer })).unwrap()),
+            ),
+            peers::transfer_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "peer": rpeer,
+                        "principal_id": "agent-2"
+                    }))
+                    .unwrap()
+                ),
+            ),
+            peers::remove_remote_route(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                AxumPath(rpeer.to_string()),
+            ),
+        );
+        let mem_remote = state
+            .federation
+            .inner
+            .lock()
+            .unwrap()
+            .peers
+            .get(rpeer)
+            .map(|r| r.transport);
+        let db_remote = state
+            .store
+            .lock()
+            .unwrap()
+            .get_remote_route(rpeer)
+            .unwrap()
+            .is_some();
+        assert_eq!(
+            mem_remote == Some(PeerTransport::RemoteHttp),
+            db_remote,
+            "round {round}: RemoteHttp memory state ({mem_remote:?}) diverged from SQLite ({db_remote})"
+        );
+    }
+}

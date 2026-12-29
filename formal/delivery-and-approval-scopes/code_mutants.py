@@ -41,7 +41,7 @@ MUTANTS = (
      (A, 836, "!stored.unanswered.is_empty()", "false")),
     ("no-decline", (A, 906, "GateDecision::Declined", "GateDecision::Answered")),
     ("skip-withdrawal", (A, 925, "consent != FormConsent::Approved", "false")),
-    ("revision-keeps-approval", (P, 595, "clear_thread_approval_on_tx(&tx, self.cfg, tid, principal, now)?;", "let _ = tid;")),
+    ("revision-keeps-approval", (P, 596, "clear_thread_approval_on_tx(&tx, self.cfg, tid, principal, now)?;", "let _ = tid;")),
     ("other-artifact", (A, 927, "== Some((stored.artifact_id.clone(), stored.artifact_rev))", ".is_some_and(|(_, rev)| rev == stored.artifact_rev)")),
     ("wrong-conflict", (A, 64, "StatusCode::CONFLICT", "StatusCode::NOT_FOUND")),
     ("wrong-target", (D, 175, "*id == rec.artifact_id", "true")),

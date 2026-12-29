@@ -462,7 +462,8 @@ Releases durable and in-memory ownership for a local `name@machine` peer address
 ### `POST /api/peers/transfer`
 
 Requires `human` scope (`403 Forbidden` for `agent` and other scopes).
-Transfers durable and in-memory ownership for a local `name@machine` peer address to a new `principal_id`, and clears queued messages from the prior owner.
+Transfers durable ownership for a local `name@machine` peer address to a new `principal_id`.
+When ownership changes, tears down the prior owner's live peer record, records disconnect history, clears queued messages, and fails pending asks targeting that peer.
 
 ### `POST /api/peers/disconnect`
 

@@ -436,11 +436,12 @@ fn clear_thread_approval_on_tx(
     let next_json = serde_json::to_string(&outcome.next)?;
     let next_phase = crate::phase_label(&outcome.next.state);
     let next_due = crate::next_due_at(&outcome.next.state);
+    let now_i64 = now.min(i64::MAX as u64) as i64;
     tx.execute(
         "UPDATE threads SET state_json = ?1, phase = ?2, next_due_at = ?3,
              updated_at = CASE WHEN ?4 THEN updated_at ELSE ?5 END
          WHERE id = ?6",
-        params![next_json, next_phase, next_due, trashed, now as i64, thread_id],
+        params![next_json, next_phase, next_due, trashed, now_i64, thread_id],
     )?;
     let detail = serde_json::to_string(&Command::ClearApproval)?;
     let actor_id = match principal {
@@ -449,7 +450,7 @@ fn clear_thread_approval_on_tx(
     };
     tx.execute(
         "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,?3,?4,'command',?5)",
-        params![now as i64, thread_id, principal.via_label(), actor_id, detail],
+        params![now_i64, thread_id, principal.via_label(), actor_id, detail],
     )?;
     tx.execute(
         "UPDATE approval_scopes SET approved_artifact_id = NULL, approved_artifact_rev = NULL WHERE thread_id = ?1",

@@ -27,11 +27,11 @@
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "28-33,77-148,253-288,397-437,487-686,972-1051,1185-1356,1410-1590,1595-1657: registration, heartbeat, disconnect, prune and route removal"
+      "what": "28-33,77-148,253-288,397-437,487-697,980-1059,1295-1476,1533-1713,1718-1781: registration, heartbeat, disconnect, prune and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "243-312,656-706: peer resolution, clock snapshots, active keys"
+      "what": "243-312,665-715: peer resolution, clock snapshots, active keys"
     },
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1614-1622 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1738-1746 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",
