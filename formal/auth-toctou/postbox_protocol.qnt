@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 92acdec2744c298797bc37ff9f6f08f22406d175 (CLI, server and store).
+// Sync commit: 86b4fcb0ecebc3c045d21a55b0aef5a62b171a65 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -45,6 +45,9 @@ module postbox_protocol {
   //     re-check admin_password_hash under state.store.lock() and in the transaction that inserts the token
   pure val FIX_PW_REQUIRE_HUMAN = true
   pure val FIX_LAN_SESSION_CAS = true
+  // - D1 live stream lease (events.rs, federation/state.rs TokenAuthCache.gen_tx):
+  //     open /api/events streams and /api/wait select on token-generation watch and re-verify token liveness
+  pure val FIX_D1_LIVE_STREAM_REVOKE = true
 
   type TokenInfo = {
     exists: bool,
@@ -100,6 +103,7 @@ module postbox_protocol {
   var tokens: str -> TokenInfo    // durable SQLite tokens table
   var tickets: int -> TicketInfo  // in-memory FederationState.event_tickets (federation/state.rs:261)
   var nextTicketId: int
+  var th2StreamOpen: bool         // active /api/events or /api/wait subscription backed by th2 (events.rs)
   var pendingMint: PendingMint
   var pendingLogin: PendingLogin
   var pendingRotate: PendingRotate
@@ -151,6 +155,7 @@ module postbox_protocol {
     tokens' = tokens,
     tickets' = tickets,
     nextTicketId' = nextTicketId,
+    th2StreamOpen' = th2StreamOpen,
     pendingMint' = pendingMint,
     pendingLogin' = pendingLogin,
     pendingRotate' = pendingRotate,
@@ -196,6 +201,7 @@ module postbox_protocol {
     ),
     tickets' = Map(1 -> EMPTY_TICKET, 2 -> EMPTY_TICKET),
     nextTicketId' = 1,
+    th2StreamOpen' = true,
     pendingMint' = NO_MINT,
     pendingLogin' = NO_LOGIN,
     pendingRotate' = NO_ROTATE,
@@ -236,6 +242,7 @@ module postbox_protocol {
       }),
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = pendingRotate,
@@ -260,6 +267,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = pendingRotate,
@@ -285,6 +293,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = { in_flight: true, lan: false, pw_epoch_seen: pwEpoch, holder: "stale_human" },
       pendingRotate' = pendingRotate,
@@ -313,6 +322,7 @@ module postbox_protocol {
       }),
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = NO_LOGIN,
       pendingRotate' = pendingRotate,
@@ -337,6 +347,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = NO_LOGIN,
       pendingRotate' = pendingRotate,
@@ -385,6 +396,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = { in_flight: true, lan: true, pw_epoch_seen: pwEpoch, holder: client },
       pendingRotate' = pendingRotate,
@@ -413,6 +425,7 @@ module postbox_protocol {
       }),
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = NO_LOGIN,
       pendingRotate' = pendingRotate,
@@ -437,6 +450,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = NO_LOGIN,
       pendingRotate' = pendingRotate,
@@ -467,6 +481,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = {
@@ -521,6 +536,7 @@ module postbox_protocol {
         if (purgeTicketsOnRevoke and t.active and revokedSet.contains(t.token_id)) EMPTY_TICKET else t
       ),
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = if (FIX_D1_LIVE_STREAM_REVOKE and revokedSet.contains("th2")) false else th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = NO_ROTATE,
@@ -545,6 +561,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = NO_ROTATE,
@@ -586,6 +603,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = {
@@ -623,6 +641,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = NO_ROTATE,
@@ -647,6 +666,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = NO_ROTATE,
@@ -676,6 +696,7 @@ module postbox_protocol {
         if (purgeTicketsOnRevoke and rec.active and rec.token_id == tid) EMPTY_TICKET else rec
       ),
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = if (FIX_D1_LIVE_STREAM_REVOKE and tid == "th2") false else th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = pendingRotate,
@@ -704,6 +725,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = {
         in_flight: true,
         token_id: tid,
@@ -743,6 +765,7 @@ module postbox_protocol {
         holder: pendingMint.holder
       }),
       nextTicketId' = nextTicketId + 1,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = NO_MINT,
       pendingLogin' = pendingLogin,
       pendingRotate' = pendingRotate,
@@ -759,6 +782,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets,
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = th2StreamOpen,
       pendingMint' = NO_MINT,
       pendingLogin' = pendingLogin,
       pendingRotate' = pendingRotate,
@@ -787,6 +811,7 @@ module postbox_protocol {
       tokens' = tokens,
       tickets' = tickets.set(tk, if (consumeSingleUse) EMPTY_TICKET else { ...rec, consumed: true }),
       nextTicketId' = nextTicketId,
+      th2StreamOpen' = if (rec.token_id == "th2" and not(boundTokRevoked) and not(alreadyUsed)) true else th2StreamOpen,
       pendingMint' = pendingMint,
       pendingLogin' = pendingLogin,
       pendingRotate' = pendingRotate,
@@ -1049,4 +1074,8 @@ module postbox_protocol {
     not(foreignPeerLeaked),
     not(foreignRelayForged),
   }
+
+  // Inv 6: Once a token is revoked (via DELETE /api/tokens, logout, or password rotation),
+  // any open /api/events stream or /api/wait subscription backed by that token closes immediately (D1).
+  val RevokedTokenClosesOpenStream = not(th2StreamOpen and tokens.get("th2").revoked)
 }

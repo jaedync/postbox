@@ -6,9 +6,10 @@
     "PasswordRotationAtomic",
     "RevokedTokenCannotOpenNewStream",
     "DeliveryStageMonotonic",
-    "NoForeignPeerLeak"
+    "NoForeignPeerLeak",
+    "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "c48c6528102ecde3b78b753068a7324798d431e0",
+  "syncCommit": "86b4fcb0ecebc3c045d21a55b0aef5a62b171a65",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -36,31 +37,31 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "revoke_token, revoke_token_by_secret (:1203-1338), notify_token_revoked"
+      "what": "notify_token_revoked (:801-815), is_token_active_by_id (:1170-1189), revoke_token, revoke_token_by_secret (:1226-1360)"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
-      "what": "request_host_matches and verify_cookie_csrf (:97-237), auth_scope_middleware (:269-371), mint_event_ticket PB-FV01 generation check (:374-419), revoke_token (:935-959)"
+      "what": "request_host_matches and verify_cookie_csrf (:97-237), auth_scope_middleware (:269-371), mint_event_ticket PB-FV01 generation check (:374-419), revoke_token (:936-960)"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:22-97), token_cache_generation (:288-290), mint_event_ticket (:648-684), resolve_event_ticket (:688-708)"
+      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:378-386), mint_event_ticket (:876-913), resolve_event_ticket (:917-941)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:319-328), resolve_auth_or_ticket_async (:435-459)"
+      "what": "on_token_revoked_ids wiring (:229-239), resolve_auth_or_ticket_async (:345-372)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:374-430), check_target_access (:2147-2279), replay_handler (:2283-2426)"
+      "what": "JournalFilter::allows_visibility (:402-458), check_target_access (:2228-2360), replay_handler (:2365-2508), evaluate_stream_lease (:2513-2533), wait_handler (:2582-2810), sse_events_handler (:2828-3025)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
-      "what": "federation_forward (:264-379), enforce_forward_sender (:392-426), relayed_answer_sender (:430-474)"
+      "what": "federation_forward (:266-381), enforce_forward_sender (:394-428), relayed_answer_sender (:432-476)"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
-      "what": "require_federation_forward_caller (:61-90)"
+      "what": "require_federation_forward_caller (:63-92)"
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
@@ -78,7 +79,7 @@
   "checks": [
     {
       "name": "faithful",
-      "why": "Exhaustive TLC verification of the default --mode hub with Hub initial password setup and the PB-FV01, PB-FV02, and PB-FV03 fixes enabled across all 5 safety invariants.",
+      "why": "Exhaustive TLC verification of the default --mode hub with Hub initial password setup and the PB-FV01, PB-FV02, PB-FV03, and D1 fixes enabled across all 6 safety invariants.",
       "expect": "pass"
     },
     {
@@ -439,6 +440,20 @@
       ],
       "expect": {
         "violates": "PasswordRotationAtomic"
+      }
+    },
+    {
+      "name": "mutant-d1-open-stream-survives-revoke",
+      "base": "faithful",
+      "mirrors": "D1: events.rs sse_events_handler and wait_handler delivering events to an open stream without checking TokenAuthCache generation watch after token revocation",
+      "replace": [
+        {
+          "from": "pure val FIX_D1_LIVE_STREAM_REVOKE = true",
+          "to": "pure val FIX_D1_LIVE_STREAM_REVOKE = false"
+        }
+      ],
+      "expect": {
+        "violates": "RevokedTokenClosesOpenStream"
       }
     }
   ]

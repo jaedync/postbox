@@ -1,18 +1,19 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `c48c652`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `86b4fcb`. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
 Password verification can run while a different request changes the password or revokes the caller's token.
 
-## Five safety invariants
+## Six safety invariants
 
 | Invariant | Requirement |
 |---|---|
 | `AgentCannotSatisfyHumanGate` | Only a human can approve a request. Only eligible LAN browsers can get a session without a password. |
 | `PasswordRotationAtomic` | Login and LAN access must use the current password state. Password changes require a live human caller. Removal also requires LAN access, a stored hash and no environment password. |
 | `RevokedTokenCannotOpenNewStream` | Revocation, logout and rotation invalidate tickets and prevent concurrent ticket creation. Each ticket works once. |
+| `RevokedTokenClosesOpenStream` | Revocation, logout and password rotation close open event streams and `/api/wait` requests bound to the ended token. |
 | `DeliveryStageMonotonic` | Only explicit targets can advance delivery from WaitingHuman to Sent, Delivered and PickedUp. Replay for all targets cannot advance delivery. |
 | `NoForeignPeerLeak` | Only the peer owner can read private peer events. Only a relay for the correct machine can forward messages. |
 
@@ -21,7 +22,7 @@ Password verification can run while a different request changes the password or 
 Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 
 1. **Tickets (PB-FV01).** The server reads the token generation before authentication. It checks that generation again under the ticket lock.
-   See `federation/auth.rs:374-419` and `federation/state.rs:288-290,648-684`.
+   See `federation/auth.rs:374-419` and `federation/state.rs:378-386,876-913`.
 2. **Login (PB-FV02, PB-BV02).** Login has no built-in password. After PBKDF2, the server checks the stored hash again under the store lock.
    See `password_auth.rs:565-632`.
 3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
@@ -35,6 +36,9 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 5. **Removal.** Settings and the removal endpoint use the same policy. Local mode enables it by default. Hub mode requires `--passwordless-lan`.
    The caller supplies the current password. SQLite checks the caller and the expected hash again before removal.
    See `password_auth.rs:716-732,864-907` and `auth_settings.rs:289-321,452-475`.
+6. **Live streams (D1).** Open SSE streams and `/api/wait` requests subscribe to the token generation watch channel and re-verify the token right after journal subscription.
+   Token revocation, password rotation and token expiry close the stream before another event is sent.
+   See `federation/state.rs:24-110,383-386` and `events.rs:2513-2810,2828-3025`.
 
 ## Scope and bounds
 
@@ -51,7 +55,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
   See `artifact_files/policy.rs:45-53`, `artifact_files/serve.rs:463` and `viewer_assets.rs:61-73`.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
 - A replay in the model is a successful page. If the hub cannot read the reply history, it answers 503 without events and without a cursor.
-  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:974-983` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
+  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:1002-1011` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
   See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [thread model](../thread-engine/) covers consent withdrawal.
 
@@ -67,7 +71,7 @@ A rule that excluded the custom host failed at case 35.
 
 ## Mutant checks
 
-The three server configurations must satisfy all five invariants. Each of the 24 single-change variants must violate the indicated invariant.
+The three server configurations must satisfy all six invariants. Each of the 25 single-change variants must violate the indicated invariant.
 
 | Mutant | Expected violation |
 |---|---|
@@ -95,6 +99,7 @@ The three server configurations must satisfy all five invariants. Each of the 24
 | `mutant-lan-forwarded-host` | `AgentCannotSatisfyHumanGate` |
 | `mutant-password-remove-env` | `PasswordRotationAtomic` |
 | `mutant-password-remove-missing` | `PasswordRotationAtomic` |
+| `mutant-d1-open-stream-survives-revoke` | `RevokedTokenClosesOpenStream` |
 
 ## Run the checks
 
