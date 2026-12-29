@@ -9,6 +9,7 @@ const CHANNEL_NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const GIT_TIMEOUT_MS = 3_000;
 // The hub calls an agent silent after 20 minutes without a sign, so a long run reports again.
 const REPEAT_MS = 60_000;
+const MAX_NOTE_CHARS = 140; // The hub refuses a longer note.
 
 /**
  * @param {unknown} text
@@ -71,13 +72,20 @@ export async function placeThread(client, threadId, channel) {
 export function createWorkReporter(client, { now = Date.now, channelOf = projectChannel, onError }) {
   let state = "Idle";
   let sentAt = 0;
+  let queue = Promise.resolve();
 
-  async function report(next, ctx) {
+  /** The reports go out one after the other, so a slow start cannot come after the end of its run. */
+  function report(next, ctx) {
     if (state === "Off") return;
     state = next;
     sentAt = now();
+    queue = queue.then(() => send(next, ctx)).catch(onError);
+  }
+
+  async function send(next, ctx) {
+    if (state === "Off") return;
     const channel = await channelOf(ctx?.cwd);
-    const note = ctx?.sessionManager?.getSessionName?.()?.trim().slice(0, 160);
+    const note = [...(ctx?.sessionManager?.getSessionName?.()?.trim() ?? "")].slice(0, MAX_NOTE_CHARS).join("");
     const body = next === "Working" ? { state: "working", ...(note && { note }), ...(channel && { channel }) } : { state: "idle", ...(channel && { channel }) };
     try {
       await client.httpJson("PUT", "/api/me/work", body);
@@ -88,8 +96,8 @@ export function createWorkReporter(client, { now = Date.now, channelOf = project
   }
 
   return {
-    start: (ctx) => { void report("Working", ctx); },
-    turn: (ctx) => { if (state === "Working" && now() - sentAt >= REPEAT_MS) void report("Working", ctx); },
-    settle: (ctx) => { void report("Idle", ctx); },
+    start: (ctx) => { report("Working", ctx); },
+    turn: (ctx) => { if (state === "Working" && now() - sentAt >= REPEAT_MS) report("Working", ctx); },
+    settle: (ctx) => { report("Idle", ctx); },
   };
 }

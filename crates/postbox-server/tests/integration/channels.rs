@@ -62,6 +62,13 @@ async fn a_person_makes_a_channel_and_an_agent_places_its_thread() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hub.directory().await["placements"], json!({ id: "postbox" }));
 
+    // An agent gives a thread its first channel. Only a person moves it later.
+    hub.call("POST", "/api/channels", &hub.human, json!({"name": "infra"})).await;
+    let (status, _) = hub.call("PUT", &place, &hub.agent, json!({"channel": "infra"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = hub.call("PUT", &place, &hub.human, json!({"channel": "infra"})).await;
+    assert_eq!(status, StatusCode::OK);
+
     // A move changes the place of a thread and nothing in its record.
     let (_, after) = hub.call("GET", &format!("/api/threads/{id}"), &hub.human, Value::Null).await;
     assert_eq!(after["record"], thread["record"]);

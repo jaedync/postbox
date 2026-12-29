@@ -201,6 +201,8 @@ pub enum StoreError {
     ChannelExists(String),
     #[error("channel `{0}` is archived")]
     ChannelArchived(String),
+    #[error("the thread is in channel `{0}` already, and only a person moves it")]
+    ThreadPlaced(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("the acknowledgment does not match the current form and answer")]
@@ -2100,23 +2102,25 @@ impl Store {
         let filter = conditions.join(" AND ");
         let current_artifact = current_artifact_id_sql();
         let artifact_kind = artifacts::effective_kind_sql("a");
-        // The inbox is shared. A human cursor covers the newest post exactly when the IDs match.
-        // A step of the work (kind `progress`) is not news: its agent posts the result as a message.
+        // The inbox is shared. A human cursor covers the newest post when it is at that post or after it.
+        // A step of the work (kind `progress`) is not news, so the newest post is the newest other message.
+        // The cursor can stand on a step that came after that post.
         let sql = format!(
             "SELECT t.id, t.slug, t.title, t.state_json,
                     a.id, {artifact_kind}, a.current_rev, a.server_rev,
                     (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id),
                     lm.body,
-                    lm.id IS NOT NULL AND lm.via != 'human' AND lm.kind != 'progress' AND NOT EXISTS (
-                        SELECT 1 FROM thread_reads r WHERE r.thread_id = t.id
-                        AND r.via = 'human' AND r.last_read_message_id = lm.id
+                    lm.id IS NOT NULL AND lm.via != 'human' AND NOT EXISTS (
+                        SELECT 1 FROM thread_reads r JOIN messages c ON c.id = r.last_read_message_id
+                        WHERE r.thread_id = t.id AND r.via = 'human'
+                        AND (c.created_at, c.rowid) >= (lm.created_at, lm.rowid)
                     ) AS unread_for_human,
                     t.created_at, t.updated_at, COALESCE(a.session, a.author), a.via,
                     (SELECT h.handle FROM handles h WHERE h.principal_id = COALESCE(a.session, a.author))
              FROM threads t
              LEFT JOIN artifacts a ON a.id = {current_artifact}
              LEFT JOIN messages lm ON lm.rowid = (
-                 SELECT m2.rowid FROM messages m2 WHERE m2.thread_id = t.id
+                 SELECT m2.rowid FROM messages m2 WHERE m2.thread_id = t.id AND m2.kind != 'progress'
                  ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1)
              WHERE {filter}
              ORDER BY t.updated_at DESC, t.id DESC{limit_clause}"

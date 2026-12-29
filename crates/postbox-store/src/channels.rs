@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Store, StoreError};
 
+/// The place of each thread that has no channel. It needs no row in `channels`.
+pub const GENERAL: &str = "general";
 pub const MAX_CHANNEL_NAME: usize = 40;
 pub const MAX_CHANNEL_PURPOSE: usize = 200;
 const MAX_CHANNEL_LEAD: usize = 80;
@@ -102,6 +104,14 @@ pub struct ChannelChange {
     pub purpose: Option<String>,
     pub lead: Option<String>,
     pub state: Option<ChannelState>,
+}
+
+/// Who puts a thread in a channel. An agent gives a thread its first channel, and only a person moves it later:
+/// a move can take a new post out of the sight of the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mover {
+    Person,
+    Agent,
 }
 
 /// What one reader did with a channel. It follows the reader from the phone to the desktop.
@@ -212,7 +222,7 @@ impl Store {
     }
 
     /// Put a thread in a channel, or move it there. A thread is in one channel at a time.
-    pub fn place_thread(&mut self, thread_id: &str, channel: &str, now: u64) -> Result<Placement, StoreError> {
+    pub fn place_thread(&mut self, thread_id: &str, channel: &str, mover: Mover, now: u64) -> Result<Placement, StoreError> {
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let name = clean_channel_name(channel)?;
         let state: Option<String> = tx
@@ -225,6 +235,12 @@ impl Store {
             .query_row("SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL", params![thread_id], |row| row.get(0))
             .optional()?;
         known.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
+        let before: Option<String> = tx
+            .query_row("SELECT channel FROM thread_channels WHERE thread_id = ?1", params![thread_id], |row| row.get(0))
+            .optional()?;
+        if let (Mover::Agent, Some(before)) = (mover, before.filter(|before| *before != name)) {
+            return Err(StoreError::ThreadPlaced(before));
+        }
         tx.execute(
             "INSERT INTO thread_channels(thread_id, channel, placed_at) VALUES(?1, ?2, ?3)
              ON CONFLICT(thread_id) DO UPDATE SET channel = excluded.channel, placed_at = excluded.placed_at",
@@ -243,6 +259,9 @@ impl Store {
         now: u64,
     ) -> Result<ChannelView, StoreError> {
         let name = clean_channel_name(channel)?;
+        if name != GENERAL {
+            self.get_channel(&name)?; // One row for each real channel, so a reader cannot fill the table.
+        }
         // The mark only moves forward: a phone that was offline must not make old posts new again.
         let seen_at = change.seen_at.unwrap_or(0).min(now) as i64;
         self.conn.execute(
@@ -296,7 +315,7 @@ mod tests {
     #[test]
     fn a_name_is_a_folder_name_in_lower_case() {
         assert_eq!(clean_channel_name(" #Postbox ").unwrap(), "postbox");
-        assert_eq!(clean_channel_name("jaedyn.site_2").unwrap(), "jaedyn.site_2");
+        assert_eq!(clean_channel_name("acme.site_2").unwrap(), "acme.site_2");
         for bad in ["", "#", "-x", "a b", "a/b", "é", &"x".repeat(41)] {
             assert!(matches!(clean_channel_name(bad), Err(StoreError::InvalidInput(_))), "{bad}");
         }
@@ -314,12 +333,12 @@ mod tests {
         let mut store = store_with(&["a", "b"]);
         let id = thread(&mut store, "t");
         assert!(store.list_placements().unwrap().is_empty());
-        store.place_thread(&id, "a", 11).unwrap();
-        store.place_thread(&id, "#B", 12).unwrap();
+        store.place_thread(&id, "a", Mover::Person, 11).unwrap();
+        store.place_thread(&id, "#B", Mover::Person, 12).unwrap();
         let placed = store.list_placements().unwrap();
         assert_eq!(placed, [Placement { thread_id: id.clone(), channel: "b".into() }]);
-        assert!(matches!(store.place_thread(&id, "none", 13), Err(StoreError::ChannelNotFound(_))));
-        assert!(matches!(store.place_thread("none", "a", 13), Err(StoreError::ThreadNotFound(_))));
+        assert!(matches!(store.place_thread(&id, "none", Mover::Person, 13), Err(StoreError::ChannelNotFound(_))));
+        assert!(matches!(store.place_thread("none", "a", Mover::Person, 13), Err(StoreError::ThreadNotFound(_))));
         assert_eq!(store.list_placements().unwrap(), placed);
     }
 
@@ -327,14 +346,14 @@ mod tests {
     fn an_archived_channel_keeps_its_threads_and_takes_no_new_one() {
         let mut store = store_with(&["a"]);
         let (old, new) = (thread(&mut store, "old"), thread(&mut store, "new"));
-        store.place_thread(&old, "a", 11).unwrap();
+        store.place_thread(&old, "a", Mover::Person, 11).unwrap();
         let archive = ChannelChange { state: Some(ChannelState::Archived), ..Default::default() };
         assert_eq!(store.change_channel("a", &archive, 12).unwrap().state, ChannelState::Archived);
-        assert!(matches!(store.place_thread(&new, "a", 13), Err(StoreError::ChannelArchived(_))));
+        assert!(matches!(store.place_thread(&new, "a", Mover::Person, 13), Err(StoreError::ChannelArchived(_))));
         assert_eq!(store.list_placements().unwrap().len(), 1);
         let reopen = ChannelChange { state: Some(ChannelState::Open), ..Default::default() };
         store.change_channel("a", &reopen, 14).unwrap();
-        store.place_thread(&new, "a", 15).unwrap();
+        store.place_thread(&new, "a", Mover::Person, 15).unwrap();
         assert_eq!(store.list_placements().unwrap().len(), 2);
     }
 
@@ -364,13 +383,25 @@ mod tests {
         assert_eq!((view.seen_at, view.muted), (62, true));
         assert!(store.change_channel_view("owner", "a", &seen(63), 64).unwrap().muted);
         assert!(store.list_channel_views("other").unwrap().is_empty());
+        assert!(matches!(store.change_channel_view("owner", "none", &seen(63), 65), Err(StoreError::ChannelNotFound(_))));
+        assert_eq!(store.change_channel_view("owner", GENERAL, &seen(63), 65).unwrap().channel, GENERAL);
+    }
+
+    #[test]
+    fn an_agent_gives_a_thread_its_first_channel_and_only_a_person_moves_it() {
+        let mut store = store_with(&["a", "b"]);
+        let id = thread(&mut store, "t");
+        store.place_thread(&id, "a", Mover::Agent, 11).unwrap();
+        store.place_thread(&id, "a", Mover::Agent, 12).unwrap();
+        assert!(matches!(store.place_thread(&id, "b", Mover::Agent, 13), Err(StoreError::ThreadPlaced(at)) if at == "a"));
+        assert_eq!(store.place_thread(&id, "b", Mover::Person, 14).unwrap().channel, "b");
     }
 
     #[test]
     fn a_thread_in_the_trash_leaves_the_list_and_a_purge_removes_its_row() {
         let mut store = store_with(&["a"]);
         let id = thread(&mut store, "t");
-        store.place_thread(&id, "a", 11).unwrap();
+        store.place_thread(&id, "a", Mover::Person, 11).unwrap();
         store.conn.execute("UPDATE threads SET trashed_at = 12 WHERE id = ?1", params![id]).unwrap();
         assert!(store.list_placements().unwrap().is_empty());
         store.conn.execute("DELETE FROM threads WHERE id = ?1", params![id]).unwrap();

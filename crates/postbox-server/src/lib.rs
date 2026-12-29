@@ -769,6 +769,7 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
         | StoreError::StaleDelivery
         | StoreError::ChannelExists(_)
         | StoreError::ChannelArchived(_)
+        | StoreError::ThreadPlaced(_)
         | StoreError::TokenAlreadyRevoked(_)
         | StoreError::HumanTokenAlreadyExists
         | StoreError::Trash(_) => (StatusCode::CONFLICT, err.to_string()),

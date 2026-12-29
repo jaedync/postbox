@@ -52,7 +52,18 @@ fn a_step_of_the_work_is_not_news_and_its_result_is() {
     let author = Principal::Agent { id: "writer".into() };
     store.append_message(&thread, &author, "progress", "1/2 Build", 1).unwrap();
     assert_unread(&store, &thread, false);
-    post(&mut store, &thread, 2);
+    let result = post(&mut store, &thread, 2);
+    assert_unread(&store, &thread, true);
+
+    // The next step comes after the result. It must not hide the result, and it must not be the preview.
+    let step = store.append_message(&thread, &author, "progress", "2/2 Test", 3).unwrap().id;
+    assert_unread(&store, &thread, true);
+    assert_eq!(store.get_thread(&thread).unwrap().last_message_preview.as_deref(), Some("Post"));
+    store.mark_thread_read(&thread, "owner", "human", Some(&result), 4).unwrap();
+    assert_unread(&store, &thread, false);
+    store.mark_thread_read(&thread, "owner", "human", Some(&step), 5).unwrap();
+    assert_unread(&store, &thread, false);
+    post(&mut store, &thread, 6);
     assert_unread(&store, &thread, true);
 }
 

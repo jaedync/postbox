@@ -1,7 +1,7 @@
 //! Channels over the threads of today:
 //! - `GET /api/channels`: the channels, the channel of each thread, and what each agent reports as its work
 //! - `POST /api/channels`, `PATCH /api/channels/{name}`: a person makes, names a lead for, or archives a channel
-//! - `PUT /api/threads/{id}/channel`: put a thread in a channel
+//! - `PUT /api/threads/{id}/channel`: put a thread in a channel. An agent does it one time, and a person moves it
 //! - `PUT /api/channels/{name}/view`: how far this reader is in a channel, and a mute
 //! - `PUT /api/me/work`: an agent reports that it works or is idle, with one line about the work
 //!
@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, put};
 use axum::{Extension, Json, Router};
 use postbox_core::Principal;
-use postbox_store::channels::{clean_channel_name, Channel, ChannelChange, ChannelView, ChannelViewChange, Placement};
+use postbox_store::channels::{clean_channel_name, Channel, ChannelChange, ChannelView, ChannelViewChange, Mover, Placement};
 use serde::{Deserialize, Serialize};
 
 use crate::federation::CachedAuth;
@@ -239,10 +239,13 @@ async fn place(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Place>,
 ) -> Result<Json<Placement>, ApiError> {
-    caller(&state, &headers, &auth)?;
+    let mover = match caller(&state, &headers, &auth)? {
+        Principal::Human { .. } => Mover::Person,
+        _ => Mover::Agent,
+    };
     let at = now_secs();
     let placed = state.store.lock().map_err(poisoned)?
-        .place_thread(&id, &body.channel, at)
+        .place_thread(&id, &body.channel, mover, at)
         .map_err(map_store_err)?;
     announce(&state, "channel_updated", Some(id), at);
     Ok(Json(placed))

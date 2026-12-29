@@ -70,6 +70,18 @@ test("a session reports work at its start, again during a long run, and its end"
   assert.deepEqual(client.calls.at(-1), ["PUT", "/api/me/work", { state: "idle", channel: "kiln" }]);
 });
 
+test("a long session name fits the hub, and a slow start does not come after the end", async () => {
+  const seen = [];
+  const client = { httpJson: async (_method, _path, body) => { if (body.state === "working") await new Promise((done) => setTimeout(done, 15)); seen.push(body); } };
+  const work = createWorkReporter(client, { channelOf: async () => null, onError: assert.fail });
+  const ctx = { sessionManager: { getSessionName: () => "é".repeat(200) } };
+  work.start(ctx);
+  work.settle(ctx);
+  await new Promise((done) => setTimeout(done, 40));
+  assert.deepEqual(seen.map((body) => body.state), ["working", "idle"]);
+  assert.equal([...seen[0].note].length, 140);
+});
+
 test("a hub without channels gets one request and then none", async () => {
   const client = fakeClient(() => { throw failure(404); });
   const work = createWorkReporter(client, { channelOf: async () => null, onError: assert.fail });
