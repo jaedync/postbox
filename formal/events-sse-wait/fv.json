@@ -32,7 +32,7 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "2d3e3f42215897d5ab9f391937313c582cc71463",
+  "syncCommit": "00dca9756f105b8401fa2bb7f82ec9641d210ca7",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",
@@ -40,7 +40,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "289-312,317-341,385-405,1583-1585: in-memory reads, SSE barrier and routing"
+      "what": "289-312,317-341,385-405,1587-1589: in-memory reads, SSE barrier and routing"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
