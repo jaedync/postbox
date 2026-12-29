@@ -27,7 +27,7 @@ async function observeExtension() {
       const source = Buffer.from(result.source).toString();
       assert.equal(source.split(anchor).length, 2, "Review the extension observation point");
       return { ...result, source: source.replace(anchor,
-        anchor + " inspect: () => ({ledger, volatile, held, run, unread, heldTimer}),") };
+        anchor + " inspect: () => ({ledger, volatile, held, run, unread, heldTimer, preparing, sendFailures}),") };
     },
   });
   try { return await import(entry.href); } finally { hook.deregister(); }
@@ -52,7 +52,7 @@ function observe(h) {
   return data;
 }
 
-// pi/src/index.mjs:1318-1341,1514-1516. A restart uses new runtime objects and the same branch.
+// pi/src/index.mjs:1430-1453,1626-1628. A restart uses new runtime objects and the same branch.
 async function wakeFixture(fixture, tick) {
   let h = await session(register);
   const isForum = fixture === "Topic" || fixture === "Busy";
@@ -68,6 +68,7 @@ async function wakeFixture(fixture, tick) {
       case "Other": case "Same": return h.client.receive(post(seq, label(2), op === "Same" ? topic : "other"));
       case "Second": return h.client.receive(direct(seq, label(2)));
       case "Reset": return h.reset();
+      case "AsyncRefused": h.state.fault = "Reject"; return tick(5000);
       case "Refused": case "Quiet":
         if (op === "Refused") h.state.fault = "Throw";
         return tick(5000);
@@ -75,9 +76,23 @@ async function wakeFixture(fixture, tick) {
         // AS:1564-1577,2955-2964. Pi rejects preparation after accepting a void call.
         h.state.active = false;
         h.history.pop();
-        return;
+        return tick(prev.stage === "Deferred" ? 30_000 : 250);
+      case "Preempt":
+        // A deferred callback reached its own preparation before that failed.
+        if (prev.stage === "Deferred") {
+          h.hooks.before_agent_start({ messageType: "custom", message: h.history.at(-1) }, h.ctx);
+        }
+        h.history.pop();
+        h.state.active = true;
+        h.hooks.before_agent_start(isForum ? { messageType: "custom", message: { customType: "other" } }
+          : { messageType: "user" }, h.ctx);
+        return h.start();
       case "CheckIdle": h.state.compact = false; return tick(250);
-      case "Start": return h.start();
+      case "Start":
+        if (prev.stage === "Deferred") {
+          h.hooks.before_agent_start({ messageType: "custom", message: h.history.at(-1) }, h.ctx);
+        }
+        return h.start();
       case "BeforeSettle":
         rescued = h.hooks.agent_before_settle({ outcome: "completed" })?.continue ?? false;
         return;
@@ -120,9 +135,14 @@ async function wakeFixture(fixture, tick) {
     assert.deepEqual(ledger.delivered, w.marked);
     assert.deepEqual(delivered, w.completed);
     assert.equal(batch?.phase === "Ready", w.ready);
-    assert.equal(volatile.batchPhase.get(batch?.id) ?? "Absent", w.overlay);
-    assert.equal(volatile.batchPhase.size, w.overlay === "Absent" ? 0 : 1);
-    assert.deepEqual([...held].map(number), w.held);
+    // Retention survives a reload through the branch record, not a stale overlay.
+    const overlay = w.reboot && w.resumed ? "Absent" : w.overlay;
+    assert.equal(volatile.batchPhase.get(batch?.id) ?? "Absent", overlay);
+    assert.equal(volatile.batchPhase.size, overlay === "Absent" ? 0 : 1);
+    assert.equal(batch?.supersededBy, w.resumed ? ledger.pending.get(w.last).id : undefined);
+    if (w.resumed) assert.equal(effectiveForumPhase(batch, volatile), "Retained");
+    assert.deepEqual([...held.keys()].map(number), w.held);
+    assert.ok([...held.values()].every(mode => mode === "Wake"));
     assert.deepEqual(new Set([...volatile.inTurn].map(id => byId.get(id))), w.turn);
     assert.equal(run, w.runState);
     assert.equal(unread, w.unread);
@@ -130,7 +150,10 @@ async function wakeFixture(fixture, tick) {
     assert.equal(more, w.more);
     assert.equal(rescued, w.rescued);
     assert.equal(visible, w.visible);
-    assert.deepEqual(h.errors.map(e => e.message), w.fault === "Throw" ? ["send refused"] : []);
+    const errors = { Clean: [], Throw: ["send refused"], PromiseFault: ["send rejected"],
+      Reject: ["Pi returned to idle before the Postbox turn started."],
+      OtherTrigger: ["Pi started another turn before the Postbox turn."] };
+    assert.deepEqual(h.errors.map(e => e.message), errors[w.fault]);
     const index = m => Number(/wake-(\d+)/.exec(m.content)?.[1]);
     assert.deepEqual([...prior, ...h.history].map(index), w.history);
     const starts = [...offered, ...h.offers].filter(o => o.options.triggerTurn && o.fault !== "Throw");
@@ -145,7 +168,7 @@ async function wakeFixture(fixture, tick) {
   return { drive: (op, prev) => drive(op, prev.w), check, stop: () => h.stop() };
 }
 
-// pi/src/index.mjs:499-512,1061-1119,1128-1142. Both orders start with a
+// pi/src/index.mjs:525-540,1153-1211,1226-1246. Both orders start with a
 // frozen addressed batch and an empty request. Only the second post moves.
 async function gapFixture(tick) {
   const h = await session(register);
@@ -177,7 +200,8 @@ async function gapFixture(tick) {
       const queued = ["Held", "Between", "Arrived"].includes(g.phase);
       const settled = !queued && g.phase !== "FirstRPC";
       assert.equal(volatile.batchPhase.get(first.id) ?? "Absent", g.overlay);
-      assert.equal(run, settled ? "Idle" : "Running");
+      assert.equal(run, g.phase === "Sent" ? "Preparing" : settled ? "Idle" : "Running");
+      assert.equal(first.supersededBy, g.overlay === "Retained" ? ledger.pending.get(2).id : undefined);
       assert.equal(held.size, Number(queued));
       assert.equal(windows.length, Number(g.visible));
       assert.equal(h.client.calls.length, g.calls);
@@ -439,8 +463,86 @@ function transportFixture() {
   };
 }
 
+// AS:785-808. The first deferred callback runs a whole turn before our callback.
+async function aheadFixture(tick) {
+  const h = await session(register);
+  h.start(); h.request(); h.turn("completed");
+  h.client.receive(post(1, label(1)));
+  tick(5000);
+  h.settle(false);
+  const original = h.history.pop();
+  let continued = false;
+  return {
+    drive(op) {
+      switch (op) {
+        case "PriorStart":
+          h.state.active = true;
+          h.hooks.before_agent_start({ messageType: "user" }, h.ctx);
+          h.start();
+          return h.request();
+        case "PriorSettle":
+          continued = h.turn("completed");
+          return h.settle(false);
+        case "OwnStart":
+          h.state.active = true;
+          h.hooks.before_agent_start({ messageType: "custom", message: original }, h.ctx);
+          h.history.push(original);
+          h.start();
+          return h.request();
+        case "OwnComplete": h.turn("completed"); return h.settle(false);
+        default: assert.fail("Unknown earlier action " + op);
+      }
+    },
+    check({ queue }) {
+      const { ledger, held, preparing, run, heldTimer } = observe(h);
+      const started = ["OwnRunning", "Consumed"].includes(queue);
+      const waiting = ["PendingStart", "AwaitOwn"].includes(queue);
+      assert.equal(run, waiting ? "Starting" : queue === "Consumed" ? "Idle" : "Running");
+      assert.equal(heldTimer !== null, waiting);
+      assert.equal(preparing?.forum?.id, started ? undefined : original.details.id);
+      assert.equal(held.size, 0);
+      assert.equal(h.offers.length, 1);
+      assert.equal(continued, false);
+      assert.deepEqual(h.history, started ? [original] : []);
+      assert.deepEqual([...ledger.delivered], queue === "Consumed" ? [1] : []);
+      assert.deepEqual(h.errors, []);
+    },
+    stop: h.stop,
+  };
+}
+
+// The clock advances to both sides of the model deadline. Read the observations
+// in check() so only a semantic mismatch counts as a mutation detection.
+async function sendRetryFixture(tick) {
+  const h = await session(register);
+  let early = false;
+  return {
+    drive(op, { retryState: prev }) {
+      assert.equal(op, "SendAgain");
+      h.state.fault = "Throw";
+      if (prev.failures === 0) return h.client.receive(direct(1, label(1)));
+      tick(prev.waitMs - 1);
+      early = h.offers.length !== prev.failures;
+      tick(1);
+    },
+    check({ retryState }) {
+      const { held, heldTimer, sendFailures } = observe(h);
+      assert.equal(early, false);
+      assert.equal(sendFailures, retryState.failures);
+      assert.equal(h.offers.length, retryState.failures);
+      assert.equal(h.errors.length, retryState.warnings);
+      assert.equal(held.size, Number(retryState.failures > 0));
+      assert.equal(heldTimer !== null, retryState.failures > 0);
+      assert.deepEqual(h.history, []);
+    },
+    stop: h.stop,
+  };
+}
+
 function setup(fixture, tick) {
   switch (fixture) {
+    case "Ahead": return aheadFixture(tick);
+    case "SendRetry": return sendRetryFixture(tick);
     case "Pickup": return pickupFixture(tick);
     case "EscGap": return gapFixture(tick);
     case "Access": return accessFixture();
@@ -454,7 +556,7 @@ function setup(fixture, tick) {
 
 // The op tag distinguishes action parameters that Quint does not put in nondetPicks.
 const actions = {
-  init: "Begin", another: "Same Other Second", quiet: "Quiet Refused", reject: "Rejected",
+  init: "Begin", another: "Same Other Second", quiet: "Quiet Refused", asyncRefusal: "AsyncRefused", reject: "Rejected",
   duplicate: "Reoffer", idleCheck: "CheckIdle", turn: "Complete FailedSend Abort", failed: "Malformed Lost",
   page: "Single More", shortPage: "Short Timeout", finalPage: "Final", retryTimer: "Early Due",
   event: "Self Match Digest", receivePeer: "Direct Forum", verify: "Wrong Verified",
