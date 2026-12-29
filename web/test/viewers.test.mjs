@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clock, columnWidths, imageView, wavePeaks } from '../src/viewers.js';
+import * as viewers from '../src/viewers.js';
+const { clock, columnWidths, imageView, wavePeaks } = viewers;
 
 test('a zoom keeps the point under the pointer still while the image is larger than its box', () => {
   const model = imageView({ width: 4000, height: 3000 }, { width: 800, height: 600 });
@@ -33,6 +34,45 @@ test('a small image opens at its own size and a wave shows the loudest part as f
   const samples = Float32Array.from({ length: 1000 }, (_, at) => (at < 500 ? 0.1 : 0.4));
   assert.deepEqual([...wavePeaks(samples, 2)].map((peak) => Number(peak.toFixed(3))), [0.25, 1]);
   assert.deepEqual([...wavePeaks(new Float32Array(10), 2)], [0, 0]);
+});
+
+/** A label with timers that the test runs. */
+function copyLabel(text) {
+  const node = { textContent: text }, timers = new Map();
+  let made = 0;
+  const label = viewers.createCopyLabel(node, {
+    setTimer: (fn) => { timers.set(made += 1, fn); return made; },
+    clearTimer: (id) => timers.delete(id),
+  });
+  const expire = () => { const [[id, fn]] = timers; timers.delete(id); fn(); };
+  return { node, timers, label, expire };
+}
+
+test('two fast presses on Copy show the text of the label again', () => {
+  const { node, timers, label, expire } = copyLabel('12 lines');
+  label.copied();
+  label.copied();
+  assert.equal(node.textContent, 'Copied');
+  assert.equal(timers.size, 1);
+  expire();
+  assert.equal(node.textContent, '12 lines');
+});
+
+test('a label keeps the text that comes while it says Copied, and a closed viewer leaves no timer', () => {
+  const { node, timers, label, expire } = copyLabel('');
+  label.copied();
+  label.set('12 lines');
+  assert.equal(node.textContent, 'Copied');
+  expire();
+  assert.equal(node.textContent, '12 lines');
+  label.set('13 lines');
+  assert.equal(node.textContent, '13 lines');
+  label.copied();
+  label.dispose();
+  assert.equal(timers.size, 0);
+  // The browser can end the copy after the viewer closed.
+  label.copied();
+  assert.equal(timers.size, 0);
 });
 
 test('a time shows minutes and seconds, and hours only for a long sound', () => {

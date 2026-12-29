@@ -57,6 +57,33 @@ export function toolButton(label, art, run) {
   return button;
 }
 
+const COPIED_MS = 1400;
+/**
+ * The label next to a Copy button: Own (its own text), Copied for a moment after each press, or Closed with its viewer.
+ * After Copied the label shows its own text again, also when that text came or changed in the meantime.
+ */
+export function createCopyLabel(node, {
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+} = {}) {
+  let own = node.textContent;
+  let label = { tag: 'Own' };
+  function show(next) {
+    if (label.tag === 'Closed') return;
+    if (label.tag === 'Copied') clearTimer(label.timer);
+    label = next.tag === 'Copied' ? { tag: 'Copied', timer: setTimer(() => show({ tag: 'Own' }), COPIED_MS) } : next;
+    if (label.tag !== 'Closed') node.textContent = label.tag === 'Copied' ? 'Copied' : own;
+  }
+  return {
+    set(text) {
+      own = text;
+      if (label.tag === 'Own') node.textContent = own;
+    },
+    copied: () => show({ tag: 'Copied' }),
+    dispose: () => show({ tag: 'Closed' }),
+  };
+}
+
 const LINK_ENDED = 'The link to this file has ended. Open the artifact again.';
 const isEnded = (status) => status === 404 || status === 410;
 
@@ -406,6 +433,7 @@ function textViewer(href, file, context) {
   const node = el('div', 'viewer viewer-text', code);
   node.tabIndex = 0;
   const count = el('span', 'tool-label');
+  const label = createCopyLabel(count);
   const stop = new AbortController();
   let source = '';
   (async () => {
@@ -433,17 +461,15 @@ function textViewer(href, file, context) {
       blocks.push(block);
     }
     code.replaceChildren(...blocks);
-    count.textContent = `${size < file.size ? `First ${formatSize(size)} of ${formatSize(file.size)}, ` : ''}${lines.length.toLocaleString('en-US')} ${lines.length === 1 ? 'line' : 'lines'}`;
+    label.set(`${size < file.size ? `First ${formatSize(size)} of ${formatSize(file.size)}, ` : ''}${lines.length.toLocaleString('en-US')} ${lines.length === 1 ? 'line' : 'lines'}`);
   })().catch((error) => failure(node, error, href, context));
   const wrap = toolButton('Wrap long lines', ICONS.wrap, (button) => button.setAttribute('aria-pressed', String(node.classList.toggle('is-wrapped'))));
   wrap.setAttribute('aria-pressed', 'false');
   const copy = toolButton('Copy all', ICONS.copy, async () => {
     await navigator.clipboard.writeText(source);
-    const before = count.textContent;
-    count.textContent = 'Copied';
-    setTimeout(() => { count.textContent = before; }, 1400);
+    label.copied();
   });
-  return { node, tools: [count, wrap, copy], dispose: () => stop.abort() };
+  return { node, tools: [count, wrap, copy], dispose() { stop.abort(); label.dispose(); } };
 }
 
 // ---------------------------------------------------------------- document
