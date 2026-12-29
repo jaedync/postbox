@@ -1986,7 +1986,7 @@ export function createMcpRequestHandler(options = {}) {
     clientInfo: null,
     handle: null,
     conn: null,
-    registerPromise: null,
+    registerTask: null,
     registration: createRegistrationState(),
     heartbeatTimer: null,
   };
@@ -2036,16 +2036,28 @@ export function createMcpRequestHandler(options = {}) {
   async function registerInBackground() {
     if (!moveRegistration({ type: "ATTEMPT" })) return;
     const attempt = session.registration;
-    try {
-      // Only a tool call may start a local daemon again: the user can have stopped it.
-      if (!session.conn && lastConn?.mode === "local" && !(await checkHealthz(lastConn.serverUrl)).ok) {
-        throw Object.assign(new Error("the local Postbox daemon is not running"), { code: "ECONNREFUSED" });
+    // A tool can resolve the connection and take over this attempt during the health check.
+    const preparing = () =>
+      session.registration === attempt && session.registerTask?.registrationGen !== attempt.registrationGen;
+    if (!session.conn && lastConn?.mode === "local") {
+      const ownsProbe = () => preparing() && !session.conn;
+      try {
+        // Only a tool call may restart a local daemon that the user stopped.
+        const health = await checkHealthz(lastConn.serverUrl);
+        if (!health.ok) {
+          throw Object.assign(new Error("the local Postbox daemon is not running"), { code: "ECONNREFUSED" });
+        }
+      } catch (err) {
+        if (ownsProbe()) registrationFailed("ATTEMPT_FAILED", err, attempt.registrationGen);
+        return;
       }
-      if (session.registration !== attempt) return;
+      if (!ownsProbe()) return;
+    }
+    try {
       const conn = await ensureConn();
-      if (session.registration === attempt) await ensureRegistered(conn);
+      if (preparing()) await ensureRegistered(conn);
     } catch (err) {
-      registrationFailed("ATTEMPT_FAILED", err, attempt.registrationGen);
+      if (preparing()) registrationFailed("ATTEMPT_FAILED", err, attempt.registrationGen);
     }
   }
 
@@ -2135,8 +2147,8 @@ export function createMcpRequestHandler(options = {}) {
         session.workspaceCwd = rootPath;
         const nextName = resolveSessionDisplayName();
         const { harness, model } = resolveSessionMetadata();
-        if (!session.deduplicated && !isOnline() && session.registerPromise) {
-          await session.registerPromise.catch((err) =>
+        if (!session.deduplicated && !isOnline() && session.registerTask) {
+          await session.registerTask.promise.catch((err) =>
             logMcpWarning("in-flight registration failed before root heartbeat", err),
           );
         }
@@ -2227,15 +2239,16 @@ export function createMcpRequestHandler(options = {}) {
     const { harness, model } = resolveSessionMetadata();
     session.conn = conn;
     if (!autoRegister || session.deduplicated || isOnline()) return;
-    if (session.registerPromise) {
-      await session.registerPromise;
-      return;
-    }
     // Background reconnects enter Registering before resolving the connection.
     if (session.registration.phase !== "Registering" && !moveRegistration({ type: "ATTEMPT" })) return;
-    const { registrationGen } = session.registration;
-    session.registerPromise = (async () => {
+    const attempt = session.registration;
+    const { registrationGen } = attempt;
+    if (session.registerTask?.registrationGen === registrationGen) return session.registerTask.promise;
+
+    // Install the owner before request construction, which can throw synchronously.
+    const promise = Promise.resolve().then(async () => {
       try {
+        if (session.registration !== attempt) return;
         const regBody = {
           peer: session.peer,
           cwd: effectiveCwd(),
@@ -2282,24 +2295,25 @@ export function createMcpRequestHandler(options = {}) {
         reportedFailure = null;
         startHeartbeat(registrationGen);
       } catch (err) {
-        if (session.registration.registrationGen !== registrationGen) return;
+        if (session.registration !== attempt) return;
         if (shouldInvalidateConn(err) && session.conn === conn) {
           session.conn = null;
         }
         // Keep tool calls usable even when hub is temporarily unreachable or read-scoped.
         registrationFailed("ATTEMPT_FAILED", err, registrationGen);
       } finally {
-        session.registerPromise = null;
+        if (session.registerTask?.registrationGen === registrationGen) session.registerTask = null;
       }
-    })();
-    await session.registerPromise;
+    });
+    session.registerTask = { registrationGen, promise };
+    return promise;
   }
 
   async function shutdown() {
     const wasOnline = isOnline();
     moveRegistration({ type: "SHUTDOWN" });
-    if (session.registerPromise) {
-      await session.registerPromise.catch((err) => logMcpWarning("in-flight registration failed during shutdown", err));
+    if (session.registerTask) {
+      await session.registerTask.promise.catch((err) => logMcpWarning("in-flight registration failed during shutdown", err));
     }
     if (!session.deduplicated && wasOnline && session.conn && session.peer) {
       try {

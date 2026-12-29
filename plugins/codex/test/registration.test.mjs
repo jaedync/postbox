@@ -7,7 +7,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { createMcpRequestHandler } from "../mcp/server.mjs";
 
 // Hold requests at the transport boundary so two heartbeats can finish in either order.
-async function registeredSession(t) {
+async function registeredSession(t, mode = "remote") {
   const live = new Set();
   t.mock.method(globalThis, "setInterval", (tick) => {
     live.add(tick);
@@ -19,9 +19,10 @@ async function registeredSession(t) {
     const req = new EventEmitter();
     req.write = () => true;
     req.end = () => {
-      const respond = (statusCode) => {
+      const respond = (statusCode, data) => {
         const res = Object.assign(new EventEmitter(), { statusCode });
         receive(res);
+        if (data) res.emit("data", Buffer.from(JSON.stringify(data)));
         res.emit("end");
       };
       if (url.pathname === "/api/peers/disconnect") return respond(200);
@@ -35,14 +36,14 @@ async function registeredSession(t) {
   });
   const take = (route) => {
     const request = pending.shift();
-    assert.equal(request?.path, "/api/peers/" + route);
+    assert.equal(request?.path, route.startsWith("/") ? route : "/api/peers/" + route);
     return request;
   };
   const handler = createMcpRequestHandler({
     env: {},
     parentCmdlines: [],
     peer: "test@host",
-    ensureConnection: () => ({ serverUrl: "http://hub.invalid" }),
+    ensureConnection: () => ({ mode, serverUrl: "http://hub.invalid" }),
     reconnectBaseMs: 60_000,
     reconnectMaxMs: 60_000,
   });
@@ -128,3 +129,81 @@ test("shutdown during re-registration leaves no active heartbeat", async (t) => 
   assert.equal(handler.getSession().registration, "Closed");
   assert.equal(live.size, 0);
 });
+
+// Advance only reconnect timers. HTTP replies and the heartbeat clock stay under test control.
+function reconnectClock(t) {
+  const timers = new Set();
+  const { setTimeout, clearTimeout } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms !== 60_000) return setTimeout(fn, ms, ...args);
+    const timer = { fn, unref() { return this; } };
+    timers.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", (timer) => {
+    if (!timers.delete(timer)) clearTimeout(timer);
+  });
+  return {
+    get size() { return timers.size; },
+    async advance() {
+      for (const timer of [...timers]) {
+        timers.delete(timer);
+        timer.fn();
+      }
+      await flush();
+    },
+  };
+}
+
+test("a synchronous request error cannot leave a resolved promise in charge of a later attempt", async (t) => {
+  const handler = createMcpRequestHandler({
+    env: {},
+    parentCmdlines: [],
+    peer: "test@host",
+    // URL validation throws before the first asynchronous HTTP operation.
+    ensureConnection: () => ({ serverUrl: "invalid URL" }),
+  });
+  t.after(() => handler.shutdown());
+  for (const id of [1, 2]) {
+    await handler({ jsonrpc: "2.0", id, method: "initialize", params: {} });
+    await flush();
+    assert.equal(handler.getSession().registration, "Failed", "attempt " + id);
+  }
+});
+
+for (const order of ["before", "after"]) {
+  test("a late health failure preserves tool registration " + order + " the next retry deadline", async (t) => {
+    const { handler, live, tick, pending, take } = await registeredSession(t, "local");
+    const clock = reconnectClock(t);
+    tick();
+    take("heartbeat").reset();
+    await flush();
+    assert.equal(clock.size, 1);
+    await clock.advance();
+    const health = take("/healthz");
+
+    const tool = handler({
+      jsonrpc: "2.0", id: 2, method: "tools/call",
+      params: { name: "postbox_send", arguments: { to: "other", text: "hello" } },
+    });
+    await flush();
+    const registration = take("register");
+    health.respond(503);
+    await flush();
+    const retriesBeforeReply = clock.size;
+    if (order === "after") await clock.advance();
+    registration.respond(200, { handle: "restored" });
+    await flush();
+    take("send").respond(200);
+    assert.equal((await tool).result.isError, undefined);
+
+    const state = handler.getSession();
+    assert.deepEqual(
+      [state.registration, state.handle, live.size, clock.size],
+      ["Online", "restored", 1, 0],
+      "expected a successful registration, one heartbeat and no pending reconnect",
+    );
+    assert.equal(retriesBeforeReply, 0, "a stale health probe must not schedule a retry");
+    assert.equal(pending.length, 0);
+  });
+}
