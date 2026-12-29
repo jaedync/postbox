@@ -1547,3 +1547,260 @@ async fn r1_l4_cookie_csrf_rejects_duplicate_or_non_utf8_sec_fetch_origin_refere
         "L4: non-UTF-8 Referer must be rejected with 403"
     );
 }
+
+/// A hub with the local peer local@m1, the remote peer far@m9 and a relay token for m9.
+struct ForwardHub {
+    app: axum::Router,
+    state: Arc<AppState>,
+    human: String,
+    relay: String,
+}
+
+impl ForwardHub {
+    async fn new() -> Self {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let human = store
+            .issue_token(&Principal::Human { id: "owner".into() }, "owner", 1)
+            .unwrap();
+        let (_, relay) = store
+            .issue_scoped_token("relay", "m9", "relay-m9", 1)
+            .unwrap();
+        let state = AppState::new(store);
+        state.federation.set_allow_local_federation(true);
+        let hub = Self {
+            app: router(Arc::clone(&state)),
+            state,
+            human: format!("Bearer {human}"),
+            relay: format!("Bearer {relay}"),
+        };
+        for peer in [
+            json!({ "peer": "local@m1" }),
+            json!({ "peer": "far@m9", "endpoint": "http://127.0.0.1:19991" }),
+        ] {
+            let (st, body) = hub.post("/api/peers/register", &hub.human, None, peer).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+        }
+        hub
+    }
+
+    async fn post(
+        &self,
+        uri: &str,
+        auth: &str,
+        nonce: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let now = now_secs().to_string();
+        let mut headers = vec![("authorization", auth)];
+        if let Some(nonce) = nonce {
+            headers.push(("x-postbox-timestamp", &now));
+            headers.push(("x-postbox-nonce", nonce));
+        }
+        let (st, _, body) = send_req(&self.app, "POST", uri, None, &headers, Some(body)).await;
+        (st, body)
+    }
+
+    async fn forward(&self, auth: &str, nonce: Option<&str>, body: Value) -> (StatusCode, Value) {
+        self.post("/api/federation/forward", auth, nonce, body).await
+    }
+
+    /// Take the messages of local@m1.
+    async fn take_inbox(&self) -> Vec<Value> {
+        let headers = [("authorization", self.human.as_str())];
+        let uri = "/api/peers/inbox/local@m1";
+        let (st, _, body) = send_req(&self.app, "GET", uri, None, &headers, None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        body.as_array().unwrap().clone()
+    }
+
+    fn thread_count(&self) -> usize {
+        self.state.store.lock().unwrap().list_threads(None).unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn s7_f2_endpoints_with_port_zero_or_a_backslash_get_400_on_each_route() {
+    let hub = ForwardHub::new().await;
+    for allow_local in [false, true] {
+        hub.state.federation.set_allow_local_federation(allow_local);
+        for (n, endpoint) in [
+            "https://93.184.216.34:0",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]:0",
+            "http://127.0.0.1:0",
+            r"https://93.184.216.34\foo:443",
+            r"https://127.0.0.1\@93.184.216.34:443",
+            r"https://93.184.216.34:443/base\path",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (route, body) in [
+                (
+                    "/api/peers/register",
+                    json!({ "peer": "bad@m9", "endpoint": endpoint }),
+                ),
+                (
+                    "/api/peers/ask",
+                    json!({
+                        "from": "local@m1",
+                        "to": "far@m9",
+                        "text": "status?",
+                        "correlation_id": format!("ask-{allow_local}-{n}"),
+                        "reply_endpoint": endpoint,
+                        "wait": false
+                    }),
+                ),
+                (
+                    "/api/federation/forward",
+                    json!({
+                        "kind": "peer_ask",
+                        "correlation_id": format!("forward-{allow_local}-{n}"),
+                        "from": "far@m9",
+                        "to": "local@m1",
+                        "text": "status?",
+                        "reply_endpoint": endpoint
+                    }),
+                ),
+            ] {
+                let (st, body) = hub.post(route, &hub.human, None, body).await;
+                assert_eq!(
+                    st,
+                    StatusCode::BAD_REQUEST,
+                    "{route} {endpoint} allow_local={allow_local}: {body}"
+                );
+            }
+        }
+    }
+    assert!(hub.take_inbox().await.is_empty(), "a refused ask must not reach its target");
+}
+
+#[tokio::test]
+async fn s7_f3_forwarded_ids_and_text_are_checked_before_the_nonce_is_used() {
+    let hub = ForwardHub::new().await;
+    let ask = |id: &str, text: &str| {
+        json!({
+            "kind": "peer_ask", "correlation_id": id, "from": "far@m9", "to": "local@m1", "text": text
+        })
+    };
+    let long_id = "a".repeat(129);
+    for bad_id in ["", "   ", "\t\n", "a\nb", "a\u{7f}b", &long_id] {
+        for kind in ["peer_send", "peer_ask", "peer_reply"] {
+            let mut body = ask(bad_id, "status?");
+            body["kind"] = json!(kind);
+            let (st, reply) = hub.forward(&hub.relay, Some("nonce-ask"), body).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{kind} {bad_id:?}: {reply}");
+        }
+    }
+    let (st, reply) = hub.forward(&hub.relay, Some("nonce-ask"), ask("ask-1", "  ")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{reply}");
+
+    // No refused request used the nonce, and the id is stored without its padding.
+    let (st, reply) = hub.forward(&hub.relay, Some("nonce-ask"), ask("  ask-trim-1  ", "status?")).await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["correlation_id"], "ask-trim-1");
+    assert_eq!(hub.take_inbox().await[0]["correlation_id"], "ask-trim-1");
+    let (st, reply) = hub.forward(&hub.relay, Some("nonce-ask"), ask("ask-2", "status?")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "a used nonce must not work again: {reply}");
+    for (nonce, id) in [("nonce-dup-1", "ask-trim-1"), ("nonce-dup-2", "\task-trim-1 ")] {
+        let (st, reply) = hub.forward(&hub.relay, Some(nonce), ask(id, "status?")).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{id:?} must be a duplicate: {reply}");
+    }
+    let longest = "b".repeat(128);
+    let (st, reply) = hub.forward(&hub.relay, Some("nonce-long"), ask(&longest, "status?")).await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn s7_f3_forwarded_reply_uses_its_nonce_only_after_the_checks() {
+    let hub = ForwardHub::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let remote_app = axum::Router::new().fallback(|| async { (StatusCode::OK, "{}") });
+    let remote = tokio::spawn(async move { axum::serve(listener, remote_app).await });
+    let peer = json!({ "peer": "far@m9", "endpoint": endpoint });
+    let (st, body) = hub.post("/api/peers/register", &hub.human, None, peer).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let ask = json!({
+        "from": "local@m1", "to": "far@m9", "text": "status?", "correlation_id": "out-1", "wait": false
+    });
+    let (st, body) = hub.post("/api/peers/ask", &hub.human, None, ask).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    remote.abort();
+
+    let reply = |from: &str, text: &str| {
+        json!({ "kind": "peer_reply", "correlation_id": " out-1 ", "from": from, "text": text })
+    };
+    let (st, body) = hub.forward(&hub.relay, Some("nonce-reply"), reply("far", " ")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let (st, body) = hub.forward(&hub.human, Some("nonce-reply"), reply("  ", "ok")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a human reply needs a sender: {body}");
+    let (st, body) = hub.forward(&hub.relay, Some("nonce-reply"), reply(" far ", "ok")).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["correlation_id"], "out-1");
+    let (st, body) = hub.forward(&hub.relay, Some("nonce-reply"), reply("far", "ok")).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn s7_f3_thread_handoff_requires_replay_headers_and_runs_once() {
+    let hub = ForwardHub::new().await;
+    let handoff = |machine: &str, slug: &str, title: &str, text: &str| {
+        json!({
+            "kind": "thread_handoff", "source_machine": machine, "slug": slug, "title": title, "body": text
+        })
+    };
+    let valid = || handoff("m9", "release", "Release", "ready");
+
+    for auth in [&hub.relay, &hub.human] {
+        let (st, body) = hub.forward(auth, None, valid()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "a handoff without replay headers: {body}");
+    }
+    let (st, body) = hub.forward(&hub.relay, None, handoff("m8", "release", "Release", "ready")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "the machine check comes first: {body}");
+    let long_text = "x".repeat(64 * 1024 + 1);
+    for (body, expected) in [
+        (handoff("m9", "bad slug!", "Release", "ready"), StatusCode::BAD_REQUEST),
+        (handoff("m9", "release", " ", "ready"), StatusCode::BAD_REQUEST),
+        (handoff("m9", "release", "Release", ""), StatusCode::BAD_REQUEST),
+        (handoff("m9", "release", "Release", &long_text), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (st, reply) = hub.forward(&hub.relay, Some("nonce-handoff"), body).await;
+        assert_eq!(st, expected, "{reply}");
+    }
+    assert_eq!(hub.thread_count(), 0);
+
+    let (st, body) = hub.forward(&hub.relay, Some("nonce-handoff"), valid()).await;
+    assert_eq!(st, StatusCode::CREATED, "no refused handoff used the nonce: {body}");
+    let (st, body) = hub.forward(&hub.relay, Some("nonce-handoff"), valid()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    let (st, body) = hub.forward(&hub.relay, None, valid()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a replay without the headers: {body}");
+    assert_eq!(hub.thread_count(), 1);
+}
+
+#[tokio::test]
+async fn s7_f3_forwarded_sender_is_trimmed_and_never_blank() {
+    let hub = ForwardHub::new().await;
+    for (label, auth) in [("human", &hub.human), ("relay", &hub.relay)] {
+        for kind in ["peer_send", "peer_ask"] {
+            let message = |id: &str, from: &str| {
+                json!({
+                    "kind": kind,
+                    "correlation_id": format!("{label}-{kind}-{id}"),
+                    "from": from,
+                    "to": "local@m1",
+                    "text": "hello"
+                })
+            };
+            let (st, body) = hub.forward(auth, None, message("blank", " \t ")).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{label} {kind}: {body}");
+            assert!(hub.take_inbox().await.is_empty());
+
+            let (st, body) = hub.forward(auth, None, message("padded", "  far@m9  ")).await;
+            assert_eq!(st, StatusCode::OK, "{label} {kind}: {body}");
+            let inbox = hub.take_inbox().await;
+            assert_eq!(inbox.len(), 1, "{inbox:?}");
+            assert_eq!(inbox[0]["from"], "far@m9", "{label} {kind}");
+        }
+    }
+}

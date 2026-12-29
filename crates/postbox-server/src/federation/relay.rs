@@ -482,7 +482,7 @@ pub(super) async fn peer_ask(
     let reply_endpoint = match body.reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
             let allow_local = state.federation.allows_local_federation();
-            let valid = validate_endpoint_with(ep, allow_local).map_err(map_text_err)?;
+            let valid = validate_endpoint_with(ep, allow_local).await.map_err(map_text_err)?;
             let registered_match = {
                 let inner = lock_inner(&state).map_err(map_text_err)?;
                 inner

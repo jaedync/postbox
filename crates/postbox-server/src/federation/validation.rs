@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::MutexGuard;
 
 use axum::http::{HeaderMap, StatusCode};
@@ -396,6 +396,15 @@ fn is_blocked_hostname(host: &str) -> bool {
         || lower == "metadata.google.internal"
 }
 
+/// Parse the port of a URL authority: ASCII digits only (`u16::from_str` also takes a leading `+`),
+/// and never port 0.
+pub(super) fn parse_port(raw: &str) -> Option<u16> {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok().filter(|port| *port != 0)
+}
+
 pub(super) fn parse_endpoint_host_port(endpoint: &str) -> Result<(String, u16), (StatusCode, String)> {
     let (default_port, rest) = if let Some(r) = endpoint.strip_prefix("http://") {
         (80u16, r)
@@ -407,39 +416,36 @@ pub(super) fn parse_endpoint_host_port(endpoint: &str) -> Result<(String, u16), 
             "endpoint must start with http:// or https://".into(),
         ));
     };
+    let invalid = |reason: &str| (StatusCode::BAD_REQUEST, reason.to_string());
     let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err((StatusCode::BAD_REQUEST, "endpoint authority is invalid".into()));
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return Err(invalid("endpoint authority is invalid"));
     }
-    if authority.starts_with('[') {
-        let close = authority
-            .find(']')
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "unclosed IPv6 host".into()))?;
-        let host = &authority[1..close];
-        let after = &authority[close + 1..];
-        let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| (StatusCode::BAD_REQUEST, "invalid endpoint port".into()))?
-        } else if after.is_empty() {
-            default_port
-        } else {
-            return Err((StatusCode::BAD_REQUEST, "invalid IPv6 endpoint".into()));
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed
+            .split_once(']')
+            .ok_or_else(|| invalid("unclosed IPv6 host"))?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => parse_port(port).ok_or_else(|| invalid("invalid endpoint port"))?,
+            None if after.is_empty() => default_port,
+            None => return Err(invalid("invalid IPv6 endpoint")),
         };
-        if host.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "empty endpoint host".into()));
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(invalid("an IPv6 endpoint host must be in brackets"));
         }
-        Ok((host.to_string(), port))
-    } else if let Some((host, p)) = authority.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid endpoint port".into()))?;
-        if host.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "empty endpoint host".into()));
-        }
-        Ok((host.to_string(), port))
+        (host, parse_port(port).ok_or_else(|| invalid("invalid endpoint port"))?)
     } else {
-        Ok((authority.to_string(), default_port))
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return Err(invalid("empty endpoint host"));
     }
+    if host.contains(['[', ']']) {
+        return Err(invalid("invalid bracket in endpoint host"));
+    }
+    Ok((host.to_string(), port))
 }
 
 pub(super) fn validate_identifier(raw: &str, field: &str) -> Result<String, (StatusCode, String)> {
@@ -480,7 +486,7 @@ pub(super) fn parse_peer_identity(
     Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m))
 }
 
-pub(super) fn validate_endpoint_with(
+pub(super) async fn validate_endpoint_with(
     endpoint: &str,
     allow_local: bool,
 ) -> Result<String, (StatusCode, String)> {
@@ -494,7 +500,7 @@ pub(super) fn validate_endpoint_with(
     if trimmed.len() > 256
         || trimmed
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#'))
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
     {
         return Err((StatusCode::BAD_REQUEST, "endpoint URL is invalid".into()));
     }
@@ -529,8 +535,8 @@ pub(super) fn validate_endpoint_with(
                 ));
             }
         } else {
-            let addrs: Vec<SocketAddr> = (host.as_str(), port)
-                .to_socket_addrs()
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
                 .map_err(|_| {
                     (
                         StatusCode::FORBIDDEN,

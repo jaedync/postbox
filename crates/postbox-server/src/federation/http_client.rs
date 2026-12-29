@@ -10,6 +10,8 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use super::validation::parse_port;
+
 /// Maximum bytes read from a remote HTTP response (1 MiB) to bound memory usage (H6/M5).
 pub const MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024;
 pub(super) const HEADER_FORWARD_TIMESTAMP: &str = "x-postbox-timestamp";
@@ -56,66 +58,123 @@ pub(super) fn parse_http_url(url: &str) -> Result<(String, u16, String), HttpCli
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if authority.contains('@') || authority.contains('\\') {
+        return Err(HttpClientError::InvalidUrl(
+            "URL authority must not contain credentials or a backslash".into(),
+        ));
+    }
 
     let (host, port) = parse_host_port(authority)?;
-    if host.is_empty() {
-        return Err(HttpClientError::InvalidUrl("empty host".into()));
-    }
     Ok((host, port, path_and_query.to_string()))
 }
 
 fn parse_host_port(authority: &str) -> Result<(String, u16), HttpClientError> {
-    if authority.starts_with('[') {
-        let close = authority
-            .find(']')
-            .ok_or_else(|| HttpClientError::InvalidUrl("unclosed IPv6 host".into()))?;
-        let host = &authority[1..close];
-        let after = &authority[close + 1..];
-        let port = if let Some(port_str) = after.strip_prefix(':') {
-            port_str
-                .parse::<u16>()
-                .map_err(|_| HttpClientError::InvalidUrl("invalid port".into()))?
-        } else {
-            80
+    let invalid = |reason: &str| HttpClientError::InvalidUrl(reason.into());
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| invalid("unclosed IPv6 host"))?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => parse_port(port).ok_or_else(|| invalid("invalid port"))?,
+            None if after.is_empty() => 80,
+            None => return Err(invalid("invalid IPv6 authority")),
         };
-        Ok((host.to_string(), port))
-    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| HttpClientError::InvalidUrl("invalid port".into()))?;
-        Ok((host.to_string(), port))
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(invalid("an IPv6 host must be in brackets"));
+        }
+        (host, parse_port(port).ok_or_else(|| invalid("invalid port"))?)
     } else {
-        Ok((authority.to_string(), 80))
+        (authority, 80)
+    };
+    if host.is_empty() {
+        return Err(invalid("empty host"));
     }
+    if host.contains(['[', ']']) {
+        return Err(invalid("invalid bracket in host"));
+    }
+    Ok((host.to_string(), port))
+}
+
+/// The `host:port` form of a URL authority, with an IPv6 host in brackets.
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn malformed(reason: impl Into<String>) -> HttpClientError {
+    HttpClientError::MalformedResponse(reason.into())
+}
+
+/// Split `raw` at the first CRLF from `pos`: the line before it and the position after it.
+fn take_crlf_line(raw: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+    let rest = raw.get(pos..)?;
+    let len = rest.windows(2).position(|w| w == b"\r\n")?;
+    let next = pos.checked_add(len)?.checked_add(2)?;
+    Some((&rest[..len], next))
 }
 
 pub(super) fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, HttpClientError> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < raw.len() {
-        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(HttpClientError::MalformedResponse(
-                "missing chunk size terminator".into(),
-            ));
-        };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
-            .map_err(|_| HttpClientError::MalformedResponse("non-UTF-8 chunk size".into()))?;
+        let (size_line, data_start) = take_crlf_line(raw, pos)
+            .ok_or_else(|| malformed("missing chunk size terminator"))?;
+        let size_line =
+            std::str::from_utf8(size_line).map_err(|_| malformed("non-UTF-8 chunk size"))?;
         let hex_size = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_size, 16)
-            .map_err(|_| HttpClientError::MalformedResponse(format!("bad chunk size `{hex_size}`")))?;
-        pos += rel_crlf + 2;
+        // `from_str_radix` also takes a leading `+`, which a proxy in front can read differently.
+        if hex_size.is_empty() || !hex_size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(malformed("bad chunk size"));
+        }
+        let size = usize::from_str_radix(hex_size, 16).map_err(|_| malformed("bad chunk size"))?;
         if size == 0 {
-            break;
+            check_chunked_trailers(raw, data_start)?;
+            return Ok(out);
         }
-        if pos + size + 2 > raw.len() {
-            return Err(HttpClientError::MalformedResponse(
-                "truncated chunk body".into(),
-            ));
+        if (out.len() as u64).saturating_add(size as u64) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(malformed(format!(
+                "chunked response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+            )));
         }
-        out.extend_from_slice(&raw[pos..pos + size]);
-        pos += size + 2;
+        let (chunk_end, next_pos) = data_start
+            .checked_add(size)
+            .and_then(|end| Some((end, end.checked_add(2)?)))
+            .ok_or_else(|| malformed("chunk size overflow"))?;
+        if next_pos > raw.len() {
+            return Err(malformed("truncated chunk body"));
+        }
+        if &raw[chunk_end..next_pos] != b"\r\n" {
+            return Err(malformed("missing CRLF after chunk data"));
+        }
+        out.extend_from_slice(&raw[data_start..chunk_end]);
+        pos = next_pos;
     }
-    Ok(out)
+    Err(malformed("missing terminating 0 chunk"))
+}
+
+/// Check the optional trailer lines after the zero chunk. The empty line that ends them must be the
+/// end of the response.
+fn check_chunked_trailers(raw: &[u8], mut pos: usize) -> Result<(), HttpClientError> {
+    loop {
+        let (line, next) = take_crlf_line(raw, pos)
+            .ok_or_else(|| malformed("missing terminating CRLF after zero chunk"))?;
+        if line.is_empty() {
+            return if next == raw.len() {
+                Ok(())
+            } else {
+                Err(malformed("unexpected trailing bytes after chunked terminator"))
+            };
+        }
+        if !std::str::from_utf8(line).is_ok_and(|text| text.contains(':')) {
+            return Err(malformed("malformed chunk trailer line"));
+        }
+        pos = next;
+    }
 }
 
 fn build_http_request(
@@ -124,15 +183,16 @@ fn build_http_request(
     port: u16,
     path: &str,
     bearer_token: Option<&str>,
-    extra_headers: &[(&str, &str)],
+    headers: &[(String, String)],
     body_len: usize,
 ) -> String {
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+    let host = format_host_port(host, port);
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if let Some(tok) = bearer_token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
     let mut has_accept_encoding = false;
-    for (k, v) in extra_headers {
+    for (k, v) in headers {
         if k.eq_ignore_ascii_case("accept-encoding") {
             has_accept_encoding = true;
         }
@@ -291,6 +351,12 @@ async fn http_request_pinned_https(
             "URL must not contain whitespace or control characters".into(),
         ));
     }
+    // `Url::parse` reads a backslash as a slash, so the host can differ from the validated one.
+    if url.contains('\\') {
+        return Err(HttpClientError::InvalidUrl(
+            "URL must not contain a backslash".into(),
+        ));
+    }
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| HttpClientError::InvalidUrl(format!("invalid HTTPS URL: {e}")))?;
     if parsed.scheme() != "https" {
@@ -445,18 +511,13 @@ pub async fn http_request_pinned(
     }
 
     let (host, port, path) = parse_http_url(url)?;
-    let enriched = enrich_forward_headers(method, &path, extra_headers);
-    let enriched_refs: Vec<(&str, &str)> = enriched
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
     let req = build_http_request(
         method,
         &host,
         port,
         &path,
         bearer_token,
-        &enriched_refs,
+        &enrich_forward_headers(method, &path, extra_headers),
         body_bytes.len(),
     );
     let addrs = pinned_addrs.to_vec();
@@ -556,17 +617,12 @@ pub async fn http_request_with_headers(
         port,
         &path,
         bearer_token,
-        extra_headers,
+        &enrich_forward_headers(method, &path, extra_headers),
         body_bytes.len(),
     );
 
     let raw_response = tokio::time::timeout(timeout, async move {
-        let addr = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let mut stream = TcpStream::connect(addr).await?;
+        let mut stream = TcpStream::connect(format_host_port(&host, port)).await?;
         stream.write_all(req.as_bytes()).await?;
         if !body_bytes.is_empty() {
             stream.write_all(&body_bytes).await?;
@@ -652,5 +708,100 @@ mod tests {
             matches!(err, HttpClientError::MalformedResponse(_)),
             "expected MalformedResponse for gzip bomb, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn s7_f1_host_header_brackets_ipv6_hosts() {
+        for (host, expected) in [
+            ("::1", "\r\nHost: [::1]:7740\r\n"),
+            ("127.0.0.1", "\r\nHost: 127.0.0.1:7740\r\n"),
+            ("hub.example.com", "\r\nHost: hub.example.com:7740\r\n"),
+        ] {
+            let req = build_http_request("GET", host, 7740, "/x", None, &[], 0);
+            assert!(req.contains(expected), "{host}: {req}");
+        }
+    }
+
+    /// Answer one request with 200 and return its text.
+    async fn capture_one_request(listener: tokio::net::TcpListener) -> String {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn s7_f1_pinned_request_sends_a_bracketed_ipv6_host_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pinned = listener.local_addr().unwrap();
+        let srv = tokio::spawn(capture_one_request(listener));
+        let resp = http_request_pinned(
+            "GET",
+            "http://[::1]:7740/healthz",
+            &[pinned],
+            None,
+            &[],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        let req = srv.await.unwrap();
+        assert!(req.contains("\r\nhost: [::1]:7740\r\n"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn s7_f1_plain_client_attaches_replay_headers_only_to_federation_forward() {
+        for (path, expected) in [("/api/federation/forward", true), ("/api/peers/send", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(capture_one_request(listener));
+            http_request("POST", &url, None, None, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let req = srv.await.unwrap();
+            for name in [HEADER_FORWARD_TIMESTAMP, HEADER_FORWARD_NONCE] {
+                assert_eq!(req.contains(&format!("\r\n{name}: ")), expected, "{path} {name}: {req}");
+            }
+        }
+
+        // A caller that sets the headers keeps its own values.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/federation/forward", listener.local_addr().unwrap());
+        let srv = tokio::spawn(capture_one_request(listener));
+        http_request_with_headers(
+            "POST",
+            &url,
+            None,
+            &[("X-Postbox-Timestamp", "7"), ("X-Postbox-Nonce", "own")],
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let req = srv.await.unwrap();
+        assert_eq!(req.matches(HEADER_FORWARD_NONCE).count(), 1, "{req}");
+        assert!(req.contains("\r\nx-postbox-nonce: own\r\n"), "{req}");
+        assert!(req.contains("\r\nx-postbox-timestamp: 7\r\n"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn s7_f1_pinned_https_rejects_a_backslash_before_it_connects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pinned = listener.local_addr().unwrap();
+        drop(listener);
+        for url in [
+            r"https://hub.example.com\@evil.example.com/api/peers",
+            r"https://hub.example.com\api/peers",
+        ] {
+            let err = http_request_pinned("GET", url, &[pinned], None, &[], None, Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, HttpClientError::InvalidUrl(_)), "{url}: {err:?}");
+        }
     }
 }

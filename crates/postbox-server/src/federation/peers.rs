@@ -407,10 +407,7 @@ pub(super) async fn register_peer(
                     "only human tokens may register remote peer endpoints".into(),
                 ));
             }
-            Some(validate_endpoint_with(
-                ep,
-                state.federation.allows_local_federation(),
-            )?)
+            Some(validate_endpoint_with(ep, state.federation.allows_local_federation()).await?)
         }
         _ => None,
     };

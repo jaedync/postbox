@@ -31,6 +31,299 @@ fn chunked_decoder_and_url_parser() {
     assert!(parse_http_url("https://example.com/api").is_err());
 }
 
+fn assert_malformed_chunked(raw: &[u8]) {
+    let decoded = decode_chunked_body(raw).map(|body| body.len());
+    assert!(
+        matches!(decoded, Err(HttpClientError::MalformedResponse(_))),
+        "{:?} must be a malformed chunked body, got {decoded:?}",
+        String::from_utf8_lossy(&raw[..raw.len().min(80)])
+    );
+}
+
+#[test]
+fn s7_f1_chunked_decoder_rejects_sizes_that_overflow_the_cursor() {
+    assert_malformed_chunked(b"fffffffffffffffe\r\nabc\r\n0\r\n\r\n");
+    assert_malformed_chunked(b"ffffffffffffffff\r\n");
+    assert_malformed_chunked(b"5\r\nhello\r\nfffffffffffffff0\r\nabc\r\n0\r\n\r\n");
+}
+
+#[test]
+fn s7_f1_chunked_decoder_rejects_bad_sizes_and_missing_framing() {
+    for raw in [
+        b"+5\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"-0\r\n\r\n",
+        b"0x5\r\nhello\r\n0\r\n\r\n",
+        b"\r\nhello\r\n0\r\n\r\n",
+        b";ext=1\r\nhello\r\n0\r\n\r\n",
+        b"5\r\nhelloXX0\r\n\r\n",
+        b"5\r\nhello\r\n",
+        b"",
+        b"0\r\n",
+        b"5\r\nhello\r\n0\r\n",
+        b"5\r\nhello\r\n0\r\nX-Check: 1\r\n",
+        b"5\r\nhello\r\n0\r\nno-colon\r\n\r\n",
+        b"5\r\nhello\r\n0\r\nX-Bad: \xff\r\n\r\n",
+        b"5\r\nhello\r\n0\r\n\r\nextra",
+    ] {
+        assert_malformed_chunked(raw);
+    }
+}
+
+#[test]
+fn s7_f1_chunked_decoder_accepts_extensions_trailers_and_the_size_limit() {
+    for raw in [
+        b"5\r\nhello\r\n0\r\nX-Check: 1\r\n\r\n".as_slice(),
+        b"5;name=value\r\nhello\r\n0;last\r\nX-A: 1\r\nX-B:\r\n\r\n",
+        b"2\r\nhe\r\n3\r\nllo\r\n000\r\n\r\n",
+    ] {
+        assert_eq!(decode_chunked_body(raw).unwrap(), b"hello");
+    }
+    assert_eq!(decode_chunked_body(b"0\r\n\r\n").unwrap(), b"");
+
+    let limit = MAX_HTTP_RESPONSE_BYTES as usize;
+    let chunked = |sizes: &[usize]| {
+        let mut raw = Vec::new();
+        for size in sizes {
+            raw.extend_from_slice(format!("{size:X}\r\n").as_bytes());
+            raw.resize(raw.len() + size, b'A');
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        raw
+    };
+    assert_eq!(decode_chunked_body(&chunked(&[limit - 1, 1])).unwrap().len(), limit);
+    assert_malformed_chunked(&chunked(&[limit + 1]));
+    assert_malformed_chunked(&chunked(&[limit - 1, 2]));
+}
+
+#[test]
+fn s7_f1_property_chunked_decoder_round_trips_and_rejects_every_truncation() {
+    let mut seed: u64 = 0x0dec_0de5_eed5_0001;
+    let mut next = |bound: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % bound
+    };
+    for _ in 0..200 {
+        let mut body = Vec::new();
+        let mut raw = Vec::new();
+        for _ in 0..next(4) {
+            // CR, LF and hex digits in the data must not confuse the framing.
+            let chunk: Vec<u8> = (0..=next(9)).map(|_| b"\r\n0a5;:"[next(7)]).collect();
+            raw.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            raw.extend_from_slice(&chunk);
+            raw.extend_from_slice(b"\r\n");
+            body.extend_from_slice(&chunk);
+        }
+        raw.extend_from_slice(b"0\r\n");
+        for n in 0..next(3) {
+            raw.extend_from_slice(format!("X-T{n}: v\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+
+        assert_eq!(decode_chunked_body(&raw).unwrap(), body);
+        for end in 0..raw.len() {
+            assert_malformed_chunked(&raw[..end]);
+        }
+        // Any one changed byte gives a result and never a panic.
+        let mut changed = raw.clone();
+        let at = next(changed.len());
+        changed[at] = next(256) as u8;
+        let _ = decode_chunked_body(&changed);
+    }
+}
+
+#[test]
+fn s7_f1_http_url_parser_rejects_ambiguous_authorities_and_port_zero() {
+    for url in [
+        r"http://127.0.0.1\evil/x",
+        r"http://127.0.0.1\@93.184.216.34/x",
+        "http://user@127.0.0.1/x",
+        "http://user:pw@127.0.0.1:80/x",
+        "http://127.0.0.1:0/x",
+        "http://127.0.0.1:+80/x",
+        "http://127.0.0.1:/x",
+        "http://:80/x",
+        "http://::1/x",
+        "http://::1:80/x",
+        "http://a[b:80/x",
+        "http://a]b/x",
+        "http://[::1]junk/x",
+        "http://[::1]:0/x",
+        "http://[::1]:+80/x",
+        "http://[::1]:/x",
+        "http://[]:80/x",
+        "http://[[::1]:80/x",
+        "http://[::1]]:80/x",
+        "http://[::1/x",
+    ] {
+        let parsed = parse_http_url(url);
+        assert!(
+            matches!(parsed, Err(HttpClientError::InvalidUrl(_))),
+            "{url} must be an invalid URL, got {parsed:?}"
+        );
+    }
+    for (url, host, port) in [
+        ("http://[::1]/x", "::1", 80),
+        ("http://[::1]:7740/x", "::1", 7740),
+        ("http://localhost/x", "localhost", 80),
+        ("http://127.0.0.1:65535/x", "127.0.0.1", 65535),
+    ] {
+        assert_eq!(
+            parse_http_url(url).unwrap(),
+            (host.to_string(), port, "/x".to_string())
+        );
+    }
+}
+
+#[test]
+fn s7_f2_endpoint_parser_rejects_ambiguous_authorities_and_port_zero_with_400() {
+    use super::validation::parse_endpoint_host_port;
+    use axum::http::StatusCode;
+
+    for endpoint in [
+        "https://93.184.216.34:0",
+        "https://[2606:2800:220:1:248:1893:25c8:1946]:0",
+        "http://127.0.0.1:0",
+        "https://93.184.216.34:+443",
+        "https://93.184.216.34:",
+        r"https://93.184.216.34\foo:443",
+        r"https://127.0.0.1\@93.184.216.34:443",
+        r"https://hub.example.com\foo",
+        "https://user@93.184.216.34",
+        "https://",
+        "https://:443",
+        "https://::1:443",
+        "https://a[b:443",
+        "https://a]b",
+        "https://[]:443",
+        "https://[[::1]:443",
+        "https://[::1]]:443",
+        "https://[::1]junk",
+    ] {
+        let parsed = parse_endpoint_host_port(endpoint).map_err(|(status, _)| status);
+        assert_eq!(parsed, Err(StatusCode::BAD_REQUEST), "{endpoint}");
+    }
+    for (endpoint, host, port) in [
+        ("https://hub.example.com", "hub.example.com", 443),
+        ("https://hub.example.com:8443/base", "hub.example.com", 8443),
+        ("http://127.0.0.1", "127.0.0.1", 80),
+        ("https://[::1]", "::1", 443),
+        ("https://[::1]:7740", "::1", 7740),
+    ] {
+        assert_eq!(
+            parse_endpoint_host_port(endpoint).unwrap(),
+            (host.to_string(), port)
+        );
+    }
+}
+
+/// The only thread of the blocking pool is busy, so an async DNS lookup cannot finish in the first
+/// poll. A lookup that blocks the async worker does finish in it, and stalls every other request.
+#[test]
+fn s7_f2_endpoint_dns_lookup_does_not_block_the_async_worker() {
+    use axum::{extract::State, http::{HeaderMap, StatusCode}, Json};
+    use postbox_store::Store;
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, token) = store.issue_scoped_token("human", "owner", "owner", 1).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let body = serde_json::json!({
+        "peer": "ghost@remote",
+        "endpoint": "https://postbox-hub.invalid:7740"
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let state = AppState::new(store);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.await.unwrap();
+
+        let mut registration = std::pin::pin!(peers::register_peer(
+            State(state.clone()),
+            CachedAuth(None),
+            headers,
+            Json(serde_json::from_value(body).unwrap()),
+        ));
+        let waits = poll_fn(|cx| Poll::Ready(registration.as_mut().poll(cx).is_pending())).await;
+        release_tx.send(()).unwrap();
+        busy.await.unwrap();
+        assert!(waits, "the DNS lookup of an endpoint must not block the async worker");
+
+        let Err((status, message)) = registration.await else {
+            panic!("a hostname without an address must fail closed");
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(message, "endpoint hostname could not be resolved");
+    });
+}
+
+#[tokio::test]
+async fn s7_f3_forwarded_ask_keeps_the_trimmed_sender_and_id_in_its_reply_route() {
+    use axum::{extract::State, http::HeaderMap, Json};
+    use postbox_store::Store;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, human) = store.issue_scoped_token("human", "owner", "owner", 1).unwrap();
+    let (_, relay) = store.issue_scoped_token("relay", "m9", "relay-m9", 1).unwrap();
+    let state = AppState::new(store);
+    state.federation.set_allow_local_federation(true);
+    let bearer = |token: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    };
+    for peer in [
+        serde_json::json!({ "peer": "local@m1" }),
+        serde_json::json!({ "peer": "far@m9", "endpoint": "http://127.0.0.1:19991" }),
+    ] {
+        let _ = peers::register_peer(
+            State(state.clone()),
+            CachedAuth(None),
+            bearer(&human),
+            Json(serde_json::from_value(peer).unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+
+    for (token, id) in [(&human, "route-human"), (&relay, "route-relay")] {
+        let ask = serde_json::json!({
+            "kind": "peer_ask",
+            "correlation_id": format!("  {id}\t"),
+            "from": "  far@m9  ",
+            "to": "local@m1",
+            "text": "status?"
+        });
+        let _ = super::forward::federation_forward(
+            State(state.clone()),
+            bearer(token),
+            Json(serde_json::from_value(ask).unwrap()),
+        )
+        .await
+        .unwrap();
+        let inner = state.federation.inner.lock().unwrap();
+        let route = inner
+            .pending_remote_replies
+            .get(id)
+            .unwrap_or_else(|| panic!("no reply route for the trimmed id {id}"));
+        assert_eq!(route.reply_to_peer, "far@m9");
+    }
+}
+
 #[tokio::test]
 async fn forum_notification_checks_the_heartbeat_age_before_the_next_sweep() {
     use axum::{body::Bytes, extract::State, http::HeaderMap};
