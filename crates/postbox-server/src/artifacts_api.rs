@@ -770,12 +770,26 @@ async fn post_answers(
                     .map_err(map_artifact_err)?;
                 let fetched = store.get_artifact(&id, None).map_err(map_artifact_err)?;
                 let thread_id = fetched.artifact.thread_id;
+                let consent = match form_consent(&fetched.revision.payload, &stored.answers) {
+                    FormConsent::Approved if !stored.unanswered.is_empty() => {
+                        FormConsent::NoConsent
+                    }
+                    decision => decision,
+                };
                 let mut completion = None;
                 let before = match thread_id.as_deref() {
                     Some(tid) if matches!(principal, Principal::Human { .. }) => {
                         match store.get_thread(tid) {
                             Ok(thread) => Some(thread),
-                            Err(StoreError::ThreadNotFound(_)) => None,
+                            Err(StoreError::ThreadNotFound(_)) => {
+                                if consent != FormConsent::Approved && store
+                                    .revoke_trashed_form_approval(tid, &stored, &principal, at)
+                                    .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                                {
+                                    gate_decision = GateDecision::Withdrawn;
+                                }
+                                None
+                            }
                             Err(e) => {
                                 return Err(err_json(
                                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -798,12 +812,6 @@ async fn post_answers(
                     // the gate opened. Consent requires a complete, revision-bound answer with
                     // `true` on every confirm field. Every other in-scope answer closes the gate as a
                     // plain answer or a decline. Out-of-scope answers leave the gate pending.
-                    let consent = match form_consent(payload, &stored.answers) {
-                        FormConsent::Approved if !stored.unanswered.is_empty() => {
-                            FormConsent::NoConsent
-                        }
-                        decision => decision,
-                    };
                     let gate_pending = before_thread.record.approval.pending;
                     let in_scope = store
                         .answer_in_gate_scope(

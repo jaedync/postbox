@@ -414,6 +414,7 @@ impl Store {
                 artifact_id
             ],
         )?;
+        crate::delivery::sync_after_form_visibility_change(&tx, artifact_id)?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'trash_artifact',?3)",
             params![
@@ -459,6 +460,7 @@ impl Store {
             "UPDATE artifacts SET trashed_at = NULL, purge_at = NULL, trashed_by = NULL, updated_at = ?1 WHERE id = ?2",
             params![now as i64, artifact_id],
         )?;
+        crate::delivery::sync_after_form_visibility_change(&tx, artifact_id)?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'restore_artifact',?3)",
             params![now as i64, actor, format!("artifact_id={artifact_id}")],
@@ -493,7 +495,13 @@ impl Store {
         let _ = transition_trash_state(&current, TrashCommand::Purge { force })?;
 
         delete_artifact_fts(&tx, artifact_id)?;
-        tx.execute("DELETE FROM artifacts WHERE id = ?1", params![artifact_id])?;
+        let form_thread: Option<String> = tx.query_row(
+            "DELETE FROM artifacts WHERE id = ?1 RETURNING CASE WHEN kind = 'form' THEN thread_id END",
+            params![artifact_id], |r| r.get(0),
+        )?;
+        if let Some(tid) = form_thread {
+            crate::delivery::sync_live_row(&tx, &tid)?;
+        }
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'purge_artifact',?3)",
             params![

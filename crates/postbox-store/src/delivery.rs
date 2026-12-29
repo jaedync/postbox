@@ -31,6 +31,22 @@ CREATE TABLE IF NOT EXISTS form_deliveries (
     picked_up_by_handle TEXT,
     updated_at INTEGER NOT NULL
 );
+-- A rollback binary still reads one row per thread from form_deliveries.
+CREATE TABLE IF NOT EXISTS form_delivery_receipts (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    server_rev INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    answered_at INTEGER,
+    delivered_at INTEGER,
+    delivered_to TEXT,
+    delivered_to_handle TEXT,
+    picked_up_at INTEGER,
+    picked_up_by TEXT,
+    picked_up_by_handle TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, artifact_id)
+);
 -- Decision scope of the current human approval gate of a thread.
 -- answer_floor: MAX(artifact_form_answers.id) when the gate opened (agent_ask_human).
 -- approved_artifact_id/rev: the form version whose answer gave consent, if any.
@@ -278,6 +294,44 @@ pub fn transition_delivery(
     })
 }
 
+// Old databases can have delivery rows for purged parents. Leave those rows in
+// place for rollback. An older binary can also advance a receipt during rollback.
+const RECEIPT_SOURCE: &str = "FROM form_deliveries d
+    WHERE EXISTS (SELECT 1 FROM threads WHERE id = d.thread_id)
+      AND EXISTS (SELECT 1 FROM artifacts WHERE id = d.artifact_id)";
+const NEEDS_RECEIPT: &str = "NOT EXISTS (
+    SELECT 1 FROM form_delivery_receipts r
+    WHERE r.thread_id = d.thread_id AND r.artifact_id = d.artifact_id
+      AND (r.server_rev > d.server_rev OR (r.server_rev = d.server_rev AND (
+        r.stage = d.stage OR r.stage = 'picked_up' OR d.stage = 'waiting_human'
+        OR (r.stage = 'delivered' AND d.stage = 'sent'))))
+)";
+
+fn copy_receipts(conn: &Connection, thread_id: Option<&str>) -> rusqlite::Result<()> {
+    if thread_id.is_none() {
+        // An old binary can record a direct pickup after a switch. Keep the
+        // earlier delivery to another agent on that exact answer.
+        conn.execute(
+            "UPDATE form_deliveries AS d SET delivered_at = r.delivered_at,
+                delivered_to = r.delivered_to, delivered_to_handle = r.delivered_to_handle,
+                updated_at = MAX(d.updated_at, r.updated_at)
+             FROM form_delivery_receipts r
+             WHERE d.thread_id = r.thread_id AND d.artifact_id = r.artifact_id
+               AND d.server_rev = r.server_rev AND d.stage = 'picked_up' AND r.stage = 'delivered'",
+            [],
+        )?;
+    }
+    // Legacy ALTER TABLE migrations placed server_rev last. Never rely on column order.
+    const COLUMNS: &str = "thread_id, artifact_id, server_rev, stage, answered_at, delivered_at,
+        delivered_to, delivered_to_handle, picked_up_at, picked_up_by, picked_up_by_handle, updated_at";
+    let filter = if thread_id.is_some() { "d.thread_id = ?1" } else { NEEDS_RECEIPT };
+    conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO form_delivery_receipts ({COLUMNS})
+         SELECT {COLUMNS} {RECEIPT_SOURCE} AND {filter}"
+    ))?.execute(rusqlite::params_from_iter(thread_id))?;
+    Ok(())
+}
+
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(FORM_DELIVERIES_SCHEMA)?;
     let versioned = |c: &Connection| -> rusqlite::Result<bool> {
@@ -287,7 +341,22 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             |row| row.get(0),
         )
     };
-    if versioned(conn)? {
+    // A previous binary can switch the live form without projecting its receipt.
+    // Restrict repair to existing rows so the rollback table keeps its row count.
+    let stale = format!(
+        "SELECT d.thread_id FROM form_deliveries d JOIN threads t ON t.id = d.thread_id
+         JOIN artifacts a ON a.id = (SELECT id FROM artifacts WHERE thread_id = d.thread_id {LIVE_FORM_ORDER})
+         LEFT JOIN form_delivery_receipts r ON r.thread_id = d.thread_id AND r.artifact_id = a.id
+         WHERE d.artifact_id != a.id OR d.server_rev != a.server_rev
+            OR (d.stage, d.delivered_at, d.delivered_to, d.delivered_to_handle,
+                d.picked_up_at, d.picked_up_by, d.picked_up_by_handle, d.updated_at)
+               IS NOT (r.stage, r.delivered_at, r.delivered_to, r.delivered_to_handle,
+                       r.picked_up_at, r.picked_up_by, r.picked_up_by_handle, r.updated_at)"
+    );
+    if versioned(conn)? && !conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {RECEIPT_SOURCE} AND {NEEDS_RECEIPT}) OR EXISTS({stale})"),
+        [], |row| row.get::<_, bool>(0),
+    )? {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -302,6 +371,13 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
                  SELECT COUNT(*) FROM artifact_form_answers fa WHERE fa.artifact_id = d.artifact_id
              );",
         )?;
+    }
+    copy_receipts(&tx, None)?;
+    let changed = tx.prepare(&stale)?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for tid in changed {
+        sync_live_row(&tx, &tid)?;
     }
     tx.commit()?;
     Ok(())
@@ -459,7 +535,7 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
         };
         let fa_created_at = fa_created_at_raw.max(0) as u64;
 
-        // Verify no `agent_ask_human` command was issued after this answer.
+        // The audit clock cannot order an answer and a new request in the same second.
         let asked_after_answer: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -467,7 +543,7 @@ pub fn backfill_answered_forms(conn: &Connection) -> Result<usize, StoreError> {
                     WHERE thread_id = ?1
                       AND action = 'command'
                       AND detail LIKE '%\"agent_ask_human\"%'
-                      AND at > ?2
+                      AND at >= ?2
                  )",
                 params![cand.thread_id, fa_created_at_raw],
                 |r| r.get(0),
@@ -582,8 +658,31 @@ pub(crate) fn sync_form_delivery_on_conn(
     Ok(())
 }
 
-/// Only an exact match can supply delivery provenance. For a new version,
-/// a restored form or an unversioned legacy row, start from the stored facts.
+/// A visibility change can select a different form without a publish or answer.
+/// If no form remains live, keep the last row for rollback and legacy backfill.
+pub(crate) fn sync_after_form_visibility_change(
+    conn: &Connection,
+    artifact_id: &str,
+) -> rusqlite::Result<()> {
+    let thread_id: Option<String> = conn.query_row(
+        "SELECT thread_id FROM artifacts WHERE id = ?1 AND kind = 'form'",
+        [artifact_id], |r| r.get(0),
+    ).optional()?.flatten();
+    if let Some(tid) = thread_id {
+        sync_live_row(conn, &tid)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_live_row(conn: &Connection, tid: &str) -> rusqlite::Result<()> {
+    if let Some(rec) = load_record(conn, tid)? {
+        upsert_record(conn, &rec)?;
+    }
+    Ok(())
+}
+
+/// Only an exact match can supply delivery provenance. For a new version
+/// or an unversioned legacy row, derive the stage from the stored answer.
 fn load_record(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<DeliveryRecord>> {
     conn.prepare_cached(&format!(
         "SELECT a.id, a.server_rev, d.stage, d.answered_at, d.delivered_at,
@@ -591,7 +690,7 @@ fn load_record(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<De
                     d.picked_up_by_handle, d.updated_at, a.updated_at, fa.created_at
              FROM (SELECT id, current_rev, server_rev, updated_at FROM artifacts
                    WHERE thread_id = ?1 {LIVE_FORM_ORDER}) a
-             LEFT JOIN form_deliveries d ON d.thread_id = ?1
+             LEFT JOIN form_delivery_receipts d ON d.thread_id = ?1
                 AND d.artifact_id = a.id AND d.server_rev = a.server_rev
              LEFT JOIN artifact_form_answers fa ON fa.artifact_id = a.id
                 AND fa.artifact_rev = a.current_rev AND fa.server_rev = a.server_rev
@@ -671,7 +770,7 @@ fn upsert_record(conn: &Connection, rec: &DeliveryRecord) -> rusqlite::Result<()
             rec.server_rev,
         ],
     )?;
-    Ok(())
+    copy_receipts(conn, Some(&rec.thread_id))
 }
 
 impl Store {
@@ -1146,6 +1245,175 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    fn add_second_form(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO artifacts(id, slug, title, kind, private, current_rev, server_rev, thread_id, author, via, created_at, updated_at)
+             VALUES('b', 'b', 'New form', 'form', 1, 1, 0, 't', 'owner', 'human', 110, 110);
+             INSERT INTO artifact_revisions(artifact_id, rev, title, body_text, payload_json, content_hash, author, via, created_at, private)
+             VALUES('b', 1, 'New form', '', '{}', 'hash', 'owner', 'human', 110, 1);",
+        ).unwrap();
+        sync_form_delivery_on_conn(conn, "t", "b").unwrap();
+    }
+
+    #[test]
+    fn receipt_reconciliation_old_pickup_preserves_first_delivery_and_owner() {
+        for prior_pickup in [false, true] {
+            let mut store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+            seed_legacy_answered_form(&store.conn, "t", "a", "{}", "{}", 100, None);
+            store.mark_delivery_delivered("t", "a", 1, "alice", "reader", 101).unwrap();
+            if prior_pickup {
+                store.mark_delivery_picked_up("t", "bob", "worker", 102).unwrap();
+            }
+            let conn = &store.conn;
+            add_second_form(conn);
+            // A rollback binary reconstructs A from its answer, then records a direct pickup.
+            conn.execute_batch(
+                "UPDATE artifacts SET trashed_at = 111 WHERE id = 'b';
+                 UPDATE form_deliveries SET artifact_id='a', server_rev=1, stage='picked_up',
+                    answered_at=100, picked_up_by='carol', picked_up_by_handle='other',
+                    picked_up_at=112, updated_at=112 WHERE thread_id='t';",
+            ).unwrap();
+            init_schema(conn).unwrap();
+            let rec = load_record(conn, "t").unwrap().unwrap();
+            assert_eq!(rec.delivered_to.as_deref(), Some("alice"));
+            assert_eq!(rec.delivered_to_handle.as_deref(), Some("reader"));
+            assert_eq!(rec.delivered_at, Some(101));
+            let owner = if prior_pickup { "bob" } else { "carol" };
+            assert_eq!(rec.picked_up_by.as_deref(), Some(owner));
+            let row: (String, String) = conn.query_row(
+                "SELECT delivered_to, picked_up_by FROM form_deliveries WHERE thread_id='t'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(row, ("alice".to_owned(), owner.to_owned()));
+        }
+    }
+
+    #[test]
+    fn receipt_reconciliation_direct_purge_projects_the_remaining_form() {
+        let mut store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        seed_legacy_answered_form(&store.conn, "t", "a", "{}", "{}", 100, None);
+        store.mark_delivery_picked_up("t", "bob", "worker", 101).unwrap();
+        let row = legacy_row(&store.conn);
+        add_second_form(&store.conn);
+        store.purge_artifact("b", true, "owner", 112).unwrap();
+        assert_eq!(legacy_row(&store.conn), row);
+    }
+
+    #[test]
+    fn receipt_regression_rollback_switch_reconciles_the_live_row_on_upgrade() {
+        let store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        let conn = &store.conn;
+        seed_legacy_answered_form(conn, "t", "a", "{}", "{}", 100, None);
+        sync_form_delivery_on_conn(conn, "t", "a").unwrap();
+        let first = legacy_row(conn);
+        add_second_form(conn);
+        // A rollback binary changes visibility without synchronizing the live row.
+        conn.execute_batch("UPDATE artifacts SET trashed_at = 111 WHERE id = 'b';").unwrap();
+        init_schema(conn).unwrap();
+        assert_eq!(legacy_row(conn), first);
+        conn.execute_batch("UPDATE form_deliveries SET stage='picked_up', picked_up_by='worker',
+            picked_up_by_handle='reader', picked_up_at=112, updated_at=112 WHERE thread_id='t';").unwrap();
+        init_schema(conn).unwrap();
+        let after = load_record(conn, "t").unwrap().unwrap();
+        assert_eq!(after.picked_up_by.as_deref(), Some("worker"));
+        assert_eq!(after.stage, DeliveryStage::PickedUp);
+    }
+
+    #[test]
+    fn receipt_regression_inactive_form_still_reserves_its_agent_handle() {
+        let mut store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        seed_legacy_answered_form(&store.conn, "t", "a", "{}", "{}", 100, None);
+        let pid = "tok::reader-1111@host-a";
+        let handle = store.upsert_agent_handle(pid, None, 101).unwrap();
+        store.mark_delivery_delivered("t", "a", 1, pid, &handle, 102).unwrap();
+        add_second_form(&store.conn);
+        assert!(!crate::forum::is_handle_unreferenced_on_conn(&store.conn, pid, &handle).unwrap());
+        assert_eq!(store.prune_unreferenced_ephemeral_handles(&Default::default(), 1, 200).unwrap(), 0);
+        store.trash_artifact("b", "owner", 201, 3600).unwrap();
+        let restored = load_record(&store.conn, "t").unwrap().unwrap();
+        assert_eq!(restored.stage, DeliveryStage::Delivered);
+        assert_eq!(restored.delivered_to_handle, Some(handle));
+    }
+
+    fn legacy_row(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT json_array(thread_id, artifact_id, server_rev, stage, answered_at, delivered_at,
+                    delivered_to, delivered_to_handle, picked_up_at, picked_up_by, picked_up_by_handle, updated_at)
+             FROM form_deliveries WHERE thread_id = 't'",
+            [],
+            |r| r.get(0),
+        ).unwrap()
+    }
+
+    #[test]
+    fn receipt_regression_switch_preserves_delivery_and_pickup_through_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("switch.db");
+        let mut store = Store::open(&db, postbox_core::Config::default()).unwrap();
+        seed_legacy_answered_form(&store.conn, "t", "a", "{}", "{}", 100, None);
+        store.mark_delivery_delivered("t", "a", 1, "first", "reader", 101).unwrap();
+        store.mark_delivery_picked_up("t", "second", "worker", 102).unwrap();
+        let first = load_record(&store.conn, "t").unwrap().unwrap();
+        let row = legacy_row(&store.conn);
+        add_second_form(&store.conn);
+        let second = legacy_row(&store.conn);
+        assert_ne!(row, second);
+        drop(store);
+        let mut store = Store::open(&db, postbox_core::Config::default()).unwrap();
+        store.trash_artifact("b", "owner", 111, 3600).unwrap();
+        assert_eq!(load_record(&store.conn, "t").unwrap(), Some(first));
+        assert_eq!(legacy_row(&store.conn), row);
+        store.restore_artifact("b", "owner", 112).unwrap();
+        assert_eq!(legacy_row(&store.conn), second);
+        assert_eq!(store.conn.query_row("SELECT COUNT(*) FROM form_deliveries", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn receipt_regression_migrates_legacy_rows_once_without_changing_the_rollback_table() {
+        let store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        let conn = &store.conn;
+        seed_legacy_answered_form(conn, "t", "a", "{}", "{}", 100, None);
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS form_delivery_receipts;
+             INSERT INTO form_deliveries(thread_id, artifact_id, server_rev, stage, answered_at,
+                 delivered_at, delivered_to, delivered_to_handle, picked_up_at, picked_up_by, picked_up_by_handle, updated_at)
+             VALUES('t', 'a', 1, 'picked_up', 100, 101, 'first', 'reader', 102, 'second', 'worker', 102);",
+        ).unwrap();
+        let row = legacy_row(conn);
+        for _ in 0..2 {
+            init_schema(conn).unwrap();
+            let columns: String = conn.query_row(
+                "SELECT group_concat(name || ':' || pk, ',' ORDER BY cid) FROM pragma_table_info('form_deliveries')",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(columns, "thread_id:1,artifact_id:0,server_rev:0,stage:0,answered_at:0,delivered_at:0,delivered_to:0,delivered_to_handle:0,picked_up_at:0,picked_up_by:0,picked_up_by_handle:0,updated_at:0");
+            assert_eq!(legacy_row(conn), row);
+            let (count, receipt): (i64, String) = conn.query_row(
+                "SELECT COUNT(*), json_array(thread_id, artifact_id, server_rev, stage, answered_at, delivered_at,
+                    delivered_to, delivered_to_handle, picked_up_at, picked_up_by, picked_up_by_handle, updated_at)
+                 FROM form_delivery_receipts", [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(receipt, row);
+        }
+    }
+
+    #[test]
+    fn receipt_regression_legacy_reask_at_the_answer_second_stays_pending() {
+        let store = Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        seed_legacy_answered_form(&store.conn, "t", "a",
+            r#"{"fields":[{"type":"confirm","id":"go","label":"Go?"}]}"#, r#"{"go":true}"#, 100, None);
+        store.conn.execute_batch(
+            r#"INSERT INTO audit(at, thread_id, via, actor, action, detail)
+               VALUES(100, 't', 'agent', 'worker', 'command', '{"cmd":"agent_ask_human"}')"#,
+        ).unwrap();
+        assert_eq!(backfill_answered_forms(&store.conn).unwrap(), 1);
+        let record = store.get_thread("t").unwrap().record;
+        assert!(record.approval.pending);
+        assert_eq!(record.approval.approved_by, None);
+        assert_eq!(record.state, ThreadState::Inbox);
     }
 
     #[test]

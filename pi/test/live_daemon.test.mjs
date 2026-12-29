@@ -196,9 +196,7 @@ test("live postbox daemon: Unix RPC <10 ms, durable HTTP workflow, SSE delivery,
   const pingMedian = percentile(pingSamples, 50);
   const pingP95 = percentile(pingSamples, 95);
 
-  const askReplySamples = [];
-  for (let i = 0; i < 10; i += 1) {
-    const t0 = performance.now();
+  async function askReply(i) {
     const askPromise = clientA.ask({
       from: "agent-a",
       to: "agent-b",
@@ -217,9 +215,15 @@ test("live postbox daemon: Unix RPC <10 ms, durable HTTP workflow, SSE delivery,
     assert.ok(askMsg, "responder must receive ask message");
     await clientB.reply({ askId: askMsg.ask_id, from: "agent-b", text: `ack-${i}` });
     const askResp = await askPromise;
-    const dt = performance.now() - t0;
     assert.equal(askResp.reply, `ack-${i}`);
-    askReplySamples.push(dt);
+  }
+
+  await askReply("warmup"); // Initialize the SQLite WAL before timing requests.
+  const askReplySamples = [];
+  for (let i = 0; i < 10; i += 1) {
+    const t0 = performance.now();
+    await askReply(i);
+    askReplySamples.push(performance.now() - t0);
   }
   const askMedian = percentile(askReplySamples, 50);
   const askP95 = percentile(askReplySamples, 95);
