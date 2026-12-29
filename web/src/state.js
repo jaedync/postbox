@@ -47,6 +47,71 @@ export function acceptsTimeline(expected, latest, messages) {
     messages.length >= (latest.messages?.length ?? 0);
 }
 
+const NO_REFRESH = Object.freeze({ tag: 'Idle' });
+
+/**
+ * The refresh that follows live events: Idle, Scheduled (its timer runs) or HeldBySubmit (a form answer is on its way,
+ * and a new list would take its form away). `scope.activity`: the agents and their activity change too.
+ */
+export function transitionLiveRefresh(refresh, event) {
+  const scope = { activity: Boolean(refresh.scope?.activity || event.activity) };
+  switch (event.type) {
+    case 'CHANGED':
+      return { tag: event.submitting ? 'HeldBySubmit' : 'Scheduled', scope };
+    case 'DUE':
+      if (refresh.tag !== 'Scheduled') return refresh;
+      return event.submitting ? { tag: 'HeldBySubmit', scope } : NO_REFRESH;
+    // A new list covers the events before it.
+    case 'LIST_STARTED':
+      return refresh.tag === 'Scheduled' ? NO_REFRESH : refresh;
+    // The answer to a list came during a submit, so the page dropped it.
+    case 'LIST_DROPPED':
+      return { tag: 'HeldBySubmit', scope };
+    case 'SUBMITS_ENDED':
+      return refresh.tag === 'HeldBySubmit' ? NO_REFRESH : refresh;
+    case 'STOPPED':
+      return NO_REFRESH;
+    default:
+      throw new Error(`Unknown live refresh event: ${event.type}`);
+  }
+}
+
+const LIVE_REFRESH_MS = 120;
+
+/** One timer collects the live events of a moment. `run` gets the scope of all of them. */
+export function createLiveRefresh({
+  isSubmitting,
+  run,
+  setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+}) {
+  let refresh = NO_REFRESH;
+  let timer = null;
+  /** Returns the scope that the caller must refresh now, or null. */
+  function move(event) {
+    const before = refresh;
+    refresh = transitionLiveRefresh(before, event);
+    if (refresh.tag === 'Scheduled') timer ??= setTimer(due, LIVE_REFRESH_MS);
+    else if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+    return refresh.tag === 'Idle' && before.tag !== 'Idle' ? before.scope : null;
+  }
+  function due() {
+    timer = null;
+    const scope = move({ type: 'DUE', submitting: isSubmitting() });
+    if (scope) run(scope);
+  }
+  return {
+    changed: (activity) => void move({ type: 'CHANGED', activity, submitting: isSubmitting() }),
+    listStarted: () => move({ type: 'LIST_STARTED' }),
+    listDropped: (activity) => void move({ type: 'LIST_DROPPED', activity }),
+    submitsEnded: () => move({ type: 'SUBMITS_ENDED' }),
+    stop: () => void move({ type: 'STOPPED' }),
+  };
+}
+
 export function viewportForWidth(width = 768) {
   return width >= 1024 ? "split" : width >= 768 ? "tablet" : "phone";
 }

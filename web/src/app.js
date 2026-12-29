@@ -57,6 +57,7 @@ import {
   formatDeliveryStatus,
   heldThreadId,
   hasUnreadMail,
+  createLiveRefresh,
   isBulkSelecting,
   isHumanViewer,
   isSignedOut,
@@ -909,7 +910,7 @@ const passwordSettings = createPasswordSettings({
 });
 // A new list waits for these answers, because it would replace their forms. Each session has its own set.
 let formSubmitsInFlight = new Set();
-let pendingSseRefresh = false;
+const liveRefresh = createLiveRefresh({ isSubmitting: () => formSubmitsInFlight.size > 0, run: runLiveRefresh });
 let threadsLoadedOnce = false;
 const listWaiters = [];
 const FIRST_LIST_LIMIT_MS = 800;
@@ -921,7 +922,6 @@ const firstList = () => threadsLoadedOnce ? null : new Promise(done => {
 const RESUME_DEBOUNCE_MS = 1500;
 // Past this, a returning page reloads its lists even when the stream looks healthy.
 const RESUME_REFRESH_AFTER_MS = 3000;
-let pendingSseNeedsActivity = false;
 const scrollMemory = new Map();
 let pendingScrollRestore = null;
 
@@ -2347,11 +2347,10 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
   if (state.sync.tag === 'AuthRequired') return;
   if (!live) listReads.discard();
   // This request already covers events received before it started.
-  if (sseRefreshTimer !== null) {
-    window.clearTimeout(sseRefreshTimer);
-    sseRefreshTimer = null;
-    withFleet ||= sseRefreshNeedsActivity;
-    sseRefreshNeedsActivity = false;
+  const covered = liveRefresh.listStarted();
+  if (covered) {
+    withFleet ||= covered.activity;
+    refreshOpenContent();
   }
   const read = listReads.start();
   listRetry.started();
@@ -2370,7 +2369,7 @@ async function refreshThreads({ withFleet = true, live = false } = {}) {
       if (postLink.target === target && extra?.id === target.threadId && extra.trashed_at == null) rows.push(extra);
     }
     if (formSubmitsInFlight.size > 0) {
-      pendingSseRefresh = true;
+      liveRefresh.listDropped(withFleet);
       return;
     }
     const newest = read.isNewest();
@@ -2492,37 +2491,25 @@ async function loadAdminConsoleData() {
   if (state.view.tag === "Settings") renderSettingsAdminSlots();
 }
 
-let sseRefreshTimer = null;
-let sseRefreshNeedsActivity = false;
-
 function scheduleSseRefresh(needsActivity) {
-  if (state.sync.tag === 'AuthRequired') return;
-  if (needsActivity) sseRefreshNeedsActivity = true;
-  if (formSubmitsInFlight.size > 0) {
-    pendingSseRefresh = true;
-    if (needsActivity) pendingSseNeedsActivity = true;
-    return;
+  if (state.sync.tag !== 'AuthRequired') liveRefresh.changed(needsActivity);
+}
+
+function runLiveRefresh({ activity }) {
+  // Coalesce peer updates with the thread burst. The fleet stays independent of a slow thread fetch.
+  const includeActivity = activity || state.view.tag === "Agents";
+  void refreshThreads({ withFleet: !includeActivity, live: true });
+  refreshOpenContent();
+  if (includeActivity) {
+    void refreshPeers();
+    void refreshActivity();
   }
-  if (sseRefreshTimer !== null) return;
-  sseRefreshTimer = window.setTimeout(() => {
-    sseRefreshTimer = null;
-    if (formSubmitsInFlight.size > 0) {
-      pendingSseRefresh = true;
-      if (sseRefreshNeedsActivity) pendingSseNeedsActivity = true;
-      sseRefreshNeedsActivity = false;
-      return;
-    }
-    // Coalesce peer updates with the thread burst. The fleet stays independent of a slow thread fetch.
-    const includeActivity = sseRefreshNeedsActivity || state.view.tag === "Agents";
-    sseRefreshNeedsActivity = false;
-    void refreshThreads({ withFleet: !includeActivity, live: true });
-    void refreshOpenFile();
-    if (state.view.tag === "Library") void library?.refresh();
-    if (includeActivity) {
-      void refreshPeers();
-      void refreshActivity();
-    }
-  }, 120);
+}
+
+/** The list of topics does not refresh the library, nor a file that is open without its thread. */
+function refreshOpenContent() {
+  void refreshOpenFile();
+  if (state.view.tag === "Library") void library?.refresh();
 }
 
 let offlineVersionCheckTimer = null;
@@ -2531,11 +2518,10 @@ function stopEvents() {
   unsubscribeEvents?.();
   unsubscribeEvents = null;
   listRetry.stop();
-  window.clearTimeout(sseRefreshTimer);
+  liveRefresh.stop();
   window.clearTimeout(offlineVersionCheckTimer);
   window.clearTimeout(highlightAgentTimer);
-  sseRefreshTimer = offlineVersionCheckTimer = highlightAgentTimer = null;
-  pendingSseRefresh = pendingSseNeedsActivity = sseRefreshNeedsActivity = false;
+  offlineVersionCheckTimer = highlightAgentTimer = null;
   // Its timer is gone, so nothing else ends the highlight.
   if (state.highlightedAgent !== null) dispatch({ type: "HIGHLIGHT_AGENT", handle: null });
 }
@@ -3396,9 +3382,9 @@ async function submitDecision(thread, artifact, payload) {
   } finally {
     inFlight.delete(thread.id);
     if (inFlight === formSubmitsInFlight && !inFlight.size) {
-      pendingSseRefresh = false;
-      pendingSseNeedsActivity = false;
+      const held = liveRefresh.submitsEnded();
       void refreshThreads();
+      if (held) refreshOpenContent();
     }
   }
 }
