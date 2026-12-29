@@ -359,9 +359,7 @@ impl LivenessEngine {
         timeout_ms: u64,
     ) -> Result<oneshot::Receiver<AskResolution>, RegisterAskError> {
         let mut inner = self.inner.lock().expect("liveness mutex poisoned");
-        if let Some(existing) = inner.asks.get(&ask_id)
-            && matches!(existing.lifecycle, AskLifecycle::Pending { .. })
-        {
+        if inner.asks.contains_key(&ask_id) {
             return Err(RegisterAskError::DuplicateAskId);
         }
 
@@ -410,12 +408,12 @@ impl LivenessEngine {
     }
 
     /// Record a terminal `Replied` outcome for an inbound remote ask whose reply was forwarded.
-    pub(crate) fn record_remote_replied(&self, ask_id: &str, reply: &str, at: u64) {
+    /// Returns `false` without mutating state if `ask_id` already exists in `asks`.
+    pub(crate) fn record_remote_replied(&self, ask_id: &str, reply: &str, at: u64) -> bool {
         let mut inner = self.inner.lock().expect("liveness mutex poisoned");
-        let existing_peers = inner
-            .asks
-            .get(ask_id)
-            .and_then(|r| Some((r.asker.clone()?, r.target.clone()?)));
+        if inner.asks.contains_key(ask_id) {
+            return false;
+        }
         inner.asks.insert(
             ask_id.to_owned(),
             AskRecord {
@@ -423,13 +421,14 @@ impl LivenessEngine {
                     reply: reply.to_owned(),
                     at,
                 },
-                asker: existing_peers.as_ref().map(|(a, _)| a.clone()),
-                target: existing_peers.map(|(_, t)| t),
+                asker: None,
+                target: None,
                 responder: None,
                 started_at: Instant::now(),
             },
         );
         inner.record_terminal(ask_id);
+        true
     }
 
     /// Mark expired inbound remote asks as terminal `Timeout` so `has_ended` suppresses
@@ -459,26 +458,55 @@ impl LivenessEngine {
         }
     }
 
-    /// Record a terminal failure for an ask that was rejected before becoming `Pending`
-    /// (e.g., target already offline/stale at submission time).
-    pub fn record_immediate_failure(
+    fn record_immediate_failure_inner(
         &self,
         ask_id: String,
+        asker: Option<String>,
+        target: Option<String>,
         reason: AskFailureReason,
         at: u64,
-    ) {
+    ) -> bool {
         let mut inner = self.inner.lock().expect("liveness mutex poisoned");
+        if inner.asks.contains_key(&ask_id) {
+            return false;
+        }
         inner.asks.insert(
             ask_id.clone(),
             AskRecord {
                 lifecycle: AskLifecycle::Failed { reason, at },
-                asker: None,
-                target: None,
+                asker,
+                target,
                 responder: None,
                 started_at: Instant::now(),
             },
         );
         inner.record_terminal(&ask_id);
+        true
+    }
+
+    /// Record a terminal failure for an ask that was rejected before becoming `Pending`
+    /// (e.g., target already offline/stale at submission time or refused inbound remote reply).
+    /// Returns `false` without mutating state if `ask_id` already exists in `asks`.
+    pub fn record_immediate_failure(
+        &self,
+        ask_id: String,
+        reason: AskFailureReason,
+        at: u64,
+    ) -> bool {
+        self.record_immediate_failure_inner(ask_id, None, None, reason, at)
+    }
+
+    /// Record a terminal failure with known `(asker, target)` for an ask rejected before
+    /// becoming `Pending`. Returns `false` without mutating state if `ask_id` already exists.
+    pub(crate) fn record_immediate_failure_for_peers(
+        &self,
+        ask_id: String,
+        asker: String,
+        target: String,
+        reason: AskFailureReason,
+        at: u64,
+    ) -> bool {
+        self.record_immediate_failure_inner(ask_id, Some(asker), Some(target), reason, at)
     }
 
     /// Return `(asker, target)` for a tracked ask (pending or recently terminal), if known.
@@ -631,6 +659,76 @@ impl LivenessEngine {
         })
     }
 
+    /// Fail all `Pending` asks whose canonical target matches `target_address`,
+    /// removing their wait-graph edges, recording terminal history, and waking waiters.
+    pub fn fail_pending_asks_for_target(
+        &self,
+        target_address: &str,
+        reason: AskFailureReason,
+        at: u64,
+    ) -> Vec<FailedAskEvent> {
+        let target_address = target_address.trim();
+        if target_address.is_empty() {
+            return Vec::new();
+        }
+        let mut inner = self.inner.lock().expect("liveness mutex poisoned");
+        let to_fail: Vec<(String, String, String)> = inner
+            .asks
+            .values()
+            .filter_map(|rec| {
+                let AskLifecycle::Pending {
+                    ask_id,
+                    asker,
+                    target,
+                    ..
+                } = &rec.lifecycle
+                else {
+                    return None;
+                };
+                if target == target_address {
+                    Some((ask_id.clone(), asker.clone(), target.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut waiters: Vec<oneshot::Sender<AskResolution>> = Vec::with_capacity(to_fail.len());
+        let mut failed_events: Vec<FailedAskEvent> = Vec::with_capacity(to_fail.len());
+
+        for (ask_id, asker, target) in to_fail {
+            if let Some(rec) = inner.asks.get_mut(&ask_id)
+                && let Ok(next) = transition_ask_lifecycle(
+                    rec.lifecycle.clone(),
+                    AskEvent::Fail {
+                        reason: reason.clone(),
+                        at,
+                    },
+                )
+            {
+                rec.lifecycle = next;
+                if let Some(tx) = rec.responder.take() {
+                    waiters.push(tx);
+                }
+                inner.wait_graph.remove_edge(&ask_id);
+                inner.record_terminal(&ask_id);
+                failed_events.push(FailedAskEvent {
+                    ask_id,
+                    asker,
+                    target,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        drop(inner);
+
+        for tx in waiters {
+            let _ = tx.send(AskResolution::Failed(reason.clone()));
+        }
+
+        failed_events
+    }
+
     /// Sweep all `Pending` asks against `now` (Unix seconds) and current peer presence.
     ///
     /// 1. If `now >= deadline_at` -> fails with [`AskFailureReason::Timeout`].
@@ -728,7 +826,15 @@ impl LivenessEngine {
             .map(|inner| inner.wait_graph.len())
             .unwrap_or(0)
     }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> LivenessTestGuard<'_> {
+        LivenessTestGuard(self.inner.lock().expect("liveness mutex poisoned"))
+    }
 }
+
+#[cfg(test)]
+pub(crate) struct LivenessTestGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, LivenessInner>);
 
 /// Resolve the effective presence status of `target` across all matching peer snapshots.
 /// If any matching record is `Online`, returns `Some(Online)`; else prefers `Offline` over `Stale`.

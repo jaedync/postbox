@@ -104,6 +104,24 @@ impl Hub {
         .await
     }
 
+    async fn ask_as(
+        &self,
+        actor: &str,
+        from: &str,
+        to: &str,
+        id: &str,
+        status: StatusCode,
+    ) -> Value {
+        self.request(
+            "ask",
+            actor,
+            json!({"from":from, "to":to, "text":"question",
+            "correlation_id":id, "wait":false, "timeout_ms":300001}),
+            status,
+        )
+        .await
+    }
+
     async fn reply(&self, who: &str, from: &str, status: StatusCode) -> Value {
         self.request(
             "reply",
@@ -164,7 +182,7 @@ async fn unknown_target_at_sync() {
 }
 
 #[tokio::test]
-async fn same_asker_at_sync() {
+async fn same_asker_cannot_reuse_terminal_id() {
     let h = Hub::new();
     h.peer("register").await;
     assert_eq!(h.ask("b", StatusCode::ACCEPTED).await["to"], B);
@@ -176,21 +194,22 @@ async fn same_asker_at_sync() {
         h.state.liveness.get_lifecycle("q"),
         Some(Life::Replied { .. })
     ));
-    h.ask("b", StatusCode::ACCEPTED).await;
+    let reused = h.ask("b", StatusCode::CONFLICT).await;
+    assert_eq!(reused["code"], "duplicate_ask_id");
     assert!(matches!(
         h.state.liveness.get_lifecycle("q"),
-        Some(Life::Pending { .. })
+        Some(Life::Replied { .. })
     ));
+    assert_eq!(h.state.liveness.active_wait_edges(), 0);
 }
 
 #[tokio::test]
-async fn removed_route_at_sync() {
+async fn removed_route_fails_pending_ask_immediately() {
     let h = Hub::new();
     let mut remote = h.remote(false).await;
+    let cursor = h.state.event_journal.head_seq();
     h.ask("b", StatusCode::ACCEPTED).await;
     assert_eq!(remote.try_recv().unwrap().0["to"], B);
-    h.request("remove", &h.human, Value::Null, StatusCode::OK)
-        .await;
     let Some(Life::Pending {
         created_at,
         deadline_at,
@@ -200,17 +219,32 @@ async fn removed_route_at_sync() {
         panic!("missing ask")
     };
     assert_eq!(deadline_at - created_at, 300);
-    let failed = h.state.sweep_liveness(created_at + 30).await;
-    assert!(failed.is_empty());
-    assert_eq!(h.state.liveness.active_wait_edges(), 1);
-    assert_eq!(
-        h.state.sweep_liveness(deadline_at).await[0].reason,
-        Reason::Timeout
+    h.request("remove", &h.human, Value::Null, StatusCode::OK)
+        .await;
+    assert!(matches!(
+        h.state.liveness.get_lifecycle("q"),
+        Some(Life::Failed {
+            reason: Reason::PeerOffline,
+            ..
+        })
+    ));
+    assert_eq!(h.state.liveness.active_wait_edges(), 0);
+    let mut sub = h.state.event_journal.subscribe(
+        SubscriptionTarget::Ask { ask_id: "q".into() },
+        Some(cursor),
     );
+    let ev = sub.next_event().now_or_never().flatten().map(|e| e.event);
+    assert!(matches!(
+        ev,
+        Some(ResponseEventKind::AskFailed { ref ask_id, ref target, ref reason, .. })
+            if ask_id == "q" && target == B && reason == "peer_offline"
+    ));
+    assert!(h.state.sweep_liveness(created_at + 30).await.is_empty());
+    assert!(h.state.sweep_liveness(deadline_at).await.is_empty());
 }
 
 #[tokio::test]
-async fn unavailable_target_admission_at_sync() {
+async fn unavailable_target_admission_leaves_no_edge() {
     let h = Hub::new();
     h.peer("register").await;
     h.peer("disconnect").await;
@@ -219,34 +253,24 @@ async fn unavailable_target_admission_at_sync() {
         "peer_offline"
     );
     assert_eq!(h.state.liveness.active_wait_edges(), 0);
-    // Stop between the two locks in relay.rs:689-745. Probe with the reverse wait.
-    let now = postbox_server::now_secs();
-    let engine = &h.state.liveness;
-    let mut rx = engine
-        .register_ask("first".into(), "a".into(), B.into(), now, 1000)
-        .unwrap();
-    let reverse = engine.register_ask("second".into(), B.into(), "a".into(), now, 1000);
-    assert!(
-        matches!(reverse, Err(RegisterAskError::CycleDetected { cycle }) if cycle == [B, "a", B])
-    );
-    let reason = h.state.check_target_liveness(B, now).await.unwrap();
-    engine.fail_ask("first", reason, now).unwrap();
-    assert_eq!(
-        rx.try_recv().unwrap(),
-        AskResolution::Failed(Reason::PeerOffline)
-    );
-    assert_eq!(engine.active_wait_edges(), 0);
-    let _retry = engine
-        .register_ask("third".into(), B.into(), "a".into(), now, 1000)
-        .unwrap();
+    assert!(matches!(
+        h.state.liveness.get_lifecycle("q"),
+        Some(Life::Failed {
+            reason: Reason::PeerOffline,
+            ..
+        })
+    ));
+    let reverse = h
+        .ask_as(&h.owner, B, "a", "q1", StatusCode::ACCEPTED)
+        .await;
+    assert_eq!(reverse["to"], "a");
+    assert_eq!(h.state.liveness.active_wait_edges(), 1);
 }
 
 #[tokio::test]
-async fn refusal_gap_at_sync() {
+async fn record_immediate_failure_does_not_overwrite_pending() {
     let h = Hub::new();
     h.peer("register").await;
-    // Start just after the route removal at relay.rs:1056-1058. The
-    // pending_remote_replies guard at :696 no longer reserves this ID.
     h.ask("b", StatusCode::ACCEPTED).await;
     let engine = &h.state.liveness;
     let Some(Life::Pending {
@@ -257,16 +281,15 @@ async fn refusal_gap_at_sync() {
     else {
         panic!("missing ask")
     };
-    engine.record_immediate_failure("q".into(), Reason::Cancelled, created_at);
-    assert_eq!(
+    assert!(!engine.record_immediate_failure("q".into(), Reason::Cancelled, created_at));
+    assert!(matches!(
         engine.get_lifecycle("q"),
-        Some(Life::Failed {
-            reason: Reason::Cancelled,
-            at: created_at
-        })
-    );
-    assert!(engine.sweep(deadline_at, &[]).is_empty());
-    assert_eq!(engine.active_wait_edges(), 1);
+        Some(Life::Pending { .. })
+    ));
+    let swept = engine.sweep(deadline_at, &[]);
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].reason, Reason::Timeout);
+    assert_eq!(engine.active_wait_edges(), 0);
 }
 
 #[tokio::test]
@@ -288,9 +311,6 @@ async fn handle_age_uses_the_last_database_touch() {
     assert_eq!(store.lookup_handle(KEY).unwrap(), None);
 }
 
-// code_mutants.py also runs these handlers with a concurrent registration
-// scheduled in the scratch copy at relay.rs:1058 and :1080. Both ordinary
-// handlers finish with zero active waits. Both forced schedules leave one.
 async fn forwarded_terminal(remote_status: StatusCode) {
     let h = Hub::new();
     h.peer("register").await;
@@ -489,12 +509,16 @@ impl Engine {
         );
         match opened {
             Ok(rx) => {
-                assert!(matches!(step.out, "Accepted" | "Forwarded" | "Refused"));
+                assert!(matches!(step.out, "Accepted" | "Forwarded"));
                 assert!(self.rx.insert(i, rx).is_none());
                 self.notified.remove(&i);
                 self.graph
                     .add_edge(id.into(), from.into(), to.into())
                     .unwrap();
+                // Defense-in-depth F5 guard: immediate failure writer never overwrites Pending.
+                assert!(!self
+                    .live
+                    .record_immediate_failure(id.into(), Reason::Cancelled, now));
             }
             Err(RegisterAskError::DuplicateAskId) => assert_eq!(step.out, "DuplicateAskId"),
             Err(RegisterAskError::CycleDetected { cycle: path }) => {
@@ -637,8 +661,9 @@ impl Engine {
             && w["history"].as_array().unwrap().len() == 2
         {
             for i in 2..4096 {
-                self.live
-                    .record_immediate_failure(format!("pad{i}"), Reason::PeerNotFound, 0);
+                assert!(self
+                    .live
+                    .record_immediate_failure(format!("pad{i}"), Reason::PeerNotFound, 0));
             }
             self.padded = true;
         }
@@ -677,7 +702,14 @@ impl Routes {
     async fn new(f: &str) -> Option<Self> {
         if !matches!(
             f,
-            "Local" | "Remote" | "Inbound" | "Missing" | "Clash" | "OfflineGap" | "StaleGap"
+            "Local"
+                | "Remote"
+                | "Inbound"
+                | "Missing"
+                | "Clash"
+                | "OfflineGap"
+                | "StaleGap"
+                | "ReturnGap"
         ) {
             return None;
         }
@@ -689,6 +721,7 @@ impl Routes {
             base = reg["last_seen_at"].as_u64().unwrap();
             handle = Some(reg["handle"].as_str().unwrap().to_owned());
         }
+        let mut flight = None;
         let wire = match f {
             "Clash" => {
                 h.request(
@@ -701,6 +734,30 @@ impl Routes {
                 None
             }
             "Remote" | "Inbound" => Some(h.remote(f == "Inbound").await),
+            "ReturnGap" => {
+                let mut rx = h.remote(true).await;
+                let msg = json!({"kind":"peer_ask","correlation_id":"q","from":"r@node","to":B,"text":"question"});
+                assert_eq!(
+                    h.request("forward", &h.human, msg, StatusCode::OK).await["to"],
+                    B
+                );
+                let h_reply = h.clone();
+                let mut task = tokio::spawn(async move {
+                    h_reply
+                        .call(
+                            "reply",
+                            &h_reply.owner,
+                            json!({"from":B,"correlation_id":"q","text":"answer"}),
+                        )
+                        .await
+                });
+                let (_msg, release) = tokio::select! {
+                    res = &mut task => panic!("no outbound reply: {res:?}"),
+                    received = rx.recv() => received.unwrap(),
+                };
+                flight = Some((release.unwrap(), task));
+                Some(rx)
+            }
             "OfflineGap" => {
                 h.peer("disconnect").await;
                 None
@@ -717,28 +774,39 @@ impl Routes {
             db_base: base,
             handle,
             wire,
-            flight: None,
+            flight,
         })
     }
 
     async fn ask(&mut self, f: &str, step: &Step<'_>) {
-        let target = if f == "Missing" { B } else { "b" };
         let status = match step.out {
             "Conflict" | "DuplicateAskId" => StatusCode::CONFLICT,
             "Refused" => StatusCode::SERVICE_UNAVAILABLE,
             "Forwarded" | "Accepted" => StatusCode::ACCEPTED,
             other => panic!("unexpected submission {other}"),
         };
-        let res = self.h.ask(target, status).await;
+        let res = if f == "OfflineGap" && step.i == 1 {
+            self.h
+                .ask_as(&self.h.owner, B, "a", IDS[1], status)
+                .await
+        } else {
+            let target = if f == "Missing" { B } else { "b" };
+            self.h.ask(target, status).await
+        };
         match step.out {
             "Conflict" => assert_eq!(res["code"], "ambiguous_peer"),
             "DuplicateAskId" => assert_eq!(res["code"], "duplicate_ask_id"),
             "Refused" => assert_eq!(res["code"], "peer_offline"),
             _ => {
-                assert_eq!(res["to"], B);
+                let expected_to = if f == "OfflineGap" && step.i == 1 {
+                    "a"
+                } else {
+                    B
+                };
+                assert_eq!(res["to"], expected_to);
                 assert_eq!(res["timeout_ms"], 300000);
                 let Some(Life::Pending { created_at, .. }) =
-                    self.h.state.liveness.get_lifecycle("q")
+                    self.h.state.liveness.get_lifecycle(IDS[step.i])
                 else {
                     panic!("missing pending request")
                 };
@@ -828,11 +896,31 @@ impl Routes {
 
     async fn apply(&mut self, f: &str, old: &Value, step: &Step<'_>) {
         let h = &self.h;
-        if f.ends_with("Gap") {
+        if f == "StaleGap" {
+            if step.op == "submit" && step.i == 0 {
+                assert_eq!(
+                    h.state.check_target_liveness(B, self.base).await,
+                    Some(Reason::PeerStale)
+                );
+            }
             return;
         }
         if f == "Inbound" {
             return self.inbound(old, step).await;
+        }
+        if f == "ReturnGap" {
+            match step.op {
+                "submit" => self.ask(f, step).await,
+                "recordReturn" => {
+                    let (send, task) = self.flight.take().unwrap();
+                    send.send(StatusCode::BAD_REQUEST).unwrap();
+                    let (status, _) = task.await.unwrap();
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                }
+                "inspect" => (),
+                op => panic!("unexpected ReturnGap action {op}"),
+            }
+            return;
         }
         match step.op {
             "submit" | "reopen" | "duplicate" => self.ask(f, step).await,
@@ -929,6 +1017,43 @@ impl Routes {
         assert!(sub.next_event().now_or_never().is_none());
     }
 
+    fn check_http_slot(&self, f: &str, w: &Value, slot: usize) {
+        let app = &self.h.state;
+        let id = IDS[slot];
+        let (exp_from, exp_to) = endpoints(pair(f, slot));
+        let actual = app.liveness.get_lifecycle(id);
+        match (actual, expected(w, slot)) {
+            (None, None) => (),
+            (
+                Some(Life::Pending {
+                    ask_id,
+                    asker,
+                    target,
+                    created_at,
+                    deadline_at,
+                }),
+                Some(Life::Pending { .. }),
+            ) => {
+                assert_eq!(
+                    (
+                        ask_id.as_str(),
+                        asker.as_str(),
+                        target.as_str(),
+                        deadline_at - created_at
+                    ),
+                    (id, exp_from, exp_to, 300)
+                );
+            }
+            (Some(Life::Replied { reply, .. }), Some(Life::Replied { reply: text, .. })) => {
+                assert_eq!(reply, text)
+            }
+            (Some(Life::Failed { reason, .. }), Some(Life::Failed { reason: wanted, .. })) => {
+                assert_eq!(reason, wanted)
+            }
+            pair => panic!("HTTP lifecycle mismatch ({f} {id}): {pair:?}"),
+        }
+    }
+
     async fn check(&self, f: &str, w: &Value) {
         let app = &self.h.state;
         let now = self.base + num(&w["now"]);
@@ -939,7 +1064,7 @@ impl Routes {
             let store = app.store.lock().unwrap();
             // HTTP uses real Unix time. A fast heartbeat updates seen but not
             // last_touched_at. Drive SQLite with its own translated clock when
-            // the logical ages differ (peers.rs:971-979,1043-1050,1242-1246).
+            // the logical ages differ (peers.rs:972-980,1044-1051,1243-1247).
             if self.db_base > self.base && num(&w["now"]) >= PEER_PRUNE_AFTER_SECS {
                 let mut active = std::collections::HashSet::new();
                 if matches!(status, Some(PeerStatus::Online | PeerStatus::Stale)) {
@@ -961,40 +1086,13 @@ impl Routes {
                 assert_eq!(Some(app.resolve_peer_handle(B, "agent", now)), handle);
             }
         }
-        if !f.ends_with("Gap") {
+        if f != "StaleGap" {
             // HTTP handlers use Unix time. Check durations and payloads here;
             // the engine replay also compares exact logical timestamps.
-            let actual = app.liveness.get_lifecycle("q");
             assert_eq!(app.liveness.active_wait_edges(), ids(&w["waiters"]).len());
-            match (actual, expected(w, 0)) {
-                (None, None) => (),
-                (
-                    Some(Life::Pending {
-                        ask_id,
-                        asker,
-                        target,
-                        created_at,
-                        deadline_at,
-                    }),
-                    Some(Life::Pending { .. }),
-                ) => {
-                    assert_eq!(
-                        (
-                            ask_id.as_str(),
-                            asker.as_str(),
-                            target.as_str(),
-                            deadline_at - created_at
-                        ),
-                        ("q", "a", B, 300)
-                    );
-                }
-                (Some(Life::Replied { reply, .. }), Some(Life::Replied { reply: text, .. })) => {
-                    assert_eq!(reply, text)
-                }
-                (Some(Life::Failed { reason, .. }), Some(Life::Failed { reason: wanted, .. })) => {
-                    assert_eq!(reason, wanted)
-                }
-                pair => panic!("HTTP lifecycle mismatch: {pair:?}"),
+            self.check_http_slot(f, w, 0);
+            if f == "OfflineGap" {
+                self.check_http_slot(f, w, 1);
             }
         }
     }
@@ -1052,10 +1150,18 @@ fn run_engine(
     let now = num(&old["now"]);
     match step.op {
         "submit" | "duplicate" | "reopen" if f != "Clash" => {
-            engine.open(f, step, now);
-            if step.out == "Refused" {
-                assert_eq!(peer, Some(PeerStatus::Offline));
-                engine.live.fail_ask("q", Reason::PeerOffline, now).unwrap();
+            if f == "ReturnGap" && step.out == "DuplicateAskId" {
+                // Reservation lives in federation.inner.pending_remote_replies, verified via Routes.
+            } else if step.out == "Refused" {
+                let reason = match peer {
+                    Some(PeerStatus::Stale) => Reason::PeerStale,
+                    _ => Reason::PeerOffline,
+                };
+                assert!(engine
+                    .live
+                    .record_immediate_failure(IDS[step.i].into(), reason, now));
+            } else {
+                engine.open(f, step, now);
             }
         }
         "answer" | "cancel" | "verifyTarget" => engine.resolve(step, now, peer),
@@ -1066,17 +1172,32 @@ fn run_engine(
         "submit" => assert_eq!(step.out, "Conflict"),
         "recordReturn" => {
             assert_eq!(step.out, "Recorded");
-            engine
+            assert!(engine
                 .live
-                .record_immediate_failure("q".into(), Reason::Cancelled, now);
-            if let Some(mut rx) = engine.rx.remove(&0) {
-                assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-            }
+                .record_immediate_failure("q".into(), Reason::Cancelled, now));
+            // Defense-in-depth F5 guard: writing a second immediate failure for a known ID is a no-op.
+            assert!(!engine
+                .live
+                .record_immediate_failure("q".into(), Reason::Timeout, now));
         }
         "inspect" => assert_eq!(step.out, "Observed"),
         "wrongPeer" => assert_eq!(step.out, "Forbidden"),
         "heartbeat" | "register" => assert_eq!(step.out, "Revived"),
-        "removeRoute" => assert_eq!(step.out, "Removed"),
+        "removeRoute" => {
+            assert_eq!(step.out, "Removed");
+            let failed = engine
+                .live
+                .fail_pending_asks_for_target(B, Reason::PeerOffline, now);
+            assert_eq!(
+                failed,
+                vec![FailedAskEvent {
+                    ask_id: "q".into(),
+                    asker: "a".into(),
+                    target: B.into(),
+                    reason: Reason::PeerOffline,
+                }]
+            );
+        }
         op => panic!("unknown action {op}"),
     }
     engine.check(step.w);
@@ -1126,12 +1247,6 @@ fn witness(name: &str, old: &Value, step: &Step<'_>) -> bool {
                 && w["traffic"] == true
                 && reason(0) == "PeerStale"
         }
-        "witnessOrphan" => {
-            step.op == "recordReturn"
-                && reason(0) == "Cancelled"
-                && ab(w) == 1
-                && pending.is_empty()
-        }
         "witnessOfflineCleanup" => {
             f == "Local" && tag(&w["peer"]) == "Offline" && w["handle"] == false
         }
@@ -1140,18 +1255,48 @@ fn witness(name: &str, old: &Value, step: &Step<'_>) -> bool {
         "witnessForwardedReply" => step.op == "finishReturn" && step.out == "Returned",
         "witnessOffline" => f == "Local" && step.out == "Refused" && reason(0) == "PeerOffline",
         "witnessUnknown" => f == "Missing" && step.out == "Accepted",
-        "witnessReopened" => {
-            step.op == "reopen"
-                && matches!(expected(old, 0), Some(Life::Replied { .. }))
-                && pending.contains(&0)
+        "witnessReturnReserved" => {
+            f == "ReturnGap" && step.op == "submit" && step.out == "DuplicateAskId"
         }
-        "witnessRemoved" => {
+        "witnessReturnRecorded" => {
+            f == "ReturnGap"
+                && step.op == "recordReturn"
+                && step.out == "Recorded"
+                && reason(0) == "Cancelled"
+                && ab(w) == 0
+                && pending.is_empty()
+        }
+        "witnessReuseRejected" => {
+            f == "Local"
+                && step.op == "reopen"
+                && step.out == "DuplicateAskId"
+                && matches!(expected(w, 0), Some(Life::Replied { .. }))
+        }
+        "witnessRemovedRouteFailed" => {
             f == "Remote"
+                && step.op == "removeRoute"
+                && step.out == "Removed"
                 && tag(&w["peer"]) == "Pruned"
-                && step.out == "Swept"
-                && pending.contains(&0)
+                && reason(0) == "PeerOffline"
+                && ab(w) == 0
+                && pending.is_empty()
         }
-        "witnessReverse" => f.ends_with("Gap") && step.out == "Cycle" && pending.contains(&0),
+        "witnessReverseAllowed" => {
+            f == "OfflineGap"
+                && step.op == "submit"
+                && step.i == 1
+                && step.out == "Accepted"
+                && reason(0) == "PeerOffline"
+                && pending.contains(&1)
+        }
+        "witnessStaleRefused" => {
+            f == "StaleGap"
+                && step.op == "submit"
+                && step.i == 1
+                && step.out == "Accepted"
+                && reason(0) == "PeerStale"
+                && pending.contains(&1)
+        }
         other => panic!("unknown witness {other}"),
     }
 }
@@ -1181,14 +1326,10 @@ async fn replay(doc: &Value, actions: &mut BTreeSet<String>, trace: usize) -> us
         if let Some(r) = &mut routes {
             let cursor = r.h.state.event_journal.head_seq();
             r.apply(f, old, &step).await;
-            if matches!(f, "Local" | "Remote" | "Missing") {
+            if matches!(f, "Local" | "Remote" | "Missing" | "OfflineGap") {
                 r.journal(cursor, old, step.w);
             }
             r.check(f, step.w).await;
-            if step.op == "verifyTarget" {
-                let reason = r.h.state.check_target_liveness(B, r.base).await.unwrap();
-                assert_eq!(expected(step.w, 0), Some(Life::Failed { reason, at: 0 }));
-            }
         }
         if f != "Inbound" {
             run_engine(&mut engine, f, old, &step, peer);
@@ -1203,7 +1344,7 @@ async fn replay(doc: &Value, actions: &mut BTreeSet<String>, trace: usize) -> us
         }
         old = step.w;
     }
-    // A bounded trace may end during a forward. Release the real HTTP request.
+    // A bounded trace may end during an in-flight forward. Release the real HTTP request.
     if let Some((release, task)) = routes.and_then(|r| r.flight) {
         release.send(StatusCode::OK).unwrap();
         assert_eq!(task.await.unwrap().0, StatusCode::OK);
@@ -1245,7 +1386,7 @@ async fn replay_quint() {
     );
     assert_eq!(count, cfg["n"].as_u64().unwrap() as usize + witnesses.len());
     assert!(count >= 150 && steps > 1000);
-    assert_eq!(actions.len(), 18, "{actions:?}");
+    assert_eq!(actions.len(), 17, "{actions:?}");
     println!(
         "{count} traces, {steps} steps, {} actions, {} witnesses",
         actions.len(),

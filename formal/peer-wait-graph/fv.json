@@ -15,11 +15,11 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "f72615acc5256caedf5e52ff1c0cdd366f6a92a8",
+  "syncCommit": "78dca3d0cf979c9f5df656a0a35b5df146a3df4b",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
-      "what": "21-59,88-253,285-410,462-482,531-756,784-911: transition, graph, deadlines, FIFO, oneshot, sweep, journal, handles"
+      "what": "21-59,88-253,285-511,559-862,890-1019: transition, graph, deadlines, FIFO, oneshot, guarded remote writers (412-432,461-511), route failure, sweep, journal, handles"
     },
     {
       "path": "crates/postbox-server/src/federation/types.rs",
@@ -27,7 +27,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "27-30,76-147,252-287,396-436,486-685,971-1050,1184-1318,1398-1578,1583-1623: registration, heartbeat, disconnect, prune and route removal"
+      "what": "28-33,77-148,253-288,397-437,487-686,972-1051,1185-1319,1399-1579,1582-1646: registration, heartbeat, disconnect, prune and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
@@ -35,7 +35,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
-      "what": "138-182,303-414,436-472,610-940,991-1134,1192-1233: caller, dispatch, reply and terminal handling"
+      "what": "140-184,305-416,438-474,612-1020,1067-1225,1260-1330: caller, atomic presence and admission, dispatch, reply, reserved remote completion, and terminal handling"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -51,7 +51,7 @@
     },
     {
       "path": "crates/postbox-store/src/forum.rs",
-      "what": "429-446,1125-1190: traffic references, pruning and lookup"
+      "what": "429-446,1125-1199: traffic references, pruning and lookup"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -61,116 +61,69 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "F1: Missing references fall back to the local queue.",
-      "expect": {
-        "violates": "targetRouting"
-      }
-    },
-    {
-      "name": "at-sync-route-removal",
-      "why": "F2: A sweep sees no entry after remote route removal.",
-      "expect": {
-        "violates": "sweepClearsStaleOrOfflineTargets"
-      }
-    },
-    {
-      "name": "at-sync-return",
-      "why": "F5: The terminal writer replaces a pending ask without removing its edge.",
-      "expect": {
-        "violates": "edgeBijection"
-      }
-    },
-    {
-      "name": "at-sync-wake",
-      "why": "F5: Replacement drops a pending sender without sending a resolution.",
-      "expect": {
-        "violates": "waiterConservation"
-      }
+      "why": "Live protocol at syncCommit after fixing F2, F3, F4, and F5: all 11 non-F1 invariants hold.",
+      "invariants": [
+        "waitGraphAcyclic",
+        "noSelfWaitEdge",
+        "edgeBijection",
+        "terminalAskImmutable",
+        "terminalHistoryBounded",
+        "sweepClearsStaleOrOfflineTargets",
+        "validResponderOnly",
+        "handleTableConsistent",
+        "deadlineAndReason",
+        "waiterConservation",
+        "checkBeforeWait"
+      ],
+      "expect": "pass"
     },
     {
       "name": "at-sync-return-success",
-      "why": "F5: record_remote_replied also replaces the record after releasing the ID.",
+      "base": "at-sync",
+      "why": "Live protocol at syncCommit on the successful remote return path across all 11 non-F1 invariants.",
       "replace": [
         {
           "from": "pure val RETURN_OK = false",
           "to": "pure val RETURN_OK = true"
         }
       ],
-      "expect": {
-        "violates": "edgeBijection"
-      }
-    },
-    {
-      "name": "at-sync-reopen",
-      "why": "F3 replaces a reply. F5 can also leave an edge on a terminal record.",
-      "expect": {
-        "violates": "terminalAskImmutable"
-      }
-    },
-    {
-      "name": "at-sync-admission",
-      "why": "F4: Registration exposes an edge before the target check.",
-      "expect": {
-        "violates": "checkBeforeWait"
-      }
-    },
-    {
-      "name": "at-sync-history",
-      "why": "F3 also leaves a pending ID in the terminal FIFO.",
-      "expect": {
-        "violates": "terminalHistoryBounded"
-      }
-    },
-    {
-      "name": "at-sync-other",
-      "why": "Check all other obligations on the unchanged implementation.",
       "invariants": [
         "waitGraphAcyclic",
         "noSelfWaitEdge",
+        "edgeBijection",
+        "terminalAskImmutable",
+        "terminalHistoryBounded",
+        "sweepClearsStaleOrOfflineTargets",
         "validResponderOnly",
         "handleTableConsistent",
-        "deadlineAndReason"
+        "deadlineAndReason",
+        "waiterConservation",
+        "checkBeforeWait"
       ],
       "expect": "pass"
     },
     {
-      "name": "reserve-return",
-      "why": "F5 alone: retain the inbound reservation across the terminal write.",
-      "replace": [
-        {
-          "from": "pure val RESERVE_RETURN = false",
-          "to": "pure val RESERVE_RETURN = true"
-        }
-      ],
-      "invariants": [
-        "edgeBijection",
-        "waiterConservation"
-      ],
-      "expect": "pass"
-    },
-    {
-      "name": "reopen-with-reservation",
-      "base": "reserve-return",
-      "why": "Isolate F3 by blocking only the earlier F5 counterexample.",
+      "name": "at-sync-f1-unknown-target",
+      "why": "F1 open policy variant: unregistered local targets queue rather than fail with PeerNotFound.",
       "expect": {
-        "violates": "terminalAskImmutable"
+        "violates": "targetRouting"
       }
     },
     {
-      "name": "fixed",
-      "why": "Assume known routes, atomic admission, retained ID exclusion, reservation through terminal writes and failure on lost routes.",
+      "name": "strict-unknown-policy",
+      "why": "Policy variant that also rejects unknown local targets with PeerNotFound; all 12 invariants hold.",
       "replace": [
         {
-          "from": "pure val FIXED = false",
-          "to": "pure val FIXED = true"
+          "from": "pure val REJECT_UNKNOWN = false",
+          "to": "pure val REJECT_UNKNOWN = true"
         }
       ],
       "expect": "pass"
     },
     {
-      "name": "fixed-return-success",
-      "base": "fixed",
-      "why": "Check all obligations at the successful return boundary too.",
+      "name": "strict-unknown-policy-return-success",
+      "base": "strict-unknown-policy",
+      "why": "Strict unknown-target policy on the successful remote return path across all 12 invariants.",
       "replace": [
         {
           "from": "pure val RETURN_OK = false",
@@ -181,7 +134,7 @@
     },
     {
       "name": "mutant-skip-hop",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:191-213 skips the second BFS hop",
       "replace": [
         {
@@ -195,7 +148,7 @@
     },
     {
       "name": "mutant-skip-self",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:179-181 accepts a self wait",
       "replace": [
         {
@@ -209,7 +162,7 @@
     },
     {
       "name": "mutant-collapse-parallel",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:230 overwrites the count",
       "replace": [
         {
@@ -223,7 +176,7 @@
     },
     {
       "name": "mutant-drop-both",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:241-245 removes both references",
       "replace": [
         {
@@ -237,8 +190,8 @@
     },
     {
       "name": "mutant-leak-edge",
-      "base": "fixed",
-      "mirrors": "liveness.rs:556,619,697 keeps the ID",
+      "base": "at-sync",
+      "mirrors": "liveness.rs:584,647,713,795 keeps the ID",
       "replace": [
         {
           "from": "edges: w.edges.set(i, Empty)",
@@ -251,12 +204,12 @@
     },
     {
       "name": "mutant-allow-reuse",
-      "base": "fixed",
-      "mirrors": "liveness.rs:362-366 only rejects pending duplicates",
+      "base": "at-sync",
+      "mirrors": "F3: liveness.rs:362-364 only rejects pending duplicates",
       "replace": [
         {
-          "from": "(FIXED and terminal(old))",
-          "to": "false"
+          "from": "pure val REJECT_TERMINAL_REUSE = true",
+          "to": "pure val REJECT_TERMINAL_REUSE = false"
         }
       ],
       "expect": {
@@ -264,8 +217,22 @@
       }
     },
     {
+      "name": "mutant-allow-reuse-fifo",
+      "base": "at-sync",
+      "mirrors": "F3: liveness.rs:362-364 leaves a reopened pending ID inside terminal_order",
+      "replace": [
+        {
+          "from": "pure val REJECT_TERMINAL_REUSE = true",
+          "to": "pure val REJECT_TERMINAL_REUSE = false"
+        }
+      ],
+      "expect": {
+        "violates": "terminalHistoryBounded"
+      }
+    },
+    {
       "name": "mutant-uncapped-history",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:310 retains an extra terminal",
       "replace": [
         {
@@ -279,7 +246,7 @@
     },
     {
       "name": "mutant-wrong-victim",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:311-315 drops the newest ID",
       "replace": [
         {
@@ -293,12 +260,12 @@
     },
     {
       "name": "mutant-ignore-stale",
-      "base": "fixed",
-      "mirrors": "liveness.rs:669-675 ignores a stale target",
+      "base": "at-sync",
+      "mirrors": "liveness.rs:767-772 ignores a stale target",
       "replace": [
         {
-          "from": "status == Offline or status == Stale or",
-          "to": "status == Offline or"
+          "from": "status == Offline or status == Stale",
+          "to": "status == Offline"
         }
       ],
       "expect": {
@@ -307,12 +274,26 @@
     },
     {
       "name": "mutant-ignore-offline",
-      "base": "fixed",
-      "mirrors": "liveness.rs:663-668 ignores a disconnect",
+      "base": "at-sync",
+      "mirrors": "liveness.rs:761-766 ignores a disconnect",
       "replace": [
         {
-          "from": "status == Offline or status == Stale or",
-          "to": "status == Stale or"
+          "from": "status == Offline or status == Stale",
+          "to": "status == Stale"
+        }
+      ],
+      "expect": {
+        "violates": "sweepClearsStaleOrOfflineTargets"
+      }
+    },
+    {
+      "name": "mutant-removed-route",
+      "base": "at-sync",
+      "mirrors": "F2: federation/peers.rs:1614-1622 removes a remote route without failing pending asks",
+      "replace": [
+        {
+          "from": "pure val FAIL_REMOVED_ROUTE = true",
+          "to": "pure val FAIL_REMOVED_ROUTE = false"
         }
       ],
       "expect": {
@@ -321,8 +302,8 @@
     },
     {
       "name": "mutant-foreign-reply",
-      "base": "fixed",
-      "mirrors": "federation/relay.rs:998 skips the recorded owner check",
+      "base": "at-sync",
+      "mirrors": "federation/relay.rs:1074 skips the recorded owner check",
       "replace": [
         {
           "from": "if (not(allowed)) commit",
@@ -335,7 +316,7 @@
     },
     {
       "name": "mutant-prune-referenced",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "postbox-store/src/forum.rs:443-446 ignores peer traffic",
       "replace": [
         {
@@ -349,8 +330,8 @@
     },
     {
       "name": "mutant-prune-early",
-      "base": "fixed",
-      "mirrors": "federation/peers.rs:91 uses the offline TTL for prune",
+      "base": "at-sync",
+      "mirrors": "federation/peers.rs:92 uses the offline TTL for prune",
       "replace": [
         {
           "from": "age >= PRUNE",
@@ -363,8 +344,8 @@
     },
     {
       "name": "mutant-late-deadline",
-      "base": "fixed",
-      "mirrors": "liveness.rs:654 skips the exact deadline",
+      "base": "at-sync",
+      "mirrors": "liveness.rs:752 skips the exact deadline",
       "replace": [
         {
           "from": "w.now >= a.deadline",
@@ -377,7 +358,7 @@
     },
     {
       "name": "mutant-uncapped-timeout",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "liveness.rs:334-342 omits the maximum clamp",
       "replace": [
         {
@@ -391,8 +372,8 @@
     },
     {
       "name": "mutant-skip-notification",
-      "base": "fixed",
-      "mirrors": "liveness.rs:561,624,710 omits the send",
+      "base": "at-sync",
+      "mirrors": "liveness.rs:589,652,726,808 omits the send",
       "replace": [
         {
           "from": "w.notified.union(Set(i))",
@@ -405,7 +386,7 @@
     },
     {
       "name": "mutant-local-remote",
-      "base": "fixed",
+      "base": "strict-unknown-policy",
       "mirrors": "federation/state.rs:248-258 selects local delivery for a remote route",
       "replace": [
         {
@@ -418,23 +399,9 @@
       }
     },
     {
-      "name": "mutant-late-presence",
-      "base": "fixed",
-      "mirrors": "federation/relay.rs:689-754 checks after registration",
-      "replace": [
-        {
-          "from": "FIXED and p == AB and down(s.peer)",
-          "to": "false"
-        }
-      ],
-      "expect": {
-        "violates": "checkBeforeWait"
-      }
-    },
-    {
       "name": "mutant-stuck-forward",
-      "base": "fixed",
-      "mirrors": "federation/relay.rs:1065-1073 leaves an HTTP 503 in flight",
+      "base": "strict-unknown-policy",
+      "mirrors": "federation/relay.rs:1152 leaves an HTTP 503 in flight",
       "replace": [
         {
           "from": "inbound: Waiting }, Retriable",
@@ -446,13 +413,55 @@
       }
     },
     {
-      "name": "mutant-release-before-cancel",
-      "base": "fixed",
-      "mirrors": "federation/relay.rs:1056-1063 releases the ID before recording a refusal",
+      "name": "mutant-late-presence",
+      "base": "at-sync",
+      "mirrors": "F4: federation/relay.rs:701-782 checks target presence after registration",
       "replace": [
         {
-          "from": "s.fixture == ReturnGap and (FIXED or RESERVE_RETURN)",
-          "to": "false"
+          "from": "pure val CHECK_BEFORE_WAIT = true",
+          "to": "pure val CHECK_BEFORE_WAIT = false"
+        }
+      ],
+      "expect": {
+        "violates": "checkBeforeWait"
+      }
+    },
+    {
+      "name": "mutant-release-before-cancel",
+      "base": "at-sync",
+      "mirrors": "F5: federation/relay.rs:1131-1146 releases pending_remote_replies before recording refusal",
+      "replace": [
+        {
+          "from": "pure val RESERVE_RETURN = true",
+          "to": "pure val RESERVE_RETURN = false"
+        }
+      ],
+      "expect": {
+        "violates": "edgeBijection"
+      }
+    },
+    {
+      "name": "mutant-release-before-cancel-wake",
+      "base": "at-sync",
+      "mirrors": "F5: federation/relay.rs:1131-1146 drops a pending local waiter when releasing before refusal",
+      "replace": [
+        {
+          "from": "pure val RESERVE_RETURN = true",
+          "to": "pure val RESERVE_RETURN = false"
+        }
+      ],
+      "expect": {
+        "violates": "waiterConservation"
+      }
+    },
+    {
+      "name": "mutant-release-before-replied",
+      "base": "at-sync-return-success",
+      "mirrors": "F5: federation/relay.rs:1160-1174 releases pending_remote_replies before record_remote_replied",
+      "replace": [
+        {
+          "from": "pure val RESERVE_RETURN = true",
+          "to": "pure val RESERVE_RETURN = false"
         }
       ],
       "expect": {
@@ -479,15 +488,17 @@
       "witnessPrune",
       "witnessPinned",
       "witnessOfflineCleanup",
-      "witnessOrphan",
       "witnessRetry",
       "witnessForwardBusy",
       "witnessForwardedReply",
       "witnessOffline",
       "witnessUnknown",
-      "witnessReopened",
-      "witnessRemoved",
-      "witnessReverse"
+      "witnessReturnReserved",
+      "witnessReturnRecorded",
+      "witnessReuseRejected",
+      "witnessRemovedRouteFailed",
+      "witnessReverseAllowed",
+      "witnessStaleRefused"
     ]
   }
 }

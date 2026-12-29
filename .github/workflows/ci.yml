@@ -41,15 +41,18 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
-            const manifest = JSON.parse(fs.readFileSync("formal/thread-engine/fv.json", "utf8"));
-            const paths = manifest.covers.map((c) => c.path);
-            const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();
-            if (diff) {
-              console.error("Formal verification drift detected after " + manifest.syncCommit + ":\n" + diff);
-              process.exit(1);
+            for (const suite of ["formal/thread-engine", "formal/peer-wait-graph"]) {
+              const manifest = JSON.parse(fs.readFileSync(suite + "/fv.json", "utf8"));
+              const paths = manifest.covers.map((c) => c.path);
+              const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();
+              if (diff) {
+                console.error("Formal verification drift detected in " + suite + " after " + manifest.syncCommit + ":\n" + diff);
+                process.exit(1);
+              }
+              console.log("in sync (" + suite + "): no covered file changed after " + manifest.syncCommit);
             }
-            console.log("in sync: no covered file changed after " + manifest.syncCommit);
           '
+          ./scripts/verify-formal-auth.sh --drift-only
 
       - name: Verify MCP plugin byte-identity
         run: |

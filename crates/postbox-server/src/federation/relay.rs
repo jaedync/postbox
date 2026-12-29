@@ -12,18 +12,21 @@ use uuid::Uuid;
 
 use crate::events::ResponseEventKind;
 use crate::liveness::{
-    clamp_ask_timeout_ms, AskFailureReason, AskResolution, RegisterAskError,
-    DEFAULT_ASK_TIMEOUT_MS,
+    clamp_ask_timeout_ms, resolve_peer_status, AskFailureReason, AskResolution,
+    PeerPresenceSnapshot, RegisterAskError, DEFAULT_ASK_TIMEOUT_MS,
 };
 use crate::{now_secs, AppState, HubEvent};
 
 use super::auth::CachedAuth;
 use super::http_client::http_request_pinned;
-use super::peers::{deliver_local_message, drain_peer_inbox, enqueue_local_message};
+use super::peers::{
+    deliver_local_message, drain_peer_inbox, enqueue_local_message, PEER_OFFLINE_AFTER_SECS,
+    PEER_STALE_AFTER_SECS,
+};
 use super::state::REMOTE_REPLY_TTL_SECS;
 use super::types::{
-    transition_remote_reply, FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyEvent,
-    RemoteReplyPhase, ResolvedPeer,
+    transition_remote_reply, FederatedPeerRecord, ForwardEnvelope, PeerStatus, PeerTransport,
+    RelayMessage, RemoteReplyEvent, RemoteReplyPhase, ResolvedPeer,
 };
 use super::validation::{
     ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
@@ -56,6 +59,7 @@ pub(crate) struct PeerAskInput {
     pub(crate) wait: bool,
 }
 
+#[derive(Debug)]
 pub(crate) enum PeerAskOutcome {
     Pending {
         event_seq: u64,
@@ -76,6 +80,7 @@ pub(crate) struct PeerReplyInput {
     pub(crate) text: String,
 }
 
+#[derive(Debug)]
 pub(crate) struct PeerReplyOutcome {
     pub(crate) status: &'static str,
     pub(crate) correlation_id: String,
@@ -686,39 +691,107 @@ pub(crate) async fn execute_peer_ask(
     let event_seq = state.event_journal.head_seq();
     let at = now_secs();
 
-    let (liveness_from, liveness_to, registered, expired_remote) = {
-        // An ask from another hub has its id in the reply routes. Hold them until this ask has its
-        // own id, because `forward_peer_ask` looks at the asks of this hub under the same lock.
+    enum AskAdmission {
+        Registered(oneshot::Receiver<AskResolution>),
+        DuplicateAskId,
+        CycleDetected { cycle: Vec<String> },
+        TargetUnavailable(AskFailureReason),
+    }
+
+    let (liveness_from, liveness_to, admission) = {
+        // Hold `federation.inner` across stale-route expiry, target presence checks, and
+        // liveness admission (`federation.inner -> liveness.inner`) so unavailable targets
+        // never expose a temporary wait-graph edge and remote reservations stay atomic.
         let mut inner = lock_inner(state).map_err(map_text_err)?;
         let expired = inner.sweep_stale_remote_replies(at);
+        state.liveness.record_remote_expired(&expired, at);
         let liveness_from = inner.resolve_liveness_peer(&from);
         let liveness_to = inner.resolve_liveness_peer(&canonical_to);
-        let reg = if inner.pending_remote_replies.contains_key(&correlation_id) {
-            Err(RegisterAskError::DuplicateAskId)
+
+        let target_unavailable = if remote_target.is_some()
+            && !inner
+                .peers
+                .get(&canonical_to)
+                .is_some_and(|rec| rec.transport == PeerTransport::RemoteHttp)
+        {
+            Some(AskFailureReason::PeerOffline)
         } else {
-            state.liveness.register_ask(
+            let trimmed_target = canonical_to.trim();
+            if trimmed_target.is_empty() {
+                None
+            } else {
+                let mut target_snapshots = Vec::new();
+                let mut any_went_offline = false;
+                for rec in inner.peers.values_mut() {
+                    let matched = rec.address == trimmed_target
+                        || rec.name == trimmed_target
+                        || principal_matches_peer(trimmed_target, &rec.address);
+                    if !matched {
+                        continue;
+                    }
+                    if rec.tick(at, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS) {
+                        any_went_offline = true;
+                    }
+                    target_snapshots.push(PeerPresenceSnapshot {
+                        address: rec.address.clone(),
+                        name: rec.name.clone(),
+                        status: rec.status,
+                    });
+                }
+                if any_went_offline {
+                    inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
+                }
+                match resolve_peer_status(&canonical_to, &target_snapshots) {
+                    Some(PeerStatus::Offline) => Some(AskFailureReason::PeerOffline),
+                    Some(PeerStatus::Stale) => Some(AskFailureReason::PeerStale),
+                    _ => None,
+                }
+            }
+        };
+
+        let admission = if inner.pending_remote_replies.contains_key(&correlation_id) {
+            AskAdmission::DuplicateAskId
+        } else if let Some(reason) = target_unavailable {
+            if state.liveness.record_immediate_failure_for_peers(
+                correlation_id.clone(),
+                liveness_from.clone(),
+                liveness_to.clone(),
+                reason.clone(),
+                at,
+            ) {
+                AskAdmission::TargetUnavailable(reason)
+            } else {
+                AskAdmission::DuplicateAskId
+            }
+        } else {
+            match state.liveness.register_ask(
                 correlation_id.clone(),
                 liveness_from.clone(),
                 liveness_to.clone(),
                 at,
                 timeout_ms,
-            )
+            ) {
+                Ok(rx) => AskAdmission::Registered(rx),
+                Err(RegisterAskError::DuplicateAskId) => AskAdmission::DuplicateAskId,
+                Err(RegisterAskError::CycleDetected { cycle }) => {
+                    AskAdmission::CycleDetected { cycle }
+                }
+            }
         };
-        (liveness_from, liveness_to, reg, expired)
+        (liveness_from, liveness_to, admission)
     };
-    state.liveness.record_remote_expired(&expired_remote, at);
-    let rx = match registered {
-        Ok(rx) => rx,
-        Err(RegisterAskError::DuplicateAskId) => {
+    let rx = match admission {
+        AskAdmission::Registered(rx) => rx,
+        AskAdmission::DuplicateAskId => {
             return Err((
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
-                    "error": format!("correlation_id `{correlation_id}` is already active"),
+                    "error": format!("correlation_id `{correlation_id}` is already active or completed"),
                     "code": "duplicate_ask_id",
                 })),
             ));
         }
-        Err(RegisterAskError::CycleDetected { cycle }) => {
+        AskAdmission::CycleDetected { cycle } => {
             let reason = AskFailureReason::CycleDetected {
                 cycle: cycle.clone(),
             };
@@ -740,18 +813,21 @@ pub(crate) async fn execute_peer_ask(
                 })),
             ));
         }
-    };
-
-    if let Some(reason) = state.check_target_liveness(&canonical_to, at).await {
-        if let Some(ev) = state.liveness.fail_ask(&correlation_id, reason.clone(), at) {
-            state.publish_ask_failed(ev.ask_id, ev.asker, ev.target, &ev.reason, at);
+        AskAdmission::TargetUnavailable(reason) => {
+            state.publish_ask_failed(
+                correlation_id.clone(),
+                liveness_from,
+                liveness_to,
+                &reason,
+                at,
+            );
+            return Err(ask_failure_http_error(
+                &correlation_id,
+                &canonical_to,
+                &reason,
+            ));
         }
-        return Err(ask_failure_http_error(
-            &correlation_id,
-            &canonical_to,
-            &reason,
-        ));
-    }
+    };
 
     if let Some(target) = remote_target {
         let envelope = ForwardEnvelope::PeerAsk {
@@ -1053,14 +1129,20 @@ pub(crate) async fn execute_peer_reply(
             {
                 guard.completed = true;
                 if err.refused {
-                    lock_inner(state)?
-                        .pending_remote_replies
-                        .remove(&input.correlation_id);
-                    state.liveness.record_immediate_failure(
-                        input.correlation_id,
+                    // Hold `federation.inner` across the liveness terminal write (`federation.inner
+                    // -> liveness.inner`) so `correlation_id` remains reserved until recorded.
+                    let mut inner = lock_inner(state)?;
+                    if !state.liveness.record_immediate_failure(
+                        input.correlation_id.clone(),
                         AskFailureReason::Cancelled,
                         at,
-                    );
+                    ) {
+                        tracing::warn!(
+                            ask_id = %input.correlation_id,
+                            "remote refusal skipped because ask_id already exists in liveness"
+                        );
+                    }
+                    inner.pending_remote_replies.remove(&input.correlation_id);
                 } else {
                     // The answer did not arrive; transition InFlight -> Pending so the peer can retry.
                     if let Some(route) = lock_inner(state)?
@@ -1075,12 +1157,21 @@ pub(crate) async fn execute_peer_reply(
                 return Err(err.into());
             }
             guard.completed = true;
-            lock_inner(state)?
-                .pending_remote_replies
-                .remove(&input.correlation_id);
-            state
-                .liveness
-                .record_remote_replied(&input.correlation_id, &input.text, at);
+            {
+                // Hold `federation.inner` across the liveness terminal write (`federation.inner
+                // -> liveness.inner`) so `correlation_id` remains reserved until recorded.
+                let mut inner = lock_inner(state)?;
+                if !state
+                    .liveness
+                    .record_remote_replied(&input.correlation_id, &input.text, at)
+                {
+                    tracing::warn!(
+                        ask_id = %input.correlation_id,
+                        "remote reply skipped because ask_id already exists in liveness"
+                    );
+                }
+                inner.pending_remote_replies.remove(&input.correlation_id);
+            }
             let latency_ms = at.saturating_sub(created_at).saturating_mul(1000);
             record_reply_activity(
                 state,
@@ -1205,11 +1296,10 @@ fn begin_remote_reply_forward(
     let (phase, created_at, reply_to_peer, reply_endpoint, reply_token) = route_phase_and_created;
     if phase == RemoteReplyPhase::Pending && now.saturating_sub(created_at) >= REMOTE_REPLY_TTL_SECS
     {
-        inner.pending_remote_replies.remove(correlation_id);
-        drop(inner);
         state
             .liveness
             .record_remote_expired(&[correlation_id.to_string()], now);
+        inner.pending_remote_replies.remove(correlation_id);
         return Ok(RemoteReplyStart::NotFound);
     }
     if phase == RemoteReplyPhase::InFlight {
@@ -1261,4 +1351,384 @@ pub(super) async fn peer_inbox(
     };
     let messages = drain_peer_inbox(&state, &peer, caller).await?;
     Ok(Json(messages))
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::liveness::{AskLifecycle, LivenessEngine};
+    use crate::{router, AppState};
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::Router;
+    use postbox_core::{Config, Principal};
+    use postbox_store::Store;
+    use serde_json::{json, Value};
+    use std::net::Ipv4Addr;
+    use std::sync::TryLockError;
+    use std::time::Instant;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tower::ServiceExt;
+
+    const B: &str = "b@node";
+
+    fn new_hub() -> (Arc<AppState>, Router, String, String, String) {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        let a = store
+            .issue_token(&Principal::Agent { id: "a".into() }, "a", 1)
+            .unwrap();
+        let owner = store
+            .issue_token(&Principal::Agent { id: "owner".into() }, "owner", 1)
+            .unwrap();
+        let human = store
+            .issue_token(&Principal::Human { id: "op".into() }, "op", 1)
+            .unwrap();
+        let state = AppState::new(store);
+        let app = router(Arc::clone(&state));
+        (state, app, a, owner, human)
+    }
+
+    async fn http_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        tok: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let st = res.status();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+        (st, val)
+    }
+
+    #[test]
+    fn f5_record_remote_replied_never_overwrites_pending_or_leaks_edge() {
+        let engine = LivenessEngine::new();
+        let mut rx = engine
+            .register_ask("q-rem".into(), "a".into(), B.into(), 100, 30_000)
+            .unwrap();
+        assert_eq!(engine.active_wait_edges(), 1);
+
+        assert!(
+            !engine.record_remote_replied("q-rem", "answer", 100),
+            "record_remote_replied must return false for existing Pending ask"
+        );
+
+        assert!(
+            matches!(
+                engine.get_lifecycle("q-rem"),
+                Some(AskLifecycle::Pending { .. })
+            ),
+            "record_remote_replied overwrote Pending ask"
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty),
+            "record_remote_replied dropped pending waiter sender"
+        );
+        let failed = engine.sweep(130, &[]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(engine.active_wait_edges(), 0);
+    }
+
+    async fn run_f5_forced_remote_completion(remote_status: StatusCode) {
+        let (state, app, _a, owner, human) = new_hub();
+        state.federation.set_allow_local_federation(true);
+
+        let (st, v) = http_call(
+            &app,
+            "POST",
+            "/api/peers/register",
+            &owner,
+            json!({"peer": B}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut wire) = mpsc::unbounded_channel::<oneshot::Sender<StatusCode>>();
+        let stop = tx.clone();
+        let sink = Router::new().route(
+            "/api/federation/forward",
+            post(move |Json(_msg): Json<Value>| async move {
+                let (release, wait) = oneshot::channel();
+                tx.send(release).unwrap();
+                wait.await.unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, sink)
+                .with_graceful_shutdown(async move { stop.closed().await })
+                .await
+                .unwrap();
+        });
+
+        let (st, v) = http_call(
+            &app,
+            "POST",
+            "/api/peers/register",
+            &human,
+            json!({"peer": "r@node", "endpoint": endpoint}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        let (st, v) = http_call(
+            &app,
+            "POST",
+            "/api/federation/forward",
+            &human,
+            json!({
+                "kind": "peer_ask",
+                "correlation_id": "q-gap",
+                "from": "r@node",
+                "to": B,
+                "text": "question"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        // Start reply forward and pause it at the remote HTTP sink.
+        let reply_state = Arc::clone(&state);
+        let reply_task = tokio::spawn(async move {
+            execute_peer_reply(
+                &reply_state,
+                &Principal::Agent { id: "owner".into() },
+                PeerReplyInput {
+                    correlation_id: "q-gap".into(),
+                    from: B.into(),
+                    text: "answer".into(),
+                },
+            )
+            .await
+        });
+        let release = wire.recv().await.unwrap();
+
+        // Hold `liveness.inner` across remote HTTP completion.
+        // Fixed code keeps `federation.inner` locked (reservation intact) while waiting on
+        // `liveness.inner`. Buggy code releases `federation.inner` and deletes the reservation
+        // BEFORE locking `liveness.inner`.
+        let liveness_guard = state.liveness.lock_for_test();
+        release.send(remote_status).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut consecutive_would_block = 0usize;
+        let mut gap_observed = false;
+        while Instant::now() < deadline {
+            match state.federation.inner.try_lock() {
+                Err(TryLockError::WouldBlock) => {
+                    consecutive_would_block += 1;
+                    if consecutive_would_block >= 200 {
+                        break;
+                    }
+                }
+                Ok(inner) => {
+                    consecutive_would_block = 0;
+                    if !inner.pending_remote_replies.contains_key("q-gap") {
+                        gap_observed = true;
+                        break;
+                    }
+                }
+                Err(TryLockError::Poisoned(_)) => panic!("federation mutex poisoned"),
+            }
+            std::thread::yield_now();
+        }
+
+        // Launch a contending local ask with the same ID right before releasing liveness.
+        let ask_state = Arc::clone(&state);
+        let ask_task = tokio::spawn(async move {
+            execute_peer_ask(
+                &ask_state,
+                &Principal::Agent { id: "a".into() },
+                PeerAskInput {
+                    from: "a".into(),
+                    to: B.into(),
+                    text: "contend".into(),
+                    correlation_id: Some("q-gap".into()),
+                    timeout_ms: 30_000,
+                    reply_endpoint: None,
+                    wait: false,
+                },
+            )
+            .await
+        });
+        drop(liveness_guard);
+
+        let reply_res = reply_task.await.unwrap();
+        let ask_res = ask_task.await.unwrap();
+
+        assert!(
+            !gap_observed,
+            "F5 lock gap ({remote_status}): pending_remote_replies removed before liveness terminal write"
+        );
+        if remote_status.is_success() {
+            assert!(reply_res.is_ok(), "expected forwarded ok, got {reply_res:?}");
+            assert!(matches!(
+                state.liveness.get_lifecycle("q-gap"),
+                Some(AskLifecycle::Replied { ref reply, .. }) if reply == "answer"
+            ));
+        } else {
+            assert!(
+                matches!(reply_res, Err((StatusCode::BAD_GATEWAY, _))),
+                "expected 502 on remote refusal, got {reply_res:?}"
+            );
+            assert!(matches!(
+                state.liveness.get_lifecycle("q-gap"),
+                Some(AskLifecycle::Failed {
+                    reason: AskFailureReason::Cancelled,
+                    ..
+                })
+            ));
+        }
+        match ask_res {
+            Err((StatusCode::CONFLICT, Json(body))) => {
+                assert_eq!(body["code"], "duplicate_ask_id", "{body}");
+            }
+            other => panic!("contending local ask must fail 409 duplicate_ask_id, got {other:?}"),
+        }
+        assert_eq!(state.liveness.active_wait_edges(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f5_remote_reply_refusal_keeps_reservation_across_liveness_write() {
+        run_f5_forced_remote_completion(StatusCode::BAD_REQUEST).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f5_remote_reply_success_keeps_reservation_across_liveness_write() {
+        run_f5_forced_remote_completion(StatusCode::OK).await;
+    }
+
+    async fn run_f4_unavailable_target_admission(stale: bool) {
+        let (state, app, _a, owner, _human) = new_hub();
+        let (st, v) = http_call(
+            &app,
+            "POST",
+            "/api/peers/register",
+            &owner,
+            json!({"peer": B}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        if stale {
+            let mut inner = state.federation.inner.lock().unwrap();
+            let rec = inner.peers.get_mut(B).unwrap();
+            rec.last_seen_at = now_secs().saturating_sub(crate::federation::PEER_STALE_AFTER_SECS + 1);
+        } else {
+            let (st, v) = http_call(
+                &app,
+                "POST",
+                "/api/peers/disconnect",
+                &owner,
+                json!({"peer": B}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+        }
+
+        // Hold `federation.sessions` on a dedicated OS thread so the old post-registration
+        // `check_target_liveness` -> `history::sweep` path blocks while exposing a temporary
+        // wait-graph edge, without holding a `MutexGuard` across a Tokio `.await`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_state = Arc::clone(&state);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_state.federation.sessions.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let ask_state = Arc::clone(&state);
+        let ask_ab = tokio::spawn(async move {
+            execute_peer_ask(
+                &ask_state,
+                &Principal::Agent { id: "a".into() },
+                PeerAskInput {
+                    from: "a".into(),
+                    to: "b".into(),
+                    text: "ping".into(),
+                    correlation_id: Some("f4-ab".into()),
+                    timeout_ms: 30_000,
+                    reply_endpoint: None,
+                    wait: false,
+                },
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_temp_edge = false;
+        while Instant::now() < deadline {
+            if state.liveness.active_wait_edges() > 0 {
+                saw_temp_edge = true;
+                break;
+            }
+            if ask_ab.is_finished() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // Concurrent reverse ask `b@node -> a` must NOT see a spurious cycle.
+        let reverse_res = execute_peer_ask(
+            &state,
+            &Principal::Agent { id: "owner".into() },
+            PeerAskInput {
+                from: B.into(),
+                to: "a".into(),
+                text: "reverse".into(),
+                correlation_id: Some("f4-ba".into()),
+                timeout_ms: 30_000,
+                reply_endpoint: None,
+                wait: false,
+            },
+        )
+        .await;
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let ab_res = ask_ab.await.unwrap();
+
+        assert!(
+            !saw_temp_edge,
+            "F4: unavailable target ask exposed a temporary wait-graph edge"
+        );
+        assert!(
+            reverse_res.is_ok(),
+            "F4: concurrent reverse ask failed spuriously: {reverse_res:?}"
+        );
+        let expected_code = if stale { "peer_stale" } else { "peer_offline" };
+        match ab_res {
+            Err((StatusCode::SERVICE_UNAVAILABLE, Json(body))) => {
+                assert_eq!(body["code"], expected_code, "{body}");
+            }
+            other => panic!("expected 503 {expected_code}, got {other:?}"),
+        }
+        assert_eq!(state.liveness.active_wait_edges(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f4_offline_target_admission_exposes_no_wait_edge_to_reverse_ask() {
+        run_f4_unavailable_target_admission(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f4_stale_target_admission_exposes_no_wait_edge_to_reverse_ask() {
+        run_f4_unavailable_target_admission(true).await;
+    }
 }
