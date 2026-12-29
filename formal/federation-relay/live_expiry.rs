@@ -12,9 +12,9 @@ async fn compare_expiry_paths() {
     for hub in [&repeat, &answer, &sweep] {
         assert_eq!(hub.post(FORWARD, incoming()).await.0, 200);
     }
-    // lib.rs:53 reads SystemTime. Tokio virtual time cannot move this boundary.
+    // lib.rs:53-58 uses whole wall-clock seconds. Allow one extra second for clock skew.
     let ttl = Duration::from_secs(300);
-    sleep_until(Instant::now() + ttl).await;
+    sleep_until(Instant::now() + ttl + Duration::from_secs(1)).await;
     let reply = json!({"from":LOCAL,"correlation_id":"q","text":"answer"});
     println!(
         "repeat at expiry: {:?}",

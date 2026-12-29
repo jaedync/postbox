@@ -1,4 +1,4 @@
-// Postbox 478d7ac. Paths start at crates/postbox-server/src/federation/ unless noted.
+// Postbox 2ab352a. Paths start at crates/postbox-server/src/federation/ unless noted.
 module federationRelay {
   type Fixture = Return | Pinned | OutAsk | Blocking | OutSend | Local | Wall
   pure val WALL_CLOCK = true // Manual 300 s probe in live_expiry.rs, separate from fast CI replay.
@@ -39,7 +39,7 @@ module federationRelay {
   pure def active(w: State): bool = w.job != Idle and w.job != WaitingRx
   pure def inc(b: bool): int = if (b) 1 else 0
 
-  // lib.rs:173-259 (one level up), peers.rs:397-435,515-530,609-632,686.
+  // ../lib.rs:173-276, peers.rs:397-435,515-531,609-632,686.
   // Return fixtures start just after forward.rs:519-664. Prime other origins with
   // one unrelated peer_send (forward.rs:478-516) to distinguish a cursor from zero.
   pure def initial(f: Fixture): State = {
@@ -49,7 +49,7 @@ module federationRelay {
       attempts:0, head:1, remoteHead:0, cursor:0, sent:0,
       queued:incoming, reverse:false, restarted:false, age:0 }
   }
-  // ../lib.rs:173-259 and forward.rs:478-516,519-664 establish the initial state.
+  // ../lib.rs:173-276 and forward.rs:478-516,519-664 establish the initial state.
   action init = {
     nondet fixture = CASES.oneOf()
     all { s' = initial(fixture), pre' = initial(fixture), op' = Boot,
@@ -64,7 +64,7 @@ module federationRelay {
   pure def failWait(w: State, reason: Life): State =
     { ...w, life:reason, head:w.head + 1 } // ../liveness.rs:920-950
 
-  // peers.rs:1399-1579,1584-1646; ../liveness.rs:664-730,1003-1019.
+  // peers.rs:1397-1580,1584-1646; ../liveness.rs:664-730,1003-1018.
   // Directory writes and their notifications finish before the next client operation.
   action remove = all {
     s.link == First,
@@ -72,12 +72,12 @@ module federationRelay {
     val removed = if (fails) failWait(s, Offline) else s
     record(Remove, 0, { ...removed, link:Down }, 200, inc(fails))
   }
-  // peers.rs:515-530,609-632,686. A new directory entry leaves a captured URL alone.
+  // peers.rs:515-531,609-632,686. A new directory entry leaves a captured URL alone.
   action connect = all {
     s.fixture != Wall, s.link != Second,
     record(Connect, 0, { ...s, link:Second }, 200, s.head)
   }
-  // ../lib.rs:207-225,247-258; state.rs:342-373. Quiescent sender reload only.
+  // ../lib.rs:207-213,222-226,247-276; state.rs:342-373. Quiescent sender reload only.
   action restart = all {
     s.fixture == OutSend, s.job == Idle, not(s.restarted),
     record(Restart, 0, { ...s, restarted:true }, 0, 0)
@@ -101,13 +101,13 @@ module federationRelay {
     outbound(s), s.life == Fresh, s.link != Down,
     record(Begin, 0, { ...s, life:Waiting, job:Posting, wire:s.link, attempts:1, cursor:s.head }, 0, 0)
   }
-  // relay.rs:711-766,816-829,879-931. Local calls use the uncontended inbox gate.
+  // relay.rs:711-766,816-829,879-932. Local calls use the uncontended inbox gate.
   action beginLocal = all {
     s.fixture == Local, s.life == Fresh,
     if (s.link == Down) record(Begin, 0, failWait(s, Offline), 503, 0)
     else record(Begin, 0, { ...s, life:Waiting, queued:true, head:s.head+1, cursor:s.head }, 202, s.head)
   }
-  // relay.rs:478-524; http_client.rs:276-305,513-568. The destination is a snapshot.
+  // relay.rs:478-524; http_client.rs:276-306,513-569. The destination is a snapshot.
   action beginSend = all {
     s.fixture == OutSend, s.link != Down, s.job == Idle, s.attempts < MAX_ATTEMPTS,
     record(Begin, 0, { ...s, job:Posting, wire:s.link, attempts:s.attempts+1 }, 0, 0)
@@ -121,12 +121,12 @@ module federationRelay {
   }
 
   // relay.rs:441-476. The plain HTTP client returns the parsed status unchanged
-  // (http_client.rs:214-267,525-568). A 302 never reaches the destination handler.
+  // (http_client.rs:214-268,525-569). A 302 never reaches the destination handler.
   pure def accepted(code: int): bool = code < 300 or (ACCEPT_REDIRECT and code < 400)
   pure def refused(code: int): bool =
     code >= 400 and code < 500 and not(Set(401, 403, 408, 429).contains(code))
 
-  // relay.rs:1130-1188; ../liveness.rs:410-433,461-496. The reservation lasts
+  // relay.rs:1130-1188; ../liveness.rs:410-432,461-497. The reservation lasts
   // through the terminal write under federation.inner. Network I/O holds no lock.
   action finishReply(code: int): bool = all {
     inbound(s), s.job == Posting,
@@ -146,7 +146,7 @@ module federationRelay {
   // relay.rs:992-1032. Only the sweep, reply or route removal resolves this receiver.
   pure def resolution(l: Life): int =
     if (l == Replied) 200 else if (l == Timeout) 504 else 503
-  // relay.rs:865-878,925-935. fail_ask only removes an unresolved edge.
+  // relay.rs:857-877,925-935. fail_ask only removes an unresolved edge.
   action finishAsk(code: int): bool = all {
     outbound(s), s.job == Posting, Set(200, 302, 503).contains(code),
     val end = done(s)
@@ -156,7 +156,7 @@ module federationRelay {
     else if (s.life == Waiting) record(Finish, code, { ...end, job:WaitingRx }, 0, 0)
     else record(Finish, code, end, resolution(s.life), 0)
   }
-  // relay.rs:1017-1032. Tokio 1.54.1 sync/oneshot.rs:622-660,1271-1299.
+  // relay.rs:1017-1032. Tokio 1.54.1 sync/oneshot.rs:622-658,1271-1297.
   action collect = all {
     s.job == WaitingRx, terminal(s),
     record(Collect, 0, done(s), resolution(s.life), 0)
@@ -169,7 +169,7 @@ module federationRelay {
     record(Abort, 0, { ...end, route:if (s.route == InFlight) Pending else s.route }, 0, 0)
   }
 
-  // relay.rs:1078-1106,1219-1226; forward.rs:666-702; ../liveness.rs:560-595.
+  // relay.rs:1078-1106,1219-1226; forward.rs:666-702; ../liveness.rs:560-592.
   // The reply can arrive before the transport response, or after a timeout.
   action answer = all {
     not(inbound(s)), s.life != Fresh,
@@ -190,13 +190,13 @@ module federationRelay {
     val taken = s.route != Absent or terminal(s)
     record(RepeatAsk, 0, s, if (taken) 409 else 200, 0)
   }
-  // relay.rs:767-815; ../liveness.rs:173-235,366-387,920-950. The reverse
+  // relay.rs:767-815; ../liveness.rs:173-232,366-387,920-950. The reverse
   // ask r would close the only two-edge cycle, so it never gets an edge.
   action reverseAsk = all {
     s.life == Waiting, not(s.reverse),
     record(Reverse, 0, { ...s, reverse:true, head:s.head+1 }, 409, 0)
   }
-  // ../liveness.rs:736-813,891-902,1003-1019; state.rs:224-238,656-692.
+  // ../liveness.rs:736-812,891-902,1003-1018; state.rs:224-238,656-692.
   // A POST can start just before the TTL. After rollback at the boundary the next sweep
   // must collect the pending route. The sweep time is explicit in the Rust API.
   action sweep = all {
@@ -217,17 +217,17 @@ module federationRelay {
     if (MARK_BEFORE_REUSE) record(ReuseAtExpiry, TTL, { ...expired, route:Absent }, 409, 0)
     else record(ReuseAtExpiry, TTL, { ...expired, route:Pending, head:s.head+1, queued:true }, 200, 0)
   }
-  // relay.rs:1326-1354; peers.rs:329-387. Terminal asks disappear at drain,
+  // relay.rs:1326-1354; peers.rs:329-388. Terminal asks disappear at drain,
   // but a send remains visible even if the sender lost the acknowledgement.
   action drain = all {
     not(outbound(s)), not(s.age == TTL and s.route == Pending and s.fixture != Wall),
     val visible = s.queued and not(terminal(s))
     record(Drain, 0, { ...s, queued:false }, 200, inc(visible))
   }
-  // peers.rs:689-747; ../events.rs:1371-1377. Directory ticks are inert here.
+  // peers.rs:689-748; ../events.rs:1370-1376. Directory ticks are inert here.
   action inspect = record(Inspect, 0, s, 200, s.head)
 
-  // Interleave mod.rs:81-96 with ../liveness.rs:1003-1019 and suspended calls.
+  // Interleave mod.rs:81-96 with ../liveness.rs:1003-1018 and suspended calls.
   action step = any {
     remove, connect, restart, beginReply, beginAsk, beginLocal, beginSend, receive,
     nondet replyCode = RESPONSES.oneOf()
@@ -240,7 +240,7 @@ module federationRelay {
   }
 
   // HTTP failure must not count as acceptance. A terminal concurrent answer
-  // takes precedence over a failed ask POST (relay.rs:865-877).
+  // takes precedence over a failed ask POST (relay.rs:857-877).
   val positiveAck = (op == Finish and arg >= 300 and not(terminal(pre))) implies http == 502
   val expiredIdFenced = (op == ReuseAtExpiry or (op == RepeatAsk and pre.life == Timeout)) implies
     (http == 409 and s.life == Timeout and s.route == Absent and s.head == pre.head)

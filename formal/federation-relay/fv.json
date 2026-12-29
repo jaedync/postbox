@@ -30,11 +30,11 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "478d7ac48d9d28b66569b21c6cb4259d36524122",
+  "syncCommit": "2ab352a023b866c835ef0d4e746b76b6ad20d501",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
-      "what": "143-187,229-280,409-476,478-586,615-935,960-1065,1067-1226,1251-1354: lookup, dispatch, correlation, cursors, retry, receipt and guard drop"
+      "what": "143-187,229-280,409-476,478-587,615-935,937-990,992-1015,1017-1065,1067-1226,1251-1354: lookup, dispatch, correlation, cursors, retry, receipt and guard drop"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -42,43 +42,43 @@
     },
     {
       "path": "crates/postbox-server/src/federation/http_client.rs",
-      "what": "214-267,276-305,464-568: response status, headers and one pinned HTTP request"
+      "what": "214-268,276-306,381-388,464-569: response status, headers, redirect policy and one pinned HTTP request"
     },
     {
       "path": "crates/postbox-server/src/federation/types.rs",
-      "what": "249-284,384-403,481-519,554-579: presence, return phase, route and envelopes"
+      "what": "249-284,384-403,481-519,554-580: presence, return phase, route and envelopes"
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "77-107,242-289,303-387,397-435,515-545,599-632,686-747,1397-1579,1584-1646: inbox, directory, disconnect and route removal"
+      "what": "77-107,242-289,303-388,397-435,515-531,541-547,599-632,686-687,689-748,1397-1580,1584-1646: inbox, directory, disconnect and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "177-190,207-315,342-373,656-692: inbox, expiry, resolution, route reload and snapshots"
+      "what": "177-191,207-313,342-373,656-692: inbox, expiry, resolution, route reload and snapshots"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
-      "what": "138-147,741-765,845-929: peer normalization and loopback endpoint checks"
+      "what": "138-145,741-764,845-929: peer normalization and loopback endpoint checks"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "53-58,173-259,1566-1602: wall clock, hub construction and HTTP router"
+      "what": "53-58,173-276,1566-1607: wall clock, hub construction and HTTP router"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
-      "what": "173-235,332-509,542-591,625-730,736-829,891-950,1003-1019: wait graph, resolution, deadlines and failure publication"
+      "what": "21-24,173-232,234-252,332-510,542-592,625-730,736-828,891-902,920-950,1003-1018: wait graph, resolution, deadlines and failure publication"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "1200-1370,1371-1377,1807-1934,1940-2014: traffic, head, journal publication and subscription"
+      "what": "1200-1268,1270-1345,1370-1376,1807-1934,1940-2014: traffic, head, journal publication and subscription"
     },
     {
       "path": "crates/postbox-store/src/remote_routes.rs",
-      "what": "80-153: SQLite upsert, deletion, startup and lookup"
+      "what": "80-152: SQLite upsert, deletion, startup and lookup"
     },
     {
       "path": "crates/postbox-store/src/activity.rs",
-      "what": "635-742,843-855,900-998,1015-1027,1118-1127: message and reply rows, failure and lookup"
+      "what": "635-743,843-855,900-997,1015-1025,1118-1120: message and reply rows, failure and lookup"
     },
     {
       "path": "crates/postbox-server/src/federation/mod.rs",
@@ -86,7 +86,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "890-900,923-1043: SQLite journal head, publication transaction and replay window"
+      "what": "890-900,923-1045: SQLite journal head, publication transaction and replay window"
     }
   ],
   "checks": [
@@ -618,6 +618,20 @@
         {
           "from": "...end, route:Absent, life:Replied",
           "to": "...end, link:Down, route:Absent, life:Replied"
+        }
+      ],
+      "expect": {
+        "violates": "stableFlight"
+      }
+    },
+    {
+      "name": "mutant-retarget-flight",
+      "base": "fixed",
+      "mirrors": "peers.rs:632: also replace the captured endpoint of an active POST on registration",
+      "replace": [
+        {
+          "from": "{ ...s, link:Second }",
+          "to": "{ ...s, link:Second, wire:if (active(s)) Second else s.wire }"
         }
       ],
       "expect": {
