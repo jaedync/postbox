@@ -427,3 +427,50 @@ test("existing tab receives validated clicks without reloading a draft; worker r
   assert.equal(controller.state, "On");
   assert.equal(f.calls.at(-1), `POST ${subscriptions}`);
 });
+
+test("blocked localStorage getter never crashes startup or Settings notification checks", async () => {
+  const { initPush } = await import("../src/push.js");
+  const startup = browser();
+  Object.defineProperty(startup.env, "localStorage", {
+    get() { throw new DOMException("Storage disabled", "SecurityError"); },
+    configurable: true,
+  });
+  const idle = initPush(startup);
+  await idle.ready;
+  assert.equal(idle.state, "Idle");
+
+  const settings = browser();
+  Object.defineProperty(settings.env, "localStorage", {
+    get() { throw new DOMException("Storage disabled", "SecurityError"); },
+    configurable: true,
+  });
+  const { controller } = await mount(settings);
+  assert.equal(controller.state, "Off");
+});
+
+test("failed localStorage.setItem during enable cleans up the server subscription and unsubscribes locally", async () => {
+  for (const errName of ["QuotaExceededError", "SecurityError"]) {
+    const f = browser();
+    f.env.localStorage.setItem = () => { throw new DOMException("Cannot persist", errName); };
+    const { controller, click } = await mount(f);
+    assert.equal(controller.state, "Off");
+    await click();
+    assert.equal(controller.state, "EnableFailed", errName);
+    assert.equal(f.current, null, `browser must unsubscribe on ${errName}`);
+    assert.ok(f.calls.includes(`POST ${subscriptions}`), "POST created server subscription");
+    assert.ok(f.calls.includes(`DELETE ${subscriptions}/sub-1`), `server subscription must be deleted on ${errName}`);
+    assert.equal(f.stored.size, 0);
+  }
+});
+
+test("failed localStorage.removeItem during disable still completes cleanup cleanly", async () => {
+  const f = browser();
+  const { controller, click } = await mount(f);
+  await click();
+  assert.equal(controller.state, "On");
+  f.env.localStorage.removeItem = () => { throw new DOMException("Read-only storage", "SecurityError"); };
+  await click();
+  assert.equal(controller.state, "Off");
+  assert.equal(f.current, null);
+  assert.ok(f.calls.includes(`DELETE ${subscriptions}/sub-1`));
+});

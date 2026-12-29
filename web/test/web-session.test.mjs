@@ -431,3 +431,76 @@ test("the LAN session is in one state at a time, and one request asks for it", (
     }
   }
 });
+
+test("createSessionLoads isolates in-flight thread loads across SYNC_AUTH_REQUIRED and new sign-ins", async () => {
+  const { createSessionLoads } = client;
+  const hub = heldHub();
+  const loads = createSessionLoads(() => hub.api.trackSession());
+
+  // Session A starts loading t-1.
+  const loadA = loads.begin("t-1");
+  assert.ok(loadA && loadA.isCurrent());
+  assert.equal(loads.has("t-1"), true);
+  assert.equal(loads.begin("t-1"), null, "same session deduplicates concurrent loads for the same thread");
+
+  // Session A expires -> SYNC_AUTH_REQUIRED resets in-flight loads.
+  const refused = outcome(hub.api.listThreads());
+  await hub.take("/api/threads").answer(401);
+  await refused;
+  loads.reset();
+  assert.equal(loadA.isCurrent(), false, "expired session load must be stale");
+  assert.equal(loads.has("t-1"), false, "reset clears in-flight lock");
+  assert.equal(loads.begin("t-1"), null, "signed-out session cannot start new loads");
+
+  // Session B signs in and starts loading t-1 while Session A's load is still finishing.
+  hub.api.beginSession();
+  const loadB = loads.begin("t-1");
+  assert.ok(loadB && loadB.isCurrent(), "Session B must not be blocked by Session A");
+  assert.equal(loadA.isCurrent(), false, "Session A stays stale after Session B signs in");
+
+  // Session A finishes late: must NOT clear Session B's active lock.
+  loadA.finish();
+  assert.equal(loads.has("t-1"), true, "late Session A finish must not delete Session B lock");
+  assert.equal(loadB.isCurrent(), true);
+
+  loadB.finish();
+  assert.equal(loads.has("t-1"), false);
+});
+
+test("createSessionLoads keeps session ownership across random sign-ins, expirations, resets and completions", async () => {
+  const { createSessionLoads } = client;
+  const next = numbers(37);
+  const hub = heldHub();
+  const loads = createSessionLoads(() => hub.api.trackSession());
+  let generation = 0;
+  let signedOut = false;
+  const running = [];
+  for (let step = 0; step < 300; step += 1) {
+    const roll = next(5);
+    if (roll === 0) {
+      hub.api.beginSession();
+      loads.reset();
+      generation += 1;
+      signedOut = false;
+    } else if (roll === 1 && !signedOut) {
+      const list = outcome(hub.api.listThreads());
+      await hub.take("/api/threads").answer(401);
+      await list;
+      loads.reset();
+      generation += 1;
+      signedOut = true;
+    } else if (roll === 2 || roll === 3) {
+      const id = `t-${next(4)}`;
+      const entry = loads.begin(id);
+      if (signedOut) assert.equal(entry, null);
+      else if (entry) running.push({ id, gen: generation, entry });
+    } else if (running.length) {
+      const [item] = running.splice(next(running.length), 1);
+      assert.equal(item.entry.isCurrent(), !signedOut && item.gen === generation);
+      item.entry.finish();
+    }
+    for (const item of running) {
+      assert.equal(item.entry.isCurrent(), !signedOut && item.gen === generation);
+    }
+  }
+});

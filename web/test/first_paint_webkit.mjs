@@ -35,6 +35,7 @@ async function probe(options, [mode,presetId,system,customScheme]) {
     await page.addInitScript(({mode,presetId,customScheme}) => {
       if (mode === 'blocked') {
         Object.defineProperty(window, 'localStorage', {get(){throw new DOMException('Storage disabled','SecurityError')}});
+        Object.defineProperty(window, 'sessionStorage', {get(){throw new DOMException('Storage disabled','SecurityError')}});
         return;
       }
       localStorage.setItem('postbox_theme', mode);

@@ -85,3 +85,161 @@ test('the columns of a table share the room up to a limit, and the row number do
   assert.deepEqual(columnWidths([40, 100], 1000), [40, 180, 780], 'the rest stays free');
   assert.deepEqual(columnWidths([40], 100), [40, 60], 'a table without columns');
 });
+
+function installViewerDom(t) {
+  class FakeClassList {
+    constructor() { this.set = new Set(); }
+    add(...names) { for (const n of names) this.set.add(n); }
+    remove(...names) { for (const n of names) this.set.delete(n); }
+    toggle(name, force) {
+      const next = force === undefined ? !this.set.has(name) : Boolean(force);
+      if (next) this.set.add(name);
+      else this.set.delete(name);
+      return next;
+    }
+    contains(name) { return this.set.has(name); }
+  }
+  class FakeNode {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.className = '';
+      this.textContent = '';
+      this.children = [];
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.classList = new FakeClassList();
+      this.style = { setProperty(k, v) { this[k] = v; } };
+      this.clientWidth = 800;
+      this.clientHeight = 600;
+      this.naturalWidth = 1600;
+      this.naturalHeight = 1000;
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    append(...items) { this.children.push(...items); }
+    replaceChildren(...items) { this.children = [...items]; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type, event = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn({ type, ...event });
+    }
+    getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; }
+    setPointerCapture() {}
+  }
+  const prevDoc = globalThis.document;
+  const prevRO = globalThis.ResizeObserver;
+  const prevFetch = globalThis.fetch;
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_ns, tag) => new FakeNode(tag),
+  };
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+  t.after(() => {
+    globalThis.document = prevDoc;
+    globalThis.ResizeObserver = prevRO;
+    globalThis.fetch = prevFetch;
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete globalThis.navigator;
+  });
+}
+
+test('imageViewer survives a third touch lifting during pinch-zoom and continues zooming smoothly', (t) => {
+  installViewerDom(t);
+  const viewer = viewers.createViewer('image', '/a/cap/photo.png', { path: 'photo.png', size: 1024, mime: 'image/png' }, {});
+  const img = viewer.node.children[0];
+  img.dispatch('load');
+
+  const send = (type, pointerId, clientX, clientY) => {
+    viewer.node.dispatch(type, { pointerId, clientX, clientY, button: 0 });
+  };
+  send('pointerdown', 1, 200, 300);
+  send('pointerdown', 2, 400, 300);
+  send('pointerdown', 3, 300, 450);
+  // Lifting the third finger leaves two active touches; the next move must not throw TypeError.
+  send('pointerup', 3, 300, 450);
+  assert.doesNotThrow(() => send('pointermove', 1, 150, 300));
+  assert.ok(Number.isFinite(parseFloat(img.style.width)), 'image width stays finite after pinch');
+  assert.ok(parseFloat(img.style.width) > 800, 'spreading the remaining two fingers zooms in');
+
+  // Same recovery when the third finger ends with pointercancel.
+  send('pointerdown', 4, 320, 460);
+  send('pointercancel', 4, 320, 460);
+  assert.doesNotThrow(() => send('pointermove', 2, 450, 300));
+  viewer.dispose();
+});
+
+test('imageViewer handles arbitrary multi-touch sequences across 1 to 5 pointers without throwing', (t) => {
+  installViewerDom(t);
+  const viewer = viewers.createViewer('image', '/a/cap/photo.png', { path: 'photo.png', size: 1024, mime: 'image/png' }, {});
+  const img = viewer.node.children[0];
+  img.dispatch('load');
+
+  let seed = 41;
+  const next = (limit) => { seed = (seed * 1103515245 + 12345) % 2147483648; return (seed >> 8) % limit; };
+  const active = new Set();
+  for (let step = 0; step < 400; step += 1) {
+    const id = 1 + next(5);
+    const x = 50 + next(700);
+    const y = 50 + next(500);
+    const roll = next(4);
+    if (!active.has(id) || roll === 0) {
+      active.add(id);
+      viewer.node.dispatch('pointerdown', { pointerId: id, clientX: x, clientY: y, button: 0 });
+    } else if (roll === 1 || roll === 2) {
+      viewer.node.dispatch('pointermove', { pointerId: id, clientX: x, clientY: y, button: 0 });
+    } else {
+      active.delete(id);
+      const kind = next(2) === 0 ? 'pointerup' : 'pointercancel';
+      viewer.node.dispatch(kind, { pointerId: id, clientX: x, clientY: y, button: 0 });
+    }
+    assert.ok(Number.isFinite(parseFloat(img.style.width)), `finite width at step ${step}`);
+    assert.ok(Number.isFinite(parseFloat(img.style.height)), `finite height at step ${step}`);
+    assert.doesNotMatch(img.style.transform, /NaN|Infinity/, `finite transform at step ${step}`);
+  }
+  viewer.dispose();
+});
+
+test('createCopyLabel shows failure text temporarily and restores own text', () => {
+  const { node, timers, label, expire } = copyLabel('12 lines');
+  label.failed();
+  assert.equal(node.textContent, 'Could not copy');
+  assert.equal(timers.size, 1);
+  expire();
+  assert.equal(node.textContent, '12 lines');
+});
+
+test('textViewer Copy all handles rejected clipboard writes and missing navigator.clipboard cleanly', async (t) => {
+  installViewerDom(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  const body = new TextEncoder().encode('alpha\nbeta\n');
+  globalThis.fetch = async () => ({ ok: true, status: 200, arrayBuffer: async () => body.buffer });
+
+  for (const nav of [
+    { clipboard: { writeText: async () => { throw new DOMException('Clipboard denied', 'NotAllowedError'); } } },
+    {},
+  ]) {
+    Object.defineProperty(globalThis, 'navigator', { value: nav, configurable: true, writable: true });
+    const viewer = viewers.createViewer('text', '/a/cap/note.txt', { path: 'note.txt', size: body.byteLength }, {});
+    // Flush fetch + decode microtasks.
+    await new Promise((resolve) => setImmediate(resolve));
+    const [countNode, , copyBtn] = viewer.tools;
+    assert.equal(countNode.textContent, '2 lines');
+    copyBtn.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(countNode.textContent, 'Could not copy');
+    viewer.dispose();
+  }
+  assert.deepEqual(unhandled, [], 'no unhandled promise rejection on clipboard failure');
+  assert.equal(warn.mock.callCount(), 2);
+});

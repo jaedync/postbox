@@ -194,8 +194,8 @@
   // it, or any load when a notification came after the load began. A page between
   // them (an error page that tries again) left the app page before this load began.
   // Any page load clears the state.
-  if (typeof sessionStorage !== 'undefined') {
-    try {
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
       const raw = sessionStorage.getItem('postbox.reload_target.v1');
       sessionStorage.removeItem('postbox.reload_target.v1');
       const saved = JSON.parse(raw || 'null');
@@ -209,9 +209,9 @@
         if (url.href !== location.href) history.replaceState(history.state, '', url.href);
         if (saved.held === true) window.postboxStartHeld = true;
       }
-    } catch (error) {
-      console.warn('Could not read the reload target.', error?.name);
     }
+  } catch (error) {
+    console.warn('Could not read the reload target.', error?.name);
   }
   const restart = () => {
     if (window.postboxReloadPending && !window.postboxRouter) location.reload();

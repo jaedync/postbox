@@ -218,9 +218,18 @@ export function createCommandHold({
   };
 }
 
+function resolveSessionStorage() {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function createUiVersionController({
   bootedVersion = readBootedUiVersion(),
-  storage = typeof window !== "undefined" ? window.sessionStorage : null,
+  storage = resolveSessionStorage(),
   hasDraft = () => hasUnsavedFormDraft(),
   isBusy = () => false,
   onUpdatePending = null,

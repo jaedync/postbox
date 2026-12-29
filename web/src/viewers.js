@@ -60,8 +60,8 @@ export function toolButton(label, art, run) {
 
 const COPIED_MS = 1400;
 /**
- * The label next to a Copy button: Own (its own text), Copied for a moment after each press, or Closed with its viewer.
- * After Copied the label shows its own text again, also when that text came or changed in the meantime.
+ * The label next to a Copy button: Own (its own text), Notice (Copied or error for a moment), or Closed with its viewer.
+ * After a notice the label shows its own text again, also when that text came or changed in the meantime.
  */
 export function createCopyLabel(node, {
   setTimer = (fn, ms) => globalThis.setTimeout(fn, ms),
@@ -71,16 +71,19 @@ export function createCopyLabel(node, {
   let label = { tag: 'Own' };
   function show(next) {
     if (label.tag === 'Closed') return;
-    if (label.tag === 'Copied') clearTimer(label.timer);
-    label = next.tag === 'Copied' ? { tag: 'Copied', timer: setTimer(() => show({ tag: 'Own' }), COPIED_MS) } : next;
-    if (label.tag !== 'Closed') node.textContent = label.tag === 'Copied' ? 'Copied' : own;
+    if (label.tag === 'Notice') clearTimer(label.timer);
+    label = next.tag === 'Notice'
+      ? { tag: 'Notice', text: next.text, timer: setTimer(() => show({ tag: 'Own' }), COPIED_MS) }
+      : next;
+    if (label.tag !== 'Closed') node.textContent = label.tag === 'Notice' ? label.text : own;
   }
   return {
     set(text) {
       own = text;
       if (label.tag === 'Own') node.textContent = own;
     },
-    copied: () => show({ tag: 'Copied' }),
+    copied: () => show({ tag: 'Notice', text: 'Copied' }),
+    failed: () => show({ tag: 'Notice', text: 'Could not copy' }),
     dispose: () => show({ tag: 'Closed' }),
   };
 }
@@ -173,7 +176,11 @@ function imageViewer(href, file, context) {
   const spread = () => { const [a, b] = [...touches.values()]; return { gap: Math.hypot(a.x - b.x, a.y - b.y) || 1, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } }; };
   node.addEventListener('pointerdown', (event) => {
     if (!model || event.button) return;
-    node.setPointerCapture(event.pointerId);
+    try {
+      node.setPointerCapture(event.pointerId);
+    } catch (error) {
+      if (error?.name !== 'NotFoundError') throw error;
+    }
     touches.set(event.pointerId, at(event));
     if (touches.size === 1) moved = 0;
     last = touches.size === 2 ? spread() : null;
@@ -186,14 +193,16 @@ function imageViewer(href, file, context) {
     moved += Math.hypot(now.x - before.x, now.y - before.y);
     if (touches.size === 2) {
       const next = spread();
-      view = model.pan(view, next.mid.x - last.mid.x, next.mid.y - last.mid.y);
-      zoom(view.scale * (next.gap / last.gap), next.mid);
+      if (last) {
+        view = model.pan(view, next.mid.x - last.mid.x, next.mid.y - last.mid.y);
+        zoom(view.scale * (next.gap / last.gap), next.mid);
+      }
       last = next;
     } else if (touches.size === 1) { view = model.pan(view, now.x - before.x, now.y - before.y); paint(); }
   });
   const lift = (event) => {
     if (!touches.delete(event.pointerId)) return;
-    last = null;
+    last = touches.size === 2 ? spread() : null;
     if (event.type !== 'pointerup' || touches.size || moved > 8) { tap = 0; return; }
     const now = performance.now();
     if (now - tap < 320) { toggle(at(event)); tap = 0; } else tap = now;
@@ -476,8 +485,14 @@ function textViewer(href, file, context) {
   const wrap = toolButton('Wrap long lines', ICONS.wrap, (button) => button.setAttribute('aria-pressed', String(node.classList.toggle('is-wrapped'))));
   wrap.setAttribute('aria-pressed', 'false');
   const copy = toolButton('Copy all', ICONS.copy, async () => {
-    await navigator.clipboard.writeText(source);
-    label.copied();
+    try {
+      if (!navigator?.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(source);
+      label.copied();
+    } catch (error) {
+      console.warn('Could not copy file text.', error?.name);
+      label.failed();
+    }
   });
   return { node, tools: [count, wrap, copy], dispose() { stop.abort(); label.dispose(); } };
 }

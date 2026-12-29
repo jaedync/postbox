@@ -378,4 +378,187 @@ for (const profile of profiles) {
     await page.waitForTimeout(300);
     assert.equal(await page.locator('.is-activity-pulse').count(), 0);
   });
+
+  scenario('a stale thread load from an expired session neither blocks nor overwrites the next sign-in', async (hub) => {
+    const { page, data } = hub;
+    const artGate = Promise.withResolvers();
+    const timeGate = Promise.withResolvers();
+    const artAsked = Promise.withResolvers();
+    const timeAsked = Promise.withResolvers();
+    let artCalls = 0;
+    let timeCalls = 0;
+
+    data.threads.push({
+      id: 't-race', title: 'Session race report', summary: 'Race check.', updated_at: now() + 10, message_count: 1,
+      artifact_id: 'art-race', artifact_kind: 'markdown', artifact_rev: 1, artifact_server_rev: 1, participants: [],
+      record: { state: { phase: 'inbox' }, approval: { pending: true } },
+    });
+    data.artifacts['art-race'] = {
+      artifact: { id: 'art-race', title: 'Session race report', thread_id: 't-race', kind: 'markdown', current_rev: 1, server_rev: 1 },
+      revision: { rev: 1, kind: 'markdown', body_text: 'Session B fresh report' },
+    };
+    data.timelines['t-race'] = {
+      messages: [{ id: 'msg-b', author_handle: 'reviewer-1', via: 'agent', body: 'Session B fresh post', created_at: now() }],
+      participants: [], events: [], reads: [],
+    };
+    hub.answers.set('/api/artifacts/art-race', async () => {
+      artCalls += 1;
+      if (artCalls === 1) {
+        artAsked.resolve();
+        await artGate.promise;
+        return json(200, {
+          artifact: { id: 'art-race', title: 'Session race report', thread_id: 't-race', kind: 'markdown', current_rev: 1, server_rev: 1 },
+          revision: { rev: 1, kind: 'markdown', body_text: 'Session A stale report' },
+        });
+      }
+      return null;
+    });
+    hub.answers.set('/api/threads/t-race/timeline', async () => {
+      timeCalls += 1;
+      if (timeCalls === 1) {
+        timeAsked.resolve();
+        await timeGate.promise;
+        return json(200, {
+          thread_id: 't-race',
+          messages: [{ id: 'msg-a', author_handle: 'reviewer-1', via: 'agent', body: 'Session A stale post', created_at: now() }],
+          participants: [], events: [], reads: [],
+        });
+      }
+      return null;
+    });
+
+    hub.mock.emitSse('thread_updated', { thread_id: 't-race' });
+    await page.locator(row('t-race')).waitFor();
+    await hub.openTopic('t-race');
+    await Promise.all([artAsked.promise, timeAsked.promise]);
+
+    // Expire Session A while its artifact and timeline requests are still in flight.
+    hub.ended = true;
+    hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });
+    await page.locator(gate).waitFor();
+
+    // Sign in as Session B and confirm Session B loads its own data without being blocked.
+    await hub.signIn();
+    await page.locator('.thread-detail[data-thread-id="t-race"] .artifact-markdown').getByText('Session B fresh report').waitFor();
+    await page.locator('.thread-detail[data-thread-id="t-race"] #forum-stream').getByText('Session B fresh post').waitFor();
+
+    // Release Session A's late responses and verify Session B's state is untouched.
+    const lateArt = page.waitForResponse('**/api/artifacts/art-race');
+    const lateTime = page.waitForResponse('**/api/threads/t-race/timeline');
+    artGate.resolve();
+    timeGate.resolve();
+    await Promise.all([(await lateArt).finished(), (await lateTime).finished()]);
+    await hub.drawn();
+    assert.equal(await page.locator('.thread-detail[data-thread-id="t-race"]').getByText('Session B fresh report').count(), 1);
+    assert.equal(await page.locator('.thread-detail[data-thread-id="t-race"]').getByText('Session A stale report').count(), 0);
+    assert.equal(await page.locator('.thread-detail[data-thread-id="t-race"]').getByText('Session A stale post').count(), 0);
+  });
+
+  scenario('federation_thread_handoff and ask_failed SSE frames trigger live refreshes', async (hub) => {
+    const { page, data } = hub;
+    data.threads.unshift({
+      id: 'fed-handoff-1', title: 'Federated handoff check', summary: 'Remote handoff.', updated_at: now() + 20, message_count: 1,
+      participants: [], record: { state: { phase: 'inbox' }, approval: { pending: true } },
+    });
+    data.timelines['fed-handoff-1'] = { messages: [], participants: [], events: [], reads: [] };
+
+    const activityAfterHandoff = page.waitForResponse('**/api/activity');
+    hub.mock.emitSse('federation_thread_handoff', { kind: 'federation_thread_handoff', thread_id: 'fed-handoff-1' });
+    await page.locator(row('fed-handoff-1')).waitFor();
+    await activityAfterHandoff;
+
+    const activityAfterFail = page.waitForResponse('**/api/activity');
+    hub.mock.emitSse('ask_failed', { kind: 'ask_failed', ask_id: 'ask-99' });
+    await activityAfterFail;
+  });
+
+  scenario('image pinch-zoom recovers after a third touch lifts and text Copy all catches rejected clipboard', async (hub) => {
+    const { page, data } = hub;
+    const samplePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+    data.artifacts['art-pic'] = {
+      artifact: { id: 'art-pic', title: 'Pinch test', thread_id: null, kind: 'markdown', current_rev: 1, server_rev: 1, updated_at: now() },
+      revision: { rev: 1, kind: 'markdown', body_text: `![Sample](${samplePng})` },
+    };
+    await page.evaluate(() => { location.hash = '#/artifact/art-pic'; });
+    const img = page.locator('.md-figure-img').first();
+    await img.waitFor();
+    await img.tap();
+    const viewer = page.locator('dialog.lightbox .viewer-image.is-ready');
+    await viewer.waitFor();
+    const afterWidth = await viewer.evaluate((node) => {
+      const box = node.getBoundingClientRect();
+      const send = (type, pointerId, clientX, clientY) => node.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, pointerId, pointerType: 'touch', button: 0, clientX, clientY,
+      }));
+      const cx = box.left + box.width / 2;
+      const cy = box.top + box.height / 2;
+      send('pointerdown', 1, cx - 40, cy);
+      send('pointerdown', 2, cx + 40, cy);
+      send('pointerdown', 3, cx, cy + 50);
+      send('pointerup', 3, cx, cy + 50);
+      send('pointermove', 1, cx - 100, cy);
+      send('pointerup', 1, cx - 100, cy);
+      send('pointerup', 2, cx + 40, cy);
+      return parseFloat(node.querySelector('.viewer-picture').style.width);
+    });
+    assert.ok(Number.isFinite(afterWidth) && afterWidth > 0);
+    await page.locator('.lightbox-close').tap();
+    await page.locator('dialog.lightbox').waitFor({ state: 'detached' });
+
+    // Rejected clipboard writeText in textViewer Copy all.
+    data.artifacts['art-txt'] = {
+      artifact: { id: 'art-txt', title: 'Plain note', thread_id: null, kind: 'files', current_rev: 1, server_rev: 1, updated_at: now() },
+      revision: { rev: 1, kind: 'files' },
+      view: { viewer: 'text', entry: 'note.txt', base_url: '/a/txt/', total_bytes: 12, file_count: 1, files: [{ path: 'note.txt', viewer: 'text', size: 12 }] },
+    };
+    await page.route('**/a/txt/note.txt', (route) => route.fulfill({ status: 200, contentType: 'text/plain', body: 'hello\nworld\n' }));
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: () => Promise.reject(new DOMException('Denied', 'NotAllowedError')) },
+      });
+      location.hash = '#/artifact/art-txt';
+    });
+    await page.locator('.stage .code-line', { hasText: 'hello' }).waitFor();
+    await page.getByRole('button', { name: 'Copy all' }).tap();
+    await page.locator('.stage .tool-label', { hasText: 'Could not copy' }).waitFor();
+  });
+
+  scenario('cross-kind revision switches from HTML stage rev 2 to diff rev 1 and back', async (hub) => {
+    const { page, data } = hub;
+    const rev1 = {
+      rev: 1, kind: 'diff',
+      payload: { files: [{ new_path: 'src/fix.rs', hunks: [{ id: 'h-1', header: '@@ -1 +1 @@', lines: [{ kind: 'added', text: 'fixed_rev1()' }] }] }] },
+    };
+    const rev2 = { rev: 2, kind: 'html', payload: {} };
+    data.artifacts['cross-art'] = {
+      artifact: { id: 'cross-art', title: 'Cross kind', thread_id: null, kind: 'html', current_rev: 2, server_rev: 2, updated_at: now() },
+      revision: rev2,
+      view: { viewer: 'page', entry: 'index.html', base_url: '/a/cross/', total_bytes: 40, file_count: 1, files: [{ path: 'index.html', viewer: 'page', size: 40 }] },
+    };
+    await page.route('**/a/cross/index.html', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><h1>Stage Rev 2</h1>' }));
+    await page.route('**/api/artifacts/cross-art/revisions', (route) => route.fulfill(json(200, { artifact_id: 'cross-art', current_rev: 2, revisions: [rev1, rev2] })));
+    hub.answers.set('/api/artifacts/cross-art', (route) => {
+      const rev = new URL(route.request().url()).searchParams.get('rev');
+      if (rev === '1') {
+        return json(200, {
+          artifact: data.artifacts['cross-art'].artifact,
+          revision: rev1,
+        });
+      }
+      return null;
+    });
+
+    await page.evaluate(() => { location.hash = '#/artifact/cross-art'; });
+    await page.locator('.stage[data-viewer="page"]').waitFor();
+    await page.locator('.thread-more-btn').filter({ visible: true }).tap();
+    await page.getByRole('menuitemradio', { name: 'Revision 1' }).tap();
+    await page.locator('.artifact-diff').getByText('src/fix.rs').waitFor();
+    await page.locator('.artifact-diff').getByText('fixed_rev1()').waitFor();
+    assert.equal(await page.locator('.stage').count(), 0);
+
+    await page.locator('.thread-more-btn').filter({ visible: true }).tap();
+    await page.getByRole('menuitemradio', { name: 'Revision 2, latest' }).tap();
+    await page.locator('.stage[data-viewer="page"]').waitFor();
+  });
 }

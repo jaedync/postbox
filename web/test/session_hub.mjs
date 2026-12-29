@@ -47,7 +47,9 @@ async function openHub(profile) {
   const page = await browser.newPage({ ...devices[profile], serviceWorkers: 'block' });
   page.setDefaultTimeout(5000);
   const hub = { data, mock, page, ended: false, endsAt: null, refuses: null, version: null, answers: new Map(), sent: [], errors: [] };
-  page.on('pageerror', (error) => { if (!cancelledFetch(error)) hub.errors.push(error.message); });
+  // `serviceWorkers: 'block'` runs a script in each frame, and that script fails in a sandboxed frame.
+  const blockedSw = (error) => /^Service Worker is disabled because the context is sandboxed/.test(error.message);
+  page.on('pageerror', (error) => { if (!cancelledFetch(error) && !blockedSw(error)) hub.errors.push(error.message); });
   await page.route((url) => url.pathname === '/', async (route) => {
     const res = await route.fetch();
     await route.fulfill({ response: res, body: (await res.text()).replaceAll('__POSTBOX_UI_VERSION__', BOOTED) });
