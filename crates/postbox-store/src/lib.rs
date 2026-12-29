@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub mod activity;
 pub mod artifacts;
 pub mod auth_settings;
+pub mod channels;
 pub mod delivery;
 pub mod forum;
 pub mod notifications;
@@ -194,6 +195,12 @@ pub enum StoreError {
     ThreadNotFound(String),
     #[error("message `{0}` not found")]
     MessageNotFound(String),
+    #[error("channel `{0}` not found")]
+    ChannelNotFound(String),
+    #[error("channel `{0}` exists already")]
+    ChannelExists(String),
+    #[error("channel `{0}` is archived")]
+    ChannelArchived(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("the acknowledgment does not match the current form and answer")]
@@ -780,6 +787,7 @@ impl Store {
         migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
+        channels::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
@@ -831,6 +839,7 @@ impl Store {
         migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
+        channels::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;

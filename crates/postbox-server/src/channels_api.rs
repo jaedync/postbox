@@ -1,0 +1,346 @@
+//! Channels over the threads of today:
+//! - `GET /api/channels`: the channels, the channel of each thread, and what each agent reports as its work
+//! - `POST /api/channels`, `PATCH /api/channels/{name}`: a person makes, names a lead for, or archives a channel
+//! - `PUT /api/threads/{id}/channel`: put a thread in a channel
+//! - `PUT /api/channels/{name}/view`: how far this reader is in a channel, and a mute
+//! - `PUT /api/me/work`: an agent reports that it works or is idle, with one line about the work
+//!
+//! Work reports stay in memory. They describe this moment, and an agent sends a new one after a restart.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, patch, put};
+use axum::{Extension, Json, Router};
+use postbox_core::Principal;
+use postbox_store::channels::{clean_channel_name, Channel, ChannelChange, ChannelView, ChannelViewChange, Placement};
+use serde::{Deserialize, Serialize};
+
+use crate::federation::CachedAuth;
+use crate::forum_api::effective_message_principal;
+use crate::{map_store_err, now_secs, AppState, HubEvent};
+
+type ApiError = (StatusCode, String);
+
+const MAX_NOTE_CHARS: usize = 140;
+const MAX_STEPS: u32 = 10_000;
+const MAX_REPORTS: usize = 1024;
+const REPORT_TTL_SECS: u64 = 24 * 3600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Working,
+    Idle,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkReport {
+    state: WorkState,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    done: Option<u32>,
+    #[serde(default)]
+    total: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Work {
+    handle: String,
+    state: WorkState,
+    /// When the agent entered this state.
+    since: u64,
+    /// The last report. A long gap in the working state means that the agent stalled.
+    at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<Steps>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct Steps {
+    done: u32,
+    total: u32,
+}
+
+#[derive(Default)]
+struct WorkBoard(Mutex<HashMap<String, Work>>);
+
+impl WorkBoard {
+    fn lock(&self) -> Result<MutexGuard<'_, HashMap<String, Work>>, ApiError> {
+        self.0.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))
+    }
+
+    fn list(&self, now: u64) -> Result<Vec<Work>, ApiError> {
+        let mut board = self.lock()?;
+        board.retain(|_, work| now.saturating_sub(work.at) < REPORT_TTL_SECS);
+        let mut all: Vec<_> = board.values().cloned().collect();
+        all.sort_by(|a, b| a.handle.cmp(&b.handle));
+        Ok(all)
+    }
+}
+
+fn bad(message: impl Into<String>) -> ApiError {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+/// The next work of an agent. `since` moves only when the state changes, so a report of a new step
+/// does not restart the clock. A new turn without a note keeps the last one.
+fn next_work(before: Option<&Work>, report: WorkReport, handle: String, now: u64) -> Result<Work, ApiError> {
+    let note = report.note.map(|note| note.split_whitespace().collect::<Vec<_>>().join(" "));
+    if note.as_ref().is_some_and(|note| note.chars().count() > MAX_NOTE_CHARS) {
+        return Err(bad(format!("a work note has at most {MAX_NOTE_CHARS} characters")));
+    }
+    let steps = match (report.done, report.total) {
+        (Some(done), Some(total)) if done <= total && (1..=MAX_STEPS).contains(&total) => Some(Steps { done, total }),
+        (None, None) => None,
+        _ => return Err(bad("send done and total together, with done at most total")),
+    };
+    let channel = report.channel.map(|name| clean_channel_name(&name).map_err(map_store_err)).transpose()?;
+    let same = before.filter(|work| work.state == report.state);
+    Ok(Work {
+        handle,
+        state: report.state,
+        since: same.map_or(now, |work| work.since),
+        at: now,
+        note: note.or_else(|| before.and_then(|work| work.note.clone())).filter(|note| !note.is_empty()),
+        channel: channel.or_else(|| before.and_then(|work| work.channel.clone())),
+        steps: steps.or_else(|| same.and_then(|work| work.steps)),
+    })
+}
+
+fn caller(state: &AppState, headers: &HeaderMap, auth: &CachedAuth) -> Result<Principal, ApiError> {
+    let principal = state
+        .authenticate_headers_with(headers, auth.0.as_ref())
+        .map_err(|status| (status, "unauthorized".into()))?;
+    match principal {
+        Principal::Public => Err((StatusCode::UNAUTHORIZED, "token required".into())),
+        known => Ok(known),
+    }
+}
+
+fn view_key(principal: &Principal, headers: &HeaderMap) -> String {
+    match effective_message_principal(principal, headers) {
+        Principal::Human { id } => format!("human:{id}"),
+        Principal::Agent { id } => format!("agent:{id}"),
+        Principal::Public => String::new(),
+    }
+}
+
+fn require_human(principal: &Principal) -> Result<(), ApiError> {
+    match principal {
+        Principal::Human { .. } => Ok(()),
+        _ => Err((StatusCode::FORBIDDEN, "only a person can make or change a channel".into())),
+    }
+}
+
+fn announce(state: &AppState, kind: &str, thread_id: Option<String>, at: u64) {
+    // A hub without an open page has no receiver for this event.
+    let _ = state.events.send(HubEvent {
+        kind: kind.into(),
+        thread_id,
+        phase: None,
+        actor_handle: None,
+        deliveries: Vec::new(),
+        at,
+    });
+}
+
+fn poisoned<T>(_: T) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into())
+}
+
+#[derive(Serialize)]
+struct Directory {
+    channels: Vec<Channel>,
+    placements: BTreeMap<String, String>,
+    work: Vec<Work>,
+    /// The marks and mutes of the caller.
+    views: Vec<ChannelView>,
+}
+
+async fn directory(
+    State(state): State<Arc<AppState>>,
+    Extension(board): Extension<Arc<WorkBoard>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+) -> Result<Json<Directory>, ApiError> {
+    let reader = view_key(&caller(&state, &headers, &auth)?, &headers);
+    let (channels, placements, views) = {
+        let store = state.store.lock().map_err(poisoned)?;
+        (
+            store.list_channels().map_err(map_store_err)?,
+            store.list_placements().map_err(map_store_err)?,
+            store.list_channel_views(&reader).map_err(map_store_err)?,
+        )
+    };
+    let placements = placements.into_iter().map(|p| (p.thread_id, p.channel)).collect();
+    Ok(Json(Directory { channels, placements, work: board.list(now_secs())?, views }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewChannel {
+    name: String,
+    #[serde(default)]
+    purpose: String,
+}
+
+async fn create(
+    State(state): State<Arc<AppState>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+    Json(body): Json<NewChannel>,
+) -> Result<(StatusCode, Json<Channel>), ApiError> {
+    require_human(&caller(&state, &headers, &auth)?)?;
+    let at = now_secs();
+    let channel = state.store.lock().map_err(poisoned)?
+        .create_channel(&body.name, &body.purpose, at)
+        .map_err(map_store_err)?;
+    announce(&state, "channel_updated", None, at);
+    Ok((StatusCode::CREATED, Json(channel)))
+}
+
+async fn change(
+    State(state): State<Arc<AppState>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ChannelChange>,
+) -> Result<Json<Channel>, ApiError> {
+    require_human(&caller(&state, &headers, &auth)?)?;
+    let at = now_secs();
+    let channel = state.store.lock().map_err(poisoned)?
+        .change_channel(&name, &body, at)
+        .map_err(map_store_err)?;
+    announce(&state, "channel_updated", None, at);
+    Ok(Json(channel))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Place {
+    channel: String,
+}
+
+async fn place(
+    State(state): State<Arc<AppState>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Place>,
+) -> Result<Json<Placement>, ApiError> {
+    caller(&state, &headers, &auth)?;
+    let at = now_secs();
+    let placed = state.store.lock().map_err(poisoned)?
+        .place_thread(&id, &body.channel, at)
+        .map_err(map_store_err)?;
+    announce(&state, "channel_updated", Some(id), at);
+    Ok(Json(placed))
+}
+
+async fn change_view(
+    State(state): State<Arc<AppState>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ChannelViewChange>,
+) -> Result<Json<ChannelView>, ApiError> {
+    let reader = view_key(&caller(&state, &headers, &auth)?, &headers);
+    let at = now_secs();
+    let view = state.store.lock().map_err(poisoned)?
+        .change_channel_view(&reader, &name, &body, at)
+        .map_err(map_store_err)?;
+    // The other screens of this reader drop their marks too.
+    announce(&state, "channel_updated", None, at);
+    Ok(Json(view))
+}
+
+async fn report_work(
+    State(state): State<Arc<AppState>>,
+    Extension(board): Extension<Arc<WorkBoard>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+    Json(body): Json<WorkReport>,
+) -> Result<Json<Work>, ApiError> {
+    let principal = caller(&state, &headers, &auth)?;
+    let Principal::Agent { id } = effective_message_principal(&principal, &headers) else {
+        return Err((StatusCode::FORBIDDEN, "only an agent reports its work".into()));
+    };
+    let handle = state.store.lock().map_err(poisoned)?.lookup_handle(&id).map_err(map_store_err)?;
+    let handle = handle.ok_or_else(|| (StatusCode::CONFLICT, "register this peer first".to_string()))?;
+    let at = now_secs();
+    let work = {
+        let mut reports = board.lock()?;
+        let work = next_work(reports.get(&id), body, handle, at)?;
+        if !reports.contains_key(&id) && reports.len() >= MAX_REPORTS {
+            return Err((StatusCode::TOO_MANY_REQUESTS, format!("at most {MAX_REPORTS} agents report work")));
+        }
+        reports.insert(id, work.clone());
+        work
+    };
+    announce(&state, "channel_updated", None, at);
+    Ok(Json(work))
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/channels", get(directory).post(create))
+        .route("/api/channels/{name}", patch(change))
+        .route("/api/channels/{name}/view", put(change_view))
+        .route("/api/threads/{id}/channel", put(place))
+        .route("/api/me/work", put(report_work))
+        .layer(Extension(Arc::new(WorkBoard::default())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(state: WorkState) -> WorkReport {
+        WorkReport { state, note: None, channel: None, done: None, total: None }
+    }
+
+    fn next(before: Option<&Work>, report: WorkReport, now: u64) -> Work {
+        next_work(before, report, "builder".into(), now).unwrap()
+    }
+
+    #[test]
+    fn a_step_does_not_restart_the_clock_and_a_new_state_does() {
+        let first = next(None, WorkReport { note: Some("Run  the\nchecks".into()), ..report(WorkState::Working) }, 100);
+        assert_eq!((first.since, first.note.as_deref()), (100, Some("Run the checks")));
+        let step = next(Some(&first), WorkReport { done: Some(2), total: Some(5), ..report(WorkState::Working) }, 160);
+        assert_eq!((step.since, step.at, step.steps), (100, 160, Some(Steps { done: 2, total: 5 })));
+        assert_eq!(step.note.as_deref(), Some("Run the checks"));
+        let idle = next(Some(&step), report(WorkState::Idle), 200);
+        assert_eq!((idle.since, idle.steps), (200, None));
+        assert_eq!(next(Some(&idle), report(WorkState::Idle), 260).since, 200);
+    }
+
+    #[test]
+    fn a_report_with_half_a_measure_or_a_long_note_is_refused() {
+        for (done, total) in [(Some(1), None), (None, Some(3)), (Some(4), Some(3)), (Some(0), Some(0))] {
+            assert!(next_work(None, WorkReport { done, total, ..report(WorkState::Working) }, "a".into(), 1).is_err());
+        }
+        let long = WorkReport { note: Some("x".repeat(141)), ..report(WorkState::Working) };
+        assert!(next_work(None, long, "a".into(), 1).is_err());
+    }
+
+    #[test]
+    fn a_report_of_yesterday_leaves_the_list() {
+        let board = WorkBoard::default();
+        let work = next(None, report(WorkState::Idle), 100);
+        board.lock().unwrap().insert("a".into(), work);
+        assert_eq!(board.list(100 + REPORT_TTL_SECS - 1).unwrap().len(), 1);
+        assert!(board.list(100 + REPORT_TTL_SECS).unwrap().is_empty());
+    }
+}

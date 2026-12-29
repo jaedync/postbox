@@ -28,6 +28,7 @@ pub mod artifact_files;
 pub mod artifacts_api;
 pub mod blobs;
 pub mod calm_api;
+pub mod channels_api;
 pub mod events;
 pub mod federation;
 pub mod forum_api;
@@ -751,6 +752,7 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
         StoreError::Unauthorized => (StatusCode::UNAUTHORIZED, err.to_string()),
         StoreError::ThreadNotFound(_)
         | StoreError::MessageNotFound(_)
+        | StoreError::ChannelNotFound(_)
         | StoreError::TokenNotFound(_) => (StatusCode::NOT_FOUND, err.to_string()),
         StoreError::InvalidScope(_) | StoreError::InvalidInput(_) => {
             (StatusCode::BAD_REQUEST, err.to_string())
@@ -765,6 +767,8 @@ pub(crate) fn map_store_err(err: StoreError) -> (StatusCode, String) {
         StoreError::Transition(_)
         | StoreError::StaleNotification
         | StoreError::StaleDelivery
+        | StoreError::ChannelExists(_)
+        | StoreError::ChannelArchived(_)
         | StoreError::TokenAlreadyRevoked(_)
         | StoreError::HumanTokenAlreadyExists
         | StoreError::Trash(_) => (StatusCode::CONFLICT, err.to_string()),
@@ -1585,6 +1589,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/wait", get(events::wait_handler))
         .merge(activity_api::router())
         .merge(calm_api::router())
+        .merge(channels_api::router())
         .merge(forum_api::router())
         .merge(lan_access::router())
         .merge(notifications::router())

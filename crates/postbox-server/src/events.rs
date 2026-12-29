@@ -2862,6 +2862,7 @@ fn is_forwarded_hub_event(ev: &HubEvent) -> bool {
                 | "thread_updated"
                 | "thread_created"
                 | "artifact_updated"
+                | "channel_updated"
         )
 }
 

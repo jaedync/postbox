@@ -8,6 +8,7 @@ mod artifact_author;
 mod artifact_files;
 mod artifacts_integration;
 mod blob_uploads;
+mod channels;
 mod consent_semantics;
 mod federation;
 mod forum_and_calm;
