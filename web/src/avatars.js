@@ -751,16 +751,25 @@ function paintPhoto(svg, key) {
 
 export function setAvatarPhotos(entries, load) {
   const next = new Map();
+  let changed = false;
   for (const { via, handle, revision } of entries) {
     if (!['human', 'agent'].includes(via) || !handle || !revision) continue;
     const key = `${via}:${handle}`;
     const old = photos.get(key);
-    next.set(key, old?.revision === revision ? old : { revision, load });
+    if (old?.revision === revision) {
+      next.set(key, old);
+    } else {
+      next.set(key, { revision, load });
+      changed = true;
+    }
   }
+  if (next.size !== photos.size) changed = true;
   for (const [key, old] of photos) {
     if (old.url && next.get(key) !== old) URL.revokeObjectURL(old.url);
   }
   photos = next;
+  // Unchanged photo revisions need no DOM scan across every avatar on the page.
+  if (!changed) return;
   for (const svg of document.querySelectorAll('.avatar[data-avatar-key]')) {
     paintPhoto(svg, svg.getAttribute('data-avatar-key'));
   }

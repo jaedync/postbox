@@ -7,6 +7,7 @@ import { formatDeliveryStatus } from "./state.js";
 import { resolveInBundle } from "./file-text.js";
 import { openLightbox } from "./lightbox.js";
 import { answerRows, draftFor, saveDraft, missingAnswers, transitionSubmission } from "./decisions.js";
+import { createTypingTask } from "./tap-guard.js";
 
 const SAFE_URL_RE = /^(https?:\/\/\S+|\/(?![/\\])\S*)$/i;
 const MAX_CALLOUT_DEPTH = 3;
@@ -763,8 +764,11 @@ function createFindBar(contentRoot) {
     }
   }
 
-  input.addEventListener("input", runFind);
+  const finding = createTypingTask(runFind, { isLarge: () => String(contentRoot.textContent ?? "").length > 40_000 });
+  input.addEventListener("input", finding.typed);
   input.addEventListener("keydown", (e) => {
+    // Enter goes to the first match of the words that are in the field now.
+    if (e.key === "Enter" && finding.flush()) return void e.preventDefault();
     if (e.key === "Enter" && marks.length > 0) {
       e.preventDefault();
       setCurrent(active + (e.shiftKey ? -1 : 1));
@@ -902,9 +906,13 @@ export function renderMarkdownArtifact(artifact, { onAddComment, shownTitle }) {
     commentsByAnchor.set(anchorKey, list);
   }
 
+  // The document is drawn below and counted for the search field, from one pass over its text.
+  const source = artifact.markdown || "";
+  const sourceBlocks = parseMarkdownBlocks(source);
+
   function drawMarkdown(markdownSource) {
     bodyHost.replaceChildren();
-    const blocks = parseMarkdownBlocks(markdownSource || "");
+    const blocks = markdownSource === source ? sourceBlocks : parseMarkdownBlocks(markdownSource || "");
 
     for (const blk of blocks) {
       const wrap = makeEl("div", "md-block");
@@ -984,18 +992,18 @@ export function renderMarkdownArtifact(artifact, { onAddComment, shownTitle }) {
       } else if (chosenRev) {
         drawMarkdown(revisionText(chosenRev));
       } else {
-        drawMarkdown(artifact.markdown || "");
+        drawMarkdown(source);
       }
     },
     onAfterChange: () => findCtrl.rerun(),
   });
 
   if (!hasRevBar) {
-    drawMarkdown(artifact.markdown || "");
+    drawMarkdown(source);
   }
 
   // A short note needs no search field.
-  if (parseMarkdownBlocks(artifact.markdown || "").length >= LONG_DOCUMENT) tools.append(findCtrl.bar);
+  if (sourceBlocks.length >= LONG_DOCUMENT) tools.append(findCtrl.bar);
   if (tools.childNodes.length) root.append(tools);
   root.append(bodyHost);
   return root;

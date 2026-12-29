@@ -217,6 +217,8 @@ const UNKNOWN_PASSWORD_STATUS = {
   canRemovePassword: false,
 };
 
+const NONE_LEAVING = Object.freeze({});
+
 export function createInitialState(overrides = {}) {
   const theme = THEME_SET.has(overrides.theme) ? overrides.theme : "system";
   const filter = normalizeMailFilter(overrides.mailFilter) ?? 'inbox';
@@ -239,6 +241,8 @@ export function createInitialState(overrides = {}) {
     chosen: null,
     // Changes with each reset or change of the chosen thread (advanceToken).
     chosenSerial: 0,
+    // The topics that the reader sent away, until the hub answers: see transitionLeaving.
+    leaving: NONE_LEAVING,
     notice: { tag: "None" },
     palette: { tag: "Closed" },
     drawerOpen: false,
@@ -518,14 +522,63 @@ export function nextRequest(state, currentId) {
   return visibleThreads(state).find(t => t.id !== currentId && isRequest(t)) ?? null;
 }
 
+/**
+ * A topic that the reader sends away leaves the lists with the press, and not with the answer of the hub.
+ *   Shown --THREADS_LEAVING--> Leaving { effect: 'snooze' | 'trash' }
+ *   Leaving --the accepted change of the topic, THREAD_STAYED (the hub refused) or the end of the session--> Shown
+ * The entry names one press: a late refusal does not end a newer one.
+ */
+function transitionLeaving(state, action) {
+  const leaving = state.leaving ?? NONE_LEAVING;
+  const without = (id) => {
+    if (!leaving[id]) return leaving;
+    const { [id]: _, ...rest } = leaving;
+    return rest;
+  };
+  switch (action.type) {
+    case 'THREADS_LEAVING':
+      return { ...leaving, ...Object.fromEntries(action.ids.map(id => [id, Object.freeze({ effect: action.effect })])) };
+    case 'THREAD_STAYED':
+      return action.entry && leaving[action.id] === action.entry ? without(action.id) : leaving;
+    case 'THREAD_TRASHED':
+    case 'THREAD_PURGED':
+    case 'THREAD_PHASE_CHANGED':
+      return without(action.id);
+    case 'SYNC_AUTH_REQUIRED':
+      return NONE_LEAVING;
+    default:
+      return leaving;
+  }
+}
+
+/** The topics as the lists show them: a topic that leaves already has the result of its command. */
+export function listedThreads(state) {
+  const threads = state.threads || [];
+  const leaving = state.leaving ?? NONE_LEAVING;
+  if (Object.keys(leaving).length === 0) return threads;
+  return threads.flatMap(thread => {
+    const effect = leaving[thread?.id]?.effect;
+    if (!effect) return [thread];
+    return effect === 'trash' ? [] : [{ ...thread, record: { ...thread.record, state: { phase: 'snoozed' } } }];
+  });
+}
+
+// One render asks for the same list many times, and each state object stays as it is.
+const visibleLists = new WeakMap();
 export function visibleThreads(state) {
+  let list = visibleLists.get(state);
+  if (!list) visibleLists.set(state, list = sortedThreads(state));
+  return list;
+}
+
+function sortedThreads(state) {
   const filter = activeMailFilter(state);
   if (filter === "trash") {
     return [...(state.trashedThreads || [])].sort(
       (a, b) => (b.trashed_at || b.updated_at || 0) - (a.trashed_at || a.updated_at || 0),
     );
   }
-  const filtered = (state.threads || []).filter(t =>
+  const filtered = listedThreads(state).filter(t =>
     t && t.trashed_at == null && (filter === 'all' || mailFilterOfThread(t) === filter));
   return filtered.sort((a, b) => {
     if (filter === "inbox") {
@@ -552,7 +605,7 @@ export function activeThreadOf(state) {
   }
   if (state.view.tag === "Mail") {
     const heldId = heldThreadId(state);
-    if (heldId) {
+    if (heldId && !state.leaving?.[heldId]) {
       const held = state.threads.find((t) => t.id === heldId && t.trashed_at == null);
       if (held) return held;
     }
@@ -565,6 +618,14 @@ export function activeThreadOf(state) {
     return list[clampIndex(state.selectedIndex, list.length)] || list[0] || null;
   }
   return null;
+}
+
+/** True when the open topic is pinned by an active after-send hold or a bound/target link. */
+export function hasPinnedThread(state, active = activeThreadOf(state)) {
+  if (!active) return false;
+  const heldId = heldThreadId(state);
+  if (heldId && !state.leaving?.[heldId]) return true;
+  return (state.linkHold.tag === 'Bound' || state.linkHold.tag === 'Target') && state.linkHold.threadId === active.id;
 }
 
 function clampIndex(index, length) {
@@ -590,7 +651,7 @@ function holdChosenReader(state, threads, afterSend) {
 function syncQueueSelection(next, preferActiveId = true) {
   const list = visibleThreads(next);
   const heldId = heldThreadId(next);
-  if (heldId) {
+  if (heldId && !next.leaving?.[heldId]) {
     const heldExists = next.threads.some((t) => t.id === heldId && t.trashed_at == null);
     if (heldExists) {
       const heldIdx = list.findIndex((t) => t.id === heldId);
@@ -796,7 +857,8 @@ const CHOICE_RESETS = new Set(['LINK_STARTED', 'LINK_FAILED', 'SYNC_AUTH_REQUIRE
 
 export function reduce(state, action) {
   if (!action || typeof action.type !== 'string') return state;
-  const next = reduceWorkspace(state, action);
+  const leaving = transitionLeaving(state, action);
+  const next = reduceWorkspace(leaving === (state.leaving ?? NONE_LEAVING) ? state : { ...state, leaving }, action);
   if (next === state) return state;
   const held = applyLinkHold(state, action, next);
   const chosen = transitionChosen(state, action, held);
@@ -851,6 +913,15 @@ function reduceWorkspace(state, action) {
     }
     case 'READER_ACTING':
       return state.linkHold.tag === 'Bound' && state.linkHold.threadId === action.id ? { ...state } : state;
+    case 'THREADS_LEAVING': {
+      const next = syncQueueSelection({ ...state }, true);
+      return action.endsSelection ? { ...next, bulkMode: { tag: 'Off' }, selectedIds: [] } : next;
+    }
+    case 'THREAD_STAYED': {
+      // The reader chose nothing else since the press, so the topic that comes back is the open one again.
+      const again = state.linkHold.tag === 'None' && chosenThreadId(state) === action.id;
+      return syncQueueSelection(again ? { ...state, activeThreadId: action.id } : { ...state }, true);
+    }
     case 'CHOICE_LOST':
       // A link whose loss became known only after the reader left it: the choice that
       // it made ends, if that choice still holds. The view stays.
@@ -885,6 +956,10 @@ function reduceWorkspace(state, action) {
     case "VIEWER_LOADED": {
       const viewer = action.viewer || null;
       const changed = viewerChanged(state.viewer, viewer);
+      if (
+        !changed && state.viewer && viewer &&
+        state.viewer.name === viewer.name && state.viewer.label === viewer.label
+      ) return state;
       return { ...state, viewer, artifactReads: changed ? { tag: 'Idle' } : state.artifactReads };
     }
 
@@ -906,15 +981,25 @@ function reduceWorkspace(state, action) {
       return { ...state, threads, artifactReads: { tag: 'Idle' } };
     }
 
-    case "PASSWORD_STATUS_UPDATED":
+    case "PASSWORD_STATUS_UPDATED": {
       if (!["stored", "env", "none"].includes(action.passwordSource)) return state;
+      const passwordConfigured = action.passwordSource !== "none";
+      const passwordlessLan = action.passwordSource === "none" && action.passwordlessLan === true;
+      const canRemovePassword = action.passwordSource === "stored" && action.canRemovePassword === true;
+      if (
+        state.passwordSource === action.passwordSource &&
+        state.passwordConfigured === passwordConfigured &&
+        state.passwordlessLan === passwordlessLan &&
+        state.canRemovePassword === canRemovePassword
+      ) return state;
       return {
         ...state,
         passwordSource: action.passwordSource,
-        passwordConfigured: action.passwordSource !== "none",
-        passwordlessLan: action.passwordSource === "none" && action.passwordlessLan === true,
-        canRemovePassword: action.passwordSource === "stored" && action.canRemovePassword === true,
+        passwordConfigured,
+        passwordlessLan,
+        canRemovePassword,
       };
+    }
 
     case "PEERS_LOADED":
       return { ...state, peers: Array.isArray(action.peers) ? [...action.peers] : [] };
@@ -957,6 +1042,7 @@ function reduceWorkspace(state, action) {
 
     case "TRASH_LOADED": {
       const trashedThreads = Array.isArray(action.threads) ? [...action.threads] : [];
+      if (state.trashedThreads.length === 0 && trashedThreads.length === 0) return state;
       const next = { ...state, trashedThreads };
       return syncQueueSelection(next, true);
     }

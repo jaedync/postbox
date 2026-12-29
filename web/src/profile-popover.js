@@ -794,7 +794,7 @@ export function createProfilePopoverController({
     root.addEventListener("pointerdown", onPointerDown);
     clickRoot.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeyDown, true);
-    root.addEventListener("scroll", onScroll, true);
+    root.addEventListener("scroll", onScroll, { capture: true, passive: true });
   }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("resize", onResize);

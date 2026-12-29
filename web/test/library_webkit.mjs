@@ -1,9 +1,9 @@
 // The library on a real hub: one grid of every artifact, with a picture of its content.
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import test from 'node:test';
 import { deflateSync, crc32 } from 'node:zlib';
 import { browser, devicesUnderTest, hub, password, publish } from './stage_hub.mjs';
+import { webFromDisk } from './web_dir.mjs';
 import { cancelledFetch } from './webkit-errors.mjs';
 
 const sizes = { ...devicesUnderTest, Mac: { viewport: { width: 1440, height: 900 } } };
@@ -52,11 +52,7 @@ async function app(t, size, address = '#/library', { clock = false } = {}) {
   const errors = [];
   page.on('pageerror', (error) => { if (!cancelledFetch(error) && !/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
-  const folder = process.env.POSTBOX_WEB_DIR;
-  if (folder) {
-    await page.route(/\/src\/[a-z-]+\.js(?:\?|$)/, (route) => route.fulfill({
-      path: join(folder, 'src', new URL(route.request().url()).pathname.split('/').pop()), contentType: 'text/javascript' }));
-  }
+  await webFromDisk(page.context());
   const asked = [];
   page.on('request', (request) => { const url = new URL(request.url()); if (url.pathname === '/api/library') asked.push(url.search); });
   await page.goto(hub.origin);

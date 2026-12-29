@@ -9,6 +9,7 @@ import { copyPostAction, postHref, showPostMenu } from './post-links.js';
 import { formatHarnessLabel, formatModelLabel, formatShortModelLabel } from "./profile-popover.js";
 import { renderMarkdownFragment } from "./renderers.js";
 import { bindReply, canReplyToThread } from "./decisions.js";
+import { createFrameTask } from "./tap-guard.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ACTIVE_TIER_MAX_SECS = 300;
@@ -273,7 +274,7 @@ export function buildReactionBar({
         document.addEventListener("pointerdown", onDocPointerDown, true);
         document.addEventListener("keydown", onDocKeyDown, true);
         const onScroll = e => { if (e.target.contains?.(triggerBtn)) closePicker(); };
-        if (url) document.addEventListener('scroll', onScroll, true);
+        if (url) document.addEventListener('scroll', onScroll, { capture: true, passive: true });
         outsideCleanup = () => {
           document.removeEventListener("pointerdown", onDocPointerDown, true);
           document.removeEventListener("keydown", onDocKeyDown, true);
@@ -1611,10 +1612,12 @@ function attachFleetCarousel(
   let highlightedAgent = initialHighlightedAgent;
   let cState = createCarouselState();
   const activePauseReasons = new Set();
+  let stepTimer = null;
   let rafId = null;
   let lastFrameTs = null;
-  let lastStatTickTs = 0;
+  let statTimer = null;
   let resizeObserver = null;
+  let widths = { group: 0, strip: 0 };
   let periodPx = 0;
   let floatOffset = Number(container._fleetCarouselOffset) || 0;
 
@@ -1695,114 +1698,132 @@ function attachFleetCarousel(
     }
   };
 
+  const mayDrift = () => cState.phase === "IdleDrift" && periodPx > 0 && stripWrap.isConnected &&
+    (typeof document === "undefined" || !document.hidden);
+
+  const stopDrift = () => {
+    clearTimeout(stepTimer);
+    if (rafId != null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    stepTimer = rafId = lastFrameTs = null;
+  };
+
+  // The strip moves by one device pixel at a time, so between two steps the page has nothing to do.
+  const drift = () => {
+    if (stepTimer != null || rafId != null || typeof requestAnimationFrame !== "function") return;
+    const pixel = 1 / (globalThis.devicePixelRatio || 1);
+    stepTimer = setTimeout(() => {
+      stepTimer = null;
+      rafId = requestAnimationFrame((ts) => {
+        rafId = null;
+        if (!mayDrift()) return stopDrift();
+        const dt = lastFrameTs == null ? 0 : Math.min(CAROUSEL_MAX_DT_SEC, Math.max(0, (ts - lastFrameTs) / 1000));
+        lastFrameTs = ts;
+        floatOffset = wrapCarouselOffset(floatOffset + CAROUSEL_IDLE_DRIFT_PX_PER_SEC * dt, periodPx);
+        container._fleetCarouselOffset = floatOffset;
+        stripWrap.scrollLeft = floatOffset;
+        drift();
+      });
+    }, Math.max(0, (pixel / CAROUSEL_IDLE_DRIFT_PX_PER_SEC) * 1000 - 16));
+  };
+
+  /** Every change of the phase goes through here, so the drift runs in IdleDrift and in no other phase. */
+  const moveTo = (event) => {
+    cState = transitionCarouselState(cState, event);
+    if (stripWrap.dataset.carouselPhase !== cState.phase) stripWrap.dataset.carouselPhase = cState.phase;
+    if (mayDrift()) drift();
+    else stopDrift();
+  };
+  const pause = (reason) => {
+    activePauseReasons.add(reason);
+    moveTo({ type: "PAUSE", reason });
+  };
+  const resume = (reason) => {
+    activePauseReasons.delete(reason);
+    moveTo({
+      type: "RESUME",
+      reason,
+      allIdle: areAllPeersIdle(livePeers, Math.floor(Date.now() / 1000), IDLE_DRIFT_AFTER_SECS),
+      reducedMotion: prefersReducedMotion(),
+    });
+  };
+  /** The reader can have moved the strip during the pause. */
+  const readOffset = () => {
+    if (periodPx <= 0) return;
+    floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
+    container._fleetCarouselOffset = floatOffset;
+  };
+
+  const measure = () => {
+    widths = { group: primaryGroup.getBoundingClientRect().width, strip: stripWrap.clientWidth };
+  };
+
   const syncCarouselBounds = () => {
     if (cState.phase === "Disposed" || !stripWrap.isConnected) return;
-    const reduced = prefersReducedMotion();
-    const groupWidth = primaryGroup.getBoundingClientRect().width;
-    const overflows = shouldEnableCarousel(stripWrap.clientWidth, groupWidth, livePeers.length);
+    const overflows = shouldEnableCarousel(widths.strip, widths.group, livePeers.length);
     const nowSecs = Math.floor(Date.now() / 1000);
-    const allIdle = areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS);
-
-    cState = transitionCarouselState(cState, {
+    moveTo({
       type: "SYNC",
       overflows,
-      allIdle,
-      reducedMotion: reduced,
+      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
+      reducedMotion: prefersReducedMotion(),
     });
-
-    if (cState.phase === "IdleDrift" && activePauseReasons.size > 0) {
-      for (const reason of activePauseReasons) {
-        cState = transitionCarouselState(cState, { type: "PAUSE", reason });
-      }
-    }
-
-    stripWrap.dataset.carouselPhase = cState.phase;
+    if (cState.phase === "IdleDrift") for (const reason of activePauseReasons) moveTo({ type: "PAUSE", reason });
 
     if (cState.phase === "Fits" || cState.phase === "ActiveHold") {
-      clearClones();
+      if (periodPx > 0) clearClones();
       focusHighlightedAgent(overflows);
       return;
     }
-
-    ensureClones(groupWidth);
+    ensureClones(widths.group);
+    if (mayDrift()) drift();
   };
 
   const interactionPauses = createPauseTimers(CAROUSEL_INTERACTION_RESUME_MS, (reason) => {
     if (cState.phase === "Disposed") return;
-    activePauseReasons.delete(reason);
-    if (periodPx > 0) {
-      floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
-      stripWrap.scrollLeft = floatOffset;
-      container._fleetCarouselOffset = floatOffset;
-    }
-    lastFrameTs = null;
-    const nowSecs = Math.floor(Date.now() / 1000);
-    cState = transitionCarouselState(cState, {
-      type: "RESUME",
-      reason,
-      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
-      reducedMotion: prefersReducedMotion(),
-    });
-    stripWrap.dataset.carouselPhase = cState.phase;
+    readOffset();
+    resume(reason);
   });
 
   const onPointerEnter = (ev) => {
-    if (ev?.pointerType === "touch") return;
-    activePauseReasons.add("hover");
-    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "hover" });
-    stripWrap.dataset.carouselPhase = cState.phase;
+    if (ev?.pointerType !== "touch") pause("hover");
   };
   const onPointerLeave = (ev) => {
     if (ev?.pointerType === "touch") return;
-    activePauseReasons.delete("hover");
-    if (periodPx > 0) {
-      floatOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
-      container._fleetCarouselOffset = floatOffset;
-    }
-    lastFrameTs = null;
-    const nowSecs = Math.floor(Date.now() / 1000);
-    cState = transitionCarouselState(cState, {
-      type: "RESUME",
-      reason: "hover",
-      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
-      reducedMotion: prefersReducedMotion(),
-    });
-    stripWrap.dataset.carouselPhase = cState.phase;
+    readOffset();
+    resume("hover");
   };
-  const onFocusIn = () => {
-    activePauseReasons.add("focus");
-    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "focus" });
-    stripWrap.dataset.carouselPhase = cState.phase;
-  };
+  const onFocusIn = () => pause("focus");
   const onFocusOut = (ev) => {
-    if (ev?.relatedTarget && typeof stripWrap.contains === "function" && stripWrap.contains(ev.relatedTarget)) {
-      return;
-    }
-    activePauseReasons.delete("focus");
-    lastFrameTs = null;
-    const nowSecs = Math.floor(Date.now() / 1000);
-    cState = transitionCarouselState(cState, {
-      type: "RESUME",
-      reason: "focus",
-      allIdle: areAllPeersIdle(livePeers, nowSecs, IDLE_DRIFT_AFTER_SECS),
-      reducedMotion: prefersReducedMotion(),
-    });
-    stripWrap.dataset.carouselPhase = cState.phase;
+    if (ev?.relatedTarget && typeof stripWrap.contains === "function" && stripWrap.contains(ev.relatedTarget)) return;
+    resume("focus");
   };
   const onTouchStart = () => {
     interactionPauses.hold("touch");
-    activePauseReasons.add("touch");
-    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "touch" });
-    stripWrap.dataset.carouselPhase = cState.phase;
+    pause("touch");
   };
   const onTouchEnd = () => {
     interactionPauses.end("touch");
   };
   const onWheel = () => {
-    activePauseReasons.add("wheel");
-    cState = transitionCarouselState(cState, { type: "PAUSE", reason: "wheel" });
-    stripWrap.dataset.carouselPhase = cState.phase;
+    pause("wheel");
     interactionPauses.end("wheel");
+  };
+  // While the reader types or scrolls anywhere else on the page, all of its frames belong to that.
+  const isField = (node) => Boolean(node?.matches?.("textarea, select, input, [contenteditable]"));
+  const onPageFocus = (ev) => {
+    if (isField(ev.target)) pause("typing");
+  };
+  const onPageBlur = (ev) => {
+    if (isField(ev.target) && !isField(ev.relatedTarget)) resume("typing");
+  };
+  const onPageScroll = (ev) => {
+    if (ev.target === stripWrap) return;
+    if (!activePauseReasons.has("scroll")) pause("scroll");
+    interactionPauses.end("scroll");
+  };
+  const onVisibility = () => {
+    if (mayDrift()) drift();
+    else stopDrift();
   };
   const onScroll = () => {
     if (periodPx <= 0 || cState.phase !== "Paused") return;
@@ -1827,6 +1848,15 @@ function attachFleetCarousel(
   stripWrap.addEventListener("touchcancel", onTouchEnd, { passive: true });
   stripWrap.addEventListener("wheel", onWheel, { passive: true });
   stripWrap.addEventListener("scroll", onScroll, { passive: true });
+  const page = new AbortController();
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    const listen = (type, run) => document.addEventListener(type, run, { signal: page.signal, passive: true, capture: true });
+    listen("focusin", onPageFocus);
+    listen("focusout", onPageBlur);
+    listen("scroll", onPageScroll);
+    listen("visibilitychange", onVisibility);
+    if (isField(document.activeElement)) pause("typing");
+  }
 
   const cleanup = () => {
     if (cState.phase === "Disposed") return;
@@ -1834,10 +1864,9 @@ function attachFleetCarousel(
       container._fleetCarouselOffset = wrapCarouselOffset(stripWrap.scrollLeft, periodPx);
     }
     cState = transitionCarouselState(cState, { type: "DISPOSE" });
-    if (rafId != null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
+    stopDrift();
+    clearTimeout(statTimer);
+    page.abort();
     interactionPauses.dispose();
     if (resizeObserver) {
       resizeObserver.disconnect();
@@ -1854,50 +1883,40 @@ function attachFleetCarousel(
     stripWrap.removeEventListener("scroll", onScroll);
   };
 
-  const tick = (ts) => {
+  // The text "active 2 minutes ago" changes with the clock, and with it the phase. Neither needs a layout.
+  const everySecond = () => {
     if (cState.phase === "Disposed") return;
-    if (!stripWrap.isConnected) {
-      cleanup();
-      return;
-    }
-    if (ts - lastStatTickTs >= 1000) {
-      lastStatTickTs = ts;
+    if (!stripWrap.isConnected) return cleanup();
+    if (typeof document === "undefined" || !document.hidden) {
+      // Removing a focused field skips focusout in browsers; reconcile stale typing pauses here.
+      if (activePauseReasons.has("typing") && (typeof document === "undefined" || !isField(document.activeElement))) {
+        resume("typing");
+      }
       refreshActivityStats();
       syncCarouselBounds();
     }
-    if (cState.phase === "IdleDrift" && periodPx > 0) {
-      if (lastFrameTs != null) {
-        const dt = Math.min(CAROUSEL_MAX_DT_SEC, Math.max(0, (ts - lastFrameTs) / 1000));
-        floatOffset = wrapCarouselOffset(
-          floatOffset + CAROUSEL_IDLE_DRIFT_PX_PER_SEC * dt,
-          periodPx,
-        );
-        stripWrap.scrollLeft = floatOffset;
-        container._fleetCarouselOffset = floatOffset;
-      }
-      lastFrameTs = ts;
-    } else {
-      lastFrameTs = null;
-    }
-    if (typeof requestAnimationFrame === "function") {
-      rafId = requestAnimationFrame(tick);
-    }
+    statTimer = setTimeout(everySecond, 1000);
   };
 
   if (typeof ResizeObserver === "function") {
-    resizeObserver = new ResizeObserver(() => syncCarouselBounds());
+    resizeObserver = new ResizeObserver(() => {
+      measure();
+      syncCarouselBounds();
+    });
     resizeObserver.observe(stripWrap);
     resizeObserver.observe(primaryGroup);
   }
 
-  if (typeof requestAnimationFrame === "function") {
-    rafId = requestAnimationFrame((ts) => {
-      syncCarouselBounds();
-      lastStatTickTs = ts;
-      tick(ts);
-    });
-  } else {
+  const begin = () => {
+    measure();
     syncCarouselBounds();
+  };
+  if (typeof requestAnimationFrame === "function") {
+    // The strip joins the page after this function.
+    requestAnimationFrame(begin);
+    statTimer = setTimeout(everySecond, 1000);
+  } else {
+    begin();
   }
 
   container._fleetCarouselCleanup = cleanup;
@@ -1906,6 +1925,8 @@ function attachFleetCarousel(
     updatePeers(nextLivePeers, nextHighlightedAgent) {
       livePeers = Array.isArray(nextLivePeers) ? nextLivePeers : [];
       highlightedAgent = nextHighlightedAgent || null;
+      // The observer measures again when the cards change the width of the strip.
+      if (!resizeObserver) measure();
       syncCarouselBounds();
     },
   };
@@ -1942,6 +1963,46 @@ function setClassToggle(node, cls, active) {
   else node.classList.remove(cls);
 }
 
+const SIZES_FIELDS = typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content') === true;
+
+function newlineCount(text) {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Gives a field the height of its text. Resets to auto only when cleared, when the newline count drops,
+ * or when text shortens past one line, so plain typing reads layout once and writes nothing.
+ */
+export function createFieldFit(input) {
+  let length = 0;
+  let lines = 0;
+  let line = 0; // Measured only when empty so a restored multiline draft cannot lock height.
+  let fitted = 0;
+  return () => {
+    if (!input.style || !input.isConnected) return;
+    const value = String(input.value ?? '');
+    const nextLength = value.length;
+    const nextLines = newlineCount(value);
+    const shorter = nextLength < length;
+    const fewerLines = nextLines < lines;
+    length = nextLength;
+    lines = nextLines;
+    if (fitted > 0 && (nextLength === 0 || fewerLines || (shorter && (!line || fitted > line)))) {
+      input.style.height = 'auto';
+      fitted = 0;
+    }
+    const wanted = input.scrollHeight;
+    if (nextLength === 0) line = wanted;
+    if (wanted === fitted) return;
+    fitted = wanted;
+    input.style.height = wanted + 'px';
+  };
+}
+
 function renderForumComposer(threadId, getOnPostForumReply) {
   const form = el("form", "agent-forum-composer");
   form.dataset.threadId = threadId;
@@ -1962,14 +2023,9 @@ function renderForumComposer(threadId, getOnPostForumReply) {
   icon.setAttribute('height','22');
   icon.children[0].setAttribute('d','M12 20V4m-7 7 7-7 7 7');
   submitBtn.append(icon);
-  const fit = () => {
-    if (!input.style || !input.isConnected) return;
-    const history = form.parentElement?.querySelector('.agent-forum-stream');
-    const bottom = history && history.scrollHeight - history.clientHeight - history.scrollTop <= 2;
-    input.style.height = 'auto';
-    input.style.height = input.scrollHeight + 'px';
-    if (bottom) history.scrollTop = history.scrollHeight;
-  };
+  const fitting = createFrameTask(createFieldFit(input));
+  // The browser sizes the field by itself where it can (agents.css). The stream then keeps its end in view (pin).
+  const fit = () => { if (!SIZES_FIELDS) fitting.ask(); };
   input.addEventListener('input',fit);
 
   const showFailure = err => { errEl.textContent = err.message || 'Could not send the reply.'; };
@@ -1987,7 +2043,7 @@ function renderForumComposer(threadId, getOnPostForumReply) {
   });
   row.append(input, submitBtn);
   form.append(row, errEl);
-  if (input.value && typeof requestAnimationFrame === 'function') requestAnimationFrame(fit);
+  if (input.value) fit();
   return form;
 }
 
@@ -2337,9 +2393,12 @@ function renderForumTopicStage(
   const pin = () => {
     if (stream.isConnected && stream.dataset.follow === 'true') stream.scrollTop = stream.scrollHeight;
   };
-  stream.addEventListener('scroll', () => {
-    stream.dataset.follow = String(stream.scrollHeight - stream.clientHeight - stream.scrollTop <= 2);
-  }, { passive:true });
+  const noteFollow = () => {
+    const follow = String(stream.scrollHeight - stream.clientHeight - stream.scrollTop <= 2);
+    // A new value of an attribute makes the browser match the styles again.
+    if (stream.dataset.follow !== follow) stream.dataset.follow = follow;
+  };
+  stream.addEventListener('scroll', noteFollow, { passive: true });
   stream.dataset.follow = 'true';
   if (typeof ResizeObserver === 'function') {
     const size = new ResizeObserver(() => {
