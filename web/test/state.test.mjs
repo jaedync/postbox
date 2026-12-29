@@ -16,6 +16,7 @@ import {
   clampListWidth,
   createInitialState,
   createLiveRefresh,
+  timelineOf,
   transitionLiveRefresh,
   formatDeliveryStatus,
   heldThreadId,
@@ -2040,6 +2041,32 @@ test('after an answered request leaves the list, j opens the row that took its p
   };
   assert.deepEqual([press(0, 1), press(1, 1), press(3, 1)], [1, 2, 2]);
   assert.deepEqual([press(1, -1), press(3, -1)], [0, 2]);
+});
+
+test('a timeline stays stale until a request that started after the last change answers', () => {
+  const thread = { id: 't', message_count: 1, updated_at: 7 };
+  const messages = [{ id: 'm', reactions: [] }];
+  const load = (state) => ({ type: 'THREAD_MESSAGES_LOADED', threadId: 't', expected: state.threads[0], asked: timelineOf(state, 't') });
+  let state = reduce(createInitialState(), { type: 'THREADS_LOADED', threads: [thread, { ...thread, id: 'other' }] });
+  assert.equal(timelineOf(state, 't').tag, 'Current');
+  state = reduce(state, { type: 'TIMELINES_CHANGED', threadId: 't' });
+  assert.deepEqual([timelineOf(state, 't').tag, timelineOf(state, 'other').tag], ['Stale', 'Current']);
+  const first = load(state);
+  state = reduce(state, { type: 'TIMELINES_CHANGED', threadId: 't' });
+  state = reduce(state, { ...first, messages, reads: [{ handle: 'qa', last_read_message_id: 'm' }] });
+  assert.deepEqual([state.threads[0].messages, state.threads[0].reads.length], [messages, 1], 'its posts are still newer than those on screen');
+  assert.equal(timelineOf(state, 't').tag, 'Stale');
+  const second = load(state);
+  // A list of the topics says nothing about reactions.
+  state = reduce(state, { type: 'THREADS_LOADED', threads: [thread] });
+  assert.equal(timelineOf(state, 't').tag, 'Stale');
+  state = reduce(state, { ...second, expected: state.threads[0], messages });
+  assert.equal(timelineOf(state, 't').tag, 'Current');
+  assert.equal(state.threads[0].reads.length, 1, 'an answer without read marks keeps the known ones');
+  // The stream lost events, so each topic can have changed.
+  state = reduce(state, { type: 'TIMELINES_CHANGED' });
+  assert.equal(timelineOf(state, 't').tag, 'Stale');
+  assert.deepEqual(reduce(state, { type: 'SYNC_AUTH_REQUIRED' }).timelines, {});
 });
 
 test('live events in each order lead to one refresh that covers them, and none runs during a submit', () => {

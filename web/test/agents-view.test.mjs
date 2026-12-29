@@ -2115,3 +2115,39 @@ test("renderAgentsWorkspace updates stale fleet last_activity_at, clears is-acti
     assert.equal(stream.children[1], m2NodeBefore, "existing m-2 DOM node instance must stay identical");
   });
 });
+
+test('a reaction or a read mark that keeps the post count loads the open conversation again, one request at a time', () => {
+  withForumDOM(({ container, walk }) => {
+    const post = { id: '1', author_handle: 'qa', via: 'agent', body: 'Initial post', created_at: 1, reactions: [], read_by: [] };
+    let thread = { id: 't', title: 'Thread', message_count: 1, updated_at: 5, messages: [post] };
+    let timelines = {};
+    const pending = [];
+    const render = () => renderAgentsWorkspace(container, {
+      threads: [thread], timelines, selectedConversation: 'thread:t',
+      onLoadThread() {
+        const task = Promise.withResolvers();
+        pending.push(task);
+        return task.promise;
+      },
+    });
+    render();
+    assert.equal(pending.length, 0, 'nothing changed');
+    timelines = { t: { tag: 'Stale' } };
+    render();
+    assert.equal(pending.length, 1);
+    // Two more changes come before the answer.
+    timelines = { t: { tag: 'Stale' } };
+    render();
+    timelines = { t: { tag: 'Stale' } };
+    render();
+    assert.equal(pending.length, 1);
+    thread = { ...thread, messages: [{ ...post, read_by: [{ handle: 'reviewer-1', via: 'agent' }] }] };
+    render();
+    assert.equal(pending.length, 2, 'the answer was older than the last change');
+    thread = { ...thread, messages: [{ ...post, reactions: [{ emoji: '✅', count: 1, handles: ['reviewer-1'] }] }] };
+    timelines = { t: { tag: 'Current' } };
+    render();
+    assert.equal(pending.length, 2);
+    assert.ok(walk(container).some((node) => node.textContent?.includes?.('✅')));
+  });
+});

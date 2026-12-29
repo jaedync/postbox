@@ -47,6 +47,26 @@ export function acceptsTimeline(expected, latest, messages) {
     messages.length >= (latest.messages?.length ?? 0);
 }
 
+const CURRENT_TIMELINE = Object.freeze({ tag: 'Current' });
+
+/**
+ * The loaded posts of a thread against the hub: Current, or Stale after a change that the post count does not show,
+ * such as a reaction or a read mark. Each change makes a new Stale object. So the answer to a request ends it only when
+ * the request started after the last change (`asked` is the state at that start).
+ */
+export function transitionTimeline(timeline, event) {
+  switch (event.type) {
+    case 'CHANGED':
+      return { tag: 'Stale' };
+    case 'LOADED':
+      return timeline === event.asked ? CURRENT_TIMELINE : timeline;
+    default:
+      throw new Error(`Unknown timeline event: ${event.type}`);
+  }
+}
+
+export const timelineOf = (state, threadId) => state.timelines[threadId] ?? CURRENT_TIMELINE;
+
 const NO_REFRESH = Object.freeze({ tag: 'Idle' });
 
 /**
@@ -235,6 +255,7 @@ export function createInitialState(overrides = {}) {
     activity: [],
     threads: [],
     trashedThreads: [],
+    timelines: {},
     selectedIndex: 0,
     activeThreadId: null,
     selectedIds: [],
@@ -1488,11 +1509,21 @@ function reduceWorkspace(state, action) {
     }
 
     case "THREAD_MESSAGES_LOADED": {
-      const { threadId, expected, messages } = action;
+      const { threadId, expected, asked, messages, reads } = action;
       const latest = state.threads.find(t => t.id === threadId);
       if (state.sync.tag === 'AuthRequired' || !acceptsTimeline(expected, latest, messages)) return state;
-      const threads = updateThreadById(state.threads, threadId, t => ({ ...t, messages: [...messages] }));
-      return { ...state, threads };
+      const threads = updateThreadById(state.threads, threadId, t => ({ ...t, messages: [...messages], reads: Array.isArray(reads) ? reads : t.reads }));
+      const timeline = transitionTimeline(timelineOf(state, threadId), { type: 'LOADED', asked });
+      return { ...state, threads, timelines: { ...state.timelines, [threadId]: timeline } };
+    }
+
+    // Without a thread, the page missed events, so the posts of each thread can be old.
+    case "TIMELINES_CHANGED": {
+      const timelines = { ...state.timelines };
+      for (const { id } of state.threads) {
+        if (action.threadId == null || action.threadId === id) timelines[id] = transitionTimeline(timelineOf(state, id), { type: 'CHANGED' });
+      }
+      return { ...state, timelines };
     }
 
     case "CALM_LOADING":
@@ -1540,6 +1571,7 @@ function reduceWorkspace(state, action) {
         // The next reader can be another person, or nobody.
         threads: [],
         trashedThreads: [],
+        timelines: {},
         peers: [],
         activity: [],
         selectedIds: [],

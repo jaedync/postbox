@@ -76,6 +76,7 @@ import {
   reduce,
   senderOf,
   syncDisplayOf,
+  timelineOf,
   viewportForWidth,
   visibleThreads,
 } from "./state.js";
@@ -1386,6 +1387,12 @@ function dispatch(action) {
     return;
   }
 
+  // Only the Agents view reads the posts of a stale timeline by itself. Mail reads them after each list.
+  if (action.type === "TIMELINES_CHANGED" && next.view.tag !== "Agents") {
+    state = next;
+    return;
+  }
+
   const viewChanged =
     prev.view.tag !== next.view.tag ||
     (prev.view.tag === "Mail" && next.view.tag === "Mail" && prev.view.filter !== next.view.filter) ||
@@ -2558,7 +2565,10 @@ function reconnectEvents() {
       dispatch({ type: "SYNC_LIVE", cursor });
       // A new subscription starts at the hub's current head. Even the first open
       // can miss changes since the initial HTTP read. Fold the gap into the first burst.
-      if (meta?.opened && !demoMode) scheduleSseRefresh(meta.reconnected);
+      if (meta?.opened && !demoMode) {
+        dispatch({ type: "TIMELINES_CHANGED" });
+        scheduleSseRefresh(meta.reconnected);
+      }
       if (meta?.reconnected && !demoMode) {
         void forumReceipts?.refresh();
         void uiVersion.checkServerVersionNow();
@@ -2577,6 +2587,9 @@ function reconnectEvents() {
       if (_payload?.thread_id && (eventName === 'thread_updated' || eventName === 'thread_reply' && _payload.notify_peer)) {
         void forumReceipts?.refresh(_payload.thread_id);
       }
+      // The post count stays the same, so an open conversation cannot see these in the list.
+      if (eventName === "message_reaction" || eventName === "thread_read") dispatch({ type: "TIMELINES_CHANGED", threadId: _payload?.thread_id });
+      if (eventName === "resync") dispatch({ type: "TIMELINES_CHANGED" });
       if (eventName === "peer_activity") {
         const activeHandle = _payload?.actor_handle || _payload?.phase || null;
         if (typeof activeHandle === "string" && activeHandle.trim()) {
@@ -4700,6 +4713,7 @@ function renderAgentsView() {
     peers: state.peers,
     activity: state.activity,
     threads: state.threads,
+    timelines: state.timelines,
     mode: state.agentsMode,
     topicFilter: state.topicFilter,
     onFilterTopics: filter => dispatch({type:'FILTER_TOPICS',filter}),
@@ -4726,11 +4740,17 @@ function renderAgentsView() {
     onLoadThread: async threadId => {
       const expected = state.threads.find(t => t.id === threadId);
       if (!expected) return;
+      const asked = timelineOf(state, threadId);
+      const signedIn = api.trackSession();
       try {
-        const messages = await api.listMessages(threadId);
-        dispatch({ type: 'THREAD_MESSAGES_LOADED', threadId, expected, messages });
+        const { messages, reads } = await api.getThreadTimeline(threadId);
+        // The answer can be for another reader, whose own request waited for this one.
+        if (!signedIn()) scheduleSseRefresh(false);
+        else dispatch({ type: 'THREAD_MESSAGES_LOADED', threadId, expected, asked, messages, reads });
       } catch (error) {
         noticeFailure(error, 'Could not refresh the discussion.');
+        // A change or a sign-in that came during this request waited for it, so ask again.
+        if (!signedIn() || timelineOf(state, threadId) !== asked) scheduleSseRefresh(false);
         throw error;
       }
     },
