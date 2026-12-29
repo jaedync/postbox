@@ -1,0 +1,836 @@
+{
+  "spec": "eventsSseWait.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "monotone",
+    "countBound",
+    "byteBound",
+    "suffix",
+    "headAgrees",
+    "strictlyIncreasing",
+    "snapshotExact",
+    "resetExact",
+    "gapExact",
+    "handoff",
+    "drainExact",
+    "drainCursor",
+    "timeoutCursor",
+    "onceOnly",
+    "closedReducer",
+    "admissionExact",
+    "perPrincipal",
+    "globalBound",
+    "conserved",
+    "released",
+    "registryBound",
+    "watcherCounts",
+    "graceLifecycle",
+    "ownerCoverage",
+    "watchedDelivery",
+    "recordedOwner",
+    "validQuery",
+    "targetExact",
+    "visibility"
+  ],
+  "syncCommit": "c0876ef675e47aac0f921afd29f2a8b78eeba12c",
+  "covers": [
+    {
+      "path": "crates/postbox-server/src/events.rs",
+      "what": "28-147,188-213,254-494,499-640,670-811,814-913,949-995,1045-1164,1263-1299,1363-1498,1539-1549,1691-1758,1760-1998,2028-2114,2161-2169,2185-2361,2365-2400,2497-2509,2582-2704,2780-2810,2828-2904,2917-2976,3018-3066: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
+    },
+    {
+      "path": "crates/postbox-server/src/lib.rs",
+      "what": "289-312,317-341,385-405,1583-1585: in-memory reads, SSE barrier and routing"
+    },
+    {
+      "path": "crates/postbox-server/src/liveness.rs",
+      "what": "867-888: terminal watcher-only replies clear grace"
+    },
+    {
+      "path": "crates/postbox-server/src/federation/validation.rs",
+      "what": "149-164,251-275: legacy principal and address matching"
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Production behavior, apart from the four recorded violations.",
+      "invariants": [
+        "monotone",
+        "countBound",
+        "byteBound",
+        "suffix",
+        "snapshotExact",
+        "resetExact",
+        "gapExact",
+        "handoff",
+        "drainExact",
+        "drainCursor",
+        "timeoutCursor",
+        "onceOnly",
+        "closedReducer",
+        "admissionExact",
+        "perPrincipal",
+        "globalBound",
+        "conserved",
+        "released",
+        "registryBound",
+        "watcherCounts",
+        "graceLifecycle",
+        "recordedOwner",
+        "validQuery",
+        "targetExact",
+        "visibility"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "at-sync-f1-head-agrees",
+      "why": "Sequence saturation at the upper boundary.",
+      "expect": {
+        "violates": "headAgrees"
+      }
+    },
+    {
+      "name": "at-sync-f1-strictly-increasing",
+      "why": "Sequence saturation at the upper boundary.",
+      "expect": {
+        "violates": "strictlyIncreasing"
+      }
+    },
+    {
+      "name": "at-sync-f2-owner-coverage",
+      "why": "A full owner table prevents watcher-only reply delivery.",
+      "expect": {
+        "violates": "ownerCoverage"
+      }
+    },
+    {
+      "name": "at-sync-f2-watched-delivery",
+      "why": "A full owner table prevents watcher-only reply delivery.",
+      "expect": {
+        "violates": "watchedDelivery"
+      }
+    },
+    {
+      "name": "fixed",
+      "why": "Refuse sequence exhaustion and watcher-only requests without owner space.",
+      "replace": [
+        {
+          "from": "pure val REJECT_EXHAUSTION = false",
+          "to": "pure val REJECT_EXHAUSTION = true"
+        },
+        {
+          "from": "pure val REQUIRE_OWNER = false",
+          "to": "pure val REQUIRE_OWNER = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-skip-seq",
+      "base": "fixed",
+      "mirrors": "events.rs:1875: skip seq",
+      "replace": [
+        {
+          "from": "head: id, ring:",
+          "to": "head: id + 1, ring:"
+        }
+      ],
+      "expect": {
+        "violates": "monotone"
+      }
+    },
+    {
+      "name": "mutant-no-count",
+      "base": "fixed",
+      "mirrors": "events.rs:778: no count",
+      "replace": [
+        {
+          "from": "ids.length() > CAP",
+          "to": "ids.length() > CAP + 1"
+        }
+      ],
+      "expect": {
+        "violates": "countBound"
+      }
+    },
+    {
+      "name": "mutant-no-bytes",
+      "base": "fixed",
+      "mirrors": "events.rs:778: no bytes",
+      "replace": [
+        {
+          "from": "bytes(ids, sizes) > MAX_BYTES",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "byteBound"
+      }
+    },
+    {
+      "name": "mutant-oversize",
+      "base": "fixed",
+      "mirrors": "events.rs:783,807: oversize",
+      "replace": [
+        {
+          "from": "if (weight > MAX_BYTES) []",
+          "to": "if (weight > MAX_BYTES) [ids.nth(ids.length() - 1)]"
+        }
+      ],
+      "expect": {
+        "violates": "byteBound"
+      }
+    },
+    {
+      "name": "mutant-early-eviction",
+      "base": "fixed",
+      "mirrors": "events.rs:778: early eviction",
+      "replace": [
+        {
+          "from": "bytes(ids, sizes) > MAX_BYTES",
+          "to": "bytes(ids, sizes) >= MAX_BYTES"
+        }
+      ],
+      "expect": {
+        "violates": "suffix"
+      }
+    },
+    {
+      "name": "mutant-inclusive",
+      "base": "fixed",
+      "mirrors": "events.rs:765: inclusive",
+      "replace": [
+        {
+          "from": "ids.select(i => i > c",
+          "to": "ids.select(i => i >= c"
+        }
+      ],
+      "expect": {
+        "violates": "snapshotExact"
+      }
+    },
+    {
+      "name": "mutant-ignore-header",
+      "base": "fixed",
+      "mirrors": "events.rs:2164-2168: ignore header",
+      "replace": [
+        {
+          "from": "val c = if (m == 4) 0 else url(m, s.head)",
+          "to": "val c = url(m, s.head)"
+        }
+      ],
+      "expect": {
+        "violates": "snapshotExact"
+      }
+    },
+    {
+      "name": "mutant-use-head",
+      "base": "fixed",
+      "mirrors": "events.rs:1969: use head",
+      "replace": [
+        {
+          "from": "val start = if (matches.length() == 0) s.head else c",
+          "to": "val start = s.head"
+        }
+      ],
+      "expect": {
+        "violates": "snapshotExact"
+      }
+    },
+    {
+      "name": "mutant-reset-equal",
+      "base": "fixed",
+      "mirrors": "events.rs:1966: reset equal",
+      "replace": [
+        {
+          "from": "reset: c > s.head",
+          "to": "reset: c >= s.head"
+        }
+      ],
+      "expect": {
+        "violates": "resetExact"
+      }
+    },
+    {
+      "name": "mutant-gap-off-one",
+      "base": "fixed",
+      "mirrors": "events.rs:756: gap off one",
+      "replace": [
+        {
+          "from": "floor - c - 1 else 0",
+          "to": "floor - c else 0"
+        }
+      ],
+      "expect": {
+        "violates": "gapExact"
+      }
+    },
+    {
+      "name": "mutant-late-listener",
+      "base": "fixed",
+      "mirrors": "events.rs:1911-1912: late listener",
+      "replace": [
+        {
+          "from": "rx: if (live) s.rx.append(id)",
+          "to": "rx: if (live and id != s.through + 1) s.rx.append(id)"
+        }
+      ],
+      "expect": {
+        "violates": "handoff"
+      }
+    },
+    {
+      "name": "mutant-forget-replay",
+      "base": "fixed",
+      "mirrors": "events.rs:1968: forget replay",
+      "replace": [
+        {
+          "from": "pending: if (immediate) [] else matches",
+          "to": "pending: []"
+        }
+      ],
+      "expect": {
+        "violates": "handoff"
+      }
+    },
+    {
+      "name": "mutant-ignore-lag",
+      "base": "fixed",
+      "mirrors": "events.rs:1144-1147: ignore lag",
+      "replace": [
+        {
+          "from": "val loss = if (behind) gap(s, s.through) else 0",
+          "to": "val loss = 0"
+        }
+      ],
+      "expect": {
+        "violates": "drainExact"
+      }
+    },
+    {
+      "name": "mutant-lose-recovery",
+      "base": "fixed",
+      "mirrors": "events.rs:1142: lose recovery",
+      "replace": [
+        {
+          "from": "after(if (behind) s.ring else s.rx",
+          "to": "after(if (behind) [] else s.rx"
+        }
+      ],
+      "expect": {
+        "violates": "drainExact"
+      }
+    },
+    {
+      "name": "mutant-timeout-zero",
+      "base": "fixed",
+      "mirrors": "events.rs:2677: timeout zero",
+      "replace": [
+        {
+          "from": "phase: TimedOut, pool: release(s.pool, 2)",
+          "to": "phase: TimedOut, cursor: 0, pool: release(s.pool, 2)"
+        }
+      ],
+      "expect": {
+        "violates": "timeoutCursor"
+      }
+    },
+    {
+      "name": "mutant-wait-continues",
+      "base": "fixed",
+      "mirrors": "events.rs:2689: wait continues",
+      "replace": [
+        {
+          "from": "val once = s.fixture == Poll and batch.length() > 0",
+          "to": "val once = false"
+        }
+      ],
+      "expect": {
+        "violates": "onceOnly"
+      }
+    },
+    {
+      "name": "mutant-stale-match",
+      "base": "fixed",
+      "mirrors": "events.rs:736: stale match",
+      "replace": [
+        {
+          "from": "and e == Fresh) Matched",
+          "to": "and (e == Fresh or e == Stale)) Matched"
+        }
+      ],
+      "expect": {
+        "violates": "closedReducer"
+      }
+    },
+    {
+      "name": "mutant-skip-cancel",
+      "base": "fixed",
+      "mirrors": "events.rs:720: skip cancel",
+      "replace": [
+        {
+          "from": "if (e == Cancel) Closed",
+          "to": "if (e == Cancel) p"
+        }
+      ],
+      "expect": {
+        "violates": "closedReducer"
+      }
+    },
+    {
+      "name": "mutant-early-timeout",
+      "base": "fixed",
+      "mirrors": "events.rs:738-740: early timeout",
+      "replace": [
+        {
+          "from": "else if (p == Waiting and e == Timeout)",
+          "to": "else if (e == Timeout)"
+        }
+      ],
+      "expect": {
+        "violates": "closedReducer"
+      }
+    },
+    {
+      "name": "mutant-per-cap",
+      "base": "fixed",
+      "mirrors": "events.rs:1408: per cap",
+      "replace": [
+        {
+          "from": "p.counts.get(principal(i)) >= PER",
+          "to": "p.counts.get(principal(i)) > PER"
+        }
+      ],
+      "expect": {
+        "violates": "perPrincipal"
+      }
+    },
+    {
+      "name": "mutant-global-cap",
+      "base": "fixed",
+      "mirrors": "events.rs:1408: global cap",
+      "replace": [
+        {
+          "from": "p.total >= LIMIT",
+          "to": "p.total > LIMIT"
+        }
+      ],
+      "expect": {
+        "violates": "globalBound"
+      }
+    },
+    {
+      "name": "mutant-leak-principal",
+      "base": "fixed",
+      "mirrors": "events.rs:886: leak principal",
+      "replace": [
+        {
+          "from": "counts: p.counts.setBy(principal(i), n => n - 1)",
+          "to": "counts: p.counts"
+        }
+      ],
+      "expect": {
+        "violates": "conserved"
+      }
+    },
+    {
+      "name": "mutant-leak-slot",
+      "base": "fixed",
+      "mirrors": "events.rs:881: leak slot",
+      "replace": [
+        {
+          "from": "total: p.total - 1",
+          "to": "total: p.total"
+        }
+      ],
+      "expect": {
+        "violates": "released"
+      }
+    },
+    {
+      "name": "mutant-failed-open",
+      "base": "fixed",
+      "mirrors": "events.rs:1928,2635: failed open",
+      "replace": [
+        {
+          "from": "pool: release(acquire(p, i), i)",
+          "to": "pool: { ...p, total: p.total + 1, counts: p.counts.setBy(principal(i), n => n + 1) }"
+        }
+      ],
+      "expect": {
+        "violates": "conserved"
+      }
+    },
+    {
+      "name": "mutant-watch-cap",
+      "base": "fixed",
+      "mirrors": "events.rs:1925: watch cap",
+      "replace": [
+        {
+          "from": "occupied(p).size() >= WATCHERS",
+          "to": "occupied(p).size() > WATCHERS"
+        }
+      ],
+      "expect": {
+        "violates": "registryBound"
+      }
+    },
+    {
+      "name": "mutant-overwrite",
+      "base": "fixed",
+      "mirrors": "events.rs:1924: overwrite",
+      "replace": [
+        {
+          "from": "p.refs.setBy(k, n => n + 1)",
+          "to": "p.refs.set(k, 1)"
+        }
+      ],
+      "expect": {
+        "violates": "watcherCounts"
+      }
+    },
+    {
+      "name": "mutant-drop-both",
+      "base": "fixed",
+      "mirrors": "events.rs:909: drop both",
+      "replace": [
+        {
+          "from": "p.refs.setBy(k, n => n - 1)",
+          "to": "p.refs.set(k, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "watcherCounts"
+      }
+    },
+    {
+      "name": "mutant-prune-active",
+      "base": "fixed",
+      "mirrors": "events.rs:1432: prune active",
+      "replace": [
+        {
+          "from": "pool: { ...s.pool, refs: s.pool.refs }",
+          "to": "pool: { ...s.pool, refs: KEYS.mapBy(_ => 0) }"
+        }
+      ],
+      "expect": {
+        "violates": "watcherCounts"
+      }
+    },
+    {
+      "name": "mutant-skip-grace",
+      "base": "fixed",
+      "mirrors": "events.rs:2675: skip grace",
+      "replace": [
+        {
+          "from": "grace: true, phase: TimedOut",
+          "to": "grace: false, phase: TimedOut"
+        }
+      ],
+      "expect": {
+        "violates": "graceLifecycle"
+      }
+    },
+    {
+      "name": "mutant-keep-grace",
+      "base": "fixed",
+      "mirrors": "events.rs:1542: keep grace",
+      "replace": [
+        {
+          "from": "grace: false, phase: Closed",
+          "to": "grace: true, phase: Closed"
+        }
+      ],
+      "expect": {
+        "violates": "graceLifecycle"
+      }
+    },
+    {
+      "name": "mutant-accept-multiple",
+      "base": "fixed",
+      "mirrors": "events.rs:71: accept multiple",
+      "replace": [
+        {
+          "from": "val invalid = t == Blank or t == Multiple",
+          "to": "val invalid = t == Blank"
+        }
+      ],
+      "expect": {
+        "violates": "validQuery"
+      }
+    },
+    {
+      "name": "mutant-accept-blank",
+      "base": "fixed",
+      "mirrors": "events.rs:68: accept blank",
+      "replace": [
+        {
+          "from": "val invalid = t == Blank or t == Multiple",
+          "to": "val invalid = t == Multiple"
+        }
+      ],
+      "expect": {
+        "violates": "validQuery"
+      }
+    },
+    {
+      "name": "mutant-rerouted",
+      "base": "fixed",
+      "mirrors": "events.rs:104: rerouted",
+      "replace": [
+        {
+          "from": "and k != Reroute",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "targetExact"
+      }
+    },
+    {
+      "name": "mutant-no-review",
+      "base": "fixed",
+      "mirrors": "events.rs:110: no review",
+      "replace": [
+        {
+          "from": "k == Form or k == Review",
+          "to": "k == Form"
+        }
+      ],
+      "expect": {
+        "violates": "targetExact"
+      }
+    },
+    {
+      "name": "mutant-no-failed",
+      "base": "fixed",
+      "mirrors": "events.rs:117: no failed",
+      "replace": [
+        {
+          "from": "k == Replied or k == Failed",
+          "to": "k == Replied"
+        }
+      ],
+      "expect": {
+        "violates": "targetExact"
+      }
+    },
+    {
+      "name": "mutant-wake-digest",
+      "base": "fixed",
+      "mirrors": "events.rs:130: wake digest",
+      "replace": [
+        {
+          "from": "or k == Wake",
+          "to": "or k == Digest"
+        }
+      ],
+      "expect": {
+        "violates": "targetExact"
+      }
+    },
+    {
+      "name": "mutant-omit-private-filter",
+      "base": "fixed",
+      "mirrors": "events.rs:462: omit private filter",
+      "replace": [
+        {
+          "from": "permits(r, k) and (not(replies)",
+          "to": "true and (not(replies)"
+        }
+      ],
+      "expect": {
+        "violates": "visibility"
+      }
+    },
+    {
+      "name": "mutant-ignore-only",
+      "base": "fixed",
+      "mirrors": "events.rs:465: ignore only",
+      "replace": [
+        {
+          "from": "not(replies) or not(Set(Wake, Digest).contains(k))",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "visibility"
+      }
+    },
+    {
+      "name": "mutant-admit-without-owner",
+      "base": "fixed",
+      "mirrors": "events.rs:1495,1943-1950: admit without owner",
+      "replace": [
+        {
+          "from": "pure val REQUIRE_OWNER = true",
+          "to": "pure val REQUIRE_OWNER = false"
+        }
+      ],
+      "expect": {
+        "violates": "ownerCoverage"
+      }
+    },
+    {
+      "name": "mutant-lose-owner-reply",
+      "base": "fixed",
+      "mirrors": "events.rs:430-432: lose owner reply",
+      "replace": [
+        {
+          "from": "if (s.owners.contains(1)) commit",
+          "to": "if (false) commit"
+        }
+      ],
+      "expect": {
+        "violates": "watchedDelivery"
+      }
+    },
+    {
+      "name": "mutant-reuse-last",
+      "base": "fixed",
+      "mirrors": "events.rs:1875: reuse last",
+      "replace": [
+        {
+          "from": "pure val REJECT_EXHAUSTION = true",
+          "to": "pure val REJECT_EXHAUSTION = false"
+        }
+      ],
+      "expect": {
+        "violates": "strictlyIncreasing"
+      }
+    },
+    {
+      "name": "mutant-stale-head",
+      "base": "fixed",
+      "mirrors": "events.rs:1367: stale head",
+      "replace": [
+        {
+          "from": "pure val REJECT_EXHAUSTION = true",
+          "to": "pure val REJECT_EXHAUSTION = false"
+        }
+      ],
+      "expect": {
+        "violates": "headAgrees"
+      }
+    },
+    {
+      "name": "mutant-early-cap",
+      "base": "fixed",
+      "mirrors": "events.rs:1408: early cap",
+      "replace": [
+        {
+          "from": "p.total >= LIMIT",
+          "to": "p.total >= LIMIT - 1"
+        }
+      ],
+      "expect": {
+        "violates": "admissionExact"
+      }
+    },
+    {
+      "name": "mutant-stale-grace",
+      "base": "fixed",
+      "mirrors": "events.rs:1426,1452-1455: stale grace",
+      "replace": [
+        {
+          "from": "phase: Closed, grace: false }, Elapsed",
+          "to": "phase: Closed, grace: true }, Elapsed"
+        }
+      ],
+      "expect": {
+        "violates": "graceLifecycle"
+      }
+    },
+    {
+      "name": "mutant-ignore-recorded",
+      "base": "fixed",
+      "mirrors": "events.rs:193-196: ignore recorded",
+      "replace": [
+        {
+          "from": "if (r == Human or r == Other) Set(Message)",
+          "to": "if (r == Human or r == Participant) Set(Message)"
+        }
+      ],
+      "expect": {
+        "violates": "recordedOwner"
+      }
+    },
+    {
+      "name": "mutant-short-sse",
+      "base": "fixed",
+      "mirrors": "events.rs:2874: short sse",
+      "replace": [
+        {
+          "from": "pending: if (immediate) [] else matches",
+          "to": "pending: if (immediate) [] else if (matches.length() > 1) [matches.head()] else matches"
+        }
+      ],
+      "expect": {
+        "violates": "handoff"
+      }
+    },
+    {
+      "name": "mutant-stale-live-cursor",
+      "base": "fixed",
+      "mirrors": "events.rs:1129: stale live cursor",
+      "replace": [
+        {
+          "from": "cursor: if (once) batch.head() else s.head",
+          "to": "cursor: if (once) batch.head() else s.cursor"
+        }
+      ],
+      "expect": {
+        "violates": "drainCursor"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 200,
+    "steps": 12,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessCeiling",
+      "witnessFullOwner",
+      "witnessOversize",
+      "witnessOverflow",
+      "witnessHeader",
+      "witnessReset",
+      "witnessWaitReset",
+      "witnessWaitTimeout",
+      "witnessReplay",
+      "witnessWaitLive",
+      "witnessWaitLag",
+      "witnessStreamLag",
+      "witnessHandoff",
+      "witnessCancel",
+      "witnessDouble",
+      "witnessRegistry",
+      "witnessPer",
+      "witnessGlobal",
+      "witnessGrace",
+      "witnessPrune",
+      "witnessRemove",
+      "witnessWaiting",
+      "witnessTerminal",
+      "witnessTimedOut",
+      "witnessClosed",
+      "witnessPeer",
+      "witnessAsk",
+      "witnessReader",
+      "witnessOther",
+      "witnessOnly",
+      "witnessThread",
+      "witnessArtifact",
+      "witnessMultiple",
+      "witnessBlank",
+      "witnessOwnerSuccess",
+      "witnessRecorded",
+      "witnessExpiry",
+      "witnessStreamReplay"
+    ]
+  }
+}
