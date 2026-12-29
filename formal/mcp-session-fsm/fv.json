@@ -1,0 +1,669 @@
+{
+  "spec": "mcpSessionFsm.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "fd63efb5688fe20db08730338ddb7cddac2edaf4",
+  "covers": [
+    {
+      "path": "plugins/antigravity/mcp/server.mjs",
+      "what": "Registration, generation ownership, background probe, tools, heartbeat and shutdown"
+    },
+    {
+      "path": "plugins/antigravity/mcp/daemon.mjs",
+      "what": "Local bind, private directory, atomic publication, health checks and child startup"
+    },
+    {
+      "path": "plugins/claude-code/mcp/server.mjs",
+      "what": "Registration, generation ownership, background probe, tools, heartbeat and shutdown"
+    },
+    {
+      "path": "plugins/claude-code/mcp/daemon.mjs",
+      "what": "Local bind, private directory, atomic publication, health checks and child startup"
+    },
+    {
+      "path": "plugins/codex/mcp/server.mjs",
+      "what": "Registration, generation ownership, background probe, tools, heartbeat and shutdown"
+    },
+    {
+      "path": "plugins/codex/mcp/daemon.mjs",
+      "what": "Local bind, private directory, atomic publication, health checks and child startup"
+    }
+  ],
+  "invariants": [
+    "RegistrationPromisePhaseConsistency",
+    "StaleProbeCannotDropCurrentRegistration",
+    "SingleReconnectTimerInBackoffOnly",
+    "ConcurrentToolCallsShareOneRegistration",
+    "ShutdownQuiescesPeer",
+    "RegisteredRequiresLiveGeneration",
+    "HeartbeatOwnership",
+    "LocalPreflight",
+    "RetryDeadline",
+    "RegistrationOutcome",
+    "CloseCompensation",
+    "NoIdleDaemonRestart",
+    "StartupBoundary",
+    "AtomicCredentials",
+    "DaemonOwnership"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "F1: a late resolver writes both connection caches after shutdown.",
+      "expect": {
+        "violates": "ShutdownQuiescesPeer"
+      }
+    },
+    {
+      "name": "at-sync-idle",
+      "why": "F2: local health changes between preflight and resolution.",
+      "expect": {
+        "violates": "NoIdleDaemonRestart"
+      }
+    },
+    {
+      "name": "at-sync-rest",
+      "why": "Check all other properties with both defects present.",
+      "invariants": [
+        "RegistrationPromisePhaseConsistency",
+        "StaleProbeCannotDropCurrentRegistration",
+        "SingleReconnectTimerInBackoffOnly",
+        "ConcurrentToolCallsShareOneRegistration",
+        "RegisteredRequiresLiveGeneration",
+        "HeartbeatOwnership",
+        "LocalPreflight",
+        "RetryDeadline",
+        "RegistrationOutcome",
+        "CloseCompensation",
+        "StartupBoundary",
+        "AtomicCredentials",
+        "DaemonOwnership"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "fixed",
+      "why": "Guard both cache writes after close. Resolve idle reconnects without local startup.",
+      "replace": [
+        {
+          "from": "pure val CACHE_AFTER_CLOSE = true",
+          "to": "pure val CACHE_AFTER_CLOSE = false"
+        },
+        {
+          "from": "pure val ALLOW_IDLE_SPAWN = true",
+          "to": "pure val ALLOW_IDLE_SPAWN = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "sampling",
+      "base": "at-sync-rest",
+      "why": "Double the choice of selected existing actions for seeded walks; keep all schedules.",
+      "replace": [
+        {
+          "from": "action step = ordinary",
+          "to": "action step = any { ordinary, prefer }"
+        }
+      ],
+      "invariants": [
+        "RegistrationPromisePhaseConsistency",
+        "StaleProbeCannotDropCurrentRegistration",
+        "SingleReconnectTimerInBackoffOnly",
+        "ConcurrentToolCallsShareOneRegistration",
+        "RegisteredRequiresLiveGeneration",
+        "HeartbeatOwnership",
+        "LocalPreflight",
+        "RetryDeadline",
+        "RegistrationOutcome",
+        "CloseCompensation",
+        "StartupBoundary",
+        "AtomicCredentials",
+        "DaemonOwnership"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-reuse-generation",
+      "base": "fixed",
+      "mirrors": "server.mjs:280 changes registrationGen + 1 to registrationGen",
+      "replace": [
+        {
+          "from": "gen: x.gen + 1",
+          "to": "gen: x.gen"
+        }
+      ],
+      "expect": {
+        "violates": "RegisteredRequiresLiveGeneration"
+      }
+    },
+    {
+      "name": "mutant-wrong-owner",
+      "base": "fixed",
+      "mirrors": "server.mjs:2308 changes { registrationGen, promise } to { registrationGen: registrationGen + 1, promise }",
+      "replace": [
+        {
+          "from": "task: y.gen }",
+          "to": "task: y.gen + 1 }"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationPromisePhaseConsistency"
+      }
+    },
+    {
+      "name": "mutant-no-join",
+      "base": "fixed",
+      "mirrors": "server.mjs:2246 changes session.registerTask?.registrationGen === registrationGen to false",
+      "replace": [
+        {
+          "from": "if (y.task == y.gen) y",
+          "to": "if (false) y"
+        }
+      ],
+      "expect": {
+        "violates": "ConcurrentToolCallsShareOneRegistration"
+      }
+    },
+    {
+      "name": "mutant-sync-finally",
+      "base": "fixed",
+      "mirrors": "server.mjs:2249 invokes the async closure immediately (ends at 2307), before storing the task at 2308.",
+      "replace": [
+        {
+          "from": "{ ...failed, task: 0, tools: 0 }",
+          "to": "{ ...failed, task: owner.task, tools: 0 }"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationPromisePhaseConsistency"
+      }
+    },
+    {
+      "name": "mutant-retain-task",
+      "base": "fixed",
+      "mirrors": "server.mjs:2305 changes session.registerTask = null to return",
+      "replace": [
+        {
+          "from": "...p, task: 0, requests: p.requests",
+          "to": "...p, task: p.task, requests: p.requests"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationPromisePhaseConsistency"
+      }
+    },
+    {
+      "name": "mutant-probe-owner",
+      "base": "fixed",
+      "mirrors": "server.mjs:2051 changes if (ownsProbe()) to if (true)",
+      "replace": [
+        {
+          "from": "else if (ownsProbe) failure(done, true, false)",
+          "to": "else if (p.phase == Registering and p.gen == captured) failure(done, true, false)"
+        }
+      ],
+      "expect": {
+        "violates": "StaleProbeCannotDropCurrentRegistration"
+      }
+    },
+    {
+      "name": "mutant-probe-success",
+      "base": "fixed",
+      "mirrors": "server.mjs:2054 changes if (!ownsProbe()) return; to if (false) return;",
+      "replace": [
+        {
+          "from": "if (ownsProbe) connect(done, true, Rechecking)",
+          "to": "if (not(done.conn)) connect(done, true, Rechecking)"
+        }
+      ],
+      "expect": {
+        "violates": "StaleProbeCannotDropCurrentRegistration"
+      }
+    },
+    {
+      "name": "mutant-skip-local-check",
+      "base": "fixed",
+      "mirrors": "server.mjs:2042 changes lastConn?.mode === \"local\" to false",
+      "replace": [
+        {
+          "from": "not(x.conn) and x.last",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "LocalPreflight"
+      }
+    },
+    {
+      "name": "mutant-ignore-health",
+      "base": "fixed",
+      "mirrors": "server.mjs:2047 changes if (!health.ok) to if (false)",
+      "replace": [
+        {
+          "from": "if (event == Healthy) {",
+          "to": "if (true) {"
+        }
+      ],
+      "expect": {
+        "violates": "NoIdleDaemonRestart"
+      }
+    },
+    {
+      "name": "mutant-leak-retry",
+      "base": "fixed",
+      "mirrors": "server.mjs:2005 changes clearTimeout(reconnectTimer); to if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);",
+      "replace": [
+        {
+          "from": "val kept = 0",
+          "to": "val kept = if (x.phase == Backoff and phase == Closed) x.timers else 0"
+        }
+      ],
+      "expect": {
+        "violates": "SingleReconnectTimerInBackoffOnly"
+      }
+    },
+    {
+      "name": "mutant-duplicate-retry",
+      "base": "fixed",
+      "mirrors": "server.mjs:2008 changes reconnectTimer = setTimeout to setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout",
+      "replace": [
+        {
+          "from": "kept + (if (phase == Backoff) 1",
+          "to": "kept + (if (phase == Backoff) 2"
+        }
+      ],
+      "expect": {
+        "violates": "SingleReconnectTimerInBackoffOnly"
+      }
+    },
+    {
+      "name": "mutant-omit-retry",
+      "base": "fixed",
+      "mirrors": "server.mjs:2007 changes next.phase === \"Backoff\" to false",
+      "replace": [
+        {
+          "from": "kept + (if (phase == Backoff) 1",
+          "to": "kept + (if (phase == Backoff) 0"
+        }
+      ],
+      "expect": {
+        "violates": "SingleReconnectTimerInBackoffOnly"
+      }
+    },
+    {
+      "name": "mutant-flat-retry",
+      "base": "fixed",
+      "mirrors": "server.mjs:152 changes baseMs * 2 ** exp to baseMs",
+      "replace": [
+        {
+          "from": "2 * BASE_MS",
+          "to": "BASE_MS"
+        }
+      ],
+      "expect": {
+        "violates": "RetryDeadline"
+      }
+    },
+    {
+      "name": "mutant-uncapped",
+      "base": "fixed",
+      "mirrors": "server.mjs:152 changes Math.min(baseMs * 2 ** exp, maxMs) to baseMs * 2 ** exp",
+      "replace": [
+        {
+          "from": "else CAP_MS",
+          "to": "else 4 * BASE_MS"
+        }
+      ],
+      "expect": {
+        "violates": "RetryDeadline"
+      }
+    },
+    {
+      "name": "mutant-no-heartbeat",
+      "base": "fixed",
+      "mirrors": "server.mjs:2296 changes startHeartbeat(registrationGen); to void registrationGen;",
+      "replace": [
+        {
+          "from": "...online, interval: p.gen",
+          "to": "...online, interval: 0"
+        }
+      ],
+      "expect": {
+        "violates": "RegisteredRequiresLiveGeneration"
+      }
+    },
+    {
+      "name": "mutant-keep-heartbeat",
+      "base": "fixed",
+      "mirrors": "server.mjs:2001 changes clearInterval(session.heartbeatTimer); to void session.heartbeatTimer;",
+      "replace": [
+        {
+          "from": "else 0), interval: 0 }",
+          "to": "else 0), interval: x.interval }"
+        }
+      ],
+      "expect": {
+        "violates": "ShutdownQuiescesPeer"
+      }
+    },
+    {
+      "name": "mutant-wrong-handle",
+      "base": "fixed",
+      "mirrors": "server.mjs:2293 changes resp.data.handle to null",
+      "replace": [
+        {
+          "from": "handle: p.gen }",
+          "to": "handle: 0 }"
+        }
+      ],
+      "expect": {
+        "violates": "RegisteredRequiresLiveGeneration"
+      }
+    },
+    {
+      "name": "mutant-stale-heartbeat",
+      "base": "fixed",
+      "mirrors": "server.mjs:2190 changes isOnline() && session.registration.registrationGen === registrationGen to isOnline()",
+      "replace": [
+        {
+          "from": "val current = p.phase == Online and p.beat == p.gen",
+          "to": "val current = p.phase == Online"
+        },
+        {
+          "from": "else if (event == Beat401 or event == BeatReset) failure(done, event == BeatReset, true)",
+          "to": "else if (p.beat != p.gen) { ...done, conn: if (event == Beat401 or event == BeatReset) false else p.conn }\n      else if (event == Beat401 or event == BeatReset) failure(done, event == BeatReset, true)"
+        }
+      ],
+      "expect": {
+        "violates": "HeartbeatOwnership"
+      }
+    },
+    {
+      "name": "mutant-ignore-forgotten",
+      "base": "fixed",
+      "mirrors": "server.mjs:2225 changes err?.status === 403 to false",
+      "replace": [
+        {
+          "from": "else if (event == Beat403) forgotten(done)",
+          "to": "else if (false) forgotten(done)"
+        }
+      ],
+      "expect": {
+        "violates": "HeartbeatOwnership"
+      }
+    },
+    {
+      "name": "mutant-lose-on-503",
+      "base": "fixed",
+      "mirrors": "server.mjs:2219 changes shouldInvalidateConn(err) to shouldInvalidateConn(err) || err?.status === 503",
+      "replace": [
+        {
+          "from": "event == Beat401 or event == BeatReset",
+          "to": "event == Beat401 or event == BeatReset or event == Beat503"
+        }
+      ],
+      "expect": {
+        "violates": "HeartbeatOwnership"
+      }
+    },
+    {
+      "name": "mutant-keep-dead-connection",
+      "base": "fixed",
+      "mirrors": "server.mjs:2220 changes session.conn = null to void activeConn",
+      "replace": [
+        {
+          "from": "failure(done, event == BeatReset, true)",
+          "to": "failure(done, event == BeatReset, false)"
+        }
+      ],
+      "expect": {
+        "violates": "HeartbeatOwnership"
+      }
+    },
+    {
+      "name": "mutant-revive-closed",
+      "base": "fixed",
+      "mirrors": "server.mjs:2271 changes if (isClosed()) { to if (isClosed()) { startHeartbeat(registrationGen);",
+      "replace": [
+        {
+          "from": "...done, disconnects: p.disconnects",
+          "to": "...done, interval: p.gen, disconnects: p.disconnects"
+        }
+      ],
+      "expect": {
+        "violates": "ShutdownQuiescesPeer"
+      }
+    },
+    {
+      "name": "mutant-no-compensation",
+      "base": "fixed",
+      "mirrors": "server.mjs:2271 changes if (isClosed()) to if (false)",
+      "replace": [
+        {
+          "from": "p.disconnects + (if (event == Accepted) 1 else 0)",
+          "to": "p.disconnects"
+        }
+      ],
+      "expect": {
+        "violates": "CloseCompensation"
+      }
+    },
+    {
+      "name": "mutant-reset-cache",
+      "base": "fixed",
+      "mirrors": "server.mjs:2299 changes shouldInvalidateConn(err) to false",
+      "replace": [
+        {
+          "from": "event == Reset or event == Unauthorized)",
+          "to": "false)"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationOutcome"
+      }
+    },
+    {
+      "name": "mutant-all-transient",
+      "base": "fixed",
+      "mirrors": "server.mjs:2019 changes isTransientWaitError(err) to true",
+      "replace": [
+        {
+          "from": "event == Reset or event == Unavailable,",
+          "to": "true,"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationOutcome"
+      }
+    },
+    {
+      "name": "mutant-no-transient",
+      "base": "fixed",
+      "mirrors": "server.mjs:2019 changes isTransientWaitError(err) to false",
+      "replace": [
+        {
+          "from": "event == Reset or event == Unavailable,",
+          "to": "false,"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationOutcome"
+      }
+    },
+    {
+      "name": "mutant-drop-on-503",
+      "base": "fixed",
+      "mirrors": "server.mjs:2299 changes shouldInvalidateConn(err) to true",
+      "replace": [
+        {
+          "from": "event == Reset or event == Unauthorized)",
+          "to": "true)"
+        }
+      ],
+      "expect": {
+        "violates": "RegistrationOutcome"
+      }
+    },
+    {
+      "name": "mutant-remote-mode",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:1446 changes \"REMOTE_CONNECTED\" to \"RESOLVE\"",
+      "replace": [
+        {
+          "from": "stage: RemoteReady, hasToken",
+          "to": "stage: Resolving, hasToken"
+        }
+      ],
+      "expect": {
+        "violates": "StartupBoundary"
+      }
+    },
+    {
+      "name": "mutant-private-dir",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:391 changes 0o700 to 0o750",
+      "replace": [
+        {
+          "from": "val local = { ...d, privateDir: true }",
+          "to": "val local = { ...d, privateDir: false }"
+        }
+      ],
+      "expect": {
+        "violates": "StartupBoundary"
+      }
+    },
+    {
+      "name": "mutant-reject-link",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:526 changes fs.lstatSync(filePath).isSymbolicLink() to false",
+      "replace": [
+        {
+          "from": "scenario == WrongScope or scenario == FileLink",
+          "to": "scenario == WrongScope"
+        }
+      ],
+      "expect": {
+        "violates": "AtomicCredentials"
+      }
+    },
+    {
+      "name": "mutant-wrong-scope",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:1285 changes scope !== \"agent\" to false",
+      "replace": [
+        {
+          "from": "scenario == WrongScope or scenario == FileLink",
+          "to": "scenario == FileLink"
+        }
+      ],
+      "expect": {
+        "violates": "AtomicCredentials"
+      }
+    },
+    {
+      "name": "mutant-file-mode",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:550 changes 0o600 to 0o640",
+      "replace": [
+        {
+          "from": "privateFile: publish",
+          "to": "privateFile: false"
+        }
+      ],
+      "expect": {
+        "violates": "AtomicCredentials"
+      }
+    },
+    {
+      "name": "mutant-no-rename",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:554 changes fs.renameSync(tmpPath, filePath); to void tmpPath;",
+      "replace": [
+        {
+          "from": "saved: publish, privateFile: publish",
+          "to": "saved: false, privateFile: false"
+        }
+      ],
+      "expect": {
+        "violates": "AtomicCredentials"
+      }
+    },
+    {
+      "name": "mutant-orphan-temp",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:566 changes fs.unlinkSync(tmpPath); to void tmpPath;",
+      "replace": [
+        {
+          "from": "temp: false, launches: if",
+          "to": "temp: scenario == RenameError, launches: if"
+        }
+      ],
+      "expect": {
+        "violates": "AtomicCredentials"
+      }
+    },
+    {
+      "name": "mutant-stale-pid",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:1616 changes childAlive && child.pid to child.pid",
+      "replace": [
+        {
+          "from": "ownsPid: scenario == StartLocal,",
+          "to": "ownsPid: true,"
+        }
+      ],
+      "expect": {
+        "violates": "DaemonOwnership"
+      }
+    },
+    {
+      "name": "mutant-no-pid",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:1617 changes writePidFileAtomic(pidFile, { pid: child.pid, addr: localAddr }); to void pidFile;",
+      "replace": [
+        {
+          "from": "ownsPid: scenario == StartLocal,",
+          "to": "ownsPid: false,"
+        }
+      ],
+      "expect": {
+        "violates": "DaemonOwnership"
+      }
+    },
+    {
+      "name": "mutant-lose-local-token",
+      "base": "fixed",
+      "mirrors": "daemon.mjs:1556 changes token, to token: null,",
+      "replace": [
+        {
+          "from": "hasToken: not(abort) and not(launch)",
+          "to": "hasToken: false"
+        }
+      ],
+      "expect": {
+        "violates": "DaemonOwnership"
+      }
+    }
+  ],
+  "traces": {
+    "check": "sampling",
+    "out": "traces.itf.jsonl.gz",
+    "n": 220,
+    "steps": 16,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessPair",
+      "witnessExit",
+      "witnessLate",
+      "witnessSpawn",
+      "witnessOverlap",
+      "witnessStale",
+      "witnessLateBeat",
+      "witnessCap",
+      "witnessShared",
+      "witnessShutdown",
+      "witnessRace",
+      "witnessTimeout"
+    ]
+  }
+}
