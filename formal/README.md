@@ -1,7 +1,7 @@
 # Formal Verification Models
 
 The `formal/` folder holds the Quint models, TLC check manifests, and verification records for Postbox's core protocols.
-CI and `scripts/verify-all.sh` check four wired models for drift against covered Rust files. Each model guide gives the commands for its own checks.
+CI and `scripts/verify-all.sh` check all five models for drift against their covered Rust files. Each model guide gives the commands for its own checks.
 
 ## Models
 

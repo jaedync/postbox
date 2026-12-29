@@ -29,43 +29,47 @@ MUTANTS = (
     ("cancel", 720, "(_, WaitSubscriptionEvent::Cancel) => WaitSubscriptionState::Closed,", "(state, WaitSubscriptionEvent::Cancel) => state,"),
     ("stale", 736, "seq > cursor", "seq >= cursor"),
     ("timeout-phase", 738, "::Waiting", "::Replaying"),
-    ("gap", 756, "saturating_add(1)", "saturating_add(0)"),
-    ("inclusive", 765, "ev.seq <= cursor", "ev.seq < cursor"),
-    ("count-cap", 778, "<= self.capacity", "<= self.capacity + 1"),
-    ("byte-cap", 778, "bytes <= MAX_REPLAY_BYTES", "true"),
-    ("early-eviction", 778, "bytes <= MAX_REPLAY_BYTES", "bytes < MAX_REPLAY_BYTES"),
-    ("oversize", 783, "u64::from(bytes > MAX_REPLAY_BYTES)", "0"),
-    ("leak-slot", 881, "saturating_sub(1)", "saturating_sub(0)"),
-    ("leak-principal", 886, "-= 1", "-= 0"),
-    ("drop-both", 906, "<= 1", "<= 2"),
-    ("leak-watcher", 907, "map.remove", "map.get"),
-    ("skip-live", 1126, "ev.seq <= self.last_seq", "ev.seq <= self.last_seq + 1"),
-    ("lag-recovery", 1142, "usize::MAX", "0"),
-    ("ignore-lag", 1144, "inner.missed_after(self.last_seq)", "0"),
-    ("per-cap", 1408, "current_for_principal >=", "current_for_principal >"),
-    ("global-cap", 1408, "state.total >=", "state.total >"),
-    ("prune-active", 1432, "entry.count > 0", "entry.count > 1"),
-    ("owner-space", 1495, "< MAX_ASK_WATCHER_GRACE", "<= MAX_ASK_WATCHER_GRACE"),
-    ("retain-grace", 1542, "grace.remove", "grace.get"),
-    ("skip-seq", 1875, "saturating_add(1)", "saturating_add(2)"),
-    ("broadcast", 1884, "let _ = self.tx.send_with_owners(Arc::clone(&sequenced), owners);", "drop(owners);"),
-    ("overwrite", 1924, "entry.count.saturating_add(1)", "1"),
-    ("watcher-cap", 1925, "< max_watchers", "<= max_watchers"),
-    ("equal-reset", 1966, "cursor > head", "cursor >= head"),
-    ("initial-head", 1969, "else { cursor }", "else { head }"),
-    ("header", 2168, ".or(query_since)", ".and(None).or(query_since)"),
-    ("no-grace", 2675, "sub.arm_ask_watcher_grace();", ""),
-    ("timeout-zero", 2677, "sub.last_seq()", "0"),
-    ("wait-reset", 2803, "if cursor_reset", "if false"),
-    ("wait-gap", 2806, "missed > 0", "false"),
-    ("stream-cursor", 2878, "journal_sub.last_seq()", "state.event_journal.head_seq()"),
-    ("sse-id", 3040, "ev.seq.to_string()", "(ev.seq + 1).to_string()"),
-    ("sse-gap", 3048, ": missed,", ": 0,"),
-    ("sse-reset", 3063, "head_seq.to_string()", "(head_seq + 1).to_string()"),
+    ("gap", 761, "saturating_add(1)", "saturating_add(0)"),
+    ("inclusive", 772, "ev.seq <= cursor", "ev.seq < cursor"),
+    ("count-cap", 785, "<= self.capacity", "<= self.capacity + 1"),
+    ("byte-cap", 785, "bytes <= MAX_REPLAY_BYTES", "true"),
+    ("early-eviction", 785, "bytes <= MAX_REPLAY_BYTES", "bytes < MAX_REPLAY_BYTES"),
+    ("oversize", 790, "u64::from(bytes > MAX_REPLAY_BYTES)", "0"),
+    ("leak-slot", 888, "saturating_sub(1)", "saturating_sub(0)"),
+    ("leak-principal", 893, "-= 1", "-= 0"),
+    ("drop-both", 913, "<= 1", "<= 2"),
+    ("leak-watcher", 914, "map.remove", "map.get"),
+    ("skip-live", 1133, "ev.seq <= self.last_seq", "ev.seq <= self.last_seq + 1"),
+    ("lag-recovery", 1149, "usize::MAX", "0"),
+    ("ignore-lag", 1151, "inner.missed_after(self.last_seq)", "0"),
+    ("per-cap", 1415, "current_for_principal >=", "current_for_principal >"),
+    ("global-cap", 1415, "state.total >=", "state.total >"),
+    ("prune-active", 1439, "entry.count > 0", "entry.count > 1"),
+    ("owner-space", 1502, "< MAX_ASK_WATCHER_GRACE", "<= MAX_ASK_WATCHER_GRACE"),
+    ("admit-without-owner", 1505, "return Err(SubscribeError::AskWatcherCapacityExceeded);", "return Ok(());"),
+    # Either check alone removes expired grace. Disable both for the same deadline.
+    ("stale-grace", 1433, "*until > now", "true", (1459, "until > now", "true")),
+    ("retain-grace", 1581, "grace.remove", "grace.get"),
+    ("reuse-last", 1826, "next_seq == u64::MAX", "false"),
+    ("skip-seq", 1920, "saturating_add(1)", "saturating_add(2)"),
+    ("broadcast", 1929, "let _ = self.tx.send_with_owners(Arc::clone(&sequenced), owners);", "drop(owners);"),
+    ("overwrite", 1535, "entry.count.saturating_add(1)", "1"),
+    ("watcher-cap", 1518, ">= max_watchers", "> max_watchers"),
+    ("equal-reset", 1982, "cursor > head", "cursor >= head"),
+    ("initial-head", 1985, "else { cursor }", "else { head }"),
+    ("header", 2187, ".or(query_since)", ".and(None).or(query_since)"),
+    ("no-grace", 2694, "sub.arm_ask_watcher_grace();", ""),
+    ("timeout-zero", 2696, "sub.last_seq()", "0"),
+    ("wait-reset", 2822, "if cursor_reset", "if false"),
+    ("wait-gap", 2825, "missed > 0", "false"),
+    ("stream-cursor", 2897, "journal_sub.last_seq()", "state.event_journal.head_seq()"),
+    ("sse-id", 3059, "ev.seq.to_string()", "(ev.seq + 1).to_string()"),
+    ("sse-gap", 3067, ": missed,", ": 0,"),
+    ("sse-reset", 3082, "head_seq.to_string()", "(head_seq + 1).to_string()"),
     ("owner-reply", 431, "return asker_owner == principal_id;", "return false;"),
-    ("live-cursor", 1129, "self.last_seq = ev.seq;", ""),
-    ("short-sse", 2874, "usize::MAX", "1"),
-    ("release-live-sse", 2904, "let _slot_guard = slot_guard;", "drop(slot_guard);"),
+    ("live-cursor", 1136, "self.last_seq = ev.seq;", ""),
+    ("short-sse", 2893, "usize::MAX", "1"),
+    ("release-live-sse", 2923, "let _slot_guard = slot_guard;", "drop(slot_guard);"),
 )
 
 
@@ -110,11 +114,12 @@ def control(work, env):
 
 
 def mutate(work, env, original, change):
-    name, line, before, after = change
+    name, line, before, after, *extra = change
     lines = original.splitlines(keepends=True)
-    if line > len(lines) or lines[line - 1].count(before) != 1 or before == after:
-        raise RuntimeError(f"{name}: review changed source at {EVENTS}:{line}")
-    lines[line - 1] = lines[line - 1].replace(before, after)
+    for line, before, after in [(line, before, after), *extra]:
+        if line > len(lines) or lines[line - 1].count(before) != 1 or before == after:
+            raise RuntimeError(f"{name}: review changed source at {EVENTS}:{line}")
+        lines[line - 1] = lines[line - 1].replace(before, after)
     source = work / EVENTS
     try:
         source.write_text("".join(lines))

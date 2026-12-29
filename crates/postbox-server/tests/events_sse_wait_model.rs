@@ -136,7 +136,10 @@ fn sequence_exhaustion_at_sync() {
     let mut live = journal.subscribe(Target::All, None);
     let last = journal.publish(reply_kind("q"), 1);
     same!(last.seq, u64::MAX - 1);
-    same!(live.next_event().now_or_never().flatten(), Some(last.clone()));
+    same!(
+        live.next_event().now_or_never().flatten(),
+        Some(last.clone())
+    );
     for at in 2..=3 {
         same!(journal.try_publish(reply_kind("r"), at), None);
         same!(journal.head_seq(), last.seq);
@@ -901,7 +904,7 @@ impl Run {
                 );
             }
             "age" => {
-                // events.rs:814-816 uses std::time::Instant, independent of Tokio's virtual clock.
+                // events.rs:821-823 uses std::time::Instant, independent of Tokio's virtual clock.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 tokio::time::sleep_until(deadline).await;
                 h.journal().prune_expired_ask_watchers();
@@ -909,26 +912,25 @@ impl Run {
             "complete" => h.reply("q").await,
             "detach" => drop(h.pending(0, "/api/wait?ask_id=q")),
             "admit" => {
-                let ms = if list(&st.s["owners"]["#set"]).contains(&1) {
-                    30000
-                } else {
-                    500
-                };
-                self.watcher =
-                    Some(h.pending(AGENT, &format!("/api/wait?ask_id=r&timeout_ms={ms}")));
+                let uri = "/api/wait?ask_id=r";
+                match st.result {
+                    "Rejected" => refused(h, AGENT, uri, "ask_watcher_limit_exceeded").await,
+                    "Accepted" => self.watcher = Some(h.pending(AGENT, uri)),
+                    other => panic!("bad admission result {other}"),
+                }
             }
             "answer" => {
+                same!(st.result, "Delivered");
                 h.journal().publish(reply_kind("r"), 1);
-                let response = self.watcher.take().unwrap().await;
-                let ok = st.result == "Delivered";
-                let body = json_body(response, if ok { 200 } else { 408 }).await;
-                same!(body["matched"], ok);
-                let cursor = num(&st.s["cursor"]);
-                if ok {
-                    same!(body["event"]["seq"], cursor);
-                } else {
-                    same!(body["last_seq"], cursor);
-                }
+                let response = self
+                    .watcher
+                    .take()
+                    .unwrap()
+                    .now_or_never()
+                    .expect("MISMATCH: the wait missed the owner's reply");
+                let body = json_body(response, 200).await;
+                same!(body["matched"], true);
+                same!(body["event"]["seq"], num(&st.s["cursor"]));
             }
             _ => panic!("bad watcher action"),
         }
@@ -959,8 +961,16 @@ impl Run {
                 }
             }
             "publishLast" => {
-                let id = h.journal().publish(reply_kind("q"), 1).seq;
-                same!(id, u64::MAX - (6 - list(&st.s["issued"]).last().unwrap()));
+                let id = h.journal().try_publish(reply_kind("q"), 1).map(|ev| ev.seq);
+                let expected = match st.result {
+                    "Sent" => Some(u64::MAX - (6 - list(&st.s["issued"]).last().unwrap())),
+                    "Exhausted" => {
+                        same!(st.s["issued"], st.old["issued"]);
+                        None
+                    }
+                    other => panic!("bad publication result {other}"),
+                };
+                same!(id, expected);
             }
             "attach" => self.connection = attach(h, st).await,
             "pump" => pump(h, &mut self.connection, st).await,
@@ -1031,8 +1041,8 @@ fn witness(name: &str, st: &Step<'_>) -> bool {
     let total = num(&s["pool"]["total"]);
     let half = (MAX_REPLAY_BYTES / 2) as u64;
     match name.strip_prefix("witness").unwrap() {
-        "Ceiling" => list(&s["issued"]) == [5, 6, 6],
-        "FullOwner" => r == "Unseen",
+        "Ceiling" => r == "Exhausted" && list(&s["issued"]) == [5],
+        "FullOwner" => r == "Rejected" && list(&s["owners"]["#set"]) == [0],
         "OwnerSuccess" => r == "Delivered",
         "Oversize" => list(&s["sizes"]) == [half, half, half + 1, 2 * half + 1],
         "Overflow" => {
