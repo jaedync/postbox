@@ -41,6 +41,13 @@ pub struct PushTarget {
     pub count: u16,
 }
 
+impl PushTarget {
+    /// An ask can select a form, so the reservation, not the trigger, sets the retry policy.
+    pub fn is_form(&self) -> bool {
+        matches!(self.job.request, PendingRequest::Form { .. })
+    }
+}
+
 impl std::fmt::Debug for PushTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PushTarget { .. }")
@@ -267,7 +274,7 @@ impl Store {
         Ok(removed != 0)
     }
 
-    /// Only form alerts are retryable. Standalone approvals retain their one-shot policy.
+    /// Release only the exhausted form claim. Standalone approvals stay recorded.
     pub fn release_push_form_delivery(&mut self, target: &PushTarget) -> Result<(), ArtifactStoreError> {
         let job = &target.job;
         if let PendingRequest::Form { artifact_id, server_rev, approval_seq } = &job.request {

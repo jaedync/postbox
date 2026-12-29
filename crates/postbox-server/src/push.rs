@@ -32,6 +32,8 @@ const MAX_BATCHES: u32 = 4;
 const TTL: Duration = Duration::from_secs(60);
 /// Upper bound for one HTTP delivery, connection included.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+// Three sends plus both delays take at most 40 seconds, apart from waiting for a worker.
+const FORM_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 const MAX_ENDPOINT_LEN: usize = 1024;
 const MAX_USER_AGENT_LEN: usize = 256;
 
@@ -197,6 +199,11 @@ pub(crate) enum Trigger<'a> {
     Form(&'a ArtifactRecord),
 }
 
+enum DeliveryStep {
+    Finished,
+    Retry,
+}
+
 enum DeliveryOutcome {
     Delivered,
     Expired,
@@ -216,27 +223,41 @@ impl DeliveryOutcome {
         }
     }
 
-    fn apply(self, state: &AppState, target: &PushTarget) {
+    fn apply(self, state: &AppState, target: &PushTarget, retries_left: usize) -> DeliveryStep {
         match self {
-            Self::Delivered => return,
+            Self::Delivered => return DeliveryStep::Finished,
             Self::Rejected(status) => {
-                return tracing::warn!(status = status.as_u16(), "web push delivery rejected by provider");
+                tracing::warn!(status = status.as_u16(), "web push delivery rejected by provider");
+                return DeliveryStep::Finished;
             }
             Self::Expired | Self::Retryable => {}
         }
         let Ok(mut store) = state.store.lock() else {
-            return tracing::warn!("web push result not recorded: store lock poisoned");
+            tracing::warn!("web push result not recorded: store lock poisoned");
+            return DeliveryStep::Finished;
         };
         if matches!(self, Self::Expired) {
-            if store.expire_push_subscription(target).is_err() {
-                tracing::warn!("web push: could not remove an expired subscription");
+            match store.expire_push_subscription(target) {
+                Ok(true) => return DeliveryStep::Finished,
+                // The subscription changed during the send. Recheck its keys on the next attempt.
+                Ok(false) => {}
+                Err(_) => {
+                    tracing::warn!("web push: could not remove an expired subscription");
+                    return DeliveryStep::Finished;
+                }
             }
         } else {
             tracing::warn!("web push delivery failed temporarily");
+        }
+        if target.is_form() {
+            if retries_left > 0 {
+                return DeliveryStep::Retry;
+            }
             if store.release_push_form_delivery(target).is_err() {
                 tracing::warn!("web push: could not release form reservation");
             }
         }
+        DeliveryStep::Finished
     }
 }
 
@@ -245,6 +266,8 @@ pub(crate) struct Service {
     transport: Arc<dyn Transport>,
     slots: Arc<Semaphore>,
     outstanding: Arc<Semaphore>,
+    retry_delays: [Duration; FORM_RETRY_DELAYS.len()],
+    send_timeout: Duration,
 }
 
 impl Service {
@@ -254,6 +277,8 @@ impl Service {
             transport,
             slots: Arc::new(Semaphore::new(MAX_BATCHES as usize)),
             outstanding: Arc::new(Semaphore::new(MAX_OUTSTANDING as usize)),
+            retry_delays: FORM_RETRY_DELAYS,
+            send_timeout: SEND_TIMEOUT,
         }
     }
 
@@ -287,32 +312,56 @@ impl Service {
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(service) = state.push.as_ref() {
-                let Ok(_active) = service.slots.acquire().await else {
-                    return tracing::warn!("web push skipped: worker pool closed");
-                };
-                for job in jobs {
-                    service.deliver_one(&state, &job).await;
-                }
+                service.deliver_batch(&state, jobs).await;
             }
         });
     }
 
-    async fn deliver_one(&self, state: &AppState, job: &PushJob) {
+    async fn deliver_batch(&self, state: &AppState, mut jobs: Vec<PushJob>) {
+        let mut delays = self.retry_delays.into_iter();
+        loop {
+            let Ok(active) = self.slots.acquire().await else {
+                return tracing::warn!("web push skipped: worker pool closed");
+            };
+            // The store caps a batch at ten devices. A slow endpoint must not delay its peers.
+            let sends = jobs.iter().map(|job| self.deliver_one(state, job, delays.len()));
+            let results = futures::future::join_all(sends).await;
+            drop(active);
+            jobs = jobs.into_iter().zip(results).filter_map(|(job, step)| match step {
+                DeliveryStep::Retry => Some(job),
+                DeliveryStep::Finished => None,
+            }).collect();
+            if jobs.is_empty() {
+                return;
+            }
+            let Some(delay) = delays.next() else { return };
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn deliver_one(&self, state: &AppState, job: &PushJob, retries_left: usize) -> DeliveryStep {
         let target = match state.store.lock() {
             Ok(store) => store.push_target(job),
-            Err(_) => return tracing::warn!("web push skipped: store lock poisoned"),
+            Err(_) => {
+                tracing::warn!("web push skipped: store lock poisoned");
+                return DeliveryStep::Finished;
+            }
         };
         let target = match target {
             Ok(Some(target)) => target,
             // The request changed, the login was revoked or the subscription is gone.
-            Ok(None) => return,
-            Err(_) => return tracing::warn!("web push skipped: request check failed"),
+            Ok(None) => return DeliveryStep::Finished,
+            Err(_) => {
+                tracing::warn!("web push skipped: request check failed");
+                return DeliveryStep::Finished;
+            }
         };
         let Some(req) = self.build(&target, &job.thread_id) else {
-            return tracing::warn!("web push skipped: stored subscription is not valid");
+            tracing::warn!("web push skipped: stored subscription is not valid");
+            return DeliveryStep::Finished;
         };
-        let result = tokio::time::timeout(SEND_TIMEOUT, self.transport.send(req)).await;
-        DeliveryOutcome::from_send(result).apply(state, &target);
+        let result = tokio::time::timeout(self.send_timeout, self.transport.send(req)).await;
+        DeliveryOutcome::from_send(result).apply(state, &target, retries_left)
     }
 
     fn build(&self, target: &PushTarget, thread_id: &str) -> Option<Request<Vec<u8>>> {
@@ -431,7 +480,182 @@ pub(crate) async fn delete_subscription(
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    include!("push/tests.rs");
+
+    use std::collections::VecDeque;
+    use tokio::sync::oneshot;
+
+    enum Response {
+        Status(StatusCode),
+        Held(oneshot::Receiver<StatusCode>),
+        NetworkError,
+        Timeout,
+    }
+
+    struct Script {
+        sent: mpsc::UnboundedSender<Request<Vec<u8>>>,
+        responses: std::sync::Mutex<VecDeque<Response>>,
+    }
+
+    impl Transport for Script {
+        fn send(&self, request: Request<Vec<u8>>) -> BoxFuture<'_, Result<StatusCode, ()>> {
+            self.sent.send(request).unwrap();
+            let response = self.responses.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match response {
+                    Some(Response::Status(status)) => Ok(status),
+                    Some(Response::Held(rx)) => Ok(rx.await.unwrap()),
+                    Some(Response::NetworkError) => Err(()),
+                    Some(Response::Timeout) => std::future::pending().await,
+                    // Record excess requests too, without hanging the test on an unbounded retry.
+                    None => Ok(StatusCode::CREATED),
+                }
+            })
+        }
+    }
+
+    fn scripted(responses: impl IntoIterator<Item = Response>) -> Fixture {
+        let mut f = Fixture::new(StatusCode::CREATED);
+        let (sent, calls) = mpsc::unbounded_channel();
+        let service = Arc::get_mut(&mut f.state).unwrap().push.as_mut().unwrap();
+        service.retry_delays = [Duration::ZERO; FORM_RETRY_DELAYS.len()];
+        service.transport = Arc::new(Script {
+            sent,
+            responses: std::sync::Mutex::new(responses.into_iter().collect()),
+        });
+        f.sent = calls;
+        f
+    }
+
+    fn reservations(f: &Fixture, form: &Value) -> usize {
+        let tid = form["thread_id"].as_str().unwrap();
+        f.state.store.lock().unwrap().reserve_pushes(tid, "owner").unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn r1_retry_transient_form_push_without_another_publish() {
+        for first in [
+            Response::Status(StatusCode::SERVICE_UNAVAILABLE),
+            Response::Status(StatusCode::TOO_MANY_REQUESTS),
+            Response::Status(StatusCode::REQUEST_TIMEOUT),
+            Response::NetworkError,
+            Response::Timeout,
+        ] {
+            let timeout = matches!(first, Response::Timeout);
+            let mut f = scripted([first, Response::Status(StatusCode::CREATED)]);
+            if timeout {
+                Arc::get_mut(&mut f.state).unwrap().push.as_mut().unwrap().send_timeout = Duration::ZERO;
+            }
+            f.enroll().await;
+            let form = f.form(None, None).await;
+            f.drain().await;
+            f.sent.try_recv().expect("initial request");
+            f.expect_push(form["thread_id"].as_str().unwrap(), 1).await;
+            assert_eq!(reservations(&f, &form), 0, "the successful retry stays recorded");
+        }
+    }
+
+    #[tokio::test]
+    async fn r1_retry_stale_expiry_uses_the_reenrolled_device_keys() {
+        for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+            let (reply, held) = oneshot::channel();
+            let mut f = scripted([Response::Held(held), Response::Status(StatusCode::CREATED)]);
+            let id = f.enroll().await;
+            let form = f.form(None, None).await;
+            let first = f.sent.recv().await.unwrap();
+            web_push_native::decrypt(first.into_body(), &f.device, &AUTH).unwrap();
+            f.device = SecretKey::generate();
+            assert_eq!(f.enroll().await, id);
+            reply.send(status).unwrap();
+            f.expect_push(form["thread_id"].as_str().unwrap(), 1).await;
+            assert_eq!(f.enroll().await, id);
+            assert_eq!(reservations(&f, &form), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn r1_retry_retains_claim_but_yields_slots_and_rechecks_liveness() {
+        for revoke in [false, true] {
+            let (reply, held) = oneshot::channel();
+            let mut f = scripted([Response::Held(held)]);
+            f.enroll().await;
+            let form = f.form(None, None).await;
+            f.sent.recv().await.unwrap();
+            let service = f.state.push.as_ref().unwrap();
+            // Queue before the error, so the next attempt cannot start until the change commits.
+            let all = service.slots.acquire_many(MAX_BATCHES);
+            tokio::pin!(all);
+            assert!(futures::poll!(&mut all).is_pending());
+            reply.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+            let slots = all.await.unwrap();
+            assert_eq!(service.outstanding.available_permits(), MAX_OUTSTANDING as usize - 1);
+            assert_eq!(reservations(&f, &form), 0, "claim released during backoff");
+            if revoke {
+                let mut store = f.state.store.lock().unwrap();
+                let id = store.authenticate_scoped(&f.human).unwrap().id;
+                store.revoke_token(&id, now_secs()).unwrap();
+            } else {
+                let path = format!("/api/artifacts/{}/answers", form["id"].as_str().unwrap());
+                let body = json!({"server_rev":0, "artifact_rev":1, "answers":{"go":true}});
+                let (status, _) = f.req(&f.human, "POST", &path, body).await;
+                assert_eq!(status, StatusCode::OK);
+            }
+            drop(slots);
+            f.drain().await;
+            assert!(f.sent.try_recv().is_err(), "sent an obsolete alert");
+        }
+    }
+
+    #[tokio::test]
+    async fn r1_retry_an_ask_that_selects_a_waiting_form() {
+        let mut f = scripted([
+            Response::Status(StatusCode::TOO_MANY_REQUESTS),
+            Response::Status(StatusCode::SERVICE_UNAVAILABLE),
+            Response::Status(StatusCode::CREATED),
+        ]);
+        let tid = f.tid.clone();
+        let form = f.form(Some(&tid), None).await;
+        f.enroll().await;
+        f.ask().await;
+        f.drain().await;
+        assert_eq!(f.sent.len(), 3);
+        for _ in 0..2 {
+            f.sent.try_recv().unwrap();
+        }
+        f.expect_push(&tid, 1).await;
+        assert_eq!(reservations(&f, &form), 0);
+    }
+
+    #[tokio::test]
+    async fn r1_retry_exhaustion_releases_only_after_the_third_attempt() {
+        let f = scripted((0..4).map(|_| Response::Status(StatusCode::SERVICE_UNAVAILABLE)));
+        f.enroll().await;
+        let form = f.form(None, None).await;
+        f.drain().await;
+        assert_eq!(f.sent.len(), 3, "initial request and exactly two retries");
+        assert_eq!(reservations(&f, &form), 1);
+        assert_eq!(reservations(&f, &form), 0);
+    }
+
+    #[tokio::test]
+    async fn r1_retry_visits_every_device_before_retrying_only_the_failed_device() {
+        let mut f = scripted([Response::Status(StatusCode::BAD_GATEWAY)]);
+        f.enroll().await;
+        let mut second = subscription(&f.device);
+        second["endpoint"] = json!(format!("{ENDPOINT}-other"));
+        let (status, _) = f.req(&f.human, "POST", "/api/push/subscriptions", second).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let form = f.form(None, None).await;
+        f.drain().await;
+        let first = f.sent.try_recv().unwrap();
+        let other = f.sent.try_recv().unwrap();
+        assert_ne!(first.uri(), other.uri());
+        assert_eq!(first.uri(), f.sent.try_recv().expect("retry").uri());
+        assert!(f.sent.try_recv().is_err());
+        assert_eq!(reservations(&f, &form), 0);
+    }
+}
 
 #[cfg(test)]
 mod delivery_tests {
@@ -493,13 +717,13 @@ mod delivery_tests {
         };
         let (tx, rx) = oneshot::channel();
         let service = Service::new(keys, Arc::new(Delayed(std::sync::Mutex::new(Some(rx)))));
-        let attempt = service.deliver_one(state, job);
+        let attempt = service.deliver_one(state, job, 0);
         tokio::pin!(attempt);
         assert!(futures::poll!(&mut attempt).is_pending());
         assert!(reserve(state, &job.thread_id).is_empty());
         during();
         tx.send(result).unwrap();
-        attempt.await;
+        assert!(matches!(attempt.await, DeliveryStep::Finished));
     }
 
     #[tokio::test]
@@ -527,7 +751,8 @@ mod delivery_tests {
         let job = reserve(&state, &tid).pop().unwrap();
         let target = state.store.lock().unwrap().push_target(&job).unwrap().unwrap();
         let timeout = tokio::time::timeout(Duration::ZERO, std::future::pending()).await;
-        DeliveryOutcome::from_send(timeout).apply(&state, &target);
+        let step = DeliveryOutcome::from_send(timeout).apply(&state, &target, 0);
+        assert!(matches!(step, DeliveryStep::Finished));
         let retry = reserve(&state, &tid).pop().unwrap();
         deliver(&state, &retry, Ok(StatusCode::BAD_REQUEST), || {}).await;
         assert!(reserve(&state, &tid).is_empty());
