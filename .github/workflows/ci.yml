@@ -41,7 +41,7 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
-            for (const suite of ["formal/thread-engine", "formal/events-sse-wait", "formal/peer-wait-graph", "formal/delivery-and-approval-scopes", "formal/federation-relay", "formal/pi-wake-ledger"]) {
+            for (const suite of ["formal/thread-engine", "formal/events-sse-wait", "formal/peer-wait-graph", "formal/delivery-and-approval-scopes", "formal/federation-relay", "formal/pi-wake-ledger", "formal/mcp-session-fsm"]) {
               const manifest = JSON.parse(fs.readFileSync(suite + "/fv.json", "utf8"));
               const paths = manifest.covers.map((c) => c.path);
               const diff = execFileSync("git", ["diff", "--name-only", manifest.syncCommit, "--", ...paths], { encoding: "utf8" }).trim();

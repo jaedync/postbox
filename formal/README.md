@@ -1,7 +1,7 @@
 # Formal Verification Models
 
 The `formal/` folder holds the Quint models, TLC check manifests, and verification records for Postbox's core protocols.
-CI and `scripts/verify-all.sh` check all seven models for drift against their covered JavaScript and Rust files. Each model guide gives the commands for its own checks.
+CI and `scripts/verify-all.sh` check all eight models for drift against their covered JavaScript and Rust files. Each model guide gives the commands for its own checks.
 
 ## Models
 
@@ -14,6 +14,7 @@ CI and `scripts/verify-all.sh` check all seven models for drift against their co
 | [events-sse-wait/](events-sse-wait/README.md) | `eventsSseWait.qnt` | Journal retention, cursor recovery, SSE and wait delivery, subscription limits, ask watchers, and Rust replay. |
 | [federation-relay/](federation-relay/README.md) | `federationRelay.qnt` | HTTP forwarding, reply reservations, duplicate delivery, expiry, route replacement, journal cursors, and Rust replay. |
 | [pi-wake-ledger/](pi-wake-ledger/README.md) | `piWakeLedger.qnt` | Pi wake delivery, cursor resets, busy turns, forum pickup ownership, replay overflow, and Node.js trace replay. |
+| [mcp-session-fsm/](mcp-session-fsm/README.md) | `mcpSessionFsm.qnt` | MCP registration, heartbeat, reconnect timers, shutdown, local daemon startup, and Node.js trace replay. |
 
 ## Running Checks
 
