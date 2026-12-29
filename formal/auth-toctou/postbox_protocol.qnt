@@ -110,7 +110,7 @@ module postbox_protocol {
   var loginOps: int
   var pwOps: int
 
-  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:751-1015, forms.rs:69-169, delivery.rs:216-295)
+  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:808-1072, forms.rs:69-169, delivery.rs:216-295)
   var formPublished: bool
   var gatePending: bool
   var gateSatisfiedBy: str
@@ -849,7 +849,7 @@ module postbox_protocol {
   }
 
   // Action 8: Submit form answer via POST /api/artifacts/{id}/answers with token `tid`
-  // (artifacts_api.rs:751-1015, forms.rs:69-169, require_human_principal).
+  // (artifacts_api.rs:808-1072, forms.rs:69-169, require_human_principal).
   action submitFormAnswer(tid: str): bool = all {
     TOKENS.contains(tid),
     formPublished,

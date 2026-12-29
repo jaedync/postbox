@@ -44,7 +44,7 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
 
 /// Extension, media type and viewer. A viewer decides how the web app shows the file.
-const FILE_TYPES: &[(&str, &str, Viewer)] = &[
+pub(crate) const FILE_TYPES: &[(&str, &str, Viewer)] = &[
     ("html", "text/html; charset=utf-8", Viewer::Page),
     ("htm", "text/html; charset=utf-8", Viewer::Page),
     ("xhtml", "application/xhtml+xml; charset=utf-8", Viewer::Page),
@@ -119,7 +119,7 @@ const FILE_TYPES: &[(&str, &str, Viewer)] = &[
 ];
 
 /// Extensions shown as plain text: logs, configuration and source code.
-const TEXT_EXTENSIONS: &[&str] = &[
+pub(crate) const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "text", "log", "jsonl", "ndjson", "json5", "yaml", "yml", "toml", "ini", "cfg", "conf",
     "properties", "env", "rs", "py", "pyi", "rb", "go", "java", "kt", "kts", "scala", "swift", "c",
     "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "cs", "fs", "ts", "tsx", "mts", "cts", "jsx",
@@ -127,27 +127,28 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "clj", "zig", "nim", "dart", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "sql", "graphql",
     "gql", "proto", "scss", "sass", "less", "tex", "bib", "rst", "adoc", "org", "diff", "patch",
     "srt", "ass", "glsl", "vert", "frag", "wgsl", "hlsl", "metal", "cmake", "mk", "gradle", "nix",
-    "tf", "hcl", "qnt", "tla", "asm", "s", "v", "sv", "vhd", "ipynb", "lock", "gcode", "ics", "vcf",
+    "tf", "tfvars", "hcl", "qnt", "tla", "asm", "s", "v", "sv", "vhd", "ipynb", "lock", "gcode", "ics", "vcf",
 ];
 
 /// File names without an extension that are plain text.
-const TEXT_NAMES: &[&str] = &[
+pub(crate) const TEXT_NAMES: &[&str] = &[
     "makefile", "dockerfile", "license", "readme", "notice", "changelog", "authors", "justfile",
     "gemfile", "rakefile", "procfile", ".gitignore", ".gitattributes", ".editorconfig", ".env",
 ];
 
 fn lower_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase()
+    path.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
 }
 
 fn extension(name: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(_, ext)| ext)
 }
 
-/// Media type and viewer from the file name.
-pub fn file_type(path: &str) -> (&'static str, Viewer) {
-    let name = lower_name(path);
-    if let Some(ext) = extension(&name) {
+fn file_type_for_lower_name(name: &str) -> (&'static str, Viewer) {
+    if let Some(ext) = extension(name) {
         if let Some((_, mime, viewer)) = FILE_TYPES.iter().find(|(known, _, _)| *known == ext) {
             return (mime, *viewer);
         }
@@ -155,10 +156,35 @@ pub fn file_type(path: &str) -> (&'static str, Viewer) {
             return (PLAIN_TEXT, Viewer::Text);
         }
     }
-    if TEXT_NAMES.contains(&name.as_str()) {
+    if TEXT_NAMES.contains(&name) || name.starts_with(".env.") {
         return (PLAIN_TEXT, Viewer::Text);
     }
     (OCTET_STREAM, Viewer::Download)
+}
+
+/// Media type and viewer from the file name.
+pub fn file_type(path: &str) -> (&'static str, Viewer) {
+    let name = lower_name(path);
+    file_type_for_lower_name(&name)
+}
+
+/// True when `path` is served as text, markup, markdown, or tabular data, or uses a text
+/// XML/JSON/dotenv format that must never downgrade to `Encoding::Binary` on stray NUL bytes
+/// (PB-B06 / PB-H2).
+///
+/// Shares one source of truth with [`file_type`] so every `Viewer::Text`, `Viewer::Page`,
+/// `Viewer::Markdown`, and `Viewer::Table` file type is covered automatically.
+pub fn is_text_typed_path(path: &str) -> bool {
+    let name = lower_name(path);
+    if name.starts_with(".env.") {
+        return true;
+    }
+    let (mime, viewer) = file_type_for_lower_name(&name);
+    matches!(
+        viewer,
+        Viewer::Page | Viewer::Markdown | Viewer::Table | Viewer::Text
+    ) || mime == "image/svg+xml; charset=utf-8"
+        || mime == "model/gltf+json"
 }
 
 pub fn mime_for(path: &str) -> &'static str {

@@ -280,10 +280,11 @@ struct CardQuery {
 
 async fn publish_artifact(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     Json(body): Json<PublishArtifactBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    publish(&state, &headers, body).await
+    publish_with_auth(&state, &headers, cached.as_ref(), body).await
 }
 
 pub(crate) async fn publish(
@@ -291,7 +292,16 @@ pub(crate) async fn publish(
     headers: &HeaderMap,
     body: PublishArtifactBody,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let principal = auth_principal(state, headers)?;
+    publish_with_auth(state, headers, None, body).await
+}
+
+async fn publish_with_auth(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    cached: Option<&crate::federation::AuthContext>,
+    body: PublishArtifactBody,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let principal = auth_principal_with(state, headers, cached)?;
     let effective = crate::forum_api::effective_message_principal(&principal, headers);
     let preferred_name = crate::extract_preferred_name(headers, None);
     let policy = PublishPolicy {
@@ -305,6 +315,7 @@ pub(crate) async fn publish(
     let initial_phase = body.initial_phase;
     let had_thread_id = body.thread_id.is_some();
     let had_artifact_id = body.artifact_id.is_some();
+    let had_files = !bundle.files.is_empty();
     let input = PublishArtifactInput {
         artifact_id: body.artifact_id,
         slug,
@@ -319,52 +330,98 @@ pub(crate) async fn publish(
         policy,
         custom_infra_patterns: body.custom_infra_patterns,
     };
+    // Run regex scanning, HTML/Markdown sanitization, schema validation, and hashing off
+    // Tokio worker threads before acquiring `state.store` or `BEGIN IMMEDIATE` (PB-M3).
+    let principal_for_prep = principal.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        postbox_store::artifacts::prepare_publish(input, bundle, &principal_for_prep)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "publish preparation stopped");
+        err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the hub cannot prepare this artifact",
+        )
+    })?
+    .map_err(map_artifact_err)?;
+
     let at = now_secs();
-    let (res, view, activity_handle, event_seq) = {
-        let mut store = lock_store(state)?;
-        let session = match (&principal, &effective) {
-            (Principal::Agent { id: token }, Principal::Agent { id }) if id != token => Some(id.as_str()),
-            _ => None,
-        };
-        let mut res = store
-            .publish_from(input, bundle, &principal, session, at)
-            .map_err(map_artifact_err)?;
-        if let (Some(key), Some(name)) = (session, &preferred_name) {
-            // The artifact exists now. An error here would make the client publish it again.
-            match store.upsert_agent_handle(key, Some(name), at) {
-                Ok(_) => {
-                    res.artifact.author_handle =
-                        store.artifact_author_handle(&res.artifact.id).map_err(map_artifact_err)?;
+    let state_c = Arc::clone(state);
+    let principal_c = principal.clone();
+    let effective_c = effective.clone();
+    let (mut res, activity_handle, event_seq) =
+        tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let mut store = lock_store(&state_c)?;
+            let session = match (&principal_c, &effective_c) {
+                (Principal::Agent { id: token }, Principal::Agent { id }) if id != token => {
+                    Some(id.as_str())
                 }
-                Err(err) => tracing::warn!(error = %err, "could not store the name of a session"),
-            }
-        }
-        let view = if res.artifact.kind.is_document() {
-            let mut fetched = ArtifactWithRevision {
-                artifact: res.artifact,
-                revision: res.revision,
+                _ => None,
             };
-            let view = full_view(state, &store, &mut fetched).map_err(map_view_err)?;
-            (res.artifact, res.revision) = (fetched.artifact, fetched.revision);
-            view
-        } else {
-            None
+            let mut res = store
+                .commit_prepared_publish(prepared, &principal_c, session, at)
+                .map_err(map_artifact_err)?;
+            if let (Some(key), Some(name)) = (session, &preferred_name) {
+                // The artifact exists now. An error here would make the client publish it again.
+                match store.upsert_agent_handle(key, Some(name), at) {
+                    Ok(_) => {
+                        res.artifact.author_handle = store
+                            .artifact_author_handle(&res.artifact.id)
+                            .map_err(map_artifact_err)?;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not store the name of a session")
+                    }
+                }
+            }
+            if res.artifact.kind == ArtifactKind::Form
+                && res.artifact.thread_id.is_some()
+                && let Some(push) = state_c.push.as_ref()
+            {
+                push.notify(&state_c, &mut store, crate::push::Trigger::Form(&res.artifact));
+            }
+            let activity_handle = if let Principal::Agent { ref id } = effective_c {
+                let _ = store.record_principal_activity(id, at);
+                store.lookup_handle(id).ok().flatten()
+            } else {
+                None
+            };
+            // A reader can answer as soon as we release the store. Sampling the
+            // head after notification could exclude that answer from replay.
+            Ok((res, activity_handle, state_c.event_journal.head_seq()))
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "publish commit stopped");
+            err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the hub cannot save this artifact",
+            )
+        })??;
+
+    // Build document views (including Markdown file-link rendering) after releasing `state.store`.
+    let needs_view =
+        res.artifact.kind.is_document() && (had_files || res.artifact.kind == ArtifactKind::Html);
+    let view = if needs_view {
+        let state_c = Arc::clone(state);
+        let mut fetched = ArtifactWithRevision {
+            artifact: res.artifact,
+            revision: res.revision,
         };
-        if res.artifact.kind == ArtifactKind::Form
-            && res.artifact.thread_id.is_some()
-            && let Some(push) = state.push.as_ref()
-        {
-            push.notify(state, &mut store, crate::push::Trigger::Form(&res.artifact));
-        }
-        let activity_handle = if let Principal::Agent { ref id } = effective {
-            let _ = store.record_principal_activity(id, at);
-            store.lookup_handle(id).ok().flatten()
-        } else {
-            None
-        };
-        // A reader can answer as soon as we release the store. Sampling the
-        // head after notification could exclude that answer from replay.
-        (res, view, activity_handle, state.event_journal.head_seq())
+        let (fetched, view) = state
+            .run_read(
+                |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+                move |store| {
+                    let view = full_view(&state_c, store, &mut fetched).map_err(map_view_err)?;
+                    Ok((fetched, view))
+                },
+            )
+            .await?;
+        (res.artifact, res.revision) = (fetched.artifact, fetched.revision);
+        view
+    } else {
+        None
     };
     if create_thread
         && !had_thread_id
@@ -1202,57 +1259,60 @@ async fn post_gallery_decide(
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
+#[derive(Clone, Copy)]
+enum CardFormat {
+    Svg,
+    Html,
+    Json,
+}
+
+impl CardFormat {
+    fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
+        match raw.unwrap_or("svg") {
+            "svg" => Ok(Self::Svg),
+            "html" => Ok(Self::Html),
+            "json" => Ok(Self::Json),
+            other => Err(err_json(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported card format `{other}`"),
+            )),
+        }
+    }
+}
+
 async fn get_card(
     State(state): State<Arc<AppState>>,
+    crate::federation::CachedAuth(cached): crate::federation::CachedAuth,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<CardQuery>,
 ) -> Result<Response, ApiError> {
-    let principal = auth_principal(&state, &headers)?;
-    let store = lock_store(&state)?;
-    let fetched = store.get_artifact(&id, None).map_err(map_artifact_err)?;
-    check_private_access(fetched.artifact.private || fetched.revision.private, &principal)?;
-
-    let description = fetched
-        .revision
-        .payload
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            fetched
-                .revision
-                .body_text
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("Postbox artifact")
-                .to_string()
-        });
-    let tags: Vec<String> = fetched
-        .revision
-        .payload
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
+    let format = CardFormat::parse(q.format.as_deref())?;
+    let card = state
+        .run_read(
+            |msg| err_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+            move |store| {
+                let card = store.get_artifact_card(&id).map_err(map_artifact_err)?;
+                check_private_access(card.private || card.revision_private, &principal)?;
+                Ok(card)
+            },
+        )
+        .await?;
 
     let meta = CardMetadata {
-        id: fetched.artifact.id,
-        title: fetched.artifact.title,
-        description,
-        kind: fetched.artifact.kind,
-        rev: fetched.revision.rev,
-        author: fetched.artifact.author,
-        tags,
-        private: fetched.artifact.private,
+        id: card.id,
+        title: card.title,
+        description: card.description,
+        kind: card.kind,
+        rev: card.rev,
+        author: card.author,
+        tags: card.tags,
+        private: card.private,
     };
 
-    match q.format.as_deref().unwrap_or("svg") {
-        "svg" => Ok((
+    match format {
+        CardFormat::Svg => Ok((
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
@@ -1267,7 +1327,7 @@ async fn get_card(
             render_card_svg(&meta),
         )
             .into_response()),
-        "html" => Ok((
+        CardFormat::Html => Ok((
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -1282,16 +1342,12 @@ async fn get_card(
             render_card_html(&meta),
         )
             .into_response()),
-        "json" => Ok((
+        CardFormat::Json => Ok((
             StatusCode::OK,
             [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
             Json(meta),
         )
             .into_response()),
-        other => Err(err_json(
-            StatusCode::BAD_REQUEST,
-            format!("unsupported card format `{other}`"),
-        )),
     }
 }
 

@@ -875,3 +875,195 @@ fn r1_m1_expired_human_token_cannot_enroll_or_receive_push_jobs() {
         "M1: expired human token must not delete push subscriptions"
     );
 }
+
+#[test]
+fn pb_m3_publish_scans_and_prepares_before_begin_immediate() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static TRACE_SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            TRACE_SQL.with_borrow_mut(|log| {
+                log.push(sql.trim().trim_end_matches(';').to_ascii_uppercase());
+            });
+        }
+    }
+    fn trace_store(store: &mut Store, run: impl FnOnce(&mut Store)) -> Vec<String> {
+        TRACE_SQL.with_borrow_mut(Vec::clear);
+        store
+            .conn
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_sql));
+        run(store);
+        store.conn.trace_v2(TraceEventCodes::empty(), None);
+        TRACE_SQL.take()
+    }
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent = Principal::Agent {
+        id: "worker".into(),
+    };
+    let secret_val = format!("{}{}", "Sup3rS3c", "ret99");
+
+    // 1. Scanner refusal (PrivateInfra on public HTML) must never open BEGIN IMMEDIATE.
+    let sql = trace_store(&mut store, |store| {
+        let err = store
+            .publish_artifact(
+                PublishArtifactInput {
+                    artifact_id: None,
+                    slug: "pub-ip".into(),
+                    title: "Public IP leak".into(),
+                    kind: ArtifactKind::Html,
+                    body: Some("<p>host 192.168.42.10</p>".into()),
+                    payload: None,
+                    thread_id: None,
+                    create_thread: false,
+                    thread_slug: None,
+                    initial_phase: Default::default(),
+                    policy: PublishPolicy {
+                        private: false,
+                        allow_infra: false,
+                    },
+                    custom_infra_patterns: vec![],
+                },
+                &agent,
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ArtifactStoreError::ScanRefused { .. }));
+    });
+    assert!(
+        !sql.iter().any(|s| s.starts_with("BEGIN")),
+        "PB-M3: scan refusal must never open BEGIN IMMEDIATE, saw SQL: {sql:?}"
+    );
+
+    // 2. Secret refusal must never open BEGIN IMMEDIATE.
+    let sql = trace_store(&mut store, |store| {
+        let err = store
+            .publish_artifact(
+                PublishArtifactInput {
+                    artifact_id: None,
+                    slug: "secret-doc".into(),
+                    title: "Secret doc".into(),
+                    kind: ArtifactKind::Markdown,
+                    body: Some(format!("db_password = \"{secret_val}\"")),
+                    payload: None,
+                    thread_id: None,
+                    create_thread: false,
+                    thread_slug: None,
+                    initial_phase: Default::default(),
+                    policy: PublishPolicy::default(),
+                    custom_infra_patterns: vec![],
+                },
+                &agent,
+                101,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ArtifactStoreError::ScanRefused {
+                secret_blocked: true,
+                ..
+            }
+        ));
+    });
+    assert!(
+        !sql.iter().any(|s| s.starts_with("BEGIN")),
+        "PB-M3: secret refusal must never open BEGIN IMMEDIATE, saw SQL: {sql:?}"
+    );
+
+    // 3. Content validation refusal (empty form fields) must never open BEGIN IMMEDIATE.
+    let sql = trace_store(&mut store, |store| {
+        let err = store
+            .publish_artifact(
+                PublishArtifactInput {
+                    artifact_id: None,
+                    slug: "bad-form".into(),
+                    title: "Bad form".into(),
+                    kind: ArtifactKind::Form,
+                    body: None,
+                    payload: Some(serde_json::json!({ "fields": [] })),
+                    thread_id: None,
+                    create_thread: false,
+                    thread_slug: None,
+                    initial_phase: Default::default(),
+                    policy: PublishPolicy::default(),
+                    custom_infra_patterns: vec![],
+                },
+                &agent,
+                102,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ArtifactStoreError::Artifact(_)));
+    });
+    assert!(
+        !sql.iter().any(|s| s.starts_with("BEGIN")),
+        "PB-M3: content validation refusal must never open BEGIN IMMEDIATE, saw SQL: {sql:?}"
+    );
+
+    // 4. For a valid HTML publish, both scan_publish_input and prepare_artifact_content must
+    //    complete BEFORE SQLite executes BEGIN IMMEDIATE.
+    thread_local! {
+        static COUNTS_AT_BEGIN: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    }
+    fn on_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql
+                .trim()
+                .to_ascii_uppercase()
+                .starts_with("BEGIN IMMEDIATE")
+        {
+            COUNTS_AT_BEGIN.with(|slot| {
+                if slot.get().is_none() {
+                    slot.set(Some(content::test_scan_and_prepare_counts()));
+                }
+            });
+        }
+    }
+    content::reset_test_scan_and_prepare_counts();
+    COUNTS_AT_BEGIN.with(|slot| slot.set(None));
+    store
+        .conn
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(on_sql));
+    let published = store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: None,
+                slug: "valid-html".into(),
+                title: "Valid HTML".into(),
+                kind: ArtifactKind::Html,
+                body: Some(
+                    "<!doctype html><style>p{color:green}</style><p>Safe</p><script>x()</script>"
+                        .into(),
+                ),
+                payload: None,
+                thread_id: None,
+                create_thread: false,
+                thread_slug: None,
+                initial_phase: Default::default(),
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            103,
+        )
+        .unwrap();
+    store.conn.trace_v2(TraceEventCodes::empty(), None);
+    let at_begin = COUNTS_AT_BEGIN
+        .with(std::cell::Cell::get)
+        .expect("valid publish must execute BEGIN IMMEDIATE");
+    assert_eq!(
+        at_begin,
+        (1, 1),
+        "PB-M3: scan_publish_input and prepare_artifact_content must complete before BEGIN IMMEDIATE, got counts {at_begin:?}"
+    );
+    assert!(
+        published
+            .revision
+            .rendered_html
+            .as_deref()
+            .is_some_and(|h| h.contains("<style>p{color:green}</style>") && !h.contains("script")),
+        "HTML sanitization output must remain intact"
+    );
+}

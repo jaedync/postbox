@@ -1,17 +1,38 @@
-use postbox_artifacts::{content_hash_hex, ArtifactError, ArtifactKind};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use postbox_artifacts::{ArtifactError, ArtifactKind};
 use postbox_core::{Principal, Target, ThreadState};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Store;
 
+use super::content::{
+    compute_content_hash, finalize_card_content, prepare_publish, PreparedContent, PreparedPublish,
+};
 use super::files::{effective_kind_sql, insert_files, legacy_kind};
-use super::content::{prepare_artifact_content, scan_publish_input, PreparedContent};
 use super::types::{
     principal_identity, ArtifactMeta, ArtifactRecord, ArtifactRevision, ArtifactSearchHit,
     ArtifactStoreError, ArtifactWithRevision, BundleInput, InitialThreadPhase,
     PublishArtifactInput, PublishArtifactResult,
 };
+
+/// Lightweight current-revision card projection read without HTML re-sanitization (PB-M3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactCardRecord {
+    pub id: String,
+    pub title: String,
+    pub kind: ArtifactKind,
+    pub rev: u64,
+    pub author: String,
+    pub private: bool,
+    pub revision_private: bool,
+    pub description: String,
+    pub tags: Vec<String>,
+}
 
 /// Columns of [`row_to_artifact`], from the table `artifacts` without an alias.
 pub(super) fn artifact_columns() -> String {
@@ -56,10 +77,69 @@ pub(super) fn row_to_artifact(r: &rusqlite::Row<'_>) -> Result<ArtifactRecord, r
     })
 }
 
+static HTML_READ_SANITIZE_WATCHERS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn html_read_sanitize_watchers() -> &'static Mutex<HashMap<String, Arc<AtomicU64>>> {
+    static WATCHERS: OnceLock<Mutex<HashMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+    WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_html_read_sanitization(artifact_id: &str) {
+    if !HTML_READ_SANITIZE_WATCHERS_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let map = html_read_sanitize_watchers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(counter) = map.get(artifact_id) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Scoped diagnostic probe counting `sanitize_document` calls inside `row_to_revision` for one
+/// specific `artifact_id`. Zero-cost when inactive; automatically unregisters on drop.
+pub struct HtmlReadSanitizeProbe {
+    artifact_id: String,
+    count: Arc<AtomicU64>,
+}
+
+impl HtmlReadSanitizeProbe {
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for HtmlReadSanitizeProbe {
+    fn drop(&mut self) {
+        let mut map = html_read_sanitize_watchers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.artifact_id);
+        if map.is_empty() {
+            HTML_READ_SANITIZE_WATCHERS_ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Observe `sanitize_document` invocations on `row_to_revision` reads of `artifact_id`.
+pub fn watch_html_read_sanitizations(artifact_id: &str) -> HtmlReadSanitizeProbe {
+    let count = Arc::new(AtomicU64::new(0));
+    let mut map = html_read_sanitize_watchers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(artifact_id.to_string(), Arc::clone(&count));
+    HTML_READ_SANITIZE_WATCHERS_ACTIVE.store(true, Ordering::Relaxed);
+    HtmlReadSanitizeProbe {
+        artifact_id: artifact_id.to_string(),
+        count,
+    }
+}
+
 fn row_to_revision(
     r: &rusqlite::Row<'_>,
     artifact_kind: ArtifactKind,
 ) -> Result<ArtifactRevision, rusqlite::Error> {
+    let artifact_id: String = r.get(0)?;
     // Revisions from an older release have no kind of their own.
     let kind = match r.get::<_, Option<String>>(11)? {
         Some(raw) => ArtifactKind::parse(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -71,14 +151,17 @@ fn row_to_revision(
     let rendered_html = match kind {
         ArtifactKind::Files => None,
         ArtifactKind::Html if body_text.is_empty() => None,
-        ArtifactKind::Html => Some(postbox_artifacts::html::sanitize_document(&body_text)),
+        ArtifactKind::Html => {
+            record_html_read_sanitization(&artifact_id);
+            Some(postbox_artifacts::html::sanitize_document(&body_text))
+        }
         _ => r.get(5)?,
     };
     let payload_raw: String = r.get(4)?;
     let payload: serde_json::Value =
         serde_json::from_str(&payload_raw).unwrap_or_else(|_| serde_json::json!({}));
     Ok(ArtifactRevision {
-        artifact_id: r.get(0)?,
+        artifact_id,
         rev: r.get::<_, i64>(1)? as u64,
         title: r.get(2)?,
         body_text,
@@ -365,27 +448,54 @@ impl Store {
         session: Option<&str>,
         now: u64,
     ) -> Result<PublishArtifactResult, ArtifactStoreError> {
+        let prepared = prepare_publish(input, bundle, principal)?;
+        self.commit_prepared_publish(prepared, principal, session, now)
+    }
+
+    /// Commit a pre-scanned, pre-rendered [`PreparedPublish`] inside a short `BEGIN IMMEDIATE`
+    /// transaction without running scanner regexes or HTML/Markdown sanitization under the lock.
+    pub fn commit_prepared_publish(
+        &mut self,
+        prepared: PreparedPublish,
+        principal: &Principal,
+        session: Option<&str>,
+        now: u64,
+    ) -> Result<PublishArtifactResult, ArtifactStoreError> {
         let (author, via) = principal_identity(principal)?;
-        if input.title.trim().is_empty() || input.slug.trim().is_empty() {
-            return Err(
-                ArtifactError::Validation("slug and title must be non-empty".into()).into(),
-            );
-        }
+        let PreparedPublish {
+            input,
+            bundle,
+            warnings,
+            prepared: pre_content,
+            finalized,
+        } = prepared;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut target = resolve_target_revision(&tx, &input, principal, author, via, now)?;
-        let warnings = scan_publish_input(&input, &bundle)?;
 
-        let prepared =
-            prepare_artifact_content(&target.artifact_id, target.next_rev, author, &input, &bundle)?;
-        let payload_json = serde_json::to_string(&prepared.payload)?;
-        let mut hash_material = format!("{}|{}|{}", input.title, prepared.body_text, payload_json);
-        for file in &bundle.files {
-            hash_material.push_str(&format!("|{}\0{}", file.path, file.sha256));
-        }
-        let content_hash = content_hash_hex(hash_material.as_bytes());
+        let (prepared, payload_json, content_hash) = match finalized {
+            Some(fin) => (pre_content, fin.payload_json, fin.content_hash),
+            None => {
+                let content = finalize_card_content(
+                    &target.artifact_id,
+                    target.next_rev,
+                    author,
+                    &input,
+                    pre_content.body_text,
+                    pre_content.payload,
+                )?;
+                let payload_json = serde_json::to_string(&content.payload)?;
+                let content_hash = compute_content_hash(
+                    &input.title,
+                    &content.body_text,
+                    &payload_json,
+                    &bundle.files,
+                );
+                (content, payload_json, content_hash)
+            }
+        };
 
         // Create the linked thread only after scanner + schema validation succeed so rejected
         // publishes never leave empty orphan threads behind.
@@ -675,6 +785,103 @@ impl Store {
         Ok(ArtifactMeta {
             artifact,
             revision_private: rev_private != 0,
+        })
+    }
+
+    /// Lightweight current-revision card lookup without HTML re-sanitization (`sanitize_document`).
+    pub fn get_artifact_card(
+        &self,
+        artifact_id: &str,
+    ) -> Result<ArtifactCardRecord, ArtifactStoreError> {
+        let sql = format!(
+            "SELECT a.id, a.title, {}, a.private, a.current_rev, a.author,
+                    r.private, r.payload_json, r.body_text
+             FROM artifacts a
+             LEFT JOIN artifact_revisions r
+               ON r.artifact_id = a.id AND r.rev = a.current_rev
+             WHERE a.id = ?1 AND a.trashed_at IS NULL",
+            effective_kind_sql("a")
+        );
+        type CardRow = (
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<CardRow> = self
+            .conn
+            .query_row(&sql, params![artifact_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })
+            .optional()?;
+        let (
+            id,
+            title,
+            kind_raw,
+            private_int,
+            current_rev,
+            author,
+            rev_private,
+            payload_raw,
+            body_text,
+        ) = row.ok_or_else(|| ArtifactStoreError::NotFound(artifact_id.to_string()))?;
+        let kind = ArtifactKind::parse(&kind_raw)?;
+        let rev = current_rev as u64;
+        let (Some(rev_private), Some(payload_raw), Some(body_text)) =
+            (rev_private, payload_raw, body_text)
+        else {
+            return Err(ArtifactStoreError::TargetNotFound(
+                format!("rev {rev}"),
+                artifact_id.into(),
+            ));
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload_raw).unwrap_or_else(|_| serde_json::json!({}));
+        let description = payload
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                body_text
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("Postbox artifact")
+                    .to_string()
+            });
+        let tags: Vec<String> = payload
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ArtifactCardRecord {
+            id,
+            title,
+            kind,
+            rev,
+            author,
+            private: private_int != 0,
+            revision_private: rev_private != 0,
+            description,
+            tags,
         })
     }
 
