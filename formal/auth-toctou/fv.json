@@ -8,7 +8,7 @@
     "DeliveryStageMonotonic",
     "NoForeignPeerLeak"
   ],
-  "syncCommit": "997e7ac537388d8ea35de5942d5a1120b5138034",
+  "syncCommit": "92acdec2744c298797bc37ff9f6f08f22406d175",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -56,7 +56,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
-      "what": "federation_forward (:211-318), enforce_forward_sender (:323-360), relayed_answer_sender (:364-410)"
+      "what": "federation_forward (:264-379), enforce_forward_sender (:392-426), relayed_answer_sender (:430-474)"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -262,7 +262,7 @@
     {
       "name": "mutant-pb-b01-cross-machine-relay-spoof",
       "base": "faithful",
-      "mirrors": "PB-B01: federation/forward.rs:323-360 omitting relay bound-machine check (m2 relay spoofing m1)",
+      "mirrors": "PB-B01: federation/forward.rs:392-426 omitting relay bound-machine check (m2 relay spoofing m1)",
       "replace": [
         {
           "from": "val checkRelayMachineBinding = true",
