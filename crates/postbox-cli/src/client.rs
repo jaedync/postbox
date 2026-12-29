@@ -142,15 +142,102 @@ pub fn credentials_path(data_dir: &Path) -> PathBuf {
     data_dir.join("credentials.json")
 }
 
-pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let server = val.get("server")?.as_str()?.trim();
-    let token = val.get("token")?.as_str()?.trim();
+const MAX_CREDENTIALS_FILE_BYTES: u64 = 64 * 1024;
+
+/// Load saved credentials while enforcing Unix ownership, regular-file, symlink, and `0600` mode checks.
+///
+/// Returns `Ok(None)` when the file does not exist or contains invalid/incomplete JSON.
+/// Returns `Err` with an actionable message when the path is a symlink, non-regular file,
+/// owned by a different UID, or has group/world permission bits set (`mode & 0o077 != 0`).
+pub fn load_credentials_file_checked(path: &Path) -> Result<Option<SavedCredentials>, String> {
+    let raw = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            let fd = match rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP) => {
+                    return Err(format!(
+                        "refusing symlink credentials file {}: replace it with a regular 0600 file",
+                        path.display()
+                    ));
+                }
+                Err(other) => {
+                    return Err(format!(
+                        "cannot open credentials file {}: {other}",
+                        path.display()
+                    ));
+                }
+            };
+            let file = std::fs::File::from(fd);
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("cannot inspect credentials file {}: {e}", path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular credentials file {}",
+                    path.display()
+                ));
+            }
+            let expected_uid = rustix::process::geteuid().as_raw();
+            if meta.uid() != expected_uid {
+                return Err(format!(
+                    "refusing credentials file {} owned by uid {} (expected uid {})",
+                    path.display(),
+                    meta.uid(),
+                    expected_uid
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "refusing credentials file {} with mode {:04o} (looser than 0600); run: chmod 600 \"{}\"",
+                    path.display(),
+                    mode,
+                    path.display()
+                ));
+            }
+            let mut buf = String::new();
+            file.take(MAX_CREDENTIALS_FILE_BYTES)
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("cannot read credentials file {}: {e}", path.display()))?;
+            buf
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot read credentials file {}: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    };
+
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(server) = val.get("server").and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
+    let Some(token) = val.get("token").and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
     if server.is_empty() || token.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(SavedCredentials {
+    Ok(Some(SavedCredentials {
         server: server.to_string(),
         token: token.to_string(),
         scope: val
@@ -159,7 +246,17 @@ pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-    })
+    }))
+}
+
+pub fn load_credentials_file(path: &Path) -> Option<SavedCredentials> {
+    match load_credentials_file_checked(path) {
+        Ok(creds) => creds,
+        Err(msg) => {
+            eprintln!("[postbox] error: {msg}");
+            None
+        }
+    }
 }
 
 pub fn load_credentials(data_dir: &Path) -> Option<SavedCredentials> {
@@ -434,6 +531,12 @@ pub fn save_credentials(
 
     ensure_private_dir(data_dir)?;
     let path = credentials_path(data_dir);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink credentials file {}", path.display()),
+        ));
+    }
     let payload = serde_json::to_string_pretty(&serde_json::json!({
         "server": server.trim_end_matches('/'),
         "token": token,
@@ -456,10 +559,25 @@ pub fn save_credentials(
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp_path)?;
-    file.write_all(payload.as_bytes())?;
-    file.sync_all()?;
+    let write_res: std::io::Result<()> = (|| {
+        file.write_all(payload.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    std::fs::rename(&tmp_path, &path)?;
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(path)
 }
 
@@ -521,7 +639,11 @@ pub fn resolve_credentials_from(
         .or_else(|| non_empty_trimmed(env_lookup("POSTBOX_SERVER").as_deref()));
     let explicit_token = non_empty_trimmed(token_flag)
         .or_else(|| non_empty_trimmed(env_lookup("POSTBOX_TOKEN").as_deref()));
-    let saved = load_credentials(data_dir);
+    let saved = if explicit_server.is_some() && explicit_token.is_some() {
+        None
+    } else {
+        load_credentials(data_dir)
+    };
 
     if let Some(token) = explicit_token {
         let server = explicit_server
@@ -1518,5 +1640,89 @@ mod tests {
                 && bomb_err.to_string().contains("byte limit"),
             "gzip bomb must fail with byte limit error, got: {bomb_err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pb5_load_credentials_file_rejects_symlinks_and_loose_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let payload = serde_json::json!({
+            "server": "https://hub.example.test",
+            "token": "pbx_cli_unit_secret",
+            "scope": "agent"
+        })
+        .to_string();
+
+        // 1. 0644 file must be rejected with chmod 600 guidance and zero token leak.
+        let path_644 = root.path().join("creds-644.json");
+        std::fs::write(&path_644, &payload).unwrap();
+        std::fs::set_permissions(&path_644, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err_644 = load_credentials_file_checked(&path_644).unwrap_err();
+        assert!(err_644.contains("chmod 600"), "expected chmod 600 guidance, got: {err_644}");
+        assert!(!err_644.contains("pbx_cli_unit_secret"), "error must never leak token");
+        assert!(
+            load_credentials_file(&path_644).is_none(),
+            "0644 credentials file must be rejected"
+        );
+
+        // 2. 0666 file must be rejected with chmod 600 guidance.
+        let path_666 = root.path().join("creds-666.json");
+        std::fs::write(&path_666, &payload).unwrap();
+        std::fs::set_permissions(&path_666, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err_666 = load_credentials_file_checked(&path_666).unwrap_err();
+        assert!(err_666.contains("chmod 600"), "expected chmod 600 guidance, got: {err_666}");
+        assert!(
+            load_credentials_file(&path_666).is_none(),
+            "0666 credentials file must be rejected"
+        );
+
+        // 3. Valid 0600 regular file must load cleanly.
+        let path_600 = root.path().join("creds-600.json");
+        std::fs::write(&path_600, &payload).unwrap();
+        std::fs::set_permissions(&path_600, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = load_credentials_file(&path_600).expect("0600 regular file must load");
+        assert_eq!(loaded.server, "https://hub.example.test");
+        assert_eq!(loaded.token, "pbx_cli_unit_secret");
+
+        // 4. Symlink to a valid 0600 file must be rejected.
+        let sym_path = root.path().join("creds-sym.json");
+        std::os::unix::fs::symlink(&path_600, &sym_path).unwrap();
+        let err_sym = load_credentials_file_checked(&sym_path).unwrap_err();
+        assert!(err_sym.contains("symlink"), "expected symlink refusal, got: {err_sym}");
+        assert!(
+            load_credentials_file(&sym_path).is_none(),
+            "symlinked credentials file must be rejected"
+        );
+
+        // 5. Dangling symlink must be rejected.
+        let dangling_path = root.path().join("creds-dangling.json");
+        std::os::unix::fs::symlink(root.path().join("missing.json"), &dangling_path).unwrap();
+        let err_dangling = load_credentials_file_checked(&dangling_path).unwrap_err();
+        assert!(err_dangling.contains("symlink"), "expected symlink refusal, got: {err_dangling}");
+
+        // 6. Directory at credentials path must be rejected.
+        let dir_path = root.path().join("creds-dir");
+        std::fs::create_dir(&dir_path).unwrap();
+        let err_dir = load_credentials_file_checked(&dir_path).unwrap_err();
+        assert!(err_dir.contains("non-regular"), "expected non-regular refusal, got: {err_dir}");
+        assert!(
+            load_credentials_file(&dir_path).is_none(),
+            "directory at credentials path must be rejected"
+        );
+
+        // 7. save_credentials cleans up temp file when rename fails (target is a directory).
+        let fail_dir = root.path().join("save-fail");
+        ensure_private_dir(&fail_dir).unwrap();
+        std::fs::create_dir(fail_dir.join("credentials.json")).unwrap();
+        assert!(save_credentials(&fail_dir, "http://127.0.0.1:7740", "pbx_tmp_secret", "agent").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&fail_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp credentials files must be removed on rename error: {leftovers:?}");
     }
 }

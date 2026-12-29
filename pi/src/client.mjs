@@ -269,10 +269,95 @@ function emitWarning(onWarning, message) {
   }
 }
 
+function currentUnixUid() {
+  if (typeof process.geteuid === "function") return process.geteuid();
+  if (typeof process.getuid === "function") return process.getuid();
+  return null;
+}
+
+function readPrivateCredentialsFile(filePath, onWarning) {
+  if (process.platform === "win32") {
+    let stat;
+    try {
+      stat = fs.lstatSync(filePath);
+    } catch (err) {
+      if (err && typeof err === "object" && err.code === "ENOENT") {
+        return null;
+      }
+      emitWarning(onWarning, `Could not stat credentials file ${filePath}: ${err.message}`);
+      return null;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing symlink credentials file ${filePath}. Replace it with a regular 0600 file.`,
+      );
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Refusing non-regular credentials file ${filePath}.`);
+    }
+    try {
+      return fs.readFileSync(filePath, "utf8");
+    } catch (err) {
+      emitWarning(onWarning, `Could not read credentials file ${filePath}: ${err.message}`);
+      return null;
+    }
+  }
+
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0) |
+    (fs.constants.O_CLOEXEC ?? 0);
+
+  let fd;
+  try {
+    fd = fs.openSync(filePath, openFlags);
+  } catch (err) {
+    if (err && typeof err === "object") {
+      if (err.code === "ENOENT") {
+        return null;
+      }
+      if (err.code === "ELOOP" || err.code === "EMLINK") {
+        throw new Error(
+          `Refusing symlink credentials file ${filePath}. Replace it with a regular 0600 file.`,
+        );
+      }
+      if (err.code === "ENXIO") {
+        throw new Error(`Refusing non-regular credentials file ${filePath}.`);
+      }
+    }
+    emitWarning(onWarning, `Could not open credentials file ${filePath}: ${err.message}`);
+    return null;
+  }
+
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Refusing non-regular credentials file ${filePath}.`);
+    }
+    const expectedUid = currentUnixUid();
+    if (expectedUid !== null && stat.uid !== expectedUid) {
+      throw new Error(
+        `Refusing credentials file ${filePath} owned by uid ${stat.uid} (expected uid ${expectedUid}).`,
+      );
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
+      throw new Error(
+        `Refusing credentials file ${filePath} with permissions ${octal} (looser than 0600). Run: chmod 600 "${filePath}"`,
+      );
+    }
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Load saved `{ server, token }` credentials from the first valid Postbox credentials file.
- * Warns (without crashing or logging secrets) if POSIX file permissions are looser than 0600,
- * or if a candidate file cannot be parsed as a JSON object.
+ * On Unix, opens with `O_NOFOLLOW | O_NONBLOCK`, checks regular-file type, owner UID, and
+ * rejects any group/world permission bits (`mode & 0o077 !== 0`) with an actionable error.
+ * Warns (without crashing or logging secrets) if a candidate file cannot be parsed as a JSON object.
  *
  * @param {{ env?: NodeJS.ProcessEnv, homedir?: string, credentialsPath?: string | null, onWarning?: (msg: string) => void }} [opts]
  */
@@ -283,34 +368,8 @@ export function loadSavedCredentials(opts = {}) {
       : credentialSearchPaths({ env: opts.env, homedir: opts.homedir });
 
   for (const filePath of candidates) {
-    let stat;
-    try {
-      stat = fs.statSync(filePath);
-    } catch (err) {
-      if (err && typeof err === "object" && err.code === "ENOENT") {
-        continue;
-      }
-      emitWarning(opts.onWarning, `Could not stat credentials file ${filePath}: ${err.message}`);
-      continue;
-    }
-
-    if (!stat.isFile()) {
-      continue;
-    }
-
-    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-      const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
-      emitWarning(
-        opts.onWarning,
-        `Credentials file ${filePath} has permissions ${octal} (looser than 0600). Run: chmod 600 "${filePath}"`,
-      );
-    }
-
-    let raw;
-    try {
-      raw = fs.readFileSync(filePath, "utf8");
-    } catch (err) {
-      emitWarning(opts.onWarning, `Could not read credentials file ${filePath}: ${err.message}`);
+    const raw = readPrivateCredentialsFile(filePath, opts.onWarning);
+    if (raw === null) {
       continue;
     }
 

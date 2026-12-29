@@ -17,7 +17,7 @@ use postbox_core::{Config, Target};
 use postbox_server::events::ResponseEventKind;
 use postbox_server::federation::TokenScope;
 use postbox_server::lan_access::LanPolicy;
-use postbox_server::{now_secs, router, serve_unix_socket, unix_rpc_call, AppState, ServerMode};
+use postbox_server::{now_secs, router, unix_rpc_call, AppState, ServerMode};
 use postbox_store::Store;
 
 use crate::client::{
@@ -803,6 +803,18 @@ async fn run_serve(
         AppState::new_with_lan_policy(store, server_mode, Some(paintings_dir), passwordless_lan, policy);
     enforce_private_open_sqlite_permissions(&db_path)?;
 
+    let active_unix_socket = match mode {
+        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| data_dir.join("local.sock"))),
+        ServeMode::Hub => explicit_unix_socket,
+    };
+
+    let bound_unix_listener = match active_unix_socket.as_deref() {
+        Some(unix_path) => Some(postbox_server::bind_unix_socket(unix_path).map_err(|e| {
+            format!("failed to bind unix socket {}: {e}", unix_path.display())
+        })?),
+        None => None,
+    };
+
     postbox_server::blobs::gc::spawn_blob_gc(&state);
     let sweep_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -848,16 +860,10 @@ async fn run_serve(
         }
     });
 
-    let active_unix_socket = match mode {
-        ServeMode::Local => Some(explicit_unix_socket.unwrap_or_else(|| data_dir.join("local.sock"))),
-        ServeMode::Hub => explicit_unix_socket,
-    };
-
-    if let Some(ref unix_path) = active_unix_socket {
+    if let Some(unix_listener) = bound_unix_listener {
         let unix_state = Arc::clone(&state);
-        let sock = unix_path.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_unix_socket(unix_state, sock).await {
+            if let Err(e) = postbox_server::serve_unix_listener(unix_state, unix_listener).await {
                 tracing::error!("unix socket error: {e}");
             }
         });

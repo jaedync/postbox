@@ -1606,31 +1606,212 @@ pub fn router(state: Arc<AppState>) -> Router {
         ))
 }
 
-/// Serve local line-delimited JSON RPC over a Unix domain socket (`<5 ms` IPC).
-/// Enforces `0o700` parent directory, `0o600` socket permissions, and `SO_PEERCRED` UID matching
-/// the daemon's own effective UID (PB-B07).
-pub async fn serve_unix_socket(
-    state: Arc<AppState>,
-    sock_path: PathBuf,
-) -> std::io::Result<()> {
-    if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+/// Bind a local Unix domain socket with hardened parent and socket permissions (PB-B07, PB-M5).
+///
+/// Refuses symlinked, shared sticky, or unowned parent directories, tightens the pinned parent
+/// directory fd to `0o700`, refuses to unlink any non-socket file or symlink at `sock_path`, and
+/// publishes the socket with `0o600` permissions before exposing it at `sock_path` when path
+/// length permits an atomic temp bind + `chmodat` + `RENAME_NOREPLACE`.
+pub fn bind_unix_socket(sock_path: &Path) -> std::io::Result<UnixListener> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let sock_name = sock_path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unix socket path {} has no file name", sock_path.display()),
+            )
+        })?;
+        let parent = sock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let expected_uid = rustix::process::geteuid().as_raw();
+
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink unix socket parent directory {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unix socket parent {} is not a directory", parent.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(grandparent)?;
+                }
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(parent) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+
+        let dir_fd = rustix::fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink unix socket parent directory {}",
+                    parent.display()
+                ),
+            ),
+            rustix::io::Errno::NOTDIR
+                if std::fs::symlink_metadata(parent)
+                    .is_ok_and(|m| m.file_type().is_symlink()) =>
+            {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink unix socket parent directory {}",
+                        parent.display()
+                    ),
+                )
+            }
+            other => std::io::Error::from(other),
+        })?;
+        let dir_stat = rustix::fs::fstat(&dir_fd).map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unix socket parent {} is not a directory", parent.display()),
+            ));
+        }
+        // Refuse shared sticky world-writable directories (such as /tmp) even when running as root.
+        let is_shared_sticky = (dir_stat.st_mode & 0o1002) == 0o1002;
+        if is_shared_sticky || dir_stat.st_uid != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing unix socket parent directory {} owned by uid {} (expected uid {}); place the socket in a private 0700 directory",
+                    parent.display(),
+                    dir_stat.st_uid,
+                    expected_uid
+                ),
+            ));
+        }
+        if Mode::from_raw_mode(dir_stat.st_mode).intersects(Mode::RWXG | Mode::RWXO) {
+            rustix::fs::fchmod(&dir_fd, Mode::RWXU).map_err(std::io::Error::from)?;
+        }
+
+        match rustix::fs::statat(&dir_fd, sock_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => match FileType::from_raw_mode(st.st_mode) {
+                FileType::Socket => {
+                    if st.st_uid != expected_uid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to unlink unix socket {} owned by uid {} (expected uid {})",
+                                sock_path.display(),
+                                st.st_uid,
+                                expected_uid
+                            ),
+                        ));
+                    }
+                    match rustix::fs::unlinkat(&dir_fd, sock_name, AtFlags::empty()) {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                        Err(e) => return Err(std::io::Error::from(e)),
+                    }
+                }
+                FileType::Symlink => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to unlink symlink at unix socket path {}",
+                            sock_path.display()
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to unlink non-socket file at unix socket path {}",
+                            sock_path.display()
+                        ),
+                    ));
+                }
+            },
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(std::io::Error::from(e)),
+        }
+
+        let private_sock_mode = Mode::RUSR | Mode::WUSR;
+        let tmp_name = format!(".pbx-{:08x}.sock", rand::random::<u32>());
+        let tmp_path = parent.join(&tmp_name);
+        if tmp_path.as_os_str().as_encoded_bytes().len() < 100 {
+            let listener = UnixListener::bind(&tmp_path)?;
+            if let Err(e) =
+                rustix::fs::chmodat(&dir_fd, &tmp_name, private_sock_mode, AtFlags::empty())
+            {
+                let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                return Err(std::io::Error::from(e));
+            }
+            #[cfg(target_os = "linux")]
+            let publish_res = rustix::fs::renameat_with(
+                &dir_fd,
+                &tmp_name,
+                &dir_fd,
+                sock_name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let publish_res = rustix::fs::renameat(&dir_fd, &tmp_name, &dir_fd, sock_name);
+            if let Err(e) = publish_res {
+                let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+                return Err(std::io::Error::from(e));
+            }
+            Ok(listener)
+        } else {
+            // Path is near the sun_path limit; parent is already pinned as 0700 and owned by
+            // expected_uid, preventing other users from traversing it during bind + chmodat.
+            let listener = UnixListener::bind(sock_path)?;
+            if let Err(e) =
+                rustix::fs::chmodat(&dir_fd, sock_name, private_sock_mode, AtFlags::empty())
+            {
+                let _ = rustix::fs::unlinkat(&dir_fd, sock_name, AtFlags::empty());
+                return Err(std::io::Error::from(e));
+            }
+            Ok(listener)
         }
     }
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
+    #[cfg(not(unix))]
+    {
+        if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        UnixListener::bind(sock_path)
     }
-    let listener = UnixListener::bind(&sock_path)?;
+}
+
+/// Accept loop for an already-bound local Unix domain socket listener.
+/// Enforces `SO_PEERCRED` UID matching the daemon's effective UID (`geteuid()`).
+pub async fn serve_unix_listener(
+    state: Arc<AppState>,
+    listener: UnixListener,
+) -> std::io::Result<()> {
     #[cfg(unix)]
-    let expected_uid: u32 = {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::metadata(&sock_path)?.uid()
-    };
+    let expected_uid: u32 = rustix::process::geteuid().as_raw();
     loop {
         let (stream, _) = listener.accept().await?;
         #[cfg(unix)]
@@ -1656,6 +1837,17 @@ pub async fn serve_unix_socket(
             let _ = handle_unix_conn(st, stream).await;
         });
     }
+}
+
+/// Serve local line-delimited JSON RPC over a Unix domain socket (`<5 ms` IPC).
+/// Enforces `0o700` parent directory, `0o600` socket permissions, and `SO_PEERCRED` UID matching
+/// the daemon's own effective UID (PB-B07, PB-M5).
+pub async fn serve_unix_socket(
+    state: Arc<AppState>,
+    sock_path: PathBuf,
+) -> std::io::Result<()> {
+    let listener = bind_unix_socket(&sock_path)?;
+    serve_unix_listener(state, listener).await
 }
 
 async fn handle_unix_conn(state: Arc<AppState>, stream: UnixStream) -> std::io::Result<()> {

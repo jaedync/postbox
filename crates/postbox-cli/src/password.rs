@@ -635,29 +635,34 @@ mod tests {
         assert_eq!(next, "next-line");
     }
 
+    fn write_private_test_creds(path: &Path, body: serde_json::Value) {
+        std::fs::write(path, body.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn resolve_human_credentials_prefers_owner_file_over_agent_credentials() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("credentials.json"),
+        write_private_test_creds(
+            &dir.path().join("credentials.json"),
             serde_json::json!({
                 "server": "http://127.0.0.1:7740",
                 "token": "pbx_agent_tok",
                 "scope": "agent"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("owner-credentials.json"),
+            }),
+        );
+        write_private_test_creds(
+            &dir.path().join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://hub.example.test",
                 "token": "pbx_human_tok",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
         let (srv, tok) = resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
         assert_eq!(srv, "https://hub.example.test");
@@ -678,26 +683,22 @@ mod tests {
     #[test]
     fn resolve_human_credentials_blocks_cross_server_token_leak_and_empty_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("credentials.json"),
+        write_private_test_creds(
+            &dir.path().join("credentials.json"),
             serde_json::json!({
                 "server": "http://127.0.0.1:7740",
                 "token": "pbx_local_agent",
                 "scope": "agent"
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("owner-credentials.json"),
+            }),
+        );
+        write_private_test_creds(
+            &dir.path().join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://hub.example.test",
                 "token": "pbx_hub_human",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
         // Explicit --server for a different host MUST NOT auto-load any saved token.
         let (srv_other, tok_other) = resolve_human_credentials_from(
@@ -731,16 +732,14 @@ mod tests {
 
         // Empty saved token is rejected by both loader and is_human_creds.
         let empty_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            empty_dir.path().join("owner-credentials.json"),
+        write_private_test_creds(
+            &empty_dir.path().join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://hub.example.test",
                 "token": "   ",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         let (_, empty_tok) =
             resolve_human_credentials_from(None, None, empty_dir.path(), true, |_| None);
         assert_eq!(empty_tok, None);
@@ -754,16 +753,14 @@ mod tests {
     #[test]
     fn resolve_human_credentials_falls_back_to_agent_when_no_owner_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("credentials.json"),
+        write_private_test_creds(
+            &dir.path().join("credentials.json"),
             serde_json::json!({
                 "server": "http://127.0.0.1:7740",
                 "token": "pbx_agent_only",
                 "scope": "agent"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
 
         let (srv, tok) = resolve_human_credentials_from(None, None, dir.path(), true, |_| None);
         assert_eq!(srv, "http://127.0.0.1:7740");
@@ -776,16 +773,14 @@ mod tests {
         let xdg = dir.path().join("xdg-config");
         let cfg_postbox = xdg.join("postbox");
         std::fs::create_dir_all(&cfg_postbox).unwrap();
-        std::fs::write(
-            cfg_postbox.join("owner-credentials.json"),
+        write_private_test_creds(
+            &cfg_postbox.join("owner-credentials.json"),
             serde_json::json!({
                 "server": "https://xdg-hub.example.test",
                 "token": "pbx_xdg_owner",
                 "scope": "human"
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
 
