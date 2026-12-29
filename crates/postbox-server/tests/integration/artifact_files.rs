@@ -1222,3 +1222,175 @@ async fn m1_precompiled_bundle_scanner_avoids_recompilation_under_lru_eviction()
         "store.publish_from must never recompile custom_infra_patterns under the store lock"
     );
 }
+
+fn assert_no_tag_contains(html: &str, needle: &str) {
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let close = after.find('>').unwrap_or(after.len());
+        let tag_body = &after[..close];
+        assert!(
+            !tag_body.to_ascii_lowercase().contains(needle),
+            "HTML tag <{tag_body}> leaked {needle:?} in: {html}"
+        );
+        rest = &after[close..];
+    }
+}
+
+#[tokio::test]
+async fn f8_http_markdown_xss_blocked_in_rendered_html_and_export() {
+    let hub = Hub::new();
+
+    // Plain markdown attribute-breakout payload.
+    let plain = hub
+        .publish(
+            &[],
+            json!({
+                "kind": "markdown",
+                "title": "F8 Plain XSS Check",
+                "body": "![a](x/[)](/onerror=alert(1)//)",
+            }),
+        )
+        .await;
+    let plain_id = id(&plain);
+    let plain_got = hub
+        .api("GET", &format!("/api/artifacts/{plain_id}"), &hub.human, "")
+        .await
+        .json();
+    let plain_rendered = plain_got["revision"]["rendered_html"].as_str().unwrap();
+    assert_no_tag_contains(plain_rendered, "onerror=");
+    assert!(!plain_rendered.contains("<a "), "unexpected <a> tag in: {plain_rendered}");
+    assert!(
+        plain_rendered.contains(r#"<img src="x/[" alt="a" loading="lazy">"#),
+        "expected safe img in rendered_html: {plain_rendered}"
+    );
+
+    let plain_export = hub
+        .api("GET", &format!("/api/artifacts/{plain_id}/export"), &hub.human, "")
+        .await;
+    assert_eq!(plain_export.status, StatusCode::OK);
+    assert!(
+        plain_export
+            .header("content-security-policy")
+            .contains("default-src 'none'"),
+        "export CSP missing default-src 'none': {}",
+        plain_export.header("content-security-policy")
+    );
+    let plain_export_html = String::from_utf8(plain_export.bytes).unwrap();
+    assert_no_tag_contains(&plain_export_html, "onerror=");
+    assert!(plain_export_html.contains(
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    ));
+
+    // Bundle markdown with suffix `[` attribute breakout.
+    let bundle = hub
+        .publish(
+            &[("img/a.png", b"\x89PNG\r\n\x1a\n")],
+            json!({
+                "kind": "markdown",
+                "title": "F8 Bundle XSS Check",
+                "body": "![a](img/a.png?[)](/onerror=alert(1)//)",
+            }),
+        )
+        .await;
+    let bundle_id = id(&bundle);
+    let bundle_got = hub
+        .api("GET", &format!("/api/artifacts/{bundle_id}"), &hub.human, "")
+        .await
+        .json();
+    let bundle_rendered = bundle_got["revision"]["rendered_html"].as_str().unwrap();
+    assert_no_tag_contains(bundle_rendered, "onerror=");
+    assert!(!bundle_rendered.contains("<a "), "unexpected <a> tag in bundle: {bundle_rendered}");
+    assert!(
+        bundle_rendered.contains(&format!("src=\"{}img/a.png?[\"", base(&bundle))),
+        "expected safe bundle img src: {bundle_rendered}"
+    );
+
+    let bundle_export = hub
+        .api("GET", &format!("/api/artifacts/{bundle_id}/export"), &hub.human, "")
+        .await;
+    assert_eq!(bundle_export.status, StatusCode::OK);
+    let bundle_export_html = String::from_utf8(bundle_export.bytes).unwrap();
+    assert_no_tag_contains(&bundle_export_html, "onerror=");
+}
+
+#[tokio::test]
+async fn f8_http_utf16_bom_bypass_refused_single_and_multichunk_without_recompiling() {
+    use postbox_artifacts::scanner::PublishScanner;
+
+    let _cache_guard = REGEX_CACHE_TEST_LOCK.lock().await;
+    let hub = Hub::new();
+    let secret_val = format!("{}{}", "Sup3rS3cret", "BomHttp99");
+    let unique_pat = r"\bf8-bom-unique-infra-9d31e\.corp\b".to_string();
+    assert_eq!(PublishScanner::custom_pattern_compilations(&unique_pat), 0);
+
+    for (label, bom) in [("le", [0xFFu8, 0xFE]), ("be", [0xFEu8, 0xFF])] {
+        // 1. Single-chunk secret under private=true -> 422 secret_detected.
+        let mut secret_small = Vec::from(bom);
+        secret_small.extend_from_slice(format!("db_password = \"{secret_val}\"\n").as_bytes());
+        let r_sec = hub
+            .try_publish(&[("notes", &secret_small)], json!({ "private": true }))
+            .await;
+        assert_eq!(
+            (r_sec.status, &r_sec.json()["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("secret_detected")),
+            "{label} single-chunk secret must refuse: {}",
+            r_sec.json()
+        );
+
+        // 2. Single-chunk built-in IP under private=false -> 422 private_infra_detected.
+        let mut ip_small = Vec::from(bom);
+        ip_small.extend_from_slice(b"connect to 192.168.1.10\n");
+        let r_ip = hub
+            .try_publish(&[("notes", &ip_small)], json!({ "private": false }))
+            .await;
+        assert_eq!(
+            (r_ip.status, &r_ip.json()["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected")),
+            "{label} single-chunk IP must refuse: {}",
+            r_ip.json()
+        );
+
+        // 3. >2 MiB file with secret in chunk 2 under private=true -> 422 secret_detected.
+        let mut secret_big = Vec::with_capacity(2 * 1024 * 1024 + 256);
+        secret_big.extend_from_slice(&bom);
+        secret_big.resize(2 * 1024 * 1024 + 64, b'a');
+        secret_big.extend_from_slice(format!("\ndb_password = \"{secret_val}\"\n").as_bytes());
+        let r_big_sec = hub
+            .try_publish(&[("big.bin", &secret_big)], json!({ "private": true }))
+            .await;
+        assert_eq!(
+            (r_big_sec.status, &r_big_sec.json()["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("secret_detected")),
+            "{label} >2 MiB secret must refuse: {}",
+            r_big_sec.json()
+        );
+
+        // 4. >2 MiB file with custom_infra_patterns in chunk 2 under private=false -> 422 private_infra_detected.
+        let mut custom_big = Vec::with_capacity(2 * 1024 * 1024 + 256);
+        custom_big.extend_from_slice(&bom);
+        custom_big.resize(2 * 1024 * 1024 + 64, b'a');
+        custom_big.extend_from_slice(b"\nsee f8-bom-unique-infra-9d31e.corp\n");
+        let r_big_custom = hub
+            .try_publish(
+                &[("big.bin", &custom_big)],
+                json!({
+                    "private": false,
+                    "custom_infra_patterns": [unique_pat],
+                }),
+            )
+            .await;
+        assert_eq!(
+            (r_big_custom.status, &r_big_custom.json()["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("private_infra_detected")),
+            "{label} >2 MiB custom infra must refuse: {}",
+            r_big_custom.json()
+        );
+    }
+
+    assert_eq!(
+        PublishScanner::custom_pattern_compilations(&unique_pat),
+        1,
+        "custom_infra_patterns must compile exactly once across BOM streaming scans"
+    );
+}

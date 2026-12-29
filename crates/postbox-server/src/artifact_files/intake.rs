@@ -428,16 +428,10 @@ fn scan_file_streaming(
         return Ok(initial);
     }
 
-    let utf16_bom: Option<[u8; 2]> = match initial_encoding {
-        Encoding::Utf16Le => Some([0xFF, 0xFE]),
-        Encoding::Utf16Be => Some([0xFE, 0xFF]),
-        _ => None,
-    };
-
     let mut findings = Vec::with_capacity(initial.findings.len().min(MAX_FINDINGS * 2));
     let mut secret_count = 0usize;
     let mut infra_count = 0usize;
-    let mut seen: HashSet<(usize, String, String)> = HashSet::new();
+    let mut seen: HashSet<(bool, usize, String, String)> = HashSet::new();
     for finding in initial.findings {
         let is_secret = finding.tier == FindingTier::Secret;
         if (is_secret && secret_count >= MAX_FINDINGS)
@@ -445,7 +439,7 @@ fn scan_file_streaming(
         {
             continue;
         }
-        let key = (finding.line, finding.rule.clone(), finding.snippet.clone());
+        let key = (is_secret, finding.line, finding.rule.clone(), finding.snippet.clone());
         if seen.insert(key) {
             if is_secret {
                 secret_count += 1;
@@ -472,17 +466,13 @@ fn scan_file_streaming(
         if next.is_empty() {
             break;
         }
-        let mut window = Vec::with_capacity(
-            utf16_bom.map_or(0, |b| b.len()) + carry.len() + next.len(),
-        );
-        // M1: Preserve UTF-16 endianness across chunk boundaries when chunk 2+ has no BOM.
-        if let Some(bom) = utf16_bom {
-            window.extend_from_slice(&bom);
-        }
+        let mut window = Vec::with_capacity(carry.len() + next.len());
         window.extend_from_slice(&carry);
         window.extend_from_slice(&next);
         let base_line = line_offset.saturating_sub(carry_lines);
-        let chunk_scan = scanner.scan_file(logical_path, &window);
+        // Pass initial_encoding directly so chunk 2+ never relies on synthetic BOM prepending
+        // and never downgrades to Binary on chunk-boundary NUL/BOM bytes.
+        let chunk_scan = scanner.scan_file_chunk(logical_path, &window, initial_encoding);
         // H-1: Cap retained PrivateInfra and Secret findings independently across chunks so
         // PrivateInfra warnings never grow unboundedly and never mask a later Secret.
         for mut finding in chunk_scan.findings {
@@ -493,7 +483,7 @@ fn scan_file_streaming(
                 continue;
             }
             finding.line = finding.line.saturating_add(base_line);
-            let key = (finding.line, finding.rule.clone(), finding.snippet.clone());
+            let key = (is_secret, finding.line, finding.rule.clone(), finding.snippet.clone());
             if seen.insert(key) {
                 if is_secret {
                     secret_count += 1;
@@ -504,14 +494,12 @@ fn scan_file_streaming(
             }
         }
         line_offset = line_offset.saturating_add(next.iter().filter(|&&b| b == b'\n').count());
-        let bom_len = utf16_bom.map_or(0, |b| b.len());
-        let data = &window[bom_len..];
         let next_overlap_start = align_overlap_start(
-            data,
-            data.len().saturating_sub(SCAN_OVERLAP_BYTES),
+            &window,
+            window.len().saturating_sub(SCAN_OVERLAP_BYTES),
             initial_encoding,
         );
-        carry = data[next_overlap_start..].to_vec();
+        carry = window[next_overlap_start..].to_vec();
         carry_lines = carry.iter().filter(|&&b| b == b'\n').count();
     }
 
@@ -858,5 +846,116 @@ mod tests {
             secret_count, 1,
             "PrivateInfra flood across chunks must never mask a Secret in chunk 2"
         );
+    }
+
+    #[test]
+    fn f2_3_streaming_scan_catches_fake_bom_and_chunk_boundary_bypasses() {
+        let scanner = PublishScanner::new(&[r"\bcorp-vault\.example\b".to_string()]).unwrap();
+        let secret_val = format!("{}{}", "Sup3rS3cret", "Past2MiB");
+        let dir = tempfile::tempdir().unwrap();
+
+        // (a) Fake LE/BE BOM prefixed >2 MiB UTF-8 files: secret/IP/custom infra in chunk 2 AND straddling 2 MiB.
+        for (label, bom) in [("le", [0xFFu8, 0xFE]), ("be", [0xFEu8, 0xFF])] {
+            let straddle = format!("\ndb_password = \"{secret_val}\"\n");
+            let mut content = Vec::with_capacity(SCAN_CHUNK_BYTES + 256);
+            content.extend_from_slice(&bom);
+            content.resize(SCAN_CHUNK_BYTES - straddle.len() / 2, b'a');
+            content.extend_from_slice(straddle.as_bytes());
+            content.extend_from_slice(b"192.168.1.10\ncorp-vault.example\n");
+
+            let file_path = dir.path().join(format!("fake-{label}-straddle.txt"));
+            std::fs::write(&file_path, &content).unwrap();
+            let scanned = scan_file_streaming(&file_path, "notes", &scanner).unwrap();
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+                "{label} straddle: missing Secret: {:?}",
+                scanned.findings
+            );
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "192.168.1.10"),
+                "{label} straddle: missing IP: {:?}",
+                scanned.findings
+            );
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "corp-vault.example"),
+                "{label} straddle: missing custom infra: {:?}",
+                scanned.findings
+            );
+
+            // Strictly in chunk 2 (past 2 MiB + 128 bytes).
+            let mut chunk2_only = Vec::with_capacity(SCAN_CHUNK_BYTES + 512);
+            chunk2_only.extend_from_slice(&bom);
+            chunk2_only.resize(SCAN_CHUNK_BYTES + 128, b'a');
+            chunk2_only.extend_from_slice(
+                format!("\ndb_password = \"{secret_val}\"\n192.168.1.10\ncorp-vault.example\n")
+                    .as_bytes(),
+            );
+            let chunk2_path = dir.path().join(format!("fake-{label}-chunk2.txt"));
+            std::fs::write(&chunk2_path, &chunk2_only).unwrap();
+            let scanned2 = scan_file_streaming(&chunk2_path, "notes", &scanner).unwrap();
+            assert!(
+                scanned2
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+                "{label} chunk2: missing Secret: {:?}",
+                scanned2.findings
+            );
+            assert!(
+                scanned2
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "192.168.1.10"),
+                "{label} chunk2: missing IP: {:?}",
+                scanned2.findings
+            );
+            assert!(
+                scanned2
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "corp-vault.example"),
+                "{label} chunk2: missing custom infra: {:?}",
+                scanned2.findings
+            );
+        }
+
+        // (b) >2 MiB UTF-8 file on extensionless `notes` with [0xFF, 0xFE] or \x00 at overlap_start.
+        let overlap_start = SCAN_CHUNK_BYTES - SCAN_OVERLAP_BYTES;
+        for (label, marker) in [("bom_at_overlap", &[0xFFu8, 0xFE][..]), ("nul_at_overlap", &[0x00u8][..])] {
+            let mut content = vec![b'a'; overlap_start];
+            content.extend_from_slice(marker);
+            content.resize(SCAN_CHUNK_BYTES + 64, b'b');
+            content.extend_from_slice(
+                format!("\ndb_password = \"{secret_val}\"\n192.168.1.10\n").as_bytes(),
+            );
+            let file_path = dir.path().join(format!("{label}.bin"));
+            std::fs::write(&file_path, &content).unwrap();
+            let scanned = scan_file_streaming(&file_path, "notes", &scanner).unwrap();
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+                "{label}: chunk-2 Secret bypassed scanner: {:?}",
+                scanned.findings
+            );
+            assert!(
+                scanned
+                    .findings
+                    .iter()
+                    .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "192.168.1.10"),
+                "{label}: chunk-2 PrivateInfra bypassed scanner: {:?}",
+                scanned.findings
+            );
+        }
     }
 }

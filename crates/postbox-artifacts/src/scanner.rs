@@ -2,14 +2,14 @@
 //! - `Secret` (non-overridable): refuses all publishes even with `private: true` and `allow_infra: true`.
 //! - `PrivateInfra` (`outside-reference`): refuses public publish unless `private: true` or `allow_infra: true`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::ArtifactError;
-use crate::encoding::{Encoding, ascii_part, decode_utf16, detect};
+use crate::encoding::{Encoding, ascii_part, decode_utf16, detect, raw_text_for_scan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -361,7 +361,7 @@ const MAX_CUSTOM_REGEX_CACHE_ENTRIES: usize = 512;
 /// Maximum findings emitted per tier (`Secret` or `PrivateInfra`) in one `scan` call (H-1).
 pub const MAX_SCAN_FINDINGS_PER_TIER: usize = 200;
 /// Monotonic version of built-in scanner rules for scan-result cache keys (H4).
-pub const SCANNER_RULE_VERSION: u32 = 1;
+pub const SCANNER_RULE_VERSION: u32 = 2;
 
 struct CachedCustomRegex {
     regex: Regex,
@@ -556,68 +556,132 @@ impl PublishScanner {
         scan
     }
 
-    fn scan_bytes_for_path(&self, path: &str, head: &[u8]) -> FileScan {
-        let unit = match detect(head) {
-            Encoding::Utf8 => {
-                let text = String::from_utf8_lossy(head).into_owned();
-                return FileScan {
-                    findings: self.scan(&text),
-                    text: Some(text),
-                };
-            }
-            Encoding::SingleByte => {
-                return FileScan {
-                    findings: self.scan(&String::from_utf8_lossy(head)),
-                    text: None,
-                };
-            }
-            Encoding::Binary => {
-                if is_text_typed_path(path) {
-                    let sanitized: Vec<u8> = head
-                        .iter()
-                        .map(|&b| if b == 0 { b' ' } else { b })
-                        .collect();
-                    let text = String::from_utf8_lossy(&sanitized);
-                    return FileScan {
+    /// Scan one streaming chunk (chunk 2+) using `initial_encoding` detected from chunk 1.
+    /// Avoids synthetic BOM prepending and prevents chunk-boundary NUL or BOM bytes from
+    /// downgrading UTF-8 or single-byte streams to `Encoding::Binary`.
+    pub fn scan_file_chunk(
+        &self,
+        path: &str,
+        chunk: &[u8],
+        initial_encoding: Encoding,
+    ) -> FileScan {
+        let mut scan = match initial_encoding {
+            Encoding::Utf16Le => self.scan_utf16_and_raw(chunk, u16::from_le_bytes),
+            Encoding::Utf16Be => self.scan_utf16_and_raw(chunk, u16::from_be_bytes),
+            Encoding::Utf8 | Encoding::SingleByte => match detect(chunk) {
+                Encoding::Utf16Le => self.scan_utf16_and_raw(chunk, u16::from_le_bytes),
+                Encoding::Utf16Be => self.scan_utf16_and_raw(chunk, u16::from_be_bytes),
+                Encoding::Utf8 | Encoding::SingleByte | Encoding::Binary => {
+                    let text = raw_text_for_scan(chunk);
+                    FileScan {
                         findings: self.scan(&text),
                         text: None,
-                    };
-                }
-                return FileScan {
-                    findings: scan_tokens(&ascii_part(head)),
-                    text: None,
-                };
-            }
-            Encoding::Utf16Le => u16::from_le_bytes,
-            Encoding::Utf16Be => u16::from_be_bytes,
-        };
-        // Two bytes can look like the mark of UTF-16 by chance, so read the bytes as they are too.
-        let mut findings = scan_tokens(&ascii_part(head));
-        let (text, clean) = decode_utf16(head, unit);
-        findings.extend(if clean {
-            self.scan(&text)
-        } else if is_text_typed_path(path) {
-            // H1: Scan the already-decoded UTF-16 text (replacing non-whitespace ASCII control
-            // chars with spaces) instead of NUL-replacing raw UTF-16 bytes.
-            let sanitized: String = text
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r') {
-                        ' '
-                    } else {
-                        c
                     }
-                })
-                .collect();
-            self.scan(&sanitized)
+                }
+            },
+            Encoding::Binary => self.scan_bytes_for_path(path, chunk),
+        };
+        scan.text = None;
+        for finding in &mut scan.findings {
+            finding.file = Some(path.to_string());
+        }
+        scan
+    }
+
+    fn scan_utf16_and_raw(&self, bytes: &[u8], unit: fn([u8; 2]) -> u16) -> FileScan {
+        // Drop the temporary raw buffer before decoding UTF-16 so peak extra RAM stays bounded.
+        let raw_findings = {
+            let raw = raw_text_for_scan(bytes);
+            self.scan(&raw)
+        };
+        let (text, clean) = decode_utf16(bytes, unit);
+        let utf16_findings = if clean {
+            self.scan(&text)
         } else {
-            scan_tokens(&text)
-        });
+            let sanitized = sanitize_control_chars(&text);
+            self.scan(&sanitized)
+        };
+        let findings = merge_capped_findings(utf16_findings, raw_findings);
         FileScan {
             findings,
             text: clean.then_some(text),
         }
     }
+
+    fn scan_bytes_for_path(&self, path: &str, head: &[u8]) -> FileScan {
+        match detect(head) {
+            Encoding::Utf8 => {
+                let text = String::from_utf8_lossy(head).into_owned();
+                FileScan {
+                    findings: self.scan(&text),
+                    text: Some(text),
+                }
+            }
+            Encoding::SingleByte => FileScan {
+                findings: self.scan(&String::from_utf8_lossy(head)),
+                text: None,
+            },
+            Encoding::Binary => {
+                if is_text_typed_path(path) {
+                    let text = raw_text_for_scan(head);
+                    FileScan {
+                        findings: self.scan(&text),
+                        text: None,
+                    }
+                } else {
+                    FileScan {
+                        findings: scan_tokens(&ascii_part(head)),
+                        text: None,
+                    }
+                }
+            }
+            Encoding::Utf16Le => self.scan_utf16_and_raw(head, u16::from_le_bytes),
+            Encoding::Utf16Be => self.scan_utf16_and_raw(head, u16::from_be_bytes),
+        }
+    }
+}
+
+fn sanitize_control_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn merge_capped_findings(
+    primary: Vec<ScanFinding>,
+    secondary: Vec<ScanFinding>,
+) -> Vec<ScanFinding> {
+    let mut merged =
+        Vec::with_capacity((primary.len() + secondary.len()).min(MAX_SCAN_FINDINGS_PER_TIER * 2));
+    let mut secret_count = 0usize;
+    let mut infra_count = 0usize;
+    let mut seen: HashSet<(u8, usize, String, String)> = HashSet::new();
+    for finding in primary.into_iter().chain(secondary) {
+        let (tier_tag, count) = match finding.tier {
+            FindingTier::Secret => (0u8, &mut secret_count),
+            FindingTier::PrivateInfra => (1u8, &mut infra_count),
+        };
+        if *count >= MAX_SCAN_FINDINGS_PER_TIER {
+            continue;
+        }
+        let key = (
+            tier_tag,
+            finding.line,
+            finding.rule.clone(),
+            finding.snippet.clone(),
+        );
+        if seen.insert(key) {
+            *count += 1;
+            merged.push(finding);
+        }
+    }
+    merged
 }
 
 /// True when `path` has a text, markup, script, or config filename/extension that must never
@@ -1275,5 +1339,121 @@ mod tests {
         assert_eq!(redact_secret("123456789"), "1234...89");
         let huge_secret = format!("abcd{}yz", "x".repeat(16_384));
         assert_eq!(redact_secret(&huge_secret), "abcd...yz");
+    }
+
+    #[test]
+    fn f2_2_blocks_utf16_bom_and_mixed_prefix_scanner_bypass() {
+        let scanner = PublishScanner::new(&[r"\bcorp-vault\.example\b".to_string()]).unwrap();
+        let secret_val = format!("{}{}", "Sup3rS3c", "ret99");
+        let accented_val = format!("{}{}", "caf\u{e9}12", "345");
+        let shell_val = format!("{}{}{}", "correct.", "horse.", "battery");
+
+        let body = format!(
+            "db_password = \"{secret_val}\"\n192.168.1.10\ndb.internal\n/home/alice/creds\ncorp-vault.example\ndb_password = \"{accented_val}\"\n"
+        );
+
+        for (label, bom) in [("le", [0xFFu8, 0xFE]), ("be", [0xFEu8, 0xFF])] {
+            let mut bytes = Vec::with_capacity(2 + body.len());
+            bytes.extend_from_slice(&bom);
+            bytes.extend_from_slice(body.as_bytes());
+
+            for path in ["secrets.env", "index.html", "notes", "data.bin"] {
+                let scanned = scanner.scan_file(path, &bytes);
+                let secret_lines: Vec<usize> = scanned
+                    .findings
+                    .iter()
+                    .filter(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment")
+                    .map(|f| f.line)
+                    .collect();
+                assert!(
+                    secret_lines.contains(&1) && secret_lines.contains(&6),
+                    "{label}/{path}: missing secret-assignment on lines 1 and 6: {:?}",
+                    scanned.findings
+                );
+                let infra_snippets: Vec<&str> = scanned
+                    .findings
+                    .iter()
+                    .filter(|f| f.tier == FindingTier::PrivateInfra)
+                    .map(|f| f.snippet.as_str())
+                    .collect();
+                for expected in ["192.168.1.10", "db.internal", "/home/alice/creds", "corp-vault.example"] {
+                    assert!(
+                        infra_snippets.contains(&expected),
+                        "{label}/{path}: missing PrivateInfra `{expected}` in {infra_snippets:?}"
+                    );
+                }
+            }
+        }
+
+        // Double fake BOM before a shell assignment must still anchor `shell_assignment`.
+        let mut double_bom = vec![0xFFu8, 0xFE, 0xFF, 0xFE];
+        double_bom.extend_from_slice(format!("DB_PASSWORD={shell_val};").as_bytes());
+        let db_scan = scanner.scan_file(".env", &double_bom);
+        assert!(
+            db_scan
+                .findings
+                .iter()
+                .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+            "double fake BOM must not bypass shell_assignment: {:?}",
+            db_scan.findings
+        );
+
+        // BOM-less UTF-16LE prefix followed by raw UTF-8 secret and private IP.
+        let mut mixed = b"a\0".repeat(2048);
+        mixed.extend_from_slice(
+            format!("\ndb_password = \"{secret_val}\"\n192.168.1.10\n").as_bytes(),
+        );
+        let mixed_scan = scanner.scan_file("notes", &mixed);
+        assert!(
+            mixed_scan
+                .findings
+                .iter()
+                .any(|f| f.tier == FindingTier::Secret && f.rule == "secret-assignment"),
+            "BOM-less UTF-16 prefix + raw UTF-8 secret bypassed scanner: {:?}",
+            mixed_scan.findings
+        );
+        assert!(
+            mixed_scan
+                .findings
+                .iter()
+                .any(|f| f.tier == FindingTier::PrivateInfra && f.snippet == "192.168.1.10"),
+            "BOM-less UTF-16 prefix + raw UTF-8 IP bypassed scanner: {:?}",
+            mixed_scan.findings
+        );
+
+        // 32x `.` flood under fake BOM caps PrivateInfra at 200 without masking a Secret.
+        let dot_patterns: Vec<String> = (0..32).map(|_| ".".to_string()).collect();
+        let flood_scanner = PublishScanner::new(&dot_patterns).unwrap();
+        let mut flooded = vec![0xFFu8, 0xFE];
+        flooded.extend_from_slice("x".repeat(4096).as_bytes());
+        flooded.extend_from_slice(format!("\ndb_password = \"{secret_val}\"\n").as_bytes());
+        let flood_scan = flood_scanner.scan_file("notes", &flooded);
+        let infra_count = flood_scan
+            .findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::PrivateInfra)
+            .count();
+        let secret_count = flood_scan
+            .findings
+            .iter()
+            .filter(|f| f.tier == FindingTier::Secret)
+            .count();
+        assert!(
+            infra_count <= MAX_SCAN_FINDINGS_PER_TIER,
+            "fake-BOM PrivateInfra findings must stay <= {MAX_SCAN_FINDINGS_PER_TIER}, got {infra_count}"
+        );
+        assert!(
+            secret_count >= 1,
+            "fake-BOM PrivateInfra flood must never mask a Secret"
+        );
+
+        // Genuine binary keeps zero PrivateInfra warnings.
+        let binary = b"\0\x01\xff /home/builder/src 192.168.7.7 password=abcdefghij \0";
+        let bin_scan = scanner.scan_file("tool.bin", binary);
+        assert!(
+            bin_scan.findings.is_empty(),
+            "genuine binary tool.bin must have zero findings: {:?}",
+            bin_scan.findings
+        );
     }
 }

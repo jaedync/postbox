@@ -12,17 +12,21 @@ use crate::exif::strip_jpeg_exif;
 use crate::media::is_safe_data_image;
 use crate::{ArtifactError, ArtifactKind};
 
+fn push_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#39;"),
+        _ => out.push(ch),
+    }
+}
+
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
     for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
+        push_escaped_char(&mut out, ch);
     }
     out
 }
@@ -49,7 +53,8 @@ fn is_safe_link_url(url: &str) -> bool {
 }
 
 fn is_safe_image_url(url: &str) -> bool {
-    is_safe_data_image(url) || is_safe_link_url(url)
+    is_safe_data_image(url)
+        || (!url.trim().to_ascii_lowercase().starts_with("mailto:") && is_safe_link_url(url))
 }
 
 /// Files that relative targets of a Markdown document can name.
@@ -64,100 +69,373 @@ impl<'a> MarkdownFiles<'a> {
         Self { base_url, by_path }
     }
 
-    /// URL (escaped for an attribute) and viewer of a target in escaped source text.
-    fn resolve(&self, escaped_target: &str) -> Option<(String, Viewer)> {
-        let target = decode_html_entities(escaped_target);
-        let (path, suffix) = resolve_link(&target, &self.by_path)?;
+    /// URL (escaped for an attribute) and viewer of a raw target.
+    fn resolve(&self, raw_target: &str) -> Option<(String, Viewer)> {
+        if raw_target.chars().any(char::is_control) {
+            return None;
+        }
+        let (path, suffix) = resolve_link(raw_target, &self.by_path)?;
         let url = format!("{}{}{}", self.base_url, encode_path(&path), suffix);
         Some((escape_html(&url), viewer_for(&path)))
     }
 
-    fn image(&self, alt: &str, target: &str) -> Option<String> {
-        let (url, viewer) = self.resolve(target)?;
+    fn image(&self, raw_alt: &str, raw_target: &str, allow_links: bool) -> Option<String> {
+        let (url, viewer) = self.resolve(raw_target)?;
+        let escaped_alt = escape_html(raw_alt);
         Some(match viewer {
             Viewer::Video => {
-                format!(r#"<video src="{url}" title="{alt}" controls playsinline preload="metadata"></video>"#)
+                format!(
+                    r#"<video src="{url}" title="{escaped_alt}" controls playsinline preload="metadata"></video>"#
+                )
             }
             Viewer::Audio => {
-                format!(r#"<audio src="{url}" title="{alt}" controls preload="metadata"></audio>"#)
+                format!(
+                    r#"<audio src="{url}" title="{escaped_alt}" controls preload="metadata"></audio>"#
+                )
             }
-            Viewer::Image => format!(r#"<img src="{url}" alt="{alt}" loading="lazy">"#),
+            Viewer::Image => format!(r#"<img src="{url}" alt="{escaped_alt}" loading="lazy">"#),
             _ => {
-                let label = if alt.is_empty() { target } else { alt };
-                format!(r#"<a href="{url}" rel="noopener noreferrer">{label}</a>"#)
+                let label = if raw_alt.is_empty() {
+                    escape_html(raw_target)
+                } else {
+                    escaped_alt
+                };
+                if allow_links {
+                    format!(r#"<a href="{url}" rel="noopener noreferrer">{label}</a>"#)
+                } else {
+                    label
+                }
             }
         })
     }
 }
 
-fn render_inline_safe(raw: &str, files: Option<&MarkdownFiles<'_>>) -> String {
-    // First escape every raw HTML character so raw `<script>` / `on*` cannot execute.
-    let mut text = escape_html(raw);
+const MAX_INLINE_DEPTH: usize = 8;
 
-    // Protect inline code spans with placeholders before formatting emphasis/links.
-    static CODE_RE: OnceLock<Regex> = OnceLock::new();
-    let code_re = CODE_RE.get_or_init(|| Regex::new(r"`([^`]+)`").expect("valid regex"));
-    let mut code_spans: Vec<String> = Vec::new();
-    text = code_re
-        .replace_all(&text, |caps: &regex::Captures| {
-            let idx = code_spans.len();
-            code_spans.push(format!("<code>{}</code>", &caps[1]));
-            format!("\x00CODE{idx}\x00")
-        })
-        .into_owned();
+#[derive(Clone, Copy)]
+struct BracketSpan {
+    close_bracket: usize,
+    url_end: usize,
+    is_image: bool,
+}
 
-    // Images: ![alt](url)
-    static IMG_RE: OnceLock<Regex> = OnceLock::new();
-    let img_re =
-        IMG_RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\(([^)\s]+)\)").expect("valid regex"));
-    text = img_re
-        .replace_all(&text, |caps: &regex::Captures| {
-            let alt = &caps[1];
-            let url = &caps[2];
-            if let Some(html) = files.and_then(|f| f.image(alt, url)) {
-                html
-            } else if is_safe_image_url(url) {
-                format!(r#"<img src="{url}" alt="{alt}" loading="lazy">"#)
+enum UrlScan {
+    Found(usize),
+    Whitespace(usize),
+    NoCloseParen,
+}
+
+#[derive(Clone, Copy)]
+enum InlineDelim {
+    Bold,
+    Italic,
+    Strike,
+}
+
+fn scan_url_end(raw: &str, open_paren: usize) -> UrlScan {
+    let url_start = open_paren + 1;
+    for (rel, ch) in raw[url_start..].char_indices() {
+        if ch == ')' {
+            return if rel > 0 {
+                UrlScan::Found(url_start + rel)
             } else {
-                alt.to_string()
-            }
-        })
-        .into_owned();
-
-    // Links: [label](url)
-    static LINK_RE: OnceLock<Regex> = OnceLock::new();
-    let link_re =
-        LINK_RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]\(([^)\s]+)\)").expect("valid regex"));
-    text = link_re
-        .replace_all(&text, |caps: &regex::Captures| {
-            let label = &caps[1];
-            let url = &caps[2];
-            if let Some((own, _)) = files.and_then(|f| f.resolve(url)) {
-                format!(r#"<a href="{own}" rel="noopener noreferrer">{label}</a>"#)
-            } else if is_safe_link_url(url) {
-                format!(r#"<a href="{url}" rel="noopener noreferrer">{label}</a>"#)
-            } else {
-                label.to_string()
-            }
-        })
-        .into_owned();
-
-    // Bold, italic, strikethrough.
-    static BOLD_RE: OnceLock<Regex> = OnceLock::new();
-    static ITALIC_RE: OnceLock<Regex> = OnceLock::new();
-    static STRIKE_RE: OnceLock<Regex> = OnceLock::new();
-    let bold_re = BOLD_RE.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").expect("valid regex"));
-    let italic_re = ITALIC_RE.get_or_init(|| Regex::new(r"\*([^*]+)\*").expect("valid regex"));
-    let strike_re = STRIKE_RE.get_or_init(|| Regex::new(r"~~([^~]+)~~").expect("valid regex"));
-
-    text = bold_re.replace_all(&text, "<strong>$1</strong>").into_owned();
-    text = italic_re.replace_all(&text, "<em>$1</em>").into_owned();
-    text = strike_re.replace_all(&text, "<del>$1</del>").into_owned();
-
-    for (idx, html) in code_spans.into_iter().enumerate() {
-        text = text.replace(&format!("\x00CODE{idx}\x00"), &html);
+                UrlScan::Whitespace(url_start)
+            };
+        }
+        if ch.is_whitespace() {
+            return UrlScan::Whitespace(url_start + rel);
+        }
     }
-    text
+    UrlScan::NoCloseParen
+}
+
+/// Linear-time pre-indexer of `[label](url)` and `![alt](url)` spans.
+/// Skips inline code spans and consumes full URLs so `[` inside a URL cannot open a link.
+fn preindex_brackets(raw: &str) -> HashMap<usize, BracketSpan> {
+    if !raw.contains("](") {
+        return HashMap::new();
+    }
+    let bytes = raw.as_bytes();
+    let mut brackets = HashMap::new();
+    let mut open_stack: Vec<(usize, bool)> = Vec::new();
+    let mut no_more_backtick = false;
+    let mut bad_url_until = 0usize;
+    let mut p = 0usize;
+
+    while p < bytes.len() {
+        match bytes[p] {
+            b'`' if !no_more_backtick => match raw[p + 1..].find('`') {
+                Some(rel) if rel > 0 => p += rel + 2,
+                Some(_) => p += 1,
+                None => {
+                    no_more_backtick = true;
+                    p += 1;
+                }
+            },
+            b'!' if bytes.get(p + 1) == Some(&b'[') => {
+                open_stack.push((p, true));
+                p += 2;
+            }
+            b'[' => {
+                open_stack.push((p, false));
+                p += 1;
+            }
+            b']' => {
+                if let Some((open_pos, is_image)) = open_stack.pop() {
+                    let content_start = open_pos + if is_image { 2 } else { 1 };
+                    let has_paren = bytes.get(p + 1) == Some(&b'(');
+                    if (is_image || p > content_start) && has_paren && p + 1 >= bad_url_until {
+                        match scan_url_end(raw, p + 1) {
+                            UrlScan::Found(url_end) => {
+                                brackets.insert(
+                                    open_pos,
+                                    BracketSpan {
+                                        close_bracket: p,
+                                        url_end,
+                                        is_image,
+                                    },
+                                );
+                                p = url_end + 1;
+                                continue;
+                            }
+                            UrlScan::Whitespace(ws_pos) => {
+                                bad_url_until = ws_pos;
+                            }
+                            UrlScan::NoCloseParen => break,
+                        }
+                    }
+                }
+                p += 1;
+            }
+            _ => p += 1,
+        }
+    }
+    brackets
+}
+
+struct InlineParser<'a> {
+    raw: &'a str,
+    files: Option<&'a MarkdownFiles<'a>>,
+    brackets: HashMap<usize, BracketSpan>,
+    last_backtick: Option<usize>,
+}
+
+impl<'a> InlineParser<'a> {
+    fn new(raw: &'a str, files: Option<&'a MarkdownFiles<'a>>) -> Self {
+        Self {
+            raw,
+            files,
+            brackets: preindex_brackets(raw),
+            last_backtick: raw.rfind('`'),
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::with_capacity(self.raw.len() + 16);
+        self.render_slice(0, self.raw.len(), 0, true, &mut out);
+        out
+    }
+
+    fn find_closing_delim(
+        &self,
+        delim: InlineDelim,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        let bytes = self.raw.as_bytes();
+        let mut j = start;
+        while j < end {
+            if bytes[j] == b'`'
+                && self.last_backtick.is_some_and(|lb| lb > j)
+                && let Some(rel) = self.raw[j + 1..end].find('`')
+            {
+                j += if rel > 0 { rel + 2 } else { 1 };
+                continue;
+            }
+            if let Some(span) = self.brackets.get(&j)
+                && span.url_end < end
+            {
+                j = span.url_end + 1;
+                continue;
+            }
+            match delim {
+                InlineDelim::Bold if bytes[j] == b'*' => {
+                    let run = bytes[j..end].iter().take_while(|&&b| b == b'*').count();
+                    if run >= 2 && j + run - 2 > start {
+                        return Some((j + run - 2, j + run));
+                    }
+                    j += run;
+                }
+                InlineDelim::Italic if bytes[j] == b'*' => {
+                    let run = bytes[j..end].iter().take_while(|&&b| b == b'*').count();
+                    if (run == 1 || run >= 3) && j + run - 1 > start {
+                        return Some((j + run - 1, j + run));
+                    }
+                    j += run;
+                }
+                InlineDelim::Strike if bytes[j] == b'~' => {
+                    let run = bytes[j..end].iter().take_while(|&&b| b == b'~').count();
+                    if run >= 2 && j + run - 2 > start {
+                        return Some((j + run - 2, j + run));
+                    }
+                    j += run;
+                }
+                _ => j += 1,
+            }
+        }
+        None
+    }
+
+    fn emit_bracket_span(
+        &self,
+        open_pos: usize,
+        span: BracketSpan,
+        depth: usize,
+        allow_links: bool,
+        out: &mut String,
+    ) -> bool {
+        let raw_url = &self.raw[span.close_bracket + 2..span.url_end];
+        if span.is_image {
+            let raw_alt = &self.raw[open_pos + 2..span.close_bracket];
+            if let Some(html) = self.files.and_then(|f| f.image(raw_alt, raw_url, allow_links)) {
+                out.push_str(&html);
+            } else if is_safe_image_url(raw_url) {
+                let safe_url = escape_html(raw_url.trim());
+                let safe_alt = escape_html(raw_alt);
+                out.push_str(&format!(
+                    r#"<img src="{safe_url}" alt="{safe_alt}" loading="lazy">"#
+                ));
+            } else {
+                out.push_str(&escape_html(raw_alt));
+            }
+            return true;
+        }
+        if !allow_links {
+            return false;
+        }
+        let label_start = open_pos + 1;
+        let label_end = span.close_bracket;
+        let safe_url = self
+            .files
+            .and_then(|f| f.resolve(raw_url))
+            .map(|(u, _)| u)
+            .or_else(|| is_safe_link_url(raw_url).then(|| escape_html(raw_url.trim())));
+        if let Some(url) = safe_url {
+            out.push_str(&format!(r#"<a href="{url}" rel="noopener noreferrer">"#));
+            self.render_slice(label_start, label_end, depth + 1, false, out);
+            out.push_str("</a>");
+        } else {
+            self.render_slice(label_start, label_end, depth + 1, allow_links, out);
+        }
+        true
+    }
+
+    fn render_slice(
+        &self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        allow_links: bool,
+        out: &mut String,
+    ) {
+        if depth >= MAX_INLINE_DEPTH {
+            out.push_str(&escape_html(&self.raw[start..end]));
+            return;
+        }
+        let bytes = self.raw.as_bytes();
+        let (mut no_backtick, mut no_bold, mut no_italic, mut no_strike) =
+            (false, false, false, false);
+        let mut i = start;
+
+        while i < end {
+            if bytes[i] == b'`' && !no_backtick {
+                if self.last_backtick.is_some_and(|lb| lb > i)
+                    && let Some(rel) = self.raw[i + 1..end].find('`')
+                {
+                    if rel > 0 {
+                        out.push_str("<code>");
+                        out.push_str(&escape_html(&self.raw[i + 1..i + 1 + rel]));
+                        out.push_str("</code>");
+                        i += rel + 2;
+                        continue;
+                    }
+                } else {
+                    no_backtick = true;
+                }
+            }
+
+            if let Some(&span) = self.brackets.get(&i)
+                && span.url_end < end
+                && self.emit_bracket_span(i, span, depth, allow_links, out)
+            {
+                i = span.url_end + 1;
+                continue;
+            }
+
+            if bytes[i] == b'*' {
+                let run = bytes[i..end].iter().take_while(|&&b| b == b'*').count();
+                if run > 3 {
+                    let literal = run - 3;
+                    out.push_str(&self.raw[i..i + literal]);
+                    i += literal;
+                }
+                let rem = bytes[i..end].iter().take_while(|&&b| b == b'*').count();
+                if !no_bold && rem >= 2 {
+                    if let Some((content_end, next_i)) =
+                        self.find_closing_delim(InlineDelim::Bold, i + 2, end)
+                    {
+                        out.push_str("<strong>");
+                        self.render_slice(i + 2, content_end, depth + 1, allow_links, out);
+                        out.push_str("</strong>");
+                        i = next_i;
+                        continue;
+                    }
+                    no_bold = true;
+                }
+                if !no_italic && rem == 1 {
+                    if let Some((content_end, next_i)) =
+                        self.find_closing_delim(InlineDelim::Italic, i + 1, end)
+                    {
+                        out.push_str("<em>");
+                        self.render_slice(i + 1, content_end, depth + 1, allow_links, out);
+                        out.push_str("</em>");
+                        i = next_i;
+                        continue;
+                    }
+                    no_italic = true;
+                }
+            }
+
+            if bytes[i] == b'~' {
+                let run = bytes[i..end].iter().take_while(|&&b| b == b'~').count();
+                if run > 2 {
+                    let literal = run - 2;
+                    out.push_str(&self.raw[i..i + literal]);
+                    i += literal;
+                }
+                if !no_strike && self.raw[i..end].starts_with("~~") {
+                    if let Some((content_end, next_i)) =
+                        self.find_closing_delim(InlineDelim::Strike, i + 2, end)
+                    {
+                        out.push_str("<del>");
+                        self.render_slice(i + 2, content_end, depth + 1, allow_links, out);
+                        out.push_str("</del>");
+                        i = next_i;
+                        continue;
+                    }
+                    no_strike = true;
+                }
+            }
+
+            let ch = self.raw[i..end].chars().next().unwrap_or('\0');
+            push_escaped_char(out, ch);
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn render_inline_safe(raw: &str, files: Option<&MarkdownFiles<'_>>) -> String {
+    InlineParser::new(raw, files).render()
 }
 
 /// Render Markdown into safe HTML, escaping all raw HTML and blocking unsafe URL schemes.
@@ -1290,5 +1568,246 @@ Hello **world** and `code`.
         assert!(!proto_rel.contains("<img"), "proto_rel: {proto_rel}");
         let san_proto = sanitize_html(r#"<a href="/\evil.example/x">x</a><a href="//evil.example/y">y</a>"#);
         assert!(!san_proto.contains("href="), "san_proto: {san_proto}");
+    }
+
+    fn assert_safe_inline_dom(html: &str, allowed_tags: &[&str], allowed_attrs: &[&str]) {
+        use scraper::{ElementRef, Html};
+
+        let lower = html.to_ascii_lowercase();
+        assert!(
+            !lower.contains("<html") && !lower.contains("<body"),
+            "rendered inline HTML must not emit document wrapper tags: {html}"
+        );
+
+        let frag = Html::parse_fragment(html);
+        for el in frag.tree.nodes().filter_map(ElementRef::wrap) {
+            let tag = el.value().name();
+            if matches!(tag, "html" | "body") && el.value().attrs().next().is_none() {
+                continue;
+            }
+            assert!(
+                allowed_tags.contains(&tag),
+                "unexpected tag <{tag}> in rendered HTML: {html}"
+            );
+            if tag == "a" {
+                let mut parent = el.parent();
+                while let Some(node) = parent {
+                    if let Some(pel) = ElementRef::wrap(node) {
+                        assert_ne!(pel.value().name(), "a", "nested <a> detected in: {html}");
+                    }
+                    parent = node.parent();
+                }
+            }
+            for (attr, val) in el.value().attrs() {
+                let attr_lower = attr.to_ascii_lowercase();
+                assert!(
+                    !attr_lower.starts_with("on") && attr_lower != "style",
+                    "dangerous attribute {attr:?} in: {html}"
+                );
+                assert!(
+                    allowed_attrs.contains(&attr),
+                    "unexpected attribute {attr:?} on <{tag}> in: {html}"
+                );
+                if attr == "href" {
+                    assert!(is_safe_link_url(val), "unsafe href {val:?} in: {html}");
+                }
+                if attr == "src" {
+                    assert!(is_safe_image_url(val), "unsafe src {val:?} in: {html}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f1_1_blocks_multipass_image_link_attribute_breakout_xss() {
+        for payload in [
+            "![a](x/[)](onerror=alert(1)//)",
+            "![a](x/[)](/onerror=alert(document.domain)//)",
+            "![a](x/[)](/style=position:fixed;inset:0//)",
+        ] {
+            let html = render_markdown_safe(payload);
+            assert!(
+                html.contains(r#"<img src="x/[" alt="a" loading="lazy">"#),
+                "expected safe img for {payload:?}, got: {html}"
+            );
+            assert_safe_inline_dom(&html, &["p", "img"], &["src", "alt", "loading"]);
+        }
+    }
+
+    #[test]
+    fn f1_2_blocks_markdown_files_suffix_breakout_nested_links_and_control_chars() {
+        let file = |path: &str| BundleFile {
+            path: path.into(),
+            sha256: "0".repeat(64),
+            size: 1,
+            mime: String::new(),
+        };
+        let stored = [file("img/a.png"), file("d/x y.csv")];
+        let files = MarkdownFiles::new("/a/CAP/", &stored);
+
+        let md = "![a](img/a.png?[)](/onerror=alert(1)//) [![doc](d/x%20y.csv)](https://example.org)";
+        let html = render_markdown_with_files(md, &files);
+        assert!(
+            html.contains(r#"<img src="/a/CAP/img/a.png?[" alt="a" loading="lazy">"#),
+            "expected safe file img, got: {html}"
+        );
+        assert!(
+            html.contains(r#"<a href="https://example.org" rel="noopener noreferrer">doc</a>"#),
+            "expected outer link without nested <a>, got: {html}"
+        );
+        assert_safe_inline_dom(
+            &html,
+            &["p", "img", "a"],
+            &["src", "alt", "loading", "href", "rel"],
+        );
+
+        let ctrl = render_markdown_with_files(
+            "![a](img/a.png?\x07) [b](d/x%20y.csv#\x07)",
+            &files,
+        );
+        assert!(!ctrl.contains("<img"), "control char suffix must reject img: {ctrl}");
+        assert!(!ctrl.contains("<a "), "control char suffix must reject link: {ctrl}");
+    }
+
+    #[test]
+    fn f1_3_preserves_emphasis_markers_inside_attributes_without_tag_injection() {
+        use scraper::{ElementRef, Html};
+
+        let md = "![a*](x) [b](https://example.org/*) ![A **b**](./img/a.png) [c](https://example.org/a~~b) ~~d~~";
+        let html = render_markdown_safe(md);
+        assert_safe_inline_dom(
+            &html,
+            &["p", "img", "a", "del"],
+            &["src", "alt", "loading", "href", "rel"],
+        );
+
+        let frag = Html::parse_fragment(&html);
+        let imgs: Vec<(Option<&str>, Option<&str>)> = frag
+            .tree
+            .nodes()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name() == "img")
+            .map(|e| (e.value().attr("src"), e.value().attr("alt")))
+            .collect();
+        assert_eq!(imgs, vec![(Some("x"), Some("a*")), (Some("./img/a.png"), Some("A **b**"))]);
+
+        let links: Vec<Option<&str>> = frag
+            .tree
+            .nodes()
+            .filter_map(ElementRef::wrap)
+            .filter(|e| e.value().name() == "a")
+            .map(|e| e.value().attr("href"))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                Some("https://example.org/*"),
+                Some("https://example.org/a~~b"),
+            ]
+        );
+        assert!(html.contains("<del>d</del>"), "expected <del>d</del>: {html}");
+    }
+
+    #[test]
+    fn f1_4_eliminates_placeholder_collision_and_billion_laughs_dos() {
+        use scraper::{ElementRef, Html};
+
+        let collision = render_markdown_safe("![\x00CODE0\x00](https://example.org/a.png) `x`");
+        assert!(
+            collision.contains("alt=\"\x00CODE0\x00\""),
+            "placeholder leaked into raw alt attribute: {collision}"
+        );
+        assert!(
+            collision.contains("<code>x</code>"),
+            "expected standalone code span: {collision}"
+        );
+        assert_safe_inline_dom(
+            &collision,
+            &["p", "img", "code"],
+            &["src", "alt", "loading"],
+        );
+        let frag = Html::parse_fragment(&collision);
+        let alt = frag
+            .tree
+            .nodes()
+            .filter_map(ElementRef::wrap)
+            .find(|e| e.value().name() == "img")
+            .and_then(|e| e.value().attr("alt"));
+        // HTML5 attribute parsing maps U+0000 to U+FFFD; no <code> tag may appear in alt.
+        assert_eq!(
+            alt,
+            Some("\u{fffd}CODE0\u{fffd}"),
+            "unexpected parsed alt in DOM: {collision}"
+        );
+
+        const SPANS: usize = 25;
+        let mut parts = Vec::with_capacity(SPANS);
+        for i in 1..SPANS {
+            parts.push(format!("`\x00CODE{i}\x00\x00CODE{i}\x00`"));
+        }
+        parts.push("`A`".to_string());
+        let payload = parts.join(" ");
+        let html = render_markdown_safe(&payload);
+        assert!(
+            html.len() < 4096,
+            "billion-laughs expanded to {} bytes",
+            html.len()
+        );
+        assert!(!html.contains("<code><code>"), "nested <code> expansion: {html}");
+    }
+
+    #[test]
+    fn f1_5_dom_fuzz_linear_stress_and_image_mailto_block() {
+        let tokens = [
+            "[",
+            "]",
+            "![",
+            "(",
+            ")",
+            "*",
+            "**",
+            "~~",
+            "`",
+            "\x00CODE0\x00",
+            "/onerror=alert(1)//",
+            "/style=color:red//",
+            "\"",
+            "'",
+            "<script>",
+            "javascript:alert(1)",
+            "mailto:a@b.example",
+            "https://example.org/a",
+            "x",
+            " ",
+        ];
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        for _ in 0..200 {
+            let mut md = String::new();
+            for _ in 0..16 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                md.push_str(tokens[(seed as usize) % tokens.len()]);
+            }
+            let html = render_markdown_safe(&md);
+            assert_safe_inline_dom(
+                &html,
+                &["p", "strong", "em", "del", "code", "a", "img"],
+                &["href", "rel", "src", "alt", "loading"],
+            );
+        }
+
+        let brackets = format!("{}{}", "[".repeat(20_000), "](".repeat(20_000));
+        let rendered_brackets = render_markdown_safe(&brackets);
+        assert!(!rendered_brackets.contains("<a "), "unclosed brackets emitted link");
+        assert!(rendered_brackets.len() >= 60_000);
+
+        let stars = "*".repeat(50_000);
+        assert_eq!(render_markdown_safe(&stars), format!("<p>{stars}</p>\n"));
+
+        let tildes = "~".repeat(50_000);
+        assert_eq!(render_markdown_safe(&tildes), format!("<p>{tildes}</p>\n"));
+
+        let mailto_img = render_markdown_safe("![m](mailto:a@b.example) ![M](MAILTO:a@b.example)");
+        assert!(!mailto_img.contains("<img"), "mailto image must be blocked: {mailto_img}");
+        assert!(!mailto_img.to_ascii_lowercase().contains("mailto:"), "mailto leaked: {mailto_img}");
     }
 }
