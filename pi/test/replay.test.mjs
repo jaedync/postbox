@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
+import { PassThrough } from "node:stream";
 import test from "node:test";
-import { PostboxWatcher, transitionReplySubscription } from "../src/client.mjs";
+import { PostboxClient, PostboxWatcher, transitionReplySubscription } from "../src/client.mjs";
 import { initialReplay, readReplayPage, transitionReplay } from "../src/replay.mjs";
 
 async function fixture(t, handler, options = {}) {
@@ -31,6 +32,220 @@ function sse(res, seq) {
 function send(res, event) {
   res.write("id: " + event.seq + "\ndata: " + JSON.stringify(event) + "\n\n");
 }
+
+test("SSE header timeouts back off until a server sends headers", { timeout: 5000 }, async (t) => {
+  const server = http.createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const client = new PostboxClient({ baseUrl: "http://127.0.0.1:" + server.address().port, token: "test" });
+  const watcher = client.createWatcher({
+    initialCursor: "7", connectTimeoutMs: 25, idleTimeoutMs: 100,
+    backoff: { baseDelayMs: 5, maxDelayMs: 12 },
+  });
+  t.after(() => {
+    watcher.stop();
+    client.close();
+    server.close();
+    server.closeAllConnections();
+  });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const waiting = watcher.subscribe({ target, since: 7, once: false });
+  watcher.start();
+  for (const [i, delay] of [5, 10, 12].entries()) {
+    const [req, res] = await once(server, "request");
+    assert.equal(req.headers["last-event-id"], "7");
+    const closed = once(res, "close");
+    t.mock.timers.tick(24);
+    assert.equal(watcher.state.kind, "Connecting");
+    t.mock.timers.tick(1);
+    assert.equal(watcher.state.kind, "Backoff");
+    assert.match(watcher.state.lastError, /connect.*timeout/i);
+    assert.equal(watcher.state.attempt, i + 1);
+    assert.equal(watcher.state.nextRetryAt, Date.now() + delay);
+    await closed;
+    t.mock.timers.tick(delay);
+    assert.equal(watcher.state.kind, "Connecting");
+    assert.equal(watcher.state.attempt, i + 2);
+  }
+  const [, res] = await once(server, "request");
+  const replay = once(server, "request");
+  sse(res, 7);
+  const [req, page] = await replay;
+  assert.equal(new URL(req.url, "http://localhost").searchParams.get("since"), "7");
+  page.writeHead(200).end(JSON.stringify({ events: [], last_seq: 7, has_more: false }));
+  t.mock.timers.tick(25);
+  assert.equal(watcher.state.kind, "Live");
+  const received = once(watcher, "reply");
+  send(res, reply(8));
+  assert.equal((await received)[0].seq, 8);
+  assert.equal(waiting.state.lastSeq, 8);
+  t.mock.timers.tick(100);
+  assert.equal(watcher.state.kind, "Backoff");
+  assert.equal(watcher.state.attempt, 1);
+  assert.match(watcher.state.lastError, /idle timeout/i);
+});
+
+function mockStreams(t, options = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const requests = [];
+  t.mock.method(http, "request", (_url, { headers }, respond) => {
+    const req = new PassThrough();
+    const res = Object.assign(new PassThrough(), { statusCode: 200, headers: {}, complete: false });
+    requests.push({ req, res, lastId: headers["Last-Event-ID"], open: () => respond(res) });
+    return req;
+  });
+  const watcher = new PostboxWatcher({
+    baseUrl: "http://localhost", connectTimeoutMs: 20, backoff: { baseDelayMs: 5 }, ...options,
+  });
+  t.after(() => watcher.stop());
+  return { watcher, requests };
+}
+
+test("each SSE terminal event order schedules only one reconnect, including close alone", (t) => {
+  const { watcher, requests } = mockStreams(t);
+  const failures = [];
+  watcher.on("state", (state) => {
+    if (state.kind === "Backoff") failures.push(state);
+  });
+  watcher.start();
+  const events = ["close", "end", "error"];
+  const orders = events.flatMap((first) => {
+    const [a, b] = events.filter((event) => event !== first);
+    return [[first, a, b], [first, b, a]];
+  });
+  for (const [i, [first, second, third]] of orders.entries()) {
+    const { req, res, open } = requests[i];
+    open();
+    res.write('id: 1\ndata: {"kind":');
+    res.emit(first, new Error("truncated"));
+    assert.equal(watcher.state.kind, "Backoff", first);
+    assert.equal(req.destroyed, true);
+    assert.equal(res.destroyed, true);
+    assert.equal(watcher.cursor, null);
+    t.mock.timers.tick(5);
+    // Late events from a destroyed response must not tear down its replacement.
+    res.emit(second, new Error("late error"));
+    res.emit(third, new Error("late error"));
+    req.emit("error", new Error("socket hang up"));
+    assert.equal(watcher.state.kind, "Connecting");
+    assert.equal(failures.length, i + 1);
+    assert.equal(requests.length, i + 2);
+  }
+});
+
+for (const hook of ["event", "reply", "cursor_reset", "replay_error"]) {
+  test(`a restart during ${hook} leaves the new subscription and cursor untouched by the old stream`, (t) => {
+    const { watcher, requests } = mockStreams(t);
+    const replies = [];
+    const events = [];
+    const control = hook === "cursor_reset" || hook === "replay_error";
+    const first = control ? { kind: "resync", reason: "cursor_reset", head_seq: 0, missed: 1, seq: 0 } : reply(1);
+    const frame = (event) => "id: " + event.seq + "\ndata: " + JSON.stringify(event) + "\n\n";
+    watcher.on("event", (event) => events.push(event.seq));
+    watcher.on("reply", (event) => replies.push(event.seq));
+    watcher.once(hook, () => {
+      watcher.stop();
+      watcher.subscribe({ target, since: control ? 99 : null });
+      watcher.start();
+    });
+    watcher.subscribe({ target });
+    watcher.start();
+    requests[0].open();
+    requests[0].res.write(frame(first) + frame(reply(2)));
+    assert.equal(requests.length, 2);
+    assert.equal(watcher.state.kind, "Connecting");
+    assert.deepEqual(replies, hook === "reply" ? [1] : []);
+    assert.deepEqual(events, control ? [] : [1]);
+    assert.equal(watcher.subscriptionCursor, first.seq);
+    assert.deepEqual(watcher.listSubscriptions().map((s) => s.state.lastSeq), [control ? 99 : null]);
+  });
+}
+
+test("restart from a reply resumes after the delivered frame", (t) => {
+  const { watcher, requests } = mockStreams(t);
+  const delivered = [];
+  watcher.on("reply", (event) => delivered.push(event.seq));
+  watcher.once("reply", () => {
+    watcher.stop();
+    watcher.subscribe({ target });
+    watcher.start();
+  });
+  watcher.subscribe({ target });
+  watcher.start();
+  requests[0].res.headers["x-postbox-cursor"] = "0";
+  requests[0].open();
+  send(requests[0].res, reply(1));
+  const next = requests[1];
+  next.open();
+  for (const seq of [1, 2]) {
+    if (seq > Number(next.lastId)) send(next.res, reply(seq));
+  }
+  assert.deepEqual(delivered, [1, 2]);
+  assert.equal(next.lastId, "1");
+});
+
+test("restart from a header reset resumes at the new head instead of looping", (t) => {
+  const { watcher, requests } = mockStreams(t, { initialCursor: "500" });
+  watcher.on("cursor_reset", () => {
+    watcher.stop();
+    watcher.start();
+  });
+  watcher.start();
+  for (const i of [0, 1]) {
+    requests[i].res.headers["x-postbox-cursor"] = "0";
+    requests[i].open();
+  }
+  assert.deepEqual(requests.map((req) => req.lastId), ["500", "0"]);
+  assert.equal(watcher.state.kind, "Live");
+});
+
+test("stopping during the Connecting notification cancels the pending open", (t) => {
+  const { watcher, requests } = mockStreams(t);
+  watcher.once("state", () => watcher.stop());
+  watcher.start();
+  assert.equal(watcher.state.kind, "Disconnected");
+  assert.equal(requests.length, 0);
+  watcher.start();
+  watcher.stop();
+  assert.equal(requests[0].req.destroyed, true);
+  requests[0].open();
+  assert.equal(requests[0].res.destroyed, true);
+  t.mock.timers.tick(100);
+  assert.equal(requests.length, 1);
+  assert.equal(watcher.state.kind, "Disconnected");
+});
+
+test("SSE rebases a subscription-only Last-Event-ID before replay without a reset frame", { timeout: 5000 }, async (t) => {
+  const requested = [];
+  const replayed = [];
+  const watcher = await fixture(t, (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/api/wait") {
+      res.writeHead(408).end(JSON.stringify({ cursor_reset: true, last_seq: 500 }));
+    } else if (url.pathname === "/api/events") {
+      requested.push(req.headers["last-event-id"]);
+      sse(res, 0);
+    } else {
+      replayed.push(url.searchParams.get("since"));
+      answer(res, reply(1));
+    }
+  });
+  const since = await watcher.fetchHeadSeq();
+  assert.equal(since, 500);
+  assert.equal(watcher.cursor, null);
+  const sub = watcher.subscribe({ target, since, once: false });
+  const resets = [];
+  watcher.on("cursor_reset", (head) => resets.push(head));
+  const received = once(watcher, "reply");
+  watcher.start();
+  await once(watcher, "state");
+  assert.deepEqual(requested, ["500"]);
+  assert.deepEqual(resets, [0]);
+  assert.equal(watcher.subscriptionCursor, 0);
+  assert.equal(sub.state.lastSeq, 0);
+  assert.equal((await received)[0].seq, 1);
+  assert.deepEqual(replayed, ["0"]);
+});
 
 test("an idle disconnect retains the stream's initial cursor, even at zero", { timeout: 5000 }, async (t) => {
   const cursors = [];
