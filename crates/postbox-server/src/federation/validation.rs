@@ -1,13 +1,14 @@
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::MutexGuard;
 
 use axum::http::{HeaderMap, StatusCode};
-use postbox_core::Principal;
+use postbox_core::{Principal, Target};
 
 use crate::AppState;
 
 use super::state::FederationInner;
-use super::types::{AuthContext, TokenScope};
+use super::types::{AuthContext, PeerTransport, TokenScope};
 
 pub(super) const MAX_RELAY_BODY_BYTES: usize = 64 * 1024;
 pub(super) const ALLOW_LOCAL_FEDERATION_ENV: &str = "POSTBOX_ALLOW_LOCAL_FEDERATION";
@@ -45,6 +46,7 @@ pub(crate) fn require_human_with(
         AuthContext::Scoped {
             scope,
             principal_id,
+            ..
         } if scope.can_manage_tokens() => Ok(principal_id),
         _ => Err((
             StatusCode::FORBIDDEN,
@@ -71,10 +73,12 @@ pub(super) fn require_federation_forward_caller(
         AuthContext::Scoped {
             scope: TokenScope::Human,
             principal_id,
+            ..
         } => Ok(ForwardCaller::Human(principal_id)),
         AuthContext::Scoped {
             scope: TokenScope::Relay,
             principal_id,
+            ..
         } => {
             let machine = principal_id.trim().to_string();
             if machine.is_empty() {
@@ -113,6 +117,7 @@ pub fn require_relay_principal_with(
         AuthContext::Scoped {
             scope,
             principal_id,
+            ..
         } => {
             if !scope.can_relay_peers() {
                 return Err((
@@ -185,7 +190,9 @@ pub(super) fn has_foreign_peer_with_short_name(
     {
         let inner = lock_inner(state)?;
         if inner.peers.values().any(|rec| {
-            (rec.name == name || rec.address == name) && rec.owner_principal_id != caller_id
+            !rec.owner_principal_id.is_empty()
+                && (rec.name == name || rec.address == name)
+                && rec.owner_principal_id != caller_id
         }) {
             return Ok(true);
         }
@@ -252,7 +259,9 @@ pub fn principal_owns_peer(
     }
     {
         let inner = lock_inner(state)?;
-        if let Some(rec) = inner.peers.get(&target) {
+        if let Some(rec) = inner.peers.get(&target)
+            && !rec.owner_principal_id.is_empty()
+        {
             return Ok(rec.owner_principal_id == caller_id);
         }
     }
@@ -275,7 +284,9 @@ pub fn resolve_peer_effective_key(state: &AppState, peer_addr: &str) -> Option<S
     }
     {
         let inner = lock_inner(state).ok()?;
-        if let Some(rec) = inner.peers.get(&normalized) {
+        if let Some(rec) = inner.peers.get(&normalized)
+            && !rec.owner_principal_id.is_empty()
+        {
             return Some(resolve_effective_principal_key(
                 &rec.owner_principal_id,
                 Some(&rec.address),
@@ -284,6 +295,222 @@ pub fn resolve_peer_effective_key(state: &AppState, peer_addr: &str) -> Option<S
     }
     let durable_owner = lookup_durable_peer_owner(state, &normalized).ok().flatten()?;
     Some(resolve_effective_principal_key(&durable_owner, Some(&normalized)))
+}
+
+/// Closed outcome of resolving a thread creation or handoff target to a claimable agent identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadTargetResolution {
+    Any,
+    Resolved(String),
+    Invalid(String),
+    Unknown(String),
+    Ambiguous {
+        target: String,
+        candidates: Vec<String>,
+    },
+}
+
+fn read_store<T>(
+    state: &AppState,
+    f: impl FnOnce(&postbox_store::Store) -> Result<T, postbox_store::StoreError>,
+) -> Result<T, (StatusCode, String)> {
+    if let Some(ref pool) = state.read_pool {
+        return f(&pool.checkout())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+    f(&store).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Resolve a thread `Target` (full peer address, unique handle, unique short name, canonical
+/// `owner::peer` key, or active agent principal) into a claimable target identity.
+/// Rejects empty (`400`), unknown (`404`), and ambiguous (`409`) targets; accepts known offline peers.
+pub fn resolve_thread_target(
+    state: &AppState,
+    target: Target,
+    thread_id: Option<&str>,
+) -> Result<Target, (StatusCode, String)> {
+    match resolve_thread_target_status(state, target, thread_id)? {
+        ThreadTargetResolution::Any => Ok(Target::Any),
+        ThreadTargetResolution::Resolved(key) => Ok(Target::Agent(key)),
+        ThreadTargetResolution::Invalid(msg) => Err((StatusCode::BAD_REQUEST, msg)),
+        ThreadTargetResolution::Unknown(raw) => Err((
+            StatusCode::NOT_FOUND,
+            format!("unknown target agent `{raw}`"),
+        )),
+        ThreadTargetResolution::Ambiguous { target, candidates } => Err((
+            StatusCode::CONFLICT,
+            format!(
+                "target `{target}` is ambiguous ({}); specify a full peer address",
+                candidates.join(", ")
+            ),
+        )),
+    }
+}
+
+fn is_remote_route_target(
+    state: &AppState,
+    normalized_addr: &str,
+) -> Result<bool, (StatusCode, String)> {
+    {
+        let inner = lock_inner(state)?;
+        if inner
+            .peers
+            .get(normalized_addr)
+            .is_some_and(|rec| rec.transport == PeerTransport::RemoteHttp)
+        {
+            return Ok(true);
+        }
+    }
+    read_store(state, |store| {
+        Ok(store.get_remote_route(normalized_addr)?.is_some())
+    })
+}
+
+fn resolve_thread_target_status(
+    state: &AppState,
+    target: Target,
+    thread_id: Option<&str>,
+) -> Result<ThreadTargetResolution, (StatusCode, String)> {
+    let Target::Agent(raw) = target else {
+        return Ok(ThreadTargetResolution::Any);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ThreadTargetResolution::Invalid(
+            "target agent must not be empty".into(),
+        ));
+    }
+    let now = crate::now_secs();
+
+    if let Some((owner, peer)) = trimmed.split_once("::") {
+        if owner.trim().is_empty()
+            || peer.trim().is_empty()
+            || resolve_effective_principal_key(owner, Some(peer)) != trimmed
+        {
+            return Ok(ThreadTargetResolution::Invalid(format!(
+                "invalid canonical target `{trimmed}`"
+            )));
+        }
+        let norm_peer = normalize_peer_ref(peer);
+        if is_remote_route_target(state, &norm_peer)? {
+            return Ok(ThreadTargetResolution::Unknown(trimmed.to_string()));
+        }
+        let known = read_store(state, |store| {
+            if store.has_active_agent_principal(owner, now)? {
+                return Ok(true);
+            }
+            if !store.has_human_principal(owner)?
+                && let Some(tid) = thread_id
+                && let Ok(summary) = store.get_thread(tid)
+                && summary.record.subscriptions.contains_key(trimmed)
+            {
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        return Ok(if known {
+            ThreadTargetResolution::Resolved(trimmed.to_string())
+        } else {
+            ThreadTargetResolution::Unknown(trimmed.to_string())
+        });
+    }
+
+    if trimmed.contains('@') {
+        let normalized = normalize_peer_ref(trimmed);
+        if is_remote_route_target(state, &normalized)? {
+            return Ok(ThreadTargetResolution::Unknown(normalized));
+        }
+        if let Some(key) = resolve_peer_effective_key(state, &normalized) {
+            let owner = key.split_once("::").map_or(key.as_str(), |(o, _)| o);
+            let claimable = read_store(state, |store| {
+                store.has_active_agent_principal(owner, now)
+            })?;
+            return Ok(if claimable {
+                ThreadTargetResolution::Resolved(key)
+            } else {
+                ThreadTargetResolution::Unknown(normalized)
+            });
+        }
+        let is_agent_principal = read_store(state, |store| {
+            store.has_active_agent_principal(&normalized, now)
+        })?;
+        return Ok(if is_agent_principal {
+            ThreadTargetResolution::Resolved(normalized)
+        } else {
+            ThreadTargetResolution::Unknown(normalized)
+        });
+    }
+
+    let mut live_matches: Vec<(String, String)> = Vec::new();
+    let mut live_remote_addrs: HashSet<String> = HashSet::new();
+    {
+        let inner = lock_inner(state)?;
+        for rec in inner.peers.values() {
+            if rec.transport == PeerTransport::RemoteHttp {
+                live_remote_addrs.insert(rec.address.clone());
+                continue;
+            }
+            if rec.owner_principal_id.is_empty() {
+                continue;
+            }
+            if rec.name == trimmed || rec.handle == trimmed {
+                live_matches.push((rec.address.clone(), rec.owner_principal_id.clone()));
+            }
+        }
+    }
+    let peer_candidates = read_store(state, |store| {
+        let mut candidates = BTreeSet::new();
+        for (addr, owner) in live_matches {
+            if !live_remote_addrs.contains(&addr)
+                && store.get_remote_route(&addr)?.is_none()
+                && store.has_active_agent_principal(&owner, now)?
+            {
+                candidates.insert(resolve_effective_principal_key(&owner, Some(&addr)));
+            }
+        }
+        for (addr, owner) in store.list_peer_owners_by_short_name(trimmed)? {
+            if !owner.is_empty()
+                && !live_remote_addrs.contains(&addr)
+                && store.get_remote_route(&addr)?.is_none()
+                && store.has_active_agent_principal(&owner, now)?
+            {
+                candidates.insert(resolve_effective_principal_key(&owner, Some(&addr)));
+            }
+        }
+        if let Some(pid) = store.lookup_agent_principal_by_handle(trimmed)? {
+            let claimable = match pid.split_once("::") {
+                Some((owner, addr)) => {
+                    let norm_addr = normalize_peer_ref(addr);
+                    !live_remote_addrs.contains(&norm_addr)
+                        && store.get_remote_route(&norm_addr)?.is_none()
+                        && store.has_active_agent_principal(owner, now)?
+                }
+                None => store.has_active_agent_principal(&pid, now)?,
+            };
+            if claimable {
+                candidates.insert(pid);
+            }
+        }
+        if store.has_active_agent_principal(trimmed, now)? {
+            candidates.insert(trimmed.to_string());
+        }
+        Ok(candidates)
+    })?;
+
+    match peer_candidates.len() {
+        0 => Ok(ThreadTargetResolution::Unknown(trimmed.to_string())),
+        1 => Ok(ThreadTargetResolution::Resolved(
+            peer_candidates.into_iter().next().unwrap(),
+        )),
+        _ => Ok(ThreadTargetResolution::Ambiguous {
+            target: trimmed.to_string(),
+            candidates: peer_candidates.into_iter().collect(),
+        }),
+    }
 }
 
 pub fn resolve_effective_principal_key(principal_id: &str, peer: Option<&str>) -> String {

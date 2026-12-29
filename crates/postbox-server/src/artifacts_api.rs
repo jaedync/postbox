@@ -140,6 +140,7 @@ pub(crate) fn auth_principal_with(
         crate::federation::AuthContext::Scoped {
             scope: crate::federation::TokenScope::Human,
             principal_id,
+            ..
         } => Ok(Principal::Human { id: principal_id }),
         crate::federation::AuthContext::Scoped { principal_id, .. } => {
             Ok(Principal::Agent { id: principal_id })

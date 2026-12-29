@@ -931,6 +931,7 @@ async fn ack_delivery(
         AuthContext::Scoped {
             scope: TokenScope::Agent,
             principal_id,
+            ..
         } => {
             let eff = resolve_effective_principal_key(&principal_id, peer_header.as_deref());
             (principal_id, eff)
@@ -938,6 +939,7 @@ async fn ack_delivery(
         AuthContext::Scoped {
             scope: TokenScope::Human,
             principal_id,
+            ..
         } => {
             if peer_header.is_none() {
                 return Err((

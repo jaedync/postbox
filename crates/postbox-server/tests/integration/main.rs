@@ -15,6 +15,7 @@ mod forum_notifications;
 mod forum_notify;
 mod full_v01_e2e;
 mod hub_integration;
+mod ism_hub_wave1;
 mod lan_passwordless;
 mod library;
 mod liveness_deadlock;

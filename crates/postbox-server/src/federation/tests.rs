@@ -1088,6 +1088,7 @@ fn precheck_liveness_peers_rejects_foreign_and_full_cap_before_sqlite() {
         label: None,
         owner_principal_id: owner.to_string(),
         status: PeerStatus::Online,
+        rpc_idle: false,
         forum_opt_in: false,
         transport: PeerTransport::LocalUnix,
         endpoint: None,

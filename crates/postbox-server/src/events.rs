@@ -277,7 +277,33 @@ impl JournalFilter {
         target: SubscriptionTarget,
         replies_only: bool,
         auth: &crate::federation::AuthContext,
-    ) -> Self {
+    ) -> Result<Self, (StatusCode, Json<serde_json::Value>)> {
+        let target = match target {
+            SubscriptionTarget::Peer { peer } => {
+                let canonical = match state.federation.resolve_peer(&peer) {
+                    Ok(
+                        crate::federation::ResolvedPeer::Local(addr)
+                        | crate::federation::ResolvedPeer::Remote { address: addr, .. },
+                    ) => addr.canonical(),
+                    Ok(crate::federation::ResolvedPeer::Ambiguous(cands)) => {
+                        let list: Vec<String> = cands.into_iter().map(|a| a.canonical()).collect();
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": format!(
+                                    "peer `{peer}` is ambiguous ({}); specify a full peer address",
+                                    list.join(", ")
+                                ),
+                                "code": "ambiguous_peer",
+                            })),
+                        ));
+                    }
+                    Ok(crate::federation::ResolvedPeer::Unknown(_)) | Err(_) => peer,
+                };
+                SubscriptionTarget::Peer { peer: canonical }
+            }
+            other => other,
+        };
         let delivery_key = match &target {
             SubscriptionTarget::Peer { peer } => {
                 crate::federation::resolve_peer_effective_key(state, peer)
@@ -292,10 +318,12 @@ impl JournalFilter {
             crate::federation::AuthContext::Scoped {
                 scope: crate::federation::TokenScope::Human,
                 principal_id,
+                ..
             } => (PeerVisibility::All, Some(principal_id.clone())),
             crate::federation::AuthContext::Scoped {
                 scope: crate::federation::TokenScope::Agent,
                 principal_id,
+                ..
             } => (
                 PeerVisibility::Agent {
                     principal_id: principal_id.clone(),
@@ -307,13 +335,13 @@ impl JournalFilter {
             ),
             _ => (PeerVisibility::None, None),
         };
-        Self {
+        Ok(Self {
             target,
             delivery_key,
             replies_only,
             visibility,
             watcher_principal,
-        }
+        })
     }
 
     /// Refresh durable ask-participant snapshots outside `EventJournal::inner` lock
@@ -744,7 +772,7 @@ impl JournalInner {
     }
 
     /// Compute the new lower bound without evicting anything before the WAL commit.
-    fn keep_from(&self, new_count: usize, new_bytes: usize) -> u64 {
+    fn keep_from(&self, first_seq: u64, new_count: usize, new_bytes: usize) -> u64 {
         let mut bytes = self.bytes + new_bytes;
         for (i, (ev, size)) in self.buffer.iter().enumerate() {
             if self.buffer.len() - i + new_count <= self.capacity && bytes <= MAX_REPLAY_BYTES {
@@ -752,7 +780,7 @@ impl JournalInner {
             }
             bytes -= size;
         }
-        self.next_seq.saturating_add(u64::from(bytes > MAX_REPLAY_BYTES))
+        first_seq.saturating_add(u64::from(bytes > MAX_REPLAY_BYTES))
     }
 
     fn retain_event(&mut self, event: Arc<SequencedEvent>, size: usize, keep_from: u64) {
@@ -1571,9 +1599,12 @@ impl EventJournal {
                 if kinds.is_empty() {
                     return Ok((val, Vec::new()));
                 }
+                // Re-read the persisted head inside BEGIN IMMEDIATE so another hub's writes
+                // never leave our in-memory next_seq permanently behind SQLite (D2).
+                let persisted_head = s.get_event_seq().map_err(CommitErr::Store)?;
                 let (staged_events, keep_froms) = {
                     let inner = self.inner.lock().expect("event journal mutex poisoned");
-                    let first_seq = inner.next_seq;
+                    let first_seq = inner.next_seq.max(persisted_head.saturating_add(1));
                     let mut staged = Vec::with_capacity(kinds.len());
                     for (i, kind) in kinds.into_iter().enumerate() {
                         let seq = first_seq + i as u64;
@@ -1643,7 +1674,7 @@ impl EventJournal {
         if !persisted.is_empty() {
             let mut inner = self.inner.lock().expect("event journal mutex poisoned");
             for item in persisted {
-                debug_assert_eq!(inner.next_seq, item.event.seq);
+                debug_assert!(item.event.seq >= inner.next_seq);
                 inner.next_seq = item.event.seq.saturating_add(1);
                 if item.visible {
                     inner.retain_event(Arc::clone(&item.event), item.json_len, item.keep_from);
@@ -1738,71 +1769,117 @@ impl EventJournal {
             .publish_gate
             .lock()
             .expect("event journal publish mutex poisoned");
-        let seq = {
-            let inner = self
-                .inner
-                .lock()
-                .expect("event journal mutex poisoned");
-            inner.next_seq
+        let serialize_event = |sequenced: &SequencedEvent, owners: &PeerEventOwners| -> String {
+            if owners.is_empty() {
+                serde_json::to_string(sequenced).expect("journal event is JSON")
+            } else {
+                let persisted = PersistedJournalEvent {
+                    event: sequenced.clone(),
+                    from_owner_principal_id: owners.from_owner_principal_id.clone(),
+                    to_owner_principal_id: owners.to_owner_principal_id.clone(),
+                };
+                serde_json::to_string(&persisted).expect("journal event is JSON")
+            }
         };
-        let sequenced = Arc::new(SequencedEvent { seq, at, event });
         // A purge holds store -> inner. Keep this order, including the interval
         // between committing the replay row and making it visible in memory.
         let mut store = match &self.storage {
             JournalStorage::Wal(store) => Some(store.lock().expect("store mutex poisoned")),
-            JournalStorage::Counter(p) => {
-                if let Err(err) = p.persist_seq(seq, at) {
-                    tracing::error!(seq, error = %err, "failed to persist journal counter");
-                }
-                None
-            }
-            JournalStorage::Memory => None,
+            JournalStorage::Counter(_) | JournalStorage::Memory => None,
         };
         let owners = self.resolve_peer_event_owners(
             store.as_deref(),
-            &sequenced.event,
+            &event,
             traffic.map(|(sender, _)| sender),
         );
-        let json = if owners.is_empty() {
-            serde_json::to_string(sequenced.as_ref()).expect("journal event is JSON")
-        } else {
-            let persisted = PersistedJournalEvent {
-                event: (*sequenced).clone(),
-                from_owner_principal_id: owners.from_owner_principal_id.clone(),
-                to_owner_principal_id: owners.to_owner_principal_id.clone(),
-            };
-            serde_json::to_string(&persisted).expect("journal event is JSON")
-        };
-        let keep_from = self
-            .inner
-            .lock()
-            .expect("event journal mutex poisoned")
-            .keep_from(1, json.len());
-        let visible = match &mut store {
-            Some(s) => s
-                .persist_publication(seq, at, &json, keep_from, traffic)
-                .or_else(|err| {
-                    if traffic.is_none() {
-                        return Err(err);
-                    }
-                    // A failed activity insert must not prevent durable replay.
-                    tracing::warn!(seq, error = %err, "retrying journal write without activity");
-                    s.persist_replay_event(seq, at, &json, keep_from)
-                })
-                .unwrap_or_else(|err| {
+        let (sequenced, json_len, keep_from, visible) = if let Some(s) = store.as_mut() {
+            let tx_res: Result<(Arc<SequencedEvent>, usize, u64, bool), postbox_store::StoreError> =
+                s.with_immediate_tx(|tx_store| {
+                    // Re-read the persisted head inside BEGIN IMMEDIATE so stale in-memory
+                    // `next_seq` recovers monotonically across concurrent hubs (D2).
+                    let persisted_head = tx_store.get_event_seq()?;
+                    let seq = self
+                        .inner
+                        .lock()
+                        .expect("event journal mutex poisoned")
+                        .next_seq
+                        .max(persisted_head.saturating_add(1));
+                    let sequenced = Arc::new(SequencedEvent {
+                        seq,
+                        at,
+                        event: event.clone(),
+                    });
+                    let json = serialize_event(sequenced.as_ref(), &owners);
+                    let keep_from = self
+                        .inner
+                        .lock()
+                        .expect("event journal mutex poisoned")
+                        .keep_from(seq, 1, json.len());
+                    let visible = tx_store
+                        .persist_publication(seq, at, &json, keep_from, traffic)
+                        .or_else(|err| {
+                            if traffic.is_none() {
+                                return Err(err);
+                            }
+                            // A failed activity insert must not prevent durable replay.
+                            tracing::warn!(seq, error = %err, "retrying journal write without activity");
+                            tx_store.persist_replay_event(seq, at, &json, keep_from)
+                        })?;
+                    Ok((sequenced, json.len(), keep_from, visible))
+                });
+            match tx_res {
+                Ok(ok) => ok,
+                Err(err) => {
+                    let seq = self
+                        .inner
+                        .lock()
+                        .expect("event journal mutex poisoned")
+                        .next_seq;
                     tracing::error!(seq, error = %err, "failed to persist journal event");
-                    true // Preserve live delivery even when the store is unavailable.
-                }),
-            None => true,
+                    let sequenced = Arc::new(SequencedEvent { seq, at, event });
+                    let json = serialize_event(sequenced.as_ref(), &owners);
+                    let keep_from = self
+                        .inner
+                        .lock()
+                        .expect("event journal mutex poisoned")
+                        .keep_from(seq, 1, json.len());
+                    // Preserve live delivery even when the store is unavailable.
+                    (sequenced, json.len(), keep_from, true)
+                }
+            }
+        } else {
+            let seq = self
+                .inner
+                .lock()
+                .expect("event journal mutex poisoned")
+                .next_seq;
+            if let JournalStorage::Counter(p) = &self.storage
+                && let Err(err) = p.persist_seq(seq, at)
+            {
+                tracing::error!(seq, error = %err, "failed to persist journal counter");
+            }
+            let sequenced = Arc::new(SequencedEvent { seq, at, event });
+            let json = serialize_event(sequenced.as_ref(), &owners);
+            let keep_from = self
+                .inner
+                .lock()
+                .expect("event journal mutex poisoned")
+                .keep_from(seq, 1, json.len());
+            (sequenced, json.len(), keep_from, true)
         };
         let mut inner = self
             .inner
             .lock()
             .expect("event journal mutex poisoned");
-        debug_assert_eq!(inner.next_seq, seq);
-        inner.next_seq = seq.saturating_add(1);
+        debug_assert!(sequenced.seq >= inner.next_seq);
+        inner.next_seq = sequenced.seq.saturating_add(1);
         if visible {
-            inner.retain_event_with_owners(Arc::clone(&sequenced), owners.clone(), json.len(), keep_from);
+            inner.retain_event_with_owners(
+                Arc::clone(&sequenced),
+                owners.clone(),
+                json_len,
+                keep_from,
+            );
             // Publish within the critical section to preserve the snapshot boundary.
             let _ = self.tx.send_with_owners(Arc::clone(&sequenced), owners);
         }
@@ -2007,6 +2084,35 @@ impl EventJournal {
 }
 
 impl JournalSubscription {
+    fn arm_ask_watcher_grace(&self) {
+        if let Some(ref guard) = self._ask_guard {
+            let now = std::time::Instant::now();
+            if let Ok(mut grace) = guard.grace.lock() {
+                if grace.len() >= MAX_ASK_WATCHER_GRACE {
+                    grace.retain(|_, until| *until > now);
+                }
+                if grace.len() >= MAX_ASK_WATCHER_GRACE
+                    && !grace.contains_key(&guard.ask_id)
+                    && let Some(oldest_key) = grace
+                        .iter()
+                        .min_by_key(|(_, until)| *until)
+                        .map(|(k, _)| k.clone())
+                {
+                    grace.remove(&oldest_key);
+                }
+                grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
+            }
+            if let Some(ref owner) = guard.owner_principal {
+                EventJournal::claim_or_refresh_watcher_owner(
+                    &guard.owners,
+                    &guard.ask_id,
+                    owner,
+                    ASK_WATCHER_OWNER_TTL,
+                );
+            }
+        }
+    }
+
     async fn wait(&mut self, timeout: Duration) -> WaitOutcome {
         let cursor_reset = self.cursor_reset();
 
@@ -2018,32 +2124,7 @@ impl JournalSubscription {
         match tokio::time::timeout(timeout, self.next_event()).await {
             Ok(Some(ev)) => WaitOutcome::Matched(ev),
             Ok(None) | Err(_) => {
-                if let Some(ref guard) = self._ask_guard {
-                    let now = std::time::Instant::now();
-                    if let Ok(mut grace) = guard.grace.lock() {
-                        if grace.len() >= MAX_ASK_WATCHER_GRACE {
-                            grace.retain(|_, until| *until > now);
-                        }
-                        if grace.len() >= MAX_ASK_WATCHER_GRACE
-                            && !grace.contains_key(&guard.ask_id)
-                            && let Some(oldest_key) = grace
-                                .iter()
-                                .min_by_key(|(_, until)| *until)
-                                .map(|(k, _)| k.clone())
-                        {
-                            grace.remove(&oldest_key);
-                        }
-                        grace.insert(guard.ask_id.clone(), now + ASK_WATCHER_RECONNECT_GRACE);
-                    }
-                    if let Some(ref owner) = guard.owner_principal {
-                        EventJournal::claim_or_refresh_watcher_owner(
-                            &guard.owners,
-                            &guard.ask_id,
-                            owner,
-                            ASK_WATCHER_OWNER_TTL,
-                        );
-                    }
-                }
+                self.arm_ask_watcher_grace();
                 WaitOutcome::TimedOut {
                     last_seq: self.last_seq(),
                     cursor_reset,
@@ -2175,6 +2256,7 @@ fn check_target_access(
         crate::federation::AuthContext::Scoped {
             scope: crate::federation::TokenScope::Agent,
             principal_id,
+            ..
         } => match target {
             SubscriptionTarget::Peer { peer } => {
                 let allowed = crate::federation::principal_owns_peer(state, principal_id, peer)
@@ -2306,11 +2388,11 @@ pub async fn replay_handler(
         target,
         SubscriptionTarget::Thread { .. } | SubscriptionTarget::Artifact { .. }
     );
-    let target_peer = match &target {
+    let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth)?;
+    let target_peer = match &filter.target {
         SubscriptionTarget::Peer { peer } => Some(peer.clone()),
         _ => None,
     };
-    let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth);
     let batch = state
         .event_journal
         .replay_batch(filter, since, limit)
@@ -2322,6 +2404,7 @@ pub async fn replay_handler(
         && let crate::federation::AuthContext::Scoped {
             scope: crate::federation::TokenScope::Agent,
             ref principal_id,
+            ..
         } = auth
     {
         let answers: Vec<(String, String, u64)> = batch
@@ -2425,6 +2508,76 @@ pub async fn replay_handler(
     Ok((StatusCode::OK, Json(body)))
 }
 
+/// Evaluate whether a live stream or `/api/wait` lease is still active at `now`.
+/// Fails closed on store errors.
+async fn evaluate_stream_lease(
+    state: &AppState,
+    lease: &crate::federation::SessionLease,
+    now: u64,
+) -> crate::federation::StreamAuth {
+    use crate::federation::{StreamAuth, StreamEndReason};
+    if lease.expires_at.is_some_and(|exp| now >= exp) {
+        return StreamAuth::Ended(StreamEndReason::Expired);
+    }
+    let token_id = lease.token_id.clone();
+    match state
+        .run_read(
+            |_| false,
+            move |store| Ok(store.is_token_active_by_id(&token_id, now).unwrap_or(false)),
+        )
+        .await
+    {
+        Ok(true) => StreamAuth::Live(lease.clone()),
+        _ => StreamAuth::Ended(StreamEndReason::Revoked),
+    }
+}
+
+/// Wait until Unix timestamp `expires_at` (or pend indefinitely when the token has no expiry
+/// or `expires_at` exceeds `SystemTime` range).
+async fn wait_for_lease_expiry(expires_at: Option<u64>) {
+    let Some(exp) = expires_at else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if crate::now_secs() >= exp {
+        return;
+    }
+    let Some(target) = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(exp)) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if crate::now_secs() >= exp {
+            return;
+        }
+        let remaining = target
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or(Duration::from_millis(25));
+        tokio::time::sleep(remaining.max(Duration::from_millis(10))).await;
+    }
+}
+
+/// Return true if `lease` is still live right before emitting an event, checking expiry and
+/// any queued generation change without blocking the happy path.
+async fn lease_still_live(
+    state: &AppState,
+    lease: &crate::federation::SessionLease,
+    gen_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    let now = crate::now_secs();
+    if lease.expires_at.is_some_and(|exp| now >= exp) {
+        return false;
+    }
+    if gen_rx.has_changed().unwrap_or(true) {
+        let _ = gen_rx.borrow_and_update();
+        return matches!(
+            evaluate_stream_lease(state, lease, now).await,
+            crate::federation::StreamAuth::Live(_)
+        );
+    }
+    true
+}
+
 /// `GET /api/wait`: blocks until the next matching event arrives (or replays immediately if `seq > since`).
 pub async fn wait_handler(
     State(state): State<Arc<AppState>>,
@@ -2443,9 +2596,18 @@ pub async fn wait_handler(
         cached.as_ref(),
     )?;
 
-    let slot_principal = match &auth {
-        crate::federation::AuthContext::Scoped { principal_id, .. } => principal_id.as_str(),
-        crate::federation::AuthContext::Public => "public",
+    let (slot_principal, lease) = match &auth {
+        crate::federation::AuthContext::Scoped {
+            principal_id,
+            lease,
+            ..
+        } => (principal_id.as_str(), lease.clone()),
+        crate::federation::AuthContext::Public => {
+            return Err(EventHttpError::json(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "authentication required" }),
+            ));
+        }
     };
     let _slot_guard = state
         .event_journal
@@ -2461,16 +2623,81 @@ pub async fn wait_handler(
         target,
         SubscriptionTarget::Thread { .. } | SubscriptionTarget::Artifact { .. }
     );
-    let target_peer = match &target {
+    let mut gen_rx = state.federation.subscribe_token_generation();
+    let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth)?;
+    let target_peer = match &filter.target {
         SubscriptionTarget::Peer { peer } => Some(peer.clone()),
         _ => None,
     };
-    let filter = JournalFilter::for_request(&state, target, q.replies_only, &auth);
     let mut sub = state
         .event_journal
         .subscribe_with_limit(filter, since, 1)
         .map_err(EventHttpError::from_subscribe_err)?;
-    let outcome = sub.wait(Duration::from_millis(timeout_ms)).await;
+    // Snapshot generation right before re-verifying the token to close the open-race window (D1).
+    let _ = gen_rx.borrow_and_update();
+    if !matches!(
+        evaluate_stream_lease(&state, &lease, crate::now_secs()).await,
+        crate::federation::StreamAuth::Live(_)
+    ) {
+        return Err(EventHttpError::json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "token revoked or expired" }),
+        ));
+    }
+
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(deadline);
+    let expiry = wait_for_lease_expiry(lease.expires_at);
+    tokio::pin!(expiry);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            changed = gen_rx.changed() => {
+                if changed.is_err()
+                    || !matches!(
+                        evaluate_stream_lease(&state, &lease, crate::now_secs()).await,
+                        crate::federation::StreamAuth::Live(_)
+                    )
+                {
+                    return Err(EventHttpError::json(
+                        StatusCode::UNAUTHORIZED,
+                        serde_json::json!({ "error": "token revoked or expired" }),
+                    ));
+                }
+            }
+            _ = &mut expiry => {
+                return Err(EventHttpError::json(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "error": "token expired" }),
+                ));
+            }
+            _ = &mut deadline => {
+                sub.arm_ask_watcher_grace();
+                break WaitOutcome::TimedOut {
+                    last_seq: sub.last_seq(),
+                    cursor_reset: sub.cursor_reset(),
+                };
+            }
+            maybe_ev = sub.next_event() => {
+                if !lease_still_live(&state, &lease, &mut gen_rx).await {
+                    return Err(EventHttpError::json(
+                        StatusCode::UNAUTHORIZED,
+                        serde_json::json!({ "error": "token revoked or expired" }),
+                    ));
+                }
+                match maybe_ev {
+                    Some(ev) => break WaitOutcome::Matched(ev),
+                    None => {
+                        sub.arm_ask_watcher_grace();
+                        break WaitOutcome::TimedOut {
+                            last_seq: sub.last_seq(),
+                            cursor_reset: sub.cursor_reset(),
+                        };
+                    }
+                }
+            }
+        }
+    };
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
     drop(sub);
@@ -2479,6 +2706,7 @@ pub async fn wait_handler(
             if let crate::federation::AuthContext::Scoped {
                 scope: crate::federation::TokenScope::Agent,
                 ref principal_id,
+                ..
             } = auth
             {
                 let peer_header = headers
@@ -2614,9 +2842,18 @@ pub async fn sse_events_handler(
         cached.as_ref(),
     )?;
 
-    let slot_principal = match &auth {
-        crate::federation::AuthContext::Scoped { principal_id, .. } => principal_id.as_str(),
-        crate::federation::AuthContext::Public => "public",
+    let (slot_principal, lease) = match &auth {
+        crate::federation::AuthContext::Scoped {
+            principal_id,
+            lease,
+            ..
+        } => (principal_id.as_str(), lease.clone()),
+        crate::federation::AuthContext::Public => {
+            return Err(EventHttpError::json(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "authentication required" }),
+            ));
+        }
     };
     let slot_guard = state
         .event_journal
@@ -2630,7 +2867,8 @@ pub async fn sse_events_handler(
         }
     );
     let since = resolve_since(q.since, &headers);
-    let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only, &auth);
+    let mut gen_rx = state.federation.subscribe_token_generation();
+    let filter = JournalFilter::for_request(&state, target.clone(), q.replies_only, &auth)?;
     let mut journal_sub = state
         .event_journal
         .subscribe_with_limit(filter, since, usize::MAX)
@@ -2639,6 +2877,17 @@ pub async fn sse_events_handler(
     // past unread events, so use the cursor captured by subscribe().
     let stream_cursor = journal_sub.last_seq();
     let mut hub_rx = state.subscribe_events();
+    // Re-check backing token right after subscribing to close the open-race window (D1).
+    let _ = gen_rx.borrow_and_update();
+    if !matches!(
+        evaluate_stream_lease(&state, &lease, crate::now_secs()).await,
+        crate::federation::StreamAuth::Live(_)
+    ) {
+        return Err(EventHttpError::json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "token revoked or expired" }),
+        ));
+    }
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     // Flush an immediate SSE comment so Safari/WebKit fires EventSource.onopen in <50 ms
@@ -2650,6 +2899,7 @@ pub async fn sse_events_handler(
         let _ = tx.try_send(Ok(build_resync_sse_event(journal_sub.missed)));
     }
     let heartbeat = q.heartbeat;
+    let stream_state = Arc::clone(&state);
     tokio::spawn(async move {
         let _slot_guard = slot_guard;
         // The first tick completes at once, so a page learns at connect time that beats arrive.
@@ -2657,12 +2907,18 @@ pub async fn sse_events_handler(
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         if heartbeat {
             beat.tick().await;
+            if !lease_still_live(&stream_state, &lease, &mut gen_rx).await {
+                return;
+            }
             if tx.send(Ok(Event::default().event("heartbeat").data("{}"))).await.is_err() {
                 return;
             }
         }
         // First flush any replayed matches in strict seq order.
         while let Some(ev) = journal_sub.replayed.pop_front() {
+            if !lease_still_live(&stream_state, &lease, &mut gen_rx).await {
+                return;
+            }
             if ev.seq <= journal_sub.last_seq {
                 continue;
             }
@@ -2673,15 +2929,35 @@ pub async fn sse_events_handler(
             }
         }
 
+        let expiry = wait_for_lease_expiry(lease.expires_at);
+        tokio::pin!(expiry);
         loop {
             tokio::select! {
+                biased;
                 _ = tx.closed() => break,
+                changed = gen_rx.changed() => {
+                    if changed.is_err()
+                        || !matches!(
+                            evaluate_stream_lease(&stream_state, &lease, crate::now_secs()).await,
+                            crate::federation::StreamAuth::Live(_)
+                        )
+                    {
+                        break;
+                    }
+                }
+                _ = &mut expiry => break,
                 _ = beat.tick(), if heartbeat => {
+                    if !lease_still_live(&stream_state, &lease, &mut gen_rx).await {
+                        break;
+                    }
                     if tx.send(Ok(Event::default().event("heartbeat").data("{}"))).await.is_err() {
                         break;
                     }
                 }
                 maybe_item = journal_sub.next_item() => {
+                    if !lease_still_live(&stream_state, &lease, &mut gen_rx).await {
+                        break;
+                    }
                     match maybe_item {
                         Some(JournalStreamItem::Event(ev)) => {
                             let sse_ev = build_sse_event(&ev);
@@ -2699,6 +2975,9 @@ pub async fn sse_events_handler(
                     }
                 }
                 hub_res = hub_rx.recv() => {
+                    if !lease_still_live(&stream_state, &lease, &mut gen_rx).await {
+                        break;
+                    }
                     match hub_res {
                         Ok(hub_ev) => {
                             let peer_private_hub_ev = matches!(
@@ -3528,8 +3807,13 @@ mod tests {
         let auth = crate::federation::AuthContext::Scoped {
             scope: crate::federation::TokenScope::Agent,
             principal_id: "victim".into(),
+            lease: crate::federation::SessionLease {
+                token_id: "unit-victim".into(),
+                expires_at: None,
+            },
         };
-        let filter = JournalFilter::for_request(&state, SubscriptionTarget::All, false, &auth);
+        let filter =
+            JournalFilter::for_request(&state, SubscriptionTarget::All, false, &auth).unwrap();
         let mut sub = state
             .event_journal
             .subscribe_with_limit(filter, None, usize::MAX)
@@ -3589,6 +3873,15 @@ mod tests {
             item,
             JournalStreamItem::Event(sentinel),
             "M-R1-1: purged PeerMessage must NEVER leak to prefix-matching foreign subscriber"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_lease_expiry_handles_u64_max_without_panicking() {
+        let mut fut = std::pin::pin!(wait_for_lease_expiry(Some(u64::MAX)));
+        assert!(
+            futures::poll!(&mut fut).is_pending(),
+            "u64::MAX expiry must pend cleanly instead of panicking on SystemTime overflow"
         );
     }
 }

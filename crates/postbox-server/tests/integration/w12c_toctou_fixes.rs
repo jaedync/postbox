@@ -108,6 +108,7 @@ async fn pb_fv01_revoked_token_cannot_mint_live_event_ticket() {
     let AuthContext::Scoped {
         scope,
         principal_id,
+        ..
     } = auth_ctx
     else {
         panic!("expected scoped auth");

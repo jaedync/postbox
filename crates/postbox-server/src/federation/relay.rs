@@ -19,11 +19,11 @@ use crate::{now_secs, AppState, HubEvent};
 
 use super::auth::CachedAuth;
 use super::http_client::http_request_pinned;
-use super::peers::{InboxTransport, deliver_local_message, drain_inboxes, enqueue_local_message};
-use super::state::{FederationState, REMOTE_REPLY_TTL_SECS};
+use super::peers::{deliver_local_message, drain_peer_inbox, enqueue_local_message};
+use super::state::REMOTE_REPLY_TTL_SECS;
 use super::types::{
     transition_remote_reply, FederatedPeerRecord, ForwardEnvelope, RelayMessage, RemoteReplyEvent,
-    RemoteReplyPhase,
+    RemoteReplyPhase, ResolvedPeer,
 };
 use super::validation::{
     ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
@@ -31,6 +31,55 @@ use super::validation::{
     principal_owns_peer, require_relay_principal_with, resolve_effective_principal_key,
     resolve_peer_effective_key, validate_endpoint_with, validate_text_body,
 };
+
+pub(crate) struct PeerSendInput {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) text: String,
+    pub(crate) thread_id: Option<String>,
+    pub(crate) correlation_id: Option<String>,
+}
+
+pub(crate) struct PeerSendOutcome {
+    pub(crate) status: &'static str,
+    pub(crate) correlation_id: String,
+    pub(crate) to: String,
+}
+
+pub(crate) struct PeerAskInput {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) text: String,
+    pub(crate) correlation_id: Option<String>,
+    pub(crate) timeout_ms: u64,
+    pub(crate) reply_endpoint: Option<String>,
+    pub(crate) wait: bool,
+}
+
+pub(crate) enum PeerAskOutcome {
+    Pending {
+        event_seq: u64,
+        correlation_id: String,
+        to: String,
+        timeout_ms: u64,
+    },
+    Replied {
+        correlation_id: String,
+        from: String,
+        reply: String,
+    },
+}
+
+pub(crate) struct PeerReplyInput {
+    pub(crate) correlation_id: String,
+    pub(crate) from: String,
+    pub(crate) text: String,
+}
+
+pub(crate) struct PeerReplyOutcome {
+    pub(crate) status: &'static str,
+    pub(crate) correlation_id: String,
+}
 
 #[derive(Deserialize)]
 pub(super) struct PeerSendBody {
@@ -90,7 +139,57 @@ pub(super) fn lookup_remote_target(
     state: &AppState,
     peer_addr: &str,
 ) -> Result<Option<RemoteTarget>, (StatusCode, String)> {
-    Ok(lock_inner(state)?.peers.get(peer_addr).and_then(remote_target))
+    if let Some(target) = lock_inner(state)?.peers.get(peer_addr).and_then(remote_target) {
+        return Ok(Some(target));
+    }
+    let route = if let Some(ref pool) = state.read_pool {
+        pool.checkout()
+            .get_remote_route(peer_addr)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    } else {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        store
+            .get_remote_route(peer_addr)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    Ok(route.map(|r| RemoteTarget {
+        endpoint: r.endpoint,
+        bearer_token: r.bearer_token,
+    }))
+}
+
+/// Resolve a peer reference against the unified in-memory registry plus durable SQLite remote routes.
+fn resolve_peer_with_routes(
+    state: &AppState,
+    raw: &str,
+) -> Result<ResolvedPeer, (StatusCode, String)> {
+    let resolved = state.federation.resolve_peer(raw)?;
+    if let ResolvedPeer::Unknown(ref norm) = resolved
+        && norm.contains('@')
+        && let Some(target) = lookup_remote_target(state, norm)?
+        && let Some(addr) = super::types::PeerAddress::parse(norm)
+    {
+        return Ok(ResolvedPeer::Remote {
+            address: addr,
+            endpoint: target.endpoint,
+            bearer_token: target.bearer_token,
+        });
+    }
+    Ok(resolved)
+}
+
+fn ambiguous_peer_err(raw: &str, cands: &[super::types::PeerAddress]) -> (StatusCode, String) {
+    let names: Vec<String> = cands.iter().map(|a| a.canonical()).collect();
+    (
+        StatusCode::CONFLICT,
+        format!(
+            "peer `{raw}` is ambiguous ({}); specify a full peer address",
+            names.join(", ")
+        ),
+    )
 }
 
 fn remote_target(peer: &FederatedPeerRecord) -> Option<RemoteTarget> {
@@ -371,32 +470,47 @@ async fn post_forward_envelope(
     Ok(())
 }
 
-pub(super) async fn peer_send(
-    State(state): State<Arc<AppState>>,
-    CachedAuth(cached): CachedAuth,
-    headers: HeaderMap,
-    Json(mut body): Json<PeerSendBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
-    body.from = normalize_peer_ref(&body.from);
-    body.to = normalize_peer_ref(&body.to);
-    enforce_agent_identity(&state, &principal, &body.from, "from")?;
-    validate_text_body(&body.text, "text")?;
-    let correlation_id = body
+pub(crate) async fn execute_peer_send(
+    state: &AppState,
+    principal: &Principal,
+    input: PeerSendInput,
+) -> Result<PeerSendOutcome, (StatusCode, String)> {
+    let from = normalize_peer_ref(&input.from);
+    let raw_to = normalize_peer_ref(&input.to);
+    enforce_agent_identity(state, principal, &from, "from")?;
+    validate_text_body(&input.text, "text")?;
+    let correlation_id = input
         .correlation_id
         .unwrap_or_else(|| Uuid::now_v7().to_string());
 
-    if let Some(target) = lookup_remote_target(&state, &body.to)? {
+    let (canonical_to, remote_target) = match resolve_peer_with_routes(state, &raw_to)? {
+        ResolvedPeer::Ambiguous(cands) => return Err(ambiguous_peer_err(&raw_to, &cands)),
+        ResolvedPeer::Remote {
+            address,
+            endpoint,
+            bearer_token,
+        } => (
+            address.canonical(),
+            Some(RemoteTarget {
+                endpoint,
+                bearer_token,
+            }),
+        ),
+        ResolvedPeer::Local(address) => (address.canonical(), None),
+        ResolvedPeer::Unknown(norm) => (norm, None),
+    };
+
+    if let Some(target) = remote_target {
         let at = now_secs();
         let envelope = ForwardEnvelope::PeerSend {
             correlation_id: correlation_id.clone(),
-            from: body.from.clone(),
-            to: body.to.clone(),
-            text: body.text.clone(),
-            thread_id: body.thread_id.clone(),
+            from: from.clone(),
+            to: canonical_to.clone(),
+            text: input.text.clone(),
+            thread_id: input.thread_id.clone(),
         };
         post_forward_envelope(
-            &state,
+            state,
             &target.endpoint,
             target.bearer_token.as_deref(),
             &envelope,
@@ -404,87 +518,139 @@ pub(super) async fn peer_send(
         )
         .await?;
         record_peer_traffic_event(
-            &state,
-            &principal,
+            state,
+            principal,
             None,
             PeerTrafficRecord {
                 kind: ActivityKind::Send,
                 correlation_id: Some(correlation_id.clone()),
-                from_peer: &body.from,
-                to_peer: &body.to,
-                thread_id: body.thread_id,
-                body: &body.text,
+                from_peer: &from,
+                to_peer: &canonical_to,
+                thread_id: input.thread_id,
+                body: &input.text,
                 status: ActivityStatus::Sent,
                 at,
             },
         );
-        return Ok(Json(serde_json::json!({
-            "status": "forwarded",
-            "correlation_id": correlation_id,
-            "to": body.to,
-        })));
+        return Ok(PeerSendOutcome {
+            status: "forwarded",
+            correlation_id,
+            to: canonical_to,
+        });
     }
 
     let at = now_secs();
     let msg = RelayMessage {
         id: Uuid::now_v7().to_string(),
         correlation_id: correlation_id.clone(),
-        from: body.from.clone(),
-        to: body.to.clone(),
-        text: body.text.clone(),
-        thread_id: body.thread_id.clone(),
+        from: from.clone(),
+        to: canonical_to.clone(),
+        text: input.text.clone(),
+        thread_id: input.thread_id.clone(),
         kind: "send".into(),
         at,
     };
-    let event = deliver_local_message(&state, msg).await?;
+    let event = deliver_local_message(state, msg).await?;
     record_peer_traffic_event(
-        &state,
-        &principal,
+        state,
+        principal,
         Some(event),
         PeerTrafficRecord {
             kind: ActivityKind::Send,
             correlation_id: Some(correlation_id.clone()),
-            from_peer: &body.from,
-            to_peer: &body.to,
-            thread_id: body.thread_id.clone(),
-            body: &body.text,
+            from_peer: &from,
+            to_peer: &canonical_to,
+            thread_id: input.thread_id.clone(),
+            body: &input.text,
             status: ActivityStatus::Sent,
             at,
         },
     );
     let _ = state.events.send(HubEvent {
         kind: "peer_send".into(),
-        thread_id: body.thread_id,
+        thread_id: input.thread_id,
         phase: None,
         actor_handle: None,
         deliveries: Vec::new(),
         at,
     });
-    Ok(Json(serde_json::json!({
-        "status": "delivered",
-        "correlation_id": correlation_id,
-        "to": body.to,
-    })))
+    Ok(PeerSendOutcome {
+        status: "delivered",
+        correlation_id,
+        to: canonical_to,
+    })
 }
 
-pub(super) async fn peer_ask(
+pub(super) async fn peer_send(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
     headers: HeaderMap,
-    Json(mut body): Json<PeerAskBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    let principal =
-        require_relay_principal_with(&state, &headers, cached.as_ref()).map_err(map_text_err)?;
-    body.from = normalize_peer_ref(&body.from);
-    body.to = normalize_peer_ref(&body.to);
-    enforce_agent_identity(&state, &principal, &body.from, "from").map_err(map_text_err)?;
-    validate_text_body(&body.text, "text").map_err(map_text_err)?;
-    let reply_endpoint = match body.reply_endpoint.as_deref() {
+    Json(body): Json<PeerSendBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
+    let outcome = execute_peer_send(
+        &state,
+        &principal,
+        PeerSendInput {
+            from: body.from,
+            to: body.to,
+            text: body.text,
+            thread_id: body.thread_id,
+            correlation_id: body.correlation_id,
+        },
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "status": outcome.status,
+        "correlation_id": outcome.correlation_id,
+        "to": outcome.to,
+    })))
+}
+
+pub(crate) async fn execute_peer_ask(
+    state: &AppState,
+    principal: &Principal,
+    input: PeerAskInput,
+) -> Result<PeerAskOutcome, (StatusCode, Json<serde_json::Value>)> {
+    let from = normalize_peer_ref(&input.from);
+    let raw_to = normalize_peer_ref(&input.to);
+    enforce_agent_identity(state, principal, &from, "from").map_err(map_text_err)?;
+    validate_text_body(&input.text, "text").map_err(map_text_err)?;
+
+    let (canonical_to, remote_target) = match resolve_peer_with_routes(state, &raw_to)
+        .map_err(map_text_err)?
+    {
+        ResolvedPeer::Ambiguous(cands) => {
+            let (st, msg) = ambiguous_peer_err(&raw_to, &cands);
+            return Err((
+                st,
+                Json(serde_json::json!({
+                    "error": msg,
+                    "code": "ambiguous_peer",
+                })),
+            ));
+        }
+        ResolvedPeer::Remote {
+            address,
+            endpoint,
+            bearer_token,
+        } => (
+            address.canonical(),
+            Some(RemoteTarget {
+                endpoint,
+                bearer_token,
+            }),
+        ),
+        ResolvedPeer::Local(address) => (address.canonical(), None),
+        ResolvedPeer::Unknown(norm) => (norm, None),
+    };
+
+    let reply_endpoint = match input.reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
             let allow_local = state.federation.allows_local_federation();
             let valid = validate_endpoint_with(ep, allow_local).await.map_err(map_text_err)?;
             let registered_match = {
-                let inner = lock_inner(&state).map_err(map_text_err)?;
+                let inner = lock_inner(state).map_err(map_text_err)?;
                 inner
                     .peers
                     .values()
@@ -500,7 +666,7 @@ pub(super) async fn peer_ask(
         }
         _ => None,
     };
-    let correlation_id = match body.correlation_id {
+    let correlation_id = match input.correlation_id {
         Some(c) => {
             let trimmed = c.trim().to_string();
             if trimmed.is_empty() || trimmed.len() > 128 {
@@ -509,12 +675,12 @@ pub(super) async fn peer_ask(
                     "correlation_id must be 1..=128 characters",
                 ));
             }
-            enforce_ask_id_owner(&state, &principal, &trimmed, &body.from).map_err(map_text_err)?;
+            enforce_ask_id_owner(state, principal, &trimmed, &from).map_err(map_text_err)?;
             trimmed
         }
         None => Uuid::now_v7().to_string(),
     };
-    let timeout_ms = clamp_ask_timeout_ms(Some(body.timeout_ms));
+    let timeout_ms = clamp_ask_timeout_ms(Some(input.timeout_ms));
     // A reply can win the race with the pending response as soon as the ask
     // is registered. Never sample the subscription cursor after dispatch.
     let event_seq = state.event_journal.head_seq();
@@ -523,10 +689,10 @@ pub(super) async fn peer_ask(
     let (liveness_from, liveness_to, registered, expired_remote) = {
         // An ask from another hub has its id in the reply routes. Hold them until this ask has its
         // own id, because `forward_peer_ask` looks at the asks of this hub under the same lock.
-        let mut inner = lock_inner(&state).map_err(map_text_err)?;
+        let mut inner = lock_inner(state).map_err(map_text_err)?;
         let expired = inner.sweep_stale_remote_replies(at);
-        let liveness_from = inner.resolve_liveness_peer(&body.from);
-        let liveness_to = inner.resolve_liveness_peer(&body.to);
+        let liveness_from = inner.resolve_liveness_peer(&from);
+        let liveness_to = inner.resolve_liveness_peer(&canonical_to);
         let reg = if inner.pending_remote_replies.contains_key(&correlation_id) {
             Err(RegisterAskError::DuplicateAskId)
         } else {
@@ -576,40 +742,44 @@ pub(super) async fn peer_ask(
         }
     };
 
-    if let Some(reason) = state.check_target_liveness(&body.to, at).await {
+    if let Some(reason) = state.check_target_liveness(&canonical_to, at).await {
         if let Some(ev) = state.liveness.fail_ask(&correlation_id, reason.clone(), at) {
             state.publish_ask_failed(ev.ask_id, ev.asker, ev.target, &ev.reason, at);
         }
-        return Err(ask_failure_http_error(&correlation_id, &body.to, &reason));
+        return Err(ask_failure_http_error(
+            &correlation_id,
+            &canonical_to,
+            &reason,
+        ));
     }
 
-    if let Some(target) = lookup_remote_target(&state, &body.to).map_err(map_text_err)? {
+    if let Some(target) = remote_target {
         let envelope = ForwardEnvelope::PeerAsk {
             correlation_id: correlation_id.clone(),
-            from: body.from.clone(),
-            to: body.to.clone(),
-            text: body.text.clone(),
+            from: from.clone(),
+            to: canonical_to.clone(),
+            text: input.text.clone(),
             reply_endpoint,
             reply_token: None,
         };
         // The remote peer can reply before the forward request returns.
         record_peer_traffic_event(
-            &state,
-            &principal,
+            state,
+            principal,
             None,
             PeerTrafficRecord {
                 kind: ActivityKind::Ask,
                 correlation_id: Some(correlation_id.clone()),
-                from_peer: &body.from,
-                to_peer: &body.to,
+                from_peer: &from,
+                to_peer: &canonical_to,
                 thread_id: None,
-                body: &body.text,
+                body: &input.text,
                 status: ActivityStatus::Pending,
                 at,
             },
         );
         if let Err(err) = post_forward_envelope(
-            &state,
+            state,
             &target.endpoint,
             target.bearer_token.as_deref(),
             &envelope,
@@ -633,15 +803,15 @@ pub(super) async fn peer_ask(
         let msg = RelayMessage {
             id: Uuid::now_v7().to_string(),
             correlation_id: correlation_id.clone(),
-            from: body.from.clone(),
-            to: body.to.clone(),
-            text: body.text.clone(),
+            from: from.clone(),
+            to: canonical_to.clone(),
+            text: input.text.clone(),
             thread_id: None,
             kind: "ask".into(),
             at,
         };
-        let mut broker = state.broker.lock().await;
-        let event = match enqueue_local_message(&state, &mut broker, msg) {
+        let _gate = state.inbox_gate.lock().await;
+        let event = match enqueue_local_message(state, msg) {
             Ok(event) => event,
             Err(err) => {
                 let _ = state
@@ -651,21 +821,21 @@ pub(super) async fn peer_ask(
             }
         };
         record_peer_traffic_event(
-            &state,
-            &principal,
+            state,
+            principal,
             Some(event),
             PeerTrafficRecord {
                 kind: ActivityKind::Ask,
                 correlation_id: Some(correlation_id.clone()),
-                from_peer: &body.from,
-                to_peer: &body.to,
+                from_peer: &from,
+                to_peer: &canonical_to,
                 thread_id: None,
-                body: &body.text,
+                body: &input.text,
                 status: ActivityStatus::Pending,
                 at,
             },
         );
-        drop(broker);
+        drop(_gate);
         let _ = state.events.send(HubEvent {
             kind: "peer_ask".into(),
             thread_id: None,
@@ -676,21 +846,71 @@ pub(super) async fn peer_ask(
         });
     }
 
-    if !body.wait {
-        return Ok((
+    if !input.wait {
+        return Ok(PeerAskOutcome::Pending {
+            event_seq,
+            correlation_id,
+            to: canonical_to,
+            timeout_ms,
+        });
+    }
+
+    await_ask_reply_outcome(state, &correlation_id, &canonical_to, timeout_ms, rx).await
+}
+
+pub(super) async fn peer_ask(
+    State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
+    headers: HeaderMap,
+    Json(body): Json<PeerAskBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let principal =
+        require_relay_principal_with(&state, &headers, cached.as_ref()).map_err(map_text_err)?;
+    match execute_peer_ask(
+        &state,
+        &principal,
+        PeerAskInput {
+            from: body.from,
+            to: body.to,
+            text: body.text,
+            correlation_id: body.correlation_id,
+            timeout_ms: body.timeout_ms,
+            reply_endpoint: body.reply_endpoint,
+            wait: body.wait,
+        },
+    )
+    .await?
+    {
+        PeerAskOutcome::Pending {
+            event_seq,
+            correlation_id,
+            to,
+            timeout_ms,
+        } => Ok((
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
                 "status": "pending",
                 "event_seq": event_seq,
                 "correlation_id": correlation_id,
                 "ask_id": correlation_id,
-                "to": body.to,
+                "to": to,
                 "timeout_ms": timeout_ms,
             })),
-        ));
+        )),
+        PeerAskOutcome::Replied {
+            correlation_id,
+            from,
+            reply,
+        } => Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "replied",
+                "correlation_id": correlation_id,
+                "from": from,
+                "reply": reply,
+            })),
+        )),
     }
-
-    await_ask_reply(&state, &correlation_id, &body.to, timeout_ms, rx).await
 }
 
 fn ask_failure_http_error(
@@ -718,23 +938,19 @@ fn ask_failure_http_error(
     (status, Json(payload))
 }
 
-async fn await_ask_reply(
+async fn await_ask_reply_outcome(
     state: &AppState,
     correlation_id: &str,
     target: &str,
     timeout_ms: u64,
     rx: oneshot::Receiver<AskResolution>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<PeerAskOutcome, (StatusCode, Json<serde_json::Value>)> {
     match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-        Ok(Ok(AskResolution::Replied { from, text })) => Ok((
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "replied",
-                "correlation_id": correlation_id,
-                "from": from,
-                "reply": text,
-            })),
-        )),
+        Ok(Ok(AskResolution::Replied { from, text })) => Ok(PeerAskOutcome::Replied {
+            correlation_id: correlation_id.to_string(),
+            from,
+            reply: text,
+        }),
         Ok(Ok(AskResolution::Failed(reason))) => {
             Err(ask_failure_http_error(correlation_id, target, &reason))
         }
@@ -772,32 +988,30 @@ async fn await_ask_reply(
     }
 }
 
-pub(super) async fn peer_reply(
-    State(state): State<Arc<AppState>>,
-    CachedAuth(cached): CachedAuth,
-    headers: HeaderMap,
-    Json(mut body): Json<PeerReplyBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
-    body.from = normalize_peer_ref(&body.from);
-    enforce_agent_identity(&state, &principal, &body.from, "from")?;
-    enforce_ask_target(&state, &principal, &body.correlation_id)?;
-    validate_text_body(&body.text, "text")?;
+pub(crate) async fn execute_peer_reply(
+    state: &Arc<AppState>,
+    principal: &Principal,
+    input: PeerReplyInput,
+) -> Result<PeerReplyOutcome, (StatusCode, String)> {
+    let from = normalize_peer_ref(&input.from);
+    enforce_agent_identity(state, principal, &from, "from")?;
+    enforce_ask_target(state, principal, &input.correlation_id)?;
+    validate_text_body(&input.text, "text")?;
     let at = now_secs();
 
     // 1. Check unified liveness registry (covers both HTTP `/api/peers/ask` and Unix/HTTP `RpcRequest::Ask`).
     if let Some(latency_ms) = state.liveness.complete_reply_with_latency(
-        &body.correlation_id,
-        body.from.clone(),
-        body.text.clone(),
+        &input.correlation_id,
+        from.clone(),
+        input.text.clone(),
         at,
     ) {
-        let sender = resolve_sender_activity_key(&state, &principal, &body.from);
+        let sender = resolve_sender_activity_key(state, principal, &from);
         state.record_local_reply(
             &sender,
-            &body.correlation_id,
-            &body.from,
-            &body.text,
+            &input.correlation_id,
+            &from,
+            &input.text,
             Some(latency_ms),
             at,
         );
@@ -809,27 +1023,27 @@ pub(super) async fn peer_reply(
             deliveries: Vec::new(),
             at,
         });
-        return Ok(Json(serde_json::json!({
-            "status": "delivered",
-            "correlation_id": body.correlation_id,
-        })));
+        return Ok(PeerReplyOutcome {
+            status: "delivered",
+            correlation_id: input.correlation_id,
+        });
     }
 
     // 2. Check remote ask reply routes (originated from another daemon).
-    match begin_remote_reply_forward(&state, &body.correlation_id, at)? {
+    match begin_remote_reply_forward(state, &input.correlation_id, at)? {
         RemoteReplyStart::Started { target, created_at } => {
             let mut guard = InFlightReplyGuard {
-                state: Arc::clone(&state),
-                correlation_id: body.correlation_id.clone(),
+                state: Arc::clone(state),
+                correlation_id: input.correlation_id.clone(),
                 completed: false,
             };
             let envelope = ForwardEnvelope::PeerReply {
-                correlation_id: body.correlation_id.clone(),
-                from: body.from.clone(),
-                text: body.text.clone(),
+                correlation_id: input.correlation_id.clone(),
+                from: from.clone(),
+                text: input.text.clone(),
             };
             if let Err(err) = post_forward_envelope(
-                &state,
+                state,
                 &target.endpoint,
                 target.bearer_token.as_deref(),
                 &envelope,
@@ -839,19 +1053,19 @@ pub(super) async fn peer_reply(
             {
                 guard.completed = true;
                 if err.refused {
-                    lock_inner(&state)?
+                    lock_inner(state)?
                         .pending_remote_replies
-                        .remove(&body.correlation_id);
+                        .remove(&input.correlation_id);
                     state.liveness.record_immediate_failure(
-                        body.correlation_id,
+                        input.correlation_id,
                         AskFailureReason::Cancelled,
                         at,
                     );
                 } else {
                     // The answer did not arrive; transition InFlight -> Pending so the peer can retry.
-                    if let Some(route) = lock_inner(&state)?
+                    if let Some(route) = lock_inner(state)?
                         .pending_remote_replies
-                        .get_mut(&body.correlation_id)
+                        .get_mut(&input.correlation_id)
                         && let Some(next) =
                             transition_remote_reply(route.phase, RemoteReplyEvent::RetryForward)
                     {
@@ -861,31 +1075,34 @@ pub(super) async fn peer_reply(
                 return Err(err.into());
             }
             guard.completed = true;
-            lock_inner(&state)?
+            lock_inner(state)?
                 .pending_remote_replies
-                .remove(&body.correlation_id);
+                .remove(&input.correlation_id);
             state
                 .liveness
-                .record_remote_replied(&body.correlation_id, &body.text, at);
+                .record_remote_replied(&input.correlation_id, &input.text, at);
             let latency_ms = at.saturating_sub(created_at).saturating_mul(1000);
             record_reply_activity(
-                &state,
-                &principal,
-                &body.correlation_id,
-                &body.from,
-                &body.text,
+                state,
+                principal,
+                &input.correlation_id,
+                &from,
+                &input.text,
                 latency_ms,
                 at,
             );
-            return Ok(Json(serde_json::json!({
-                "status": "forwarded",
-                "correlation_id": body.correlation_id,
-            })));
+            return Ok(PeerReplyOutcome {
+                status: "forwarded",
+                correlation_id: input.correlation_id,
+            });
         }
         RemoteReplyStart::InFlight => {
             return Err((
                 StatusCode::CONFLICT,
-                format!("reply for correlation_id `{}` is already in flight", body.correlation_id),
+                format!(
+                    "reply for correlation_id `{}` is already in flight",
+                    input.correlation_id
+                ),
             ));
         }
         RemoteReplyStart::MissingEndpoint { reply_to_peer } => {
@@ -899,26 +1116,45 @@ pub(super) async fn peer_reply(
 
     // 3. Deliver directly if a live `postbox watch --ask` / `/api/wait` subscriber (or recent
     // `/api/wait` timeout within reconnect grace) is waiting and SQLite confirms non-terminal.
-    if state.try_claim_watched_reply(&body.correlation_id, &body.text, at) {
-        let sender = resolve_sender_activity_key(&state, &principal, &body.from);
-        state.record_local_reply(
-            &sender,
-            &body.correlation_id,
-            &body.from,
-            &body.text,
-            None,
-            at,
-        );
-        return Ok(Json(serde_json::json!({
-            "status": "delivered",
-            "correlation_id": body.correlation_id,
-        })));
+    if state.try_claim_watched_reply(&input.correlation_id, &input.text, at) {
+        let sender = resolve_sender_activity_key(state, principal, &from);
+        state.record_local_reply(&sender, &input.correlation_id, &from, &input.text, None, at);
+        return Ok(PeerReplyOutcome {
+            status: "delivered",
+            correlation_id: input.correlation_id,
+        });
     }
 
     Err((
         StatusCode::NOT_FOUND,
-        format!("no pending ask for correlation_id `{}`", body.correlation_id),
+        format!(
+            "no pending ask for correlation_id `{}`",
+            input.correlation_id
+        ),
     ))
+}
+
+pub(super) async fn peer_reply(
+    State(state): State<Arc<AppState>>,
+    CachedAuth(cached): CachedAuth,
+    headers: HeaderMap,
+    Json(body): Json<PeerReplyBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let principal = require_relay_principal_with(&state, &headers, cached.as_ref())?;
+    let outcome = execute_peer_reply(
+        &state,
+        &principal,
+        PeerReplyInput {
+            correlation_id: body.correlation_id,
+            from: body.from,
+            text: body.text,
+        },
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "status": outcome.status,
+        "correlation_id": outcome.correlation_id,
+    })))
 }
 
 enum RemoteReplyStart {
@@ -1008,8 +1244,7 @@ pub(super) async fn peer_inbox(
     enforce_agent_identity(&state, &principal, &peer, "peer")?;
     if let Principal::Agent { ref id } = principal
         && !peer.contains('@')
-        && (has_foreign_peer_with_short_name(&state, &peer, id)?
-            || FederationState::has_foreign_broker_peer(&state, &peer, id).await)
+        && has_foreign_peer_with_short_name(&state, &peer, id)?
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1017,19 +1252,13 @@ pub(super) async fn peer_inbox(
         ));
     }
 
-    let (mut messages, unix_msgs) = drain_inboxes(&state, &peer, InboxTransport::Http).await?;
-    for m in unix_msgs {
-        messages.push(RelayMessage {
-            id: m.id.clone(),
-            correlation_id: m.ask_id.clone().unwrap_or(m.id),
-            from: m.from,
-            to: m.to,
-            text: m.text,
-            thread_id: m.thread_id,
-            kind: if m.ask_id.is_some() { "ask" } else { "send" }.into(),
-            at: m.at,
-        });
-    }
-
+    let caller = match &principal {
+        Principal::Human { .. } => super::peers::InboxCaller::Human,
+        Principal::Agent { id } => super::peers::InboxCaller::Agent(id.as_str()),
+        Principal::Public => {
+            return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
+        }
+    };
+    let messages = drain_peer_inbox(&state, &peer, caller).await?;
     Ok(Json(messages))
 }

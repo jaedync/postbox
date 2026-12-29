@@ -781,50 +781,11 @@ impl AppState {
         }
     }
 
-    /// Snapshot peer presence across federated HTTP peers and local Unix-socket peers,
-    /// ticking heartbeat TTLs against `now` (Unix seconds) and writing back TTL transitions
-    /// to `LocalBroker.peers` so federation and broker views stay synchronized.
+    /// Snapshot peer presence from the unified peer registry, ticking heartbeat TTLs against `now`.
     pub async fn snapshot_peer_presence(&self, now: u64) -> Vec<PeerPresenceSnapshot> {
-        let (snapshots, listener_expired, expired_remote_asks) = {
-            // Keep canonical lock order `broker -> federation.inner` with no `.await` while `inner` is held.
-            let mut b = self.broker.lock().await;
-            let (mut snaps, listener_expired, expired_remote_asks) =
-                self.federation.tick_and_snapshot_peers(
-                    now,
-                    PEER_STALE_AFTER_SECS,
-                    PEER_OFFLINE_AFTER_SECS,
-                );
-            b.tick_peers(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
-            for fed_snap in &snaps {
-                if let Some(bp) = b.peers.get_mut(&fed_snap.address) {
-                    bp.status = match fed_snap.status {
-                        PeerStatus::Offline => "offline".into(),
-                        PeerStatus::Stale => "stale".into(),
-                        PeerStatus::Online => {
-                            if bp.status == "idle" {
-                                "idle".into()
-                            } else {
-                                "online".into()
-                            }
-                        }
-                    };
-                }
-            }
-            for p in b.peers.values() {
-                let address = if p.name.contains('@') {
-                    p.name.clone()
-                } else {
-                    format!("{}@{}", p.name, p.machine)
-                };
-                let status = crate::broker_peer_status(&p.status);
-                snaps.push(PeerPresenceSnapshot {
-                    address,
-                    name: p.name.clone(),
-                    status,
-                });
-            }
-            (snaps, listener_expired, expired_remote_asks)
-        };
+        let (snapshots, listener_expired, expired_remote_asks) = self
+            .federation
+            .tick_and_snapshot_peers(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
         self.liveness
             .record_remote_expired(&expired_remote_asks, now);
         crate::federation::history::sweep(self, now);
@@ -885,31 +846,10 @@ impl AppState {
     /// Prune expired offline peers and sweep stale unreferenced ephemeral agent handles.
     /// Runs on every eviction or once per [`HANDLE_SWEEP_INTERVAL_SECS`] without nesting locks.
     pub async fn sweep_ephemeral_handles(&self, now: u64) -> usize {
-        let (expired_any, active_principals) = {
-            let mut b = self.broker.lock().await;
-            let (expired_fed, mut active) =
-                self.federation.prune_expired_peers_and_snapshot_active(now);
-            for addr in &expired_fed {
-                b.peers.remove(addr);
-            }
-            let expired_broker = b.tick_and_prune_peers(
-                now,
-                PEER_STALE_AFTER_SECS,
-                PEER_OFFLINE_AFTER_SECS,
-                PEER_PRUNE_AFTER_SECS,
-            );
-            for p in b.peers.values() {
-                if crate::broker_peer_status(&p.status) != PeerStatus::Offline {
-                    let addr = if p.name.contains('@') {
-                        p.name.clone()
-                    } else {
-                        format!("{}@{}", p.name, p.machine)
-                    };
-                    active.insert(addr);
-                }
-            }
-            (!expired_fed.is_empty() || !expired_broker.is_empty(), active)
-        };
+        let (expired_fed, active_principals) = self
+            .federation
+            .prune_expired_peers_and_snapshot_active(now);
+        let expired_any = !expired_fed.is_empty();
         let last_sweep = self.last_handle_sweep_at.load(Ordering::Relaxed);
         let interval_due = now.saturating_sub(last_sweep) >= HANDLE_SWEEP_INTERVAL_SECS;
         if !expired_any && !interval_due {

@@ -60,7 +60,13 @@ impl EventJournal {
             at,
             MAX_REPLAY_BYTES,
         )?;
-        let first_seq = self.inner.lock().expect("journal mutex poisoned").next_seq;
+        let persisted_head = batch.persisted_event_seq()?;
+        let first_seq = self
+            .inner
+            .lock()
+            .expect("journal mutex poisoned")
+            .next_seq
+            .max(persisted_head.saturating_add(1));
         let mut events = Vec::with_capacity(batch.replies().len());
         let mut replay = Vec::with_capacity(batch.replies().len());
         let mut bytes = 0;
@@ -83,13 +89,13 @@ impl EventJournal {
             if events.len() > inner.capacity {
                 return Err(StoreError::NotificationBatchTooLarge);
             }
-            inner.keep_from(events.len(), bytes)
+            inner.keep_from(first_seq, events.len(), bytes)
         };
         let replies = batch.commit(first_seq, keep_from, &replay)?;
         let mut inner = self.inner.lock().expect("journal mutex poisoned");
         for (event, json) in events.into_iter().zip(replay) {
-            debug_assert_eq!(inner.next_seq, event.seq);
-            inner.next_seq += 1;
+            debug_assert!(event.seq >= inner.next_seq);
+            inner.next_seq = event.seq.saturating_add(1);
             inner.retain_event(Arc::clone(&event), json.len(), keep_from);
             // No subscribers is normal. The transaction already committed replay.
             let _ = self.tx.send(event);

@@ -82,6 +82,7 @@ fn require_forum_actor_with(
         AuthContext::Scoped {
             scope,
             principal_id,
+            ..
         } => {
             let peer_header = headers
                 .get("x-postbox-peer")

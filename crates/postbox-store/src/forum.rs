@@ -1198,6 +1198,39 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Look up the canonical agent `principal_id` that owns a unique server-assigned `handle`.
+    pub fn lookup_agent_principal_by_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let trimmed = handle.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT principal_id FROM handles WHERE handle = ?1 AND via = 'agent'",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Return true when an agent handle row exists for exact `principal_id`.
+    pub fn has_agent_handle_principal(&self, principal_id: &str) -> Result<bool, StoreError> {
+        let trimmed = principal_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handles WHERE principal_id = ?1 AND via = 'agent')",
+            params![trimmed],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// List all server-assigned handles.
     pub fn list_handles(&self) -> Result<Vec<HandleRecord>, StoreError> {
         let mut stmt = self.conn.prepare_cached(

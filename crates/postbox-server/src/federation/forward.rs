@@ -14,7 +14,9 @@ use super::http_client::{HEADER_FORWARD_NONCE, HEADER_FORWARD_TIMESTAMP};
 use super::peers::{deliver_local_message, enqueue_local_message};
 use super::relay::{ask_target, lookup_remote_target, recorded_ask};
 use super::state::MAX_PENDING_REMOTE_REPLIES;
-use super::types::{ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute};
+use super::types::{
+    ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
+};
 use super::validation::{
     lock_inner, require_federation_forward_caller, resolve_peer_effective_key,
     validate_endpoint_with, validate_identifier, validate_text_body, ForwardCaller,
@@ -587,19 +589,38 @@ async fn forward_peer_ask(
         } else {
             (None, None)
         };
+        let resolved_to = match inner.resolve_peer(&to) {
+            ResolvedPeer::Ambiguous(cands) => {
+                drop(inner);
+                state.liveness.record_remote_expired(&expired, now);
+                let list: Vec<String> = cands.into_iter().map(|a| a.canonical()).collect();
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "peer `{to}` is ambiguous ({}); specify a full peer address",
+                        list.join(", ")
+                    ),
+                ));
+            }
+            ResolvedPeer::Local(addr) | ResolvedPeer::Remote { address: addr, .. } => {
+                addr.canonical()
+            }
+            ResolvedPeer::Unknown(norm) => norm,
+        };
         inner.pending_remote_replies.insert(
             correlation_id.clone(),
             RemoteReplyRoute {
                 reply_to_peer: from.clone(),
-                asked_peer: to.clone(),
+                asked_peer: resolved_to.clone(),
                 reply_endpoint: safe_endpoint,
                 reply_token: safe_token,
                 created_at: now,
                 phase: RemoteReplyPhase::Pending,
             },
         );
-        expired
+        (expired, resolved_to)
     };
+    let (expired_remote, to) = expired_remote;
     state.liveness.record_remote_expired(&expired_remote, now);
     let msg = RelayMessage {
         id: Uuid::now_v7().to_string(),
@@ -611,10 +632,18 @@ async fn forward_peer_ask(
         kind: "ask".into(),
         at: now,
     };
-    let mut broker = state.broker.lock().await;
-    let event = enqueue_local_message(state, &mut broker, msg)?;
+    let _gate = state.inbox_gate.lock().await;
+    let event = match enqueue_local_message(state, msg) {
+        Ok(event) => event,
+        Err(err) => {
+            if let Ok(mut inner) = lock_inner(state) {
+                inner.pending_remote_replies.remove(&correlation_id);
+            }
+            return Err(err);
+        }
+    };
     state.event_journal.publish(event, now);
-    drop(broker);
+    drop(_gate);
     let _ = state.events.send(HubEvent {
         kind: "federation_peer_ask".into(),
         thread_id: None,

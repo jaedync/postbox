@@ -27,10 +27,12 @@ pub mod forum;
 pub mod notifications;
 pub mod profile_photos;
 pub mod read_pool;
+pub mod remote_routes;
 pub mod session_history;
 pub mod trash;
 
 pub use read_pool::{ReadStoreGuard, StoreReadPool, DEFAULT_READ_POOL_SIZE};
+pub use remote_routes::RemoteRouteRecord;
 pub use rusqlite;
 pub use activity::{
     canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
@@ -702,6 +704,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
+        remote_routes::init_schema(&conn)?;
         Ok(Self {
             conn,
             cfg,
@@ -752,6 +755,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
+        remote_routes::init_schema(&conn)?;
         Ok(Self {
             conn,
             cfg,
@@ -1160,6 +1164,25 @@ impl Store {
         self.authenticate_scoped_at(raw_token, current_unix_secs())
     }
 
+    /// Return true iff the token identified by `token_id` exists, is not revoked, and has not
+    /// expired at `now`. Used by open `/api/events` and `/api/wait` streams to end immediately
+    /// on revocation, expiry, or password rotation.
+    pub fn is_token_active_by_id(&self, token_id: &str, now: u64) -> Result<bool, StoreError> {
+        let trimmed = token_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let row: Option<(Option<i64>, Option<i64>)> = self
+            .conn
+            .prepare_cached("SELECT revoked_at, expires_at FROM tokens WHERE id = ?1")?
+            .query_row(params![trimmed], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(matches!(
+            row,
+            Some((None, exp)) if exp.is_none_or(|e| (now as i64) < e)
+        ))
+    }
+
     /// Resolve a bearer token into its server-enforced `Principal`.
     pub fn authenticate(&self, raw_token: &str) -> Result<Principal, StoreError> {
         let tok = self.authenticate_scoped(raw_token)?;
@@ -1346,6 +1369,45 @@ impl Store {
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?1))",
             params![now],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Return true if at least one active (non-revoked, unexpired) agent token exists for `principal_id`.
+    pub fn has_active_agent_principal(
+        &self,
+        principal_id: &str,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let trimmed = principal_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tokens
+             WHERE principal_id = ?1
+               AND scope = 'agent'
+               AND via != 'human'
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?2))",
+            params![trimmed, now as i64],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Return true if any token for `principal_id` belongs to a human principal.
+    pub fn has_human_principal(&self, principal_id: &str) -> Result<bool, StoreError> {
+        let trimmed = principal_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tokens
+             WHERE principal_id = ?1
+               AND (scope = 'human' OR via = 'human'))",
+            params![trimmed],
             |r| r.get(0),
         )?;
         Ok(exists != 0)

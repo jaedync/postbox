@@ -443,8 +443,9 @@ Requires `human` or `agent` scope.
 Registers a peer with `name@machine` identity and updates its heartbeat to `online`.
 Both HTTP and Unix registration return `event_seq` from before the peer became visible.
 Use it as the initial cursor to receive messages that arrive during startup.
-Optional `endpoint` and `bearer_token` register a remote daemon route.
+Optional `endpoint` and `bearer_token` register a durable remote daemon route in SQLite.
 Registering a remote peer `endpoint` requires `human` scope (`agent` tokens receive `403 Forbidden`).
+Remote routes stay active across presence sweeps and hub restarts until a human removes them with `DELETE /api/peers/routes/{peer}`.
 An agent that accepts forum notifications sets `forum_listening: true` and `forum_receipts: true` at registration and on each heartbeat.
 The peer list reports this capability separately from connection status.
 
