@@ -73,6 +73,62 @@ fn is_control(c: char) -> bool {
     c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c' | '\x1b')
 }
 
+/// Strip a leading 2-byte UTF-16 byte-order mark when present.
+pub(crate) fn strip_utf16_bom(bytes: &[u8]) -> Option<(Encoding, &[u8])> {
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => Some((Encoding::Utf16Le, rest)),
+        [0xFE, 0xFF, rest @ ..] => Some((Encoding::Utf16Be, rest)),
+        _ => None,
+    }
+}
+
+/// Convert raw bytes into scannable text while preserving valid UTF-8 characters.
+/// Strips a leading UTF-16 BOM, replaces ASCII control bytes outside `\t`, `\n`, `\r`
+/// (including NUL) with `' '`, and replaces invalid UTF-8 sequences with `' '` so
+/// assignment anchors match cleanly.
+pub(crate) fn raw_text_for_scan(bytes: &[u8]) -> String {
+    let body = strip_utf16_bom(bytes).map_or(bytes, |(_, rest)| rest);
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                push_sanitized_valid_utf8(&mut out, valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0
+                    && let Ok(valid) = std::str::from_utf8(&rest[..valid_len])
+                {
+                    push_sanitized_valid_utf8(&mut out, valid);
+                }
+                out.push(' ');
+                let skip = err.error_len().unwrap_or(rest.len() - valid_len);
+                rest = &rest[valid_len + skip..];
+            }
+        }
+    }
+    out
+}
+
+fn push_sanitized_valid_utf8(out: &mut String, valid: &str) {
+    let has_disallowed_control = valid
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F);
+    if !has_disallowed_control {
+        out.push_str(valid);
+        return;
+    }
+    for ch in valid.chars() {
+        if ch.is_ascii_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
 /// The ASCII part of any data, with a space in place of each other byte. The token
 /// rules match ASCII only, and pure ASCII keeps the regex engine on its fast path.
 pub(crate) fn ascii_part(bytes: &[u8]) -> String {
@@ -121,5 +177,40 @@ mod tests {
             decode_utf16(b"\xff\xfeh\0i\0!", u16::from_le_bytes),
             ("hi".to_string(), true)
         );
+    }
+
+    #[test]
+    fn f2_1_strips_utf16_bom_and_sanitizes_raw_text_for_scan() {
+        assert_eq!(
+            strip_utf16_bom(b"\xff\xfeabc"),
+            Some((Encoding::Utf16Le, b"abc".as_slice()))
+        );
+        assert_eq!(
+            strip_utf16_bom(b"\xfe\xffabc"),
+            Some((Encoding::Utf16Be, b"abc".as_slice()))
+        );
+        assert_eq!(strip_utf16_bom(b"abc"), None);
+        assert_eq!(strip_utf16_bom(b"\xff"), None);
+        assert_eq!(strip_utf16_bom(b""), None);
+
+        // Strips LE and BE BOMs while keeping valid UTF-8 and whitespace intact.
+        assert_eq!(raw_text_for_scan("\u{0000}".as_bytes()), " ");
+        assert_eq!(
+            raw_text_for_scan(b"\xff\xfecaf\xc3\xa9\tline1\r\nline2"),
+            "caf\u{e9}\tline1\r\nline2"
+        );
+        assert_eq!(
+            raw_text_for_scan(b"\xfe\xffcaf\xc3\xa9\x00\x07\x7fok"),
+            "caf\u{e9}   ok"
+        );
+
+        // Double fake BOM replaces the inner invalid bytes with spaces so shell anchors match.
+        assert_eq!(
+            raw_text_for_scan(b"\xff\xfe\xff\xfeDB_PASSWORD=a.b;"),
+            "  DB_PASSWORD=a.b;"
+        );
+
+        // Truncated trailing UTF-8 sequence becomes a single space.
+        assert_eq!(raw_text_for_scan(b"ok\xc3"), "ok ");
     }
 }
