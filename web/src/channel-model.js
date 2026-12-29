@@ -135,7 +135,7 @@ export function threadFiles(thread, messages, files) {
   const sorted = [...files].sort((a, b) => a.created_at - b.created_at);
   const first = openingOf(thread, messages) ? null : sorted.shift();
   const post = first ? withFile(thread, first) : { ...thread, artifact_id: null, artifact_kind: null, artifact_author: null };
-  const rows = sorted.map((file) => ({ id: 'file-' + file.id, kind: 'file', author_handle: file.author_handle, via: file.via, body: '', created_at: file.created_at, thread: withFile(thread, file) }));
+  const rows = sorted.map((file) => ({ id: 'file-' + file.id, kind: 'file', author_handle: file.author_handle, via: file.via, body: '', created_at: file.created_at, thread: { ...withFile(thread, file), title: file.title } }));
   return { post, rows };
 }
 
@@ -343,11 +343,13 @@ export function talkOf(items, homes, name) {
   return items.filter((item) => homeOf(item) === name);
 }
 
-/** When each agent wrote last in a thread. */
+/** When each agent wrote last. A thread has one time for all its writers, and it names the newest one first. */
 function postTimes(threads) {
   const times = new Map();
   for (const thread of threads) {
-    for (const person of [thread.artifact_author, ...(thread.contributors ?? [])]) if (isAgent(person)) times.set(person.handle, Math.max(times.get(person.handle) ?? 0, lastAt(thread)));
+    [...(thread.contributors ?? []), thread.artifact_author].forEach((person, at) => {
+      if (isAgent(person)) times.set(person.handle, Math.max(times.get(person.handle) ?? 0, lastAt(thread) - at / 1000));
+    });
   }
   return times;
 }
@@ -401,7 +403,8 @@ export function recipientFor({ text = '', agents, thread = null, lead = null, ho
   if (chosen) return pick(chosen, 'chosen') ?? { tag: 'Away', handle: chosen, why: 'chosen' };
   if (thread) {
     const writers = (thread.contributors ?? []).filter(isAgent).map((person) => person.handle);
-    const order = [[thread.owner_handle, 'works on it'], [thread.artifact_author?.handle, 'posted it'], ...writers.map((handle) => [handle, 'wrote last'])];
+    const asker = [thread.artifact_author?.handle, 'posted it'];
+    const order = [[thread.owner_handle, 'works on it'], ...(isRequest(thread) ? [asker] : []), ...writers.map((handle) => [handle, 'wrote last']), asker];
     for (const [handle, why] of order) {
       const found = pick(handle, why);
       if (found) return found;

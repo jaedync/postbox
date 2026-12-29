@@ -328,7 +328,10 @@ export function startChannels(api) {
     // The line of agent talk moves to its newest message, so it holds no place.
     const anchor = shown.pinned || shown.opening ? null : [...dom['flow-list'].children].find((node) => node.getBoundingClientRect().bottom > top && !node.matches('.talk-line'));
     const before = anchor?.getBoundingClientRect().top;
+    const last = dom['flow-list'].lastElementChild;
+    const started = !last || last.getBoundingClientRect().top >= top - 1;
     change();
+    shown.follow = started || dom['flow-list'].lastElementChild?.dataset.key !== last.dataset.key;
     settleScroll();
     if (!anchor) return;
     const now = dom['flow-list'].querySelector(`:scope > [data-key="${CSS.escape(anchor.dataset.key)}"]`);
@@ -363,9 +366,9 @@ export function startChannels(api) {
       shown.pinned = false;
     } else if (shown.pinned) {
       flow.scrollTop = flow.scrollHeight;
-      // A long form at the end opens at its first line, not at its last button.
+      // A long form that comes in shows its first line, not its last button. A reader who is further down stays there.
       const over = dom['flow-list'].lastElementChild?.getBoundingClientRect().top - flow.getBoundingClientRect().top;
-      if (shown.opening && over < 0) { flow.scrollTop += over - 12; shown.long = true; }
+      if (shown.follow && over < 0) { flow.scrollTop += over - 12; shown.long = true; }
     }
   }
 
@@ -415,6 +418,7 @@ export function startChannels(api) {
   function flowScrolled() {
     if (!shown) return;
     shown.pinned = dom.flow.scrollHeight - dom.flow.scrollTop - dom.flow.clientHeight < NEAR_END;
+    if (shown.pinned && dom['flow-list'].lastElementChild?.getBoundingClientRect().top < dom.flow.getBoundingClientRect().top) shown.follow = false;
     armSeen();
     newsRest.scrolled();
   }
@@ -475,6 +479,7 @@ export function startChannels(api) {
 
   const filePane = createFilePane(ctx, api);
   let paneKey = null;
+  let paneToEnd = false; // The pane waits for the replies, and then it shows the newest one.
 
   /**
    * The thread of the pane, seen with the file that the address names. `Loading` and `Gone` say that this file is not
@@ -507,14 +512,25 @@ export function startChannels(api) {
     }
     if (pane.tag === 'Thread' && pane.tab === 'file' && thread.artifact_id) { filePane.draw(dom['pane-list'], thread); return; }
     const rows = { Thread: () => repliesRows(ctx, thread), Talk: () => talkRows(ctx, pane.id), Files: () => fileRows(ctx, place.name), Members: () => memberRows(place.name) }[pane.tag]();
+    const newest = dom['pane-list'].lastElementChild?.dataset.key;
     reconcile(dom['pane-list'], rows, (row) => row.build());
     if (thread) {
       const count = replyCount(thread, ctx.store.messages(thread).value);
-      if (fresh && count > 3) dom['pane-body'].dataset.jump = 'end';
-      if (dom['pane-body'].dataset.jump && store.messages(thread).value) { dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight; delete dom['pane-body'].dataset.jump; } else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
+      if (fresh) paneToEnd = count > 3 || thread.unread_for_human === true;
+      if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
+      else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
+      else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
       const lead = ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: (text, to) => deliver(thread.id, text, to) });
+      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => { await deliver(thread.id, text, to); paneToEnd = true; } });
     }
+  }
+
+  /** The newest reply comes into view. When it is taller than the pane, its first line does. */
+  function showNewest() {
+    const body = dom['pane-body'];
+    body.scrollTop = body.scrollHeight;
+    const over = dom['pane-list'].lastElementChild?.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    if (over < 0) body.scrollTop += over - 12;
   }
 
   function memberRows(name) {

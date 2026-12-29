@@ -101,6 +101,7 @@ test('each file of a thread stands where it came, and the file that opened the t
   assert.equal(post.artifact_id, null, 'the text is the post');
   assert.deepEqual(rows.map((row) => [row.kind, row.author_handle, row.created_at]), [['file', 'builder', NOW - 80], ['file', 'checker', NOW - 20]]);
   assert.deepEqual([rows[0].thread.id, rows[0].thread.title, rows[0].thread.artifact_kind, rows[0].thread.delivery], [id, 'Which time?', 'form', null], 'an older file has no delivery of its own');
+  assert.equal(rows[1].thread.title, report.title, 'each file has its own title, also the newest one');
   assert.equal(repliesOf(now, [words, answer]).length, 0, 'the card of the form shows its answer');
 
   const opened = { ...now, id: '01a2c324-450e-77af-9fe4-38f61a764f86', created_at: NOW - 80 };
@@ -207,7 +208,8 @@ test('one agent gets a post: the named one, the worker, the one that asked, the 
   assert.deepEqual(to({ text: 'Hi @reviewer', lead: 'builder' }), ['Agent', 'reviewer']);
   assert.deepEqual(to({ text: 'Hi @late', lead: 'builder' }), ['Away', 'late']);
   assert.deepEqual(to({ thread: thread('t', { owner_handle: 'reviewer' }) }), ['Agent', 'reviewer']);
-  assert.deepEqual(to({ thread: form('f', { artifact_author: bot('reviewer') }) }), ['Agent', 'reviewer']);
+  assert.deepEqual(to({ thread: form('f', { artifact_author: bot('reviewer') }) }), ['Agent', 'reviewer'], 'the agent that waits for the answer');
+  assert.deepEqual(to({ thread: thread('f', { artifact_id: 'a', artifact_author: bot('reviewer') }) }), ['Agent', 'builder'], 'after the answer, the agent that wrote last');
   assert.deepEqual(to({ thread: thread('t', { contributors: [bot('late'), bot('reviewer')] }) }), ['Agent', 'reviewer']);
   assert.deepEqual(to({ lead: 'builder' }), ['Agent', 'builder']);
   assert.deepEqual(to({ lead: 'builder', chosen: 'nobody' }), ['Nobody', undefined]);
@@ -221,6 +223,12 @@ test('without a default agent, a post goes to the agent that wrote last in the c
   assert.equal(recipientFor({ agents: home, home: 'postbox', lead: 'old' }).handle, 'old');
   assert.deepEqual(recipientFor({ agents: home, home: 'empty' }), { tag: 'Nobody', why: 'none' });
   assert.deepEqual(recipientFor({ agents: home, home: 'postbox', chosen: 'nobody' }), { tag: 'Nobody', why: 'chosen' });
+});
+
+test('of two agents in one thread, the one that wrote later is the newer one', () => {
+  const peers = ['mira', 'otto'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
+  const rows = agentRows({ peers, directory: directory({ t: 'postbox' }), threads: [thread('t', { contributors: [bot('otto'), owner, bot('mira')], artifact_author: bot('mira') })], now: NOW });
+  assert.equal(recipientFor({ agents: rows, home: 'postbox' }).handle, 'otto');
 });
 
 test('a name alone is not a post', () => {

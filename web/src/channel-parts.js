@@ -343,7 +343,7 @@ export function liveOf(ctx, thread, messages) {
   const measure = mine ? parseProgress(mine.body) : null;
   const signAt = Math.max(mine?.created_at ?? 0, agent?.signAt ?? 0, phase?.phase === 'working' && !mine ? thread.updated_at : 0);
   const steps = measure?.total ? { done: measure.done, total: measure.total } : null;
-  return { handle, note: measure?.note || null, steps, signAt, silent: !agent || agent.state !== 'Working' };
+  return { handle, said: Boolean(mine), note: measure?.note || null, steps, signAt, silent: !agent || agent.state !== 'Working' };
 }
 
 export function liveLine(ctx, live) {
@@ -391,7 +391,7 @@ function replyBar(ctx, thread, messages, unread) {
   const bar = button('reply-bar' + (unread ? ' is-new' : ''), `Open the thread, ${count} ${count === 1 ? 'reply' : 'replies'}`, () => ctx.openThread(thread, 'replies'),
     el('span', 'faces', ...people.slice(0, 3).map((person) => face(person, 22))),
     el('span', 'reply-count', count === 1 ? '1 reply' : count + ' replies'),
-    el('span', 'reply-preview', last ? el('span', 'reply-who', nameOf(ctx, { handle: last.author_handle, via: last.via }) + ' ') : null, preview),
+    el('span', 'reply-preview', last ? el('span', 'reply-who', nameOf(ctx, { handle: last.author_handle, via: last.via }) + ': ') : null, preview),
     el('span', 'post-time', ago(ctx.now() - (last?.created_at ?? thread.updated_at))));
   return bar;
 }
@@ -440,7 +440,7 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   const reactions = pills(ctx, thread, first);
   if (reactions) main.append(reactions);
   const live = liveOf(ctx, thread, messages);
-  if (live) main.append(liveLine(ctx, live));
+  if (live && !(inPane && live.said)) main.append(liveLine(ctx, live)); // In its thread, a step stands under the newest reply.
   const bar = inPane || short ? null : replyBar(ctx, thread, messages, unread);
   if (bar) main.append(bar);
   node.append(el('div', 'post-gutter', face(author, 36)), main, tools(ctx, thread, first, { reply: !inPane }));

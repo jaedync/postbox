@@ -209,7 +209,14 @@ test('iPhone 15: new content takes no focus, no place and no mark from the reade
   await page.goto(h.origin + `/channels#/c/infra/t/${long}`);
   await page.locator('.pane').getByText('Show more').waitFor();
   await page.locator('.pane').getByText('Show more').tap();
-  await page.locator('.pane-body').evaluate((node) => { node.scrollTop = 0; });
+  const body = page.locator('.pane-body');
+  const atEnd = () => body.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight < 5);
+  await page.waitForTimeout(400);
+  await body.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  await builder.work('Read the list', 1, 2, 'infra');
+  await page.waitForTimeout(900);
+  assert.equal(await atEnd(), true, 'the news of an agent moves no reader from the end of a long reply');
+  await body.evaluate((node) => { node.scrollTop = 0; });
   await page.waitForTimeout(1500);
   await builder.say(long, 'One more thing.');
   await page.waitForTimeout(1500);
@@ -217,6 +224,12 @@ test('iPhone 15: new content takes no focus, no place and no mark from the reade
   assert.equal(await list(), true);
   await page.locator('.pane-body').evaluate((node) => { node.scrollTop = node.scrollHeight; });
   await assertSoon(async () => (await list()) === false, 'the end of the thread is in view');
+
+  // The words of the reader come into view, also when the reader was far up.
+  await page.locator('.pane-body').evaluate((node) => { node.scrollTop = 0; });
+  await page.locator('.pane .composer-input').fill('That is all, thanks.');
+  await page.locator('.pane .composer-send').tap();
+  await assertSoon(() => page.locator('.pane-body').evaluate((node) => node.textContent.includes('That is all, thanks.') && node.scrollHeight - node.scrollTop - node.clientHeight < 5), 'the pane goes to the new reply');
 
   // A post that the hub refuses stays in its box, and the second try makes no second thread.
   await page.goto(h.origin + '/channels#/c/infra');
@@ -240,6 +253,13 @@ test('iPhone 15: new content takes no focus, no place and no mark from the reade
   await page.locator('.post').getByText('Run it at four').waitFor();
   const threads = await h.person('GET', '/api/threads');
   assert.equal((threads.threads ?? threads).filter((thread) => thread.title === 'Run it at four').length, 1);
+
+  // A form that is taller than the screen comes in at its first line.
+  const options = ['One', 'Two', 'Three', 'Four'];
+  const tall = await builder.ask('A tall question', 'infra', ['a', 'b'].map((id) => ({ id, type: 'choice', label: 'Which one for ' + id + '?', required: true, options })));
+  const start = page.locator(`.post[data-thread="${tall.id}"] .post-title`);
+  await page.getByText('Which one for b?').waitFor();
+  await assertSoon(async () => { const box = await start.boundingBox(); return box && box.y > 40 && box.y < 300; }, 'the title of the form is in view');
   assert.deepEqual(faults.filter((fault) => !fault.includes('409')), []);
 });
 
