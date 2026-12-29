@@ -213,7 +213,7 @@ export function startChannels(api) {
       if (!row && place.tag !== 'Channel') return el('div', 'head-row', el('h1', 'head-title', { You: 'For you', Channels: 'Channels', Agents: 'Agents', Search: 'Search' }[place.tag]),
         ...(place.tag === 'Channels' ? [iconButton('New channel', ART.plus, (_, node) => newChannel(node))] : []));
       const pane = (tag) => open(view.pane.tag === tag ? parentOf(view) : { place, pane: { tag } });
-      const people = button('btn btn-quiet head-people' + (view.pane.tag === 'Members' ? ' is-active' : ''), `${members.length} agents, ${working} at work`, () => pane('Members'), icon(...ART.people), el('span', null, working ? working + ' at work' : String(members.length)));
+      const people = button('btn btn-quiet head-people' + (view.pane.tag === 'Members' ? ' is-active' : ''), `${members.length} agents, ${working} at work`, () => pane('Members'), icon(...ART.people), working || members.length ? el('span', null, working ? working + ' at work' : String(members.length)) : null);
       return el('div', 'head-row', iconButton('Back to channels', ART.back, up, 'phone-only'),
         el('div', 'head-text', el('h1', 'head-title', el('span', 'head-hash', '#'), place.name), row?.purpose ? el('p', 'head-purpose', row.purpose) : null),
         people, iconButton('Files', ART.folder, () => pane('Files'), view.pane.tag === 'Files' ? 'is-active' : ''), iconButton('Channel options', ART.more, (_, node) => channelMenu(node, row, members)));
@@ -429,7 +429,7 @@ export function startChannels(api) {
     const rows = { Thread: () => repliesRows(ctx, thread), Talk: () => talkRows(ctx, pane.id), Files: () => fileRows(ctx, place.name), Members: () => memberRows(place.name) }[pane.tag]();
     reconcile(dom['pane-list'], rows, (row) => row.build());
     if (thread) {
-      const count = replyCount(thread);
+      const count = replyCount(thread, ctx.store.messages(thread).value);
       if (fresh && count > 3) dom['pane-body'].dataset.jump = 'end';
       if (dom['pane-body'].dataset.jump && store.messages(thread).value) { dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight; delete dom['pane-body'].dataset.jump; } else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
       const lead = ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null;
@@ -445,7 +445,7 @@ export function startChannels(api) {
   function drawPaneHead(thread) {
     const { pane, place } = view;
     const file = thread?.artifact_id;
-    const count = thread ? replyCount(thread) : 0;
+    const count = thread ? replyCount(thread, ctx.store.messages(thread).value) : 0;
     const label = file ? kindOf(thread).label : null;
     const sig = JSON.stringify([pane, count, label, thread?.title]);
     reconcile(dom['pane-head'], [{ key: 'pane-head', sig }], () => {

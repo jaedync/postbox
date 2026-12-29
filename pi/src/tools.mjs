@@ -1,4 +1,5 @@
 import { formatArtifactRead, formatThreadRead, readArtifact, readThread } from "./attachments.mjs";
+import { channelNameFrom, placeThread, projectChannel } from "./channels.mjs";
 import { encodeTarget } from "./client.mjs";
 import { toolRenderers } from "./tool_rows.mjs";
 
@@ -52,6 +53,15 @@ function optionalNonEmptyString(toolName, obj, field) {
     return undefined;
   }
   return requireNonEmptyString(toolName, obj, field);
+}
+
+/** A channel is for a new thread. A reply stays in the channel of its thread. */
+function optionalChannel(toolName, obj, isNew) {
+  if (obj.channel === undefined || obj.channel === null) return undefined;
+  if (!isNew) throw new ToolValidationError(toolName, 'field "channel" is for a new thread: a reply stays in the channel of its thread');
+  const channel = channelNameFrom(obj.channel);
+  if (!channel) throw new ToolValidationError(toolName, 'field "channel" must be a channel name, for example "infra"');
+  return channel;
 }
 
 function optionalValidId(toolName, obj, field) {
@@ -204,6 +214,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
 
     case "postbox_post": {
       const threadId = optionalNonEmptyString(toolName, p, "thread_id");
+      const channel = optionalChannel(toolName, p, !threadId);
       if (threadId) {
         return {
           mode: "append",
@@ -228,6 +239,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         kind: optionalNonEmptyString(toolName, p, "kind") ?? "message",
         target: p.target === undefined ? "any" : requireTarget(toolName, p, "target"),
         subscribers: validateSubscribers(toolName, p.subscribers),
+        ...(channel ? { channel } : {}),
       };
     }
 
@@ -407,6 +419,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         }
         createThread = p.create_thread;
       }
+      const channel = optionalChannel(toolName, p, !threadId && !artifactId && createThread);
       return {
         title,
         kind,
@@ -419,6 +432,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         private: isPrivate,
         allow_infra: allowInfra,
         create_thread: createThread,
+        ...(channel ? { channel } : {}),
       };
     }
 
@@ -534,6 +548,7 @@ function wrapTool(def, client, handler) {
  */
 export function createPostboxTools(client, options = {}) {
   const directory = options.directory ?? null;
+  const place = async (threadId, channel, ctx) => placeThread(client, threadId, channel ?? (ctx?.cwd ? await (options.channelOf ?? projectChannel)(ctx.cwd) : null));
   // The owner can answer a form before the agent watches it. The first watch on an artifact
   // starts at its publication, so that answer still arrives. Later watches start at the present.
   const publishedAt = new Map();
@@ -649,7 +664,8 @@ export function createPostboxTools(client, options = {}) {
             slug: { type: "string", description: "Slug when creating a new thread." },
             title: { type: "string", description: "Title when creating a new thread." },
             body: { type: "string", description: "Message body." },
-            kind: { type: "string", description: "Message kind (default: message)." },
+            kind: { type: "string", description: 'Message kind (default: message). Use "progress" for a step of your work, with a body such as "3/8 Run the tests": the thread shows only your newest step.' },
+            channel: { type: "string", description: "Channel for a new thread (default: the channel of this project)." },
             target: { description: 'Target agent name or "any".' },
             subscribers: {
               type: "array",
@@ -659,7 +675,7 @@ export function createPostboxTools(client, options = {}) {
         },
       },
       client,
-      async (p) => {
+      async (p, ctx) => {
         if (p.mode === "append") {
           const msg = await client.postMessage(p.thread_id, { kind: p.kind, body: p.body });
           return okResult(`Posted message ${msg.id} to thread ${p.thread_id}.`, { message: msg });
@@ -675,7 +691,8 @@ export function createPostboxTools(client, options = {}) {
         if (p.body) {
           message = await client.postMessage(thread.id, { kind: p.kind, body: p.body });
         }
-        return okResult(`Created thread ${thread.id} (${thread.slug}).`, { thread, message });
+        const placed = await place(thread.id, p.channel, ctx);
+        return okResult(`Created thread ${thread.id} (${thread.slug})${placed}.`, { thread, message });
       },
     ),
 
@@ -941,6 +958,7 @@ export function createPostboxTools(client, options = {}) {
             },
             title: { type: "string", description: "Artifact title (optional with path or thread_id)." },
             slug: { type: "string", description: "Optional URL slug for the artifact." },
+            channel: { type: "string", description: "Channel for the new thread of this artifact (default: the channel of this project)." },
             artifact_id: { type: "string", description: "Existing artifact ID to publish a new revision; the link stays the same." },
             thread_id: { type: "string", description: "Optional existing thread ID to link this artifact to." },
             kind: {
@@ -982,7 +1000,8 @@ export function createPostboxTools(client, options = {}) {
           notePublication(result);
           const { id, kind, current_rev: rev } = result.artifact;
           const link = `${client.baseUrl}/a/${encodeURIComponent(id)}`;
-          const lines = [`Published ${kind} artifact ${id} (rev ${rev}): ${link}`, ...warnings.map((text) => `warning: ${text}`)];
+          const placed = shouldCreateThread ? await place(result.artifact.thread_id, p.channel, ctx) : "";
+          const lines = [`Published ${kind} artifact ${id} (rev ${rev})${placed}: ${link}`, ...warnings.map((text) => `warning: ${text}`)];
           return okResult(lines.join("\n"), { ...result, publish_warnings: warnings });
         }
         const res = await client.publishArtifact({
@@ -1001,7 +1020,8 @@ export function createPostboxTools(client, options = {}) {
         notePublication(res);
         const artifactId = res?.artifact?.id ?? "artifact";
         const rev = res?.revision?.rev ?? 1;
-        return okResult(`Published ${p.kind} artifact ${artifactId} (rev ${rev}).`, res);
+        const placed = shouldCreateThread ? await place(res?.artifact?.thread_id, p.channel, ctx) : "";
+        return okResult(`Published ${p.kind} artifact ${artifactId} (rev ${rev})${placed}.`, res);
       },
     ),
 

@@ -49,6 +49,23 @@ test('names in a text count once, and an address or a mail is not a name', () =>
   assert.deepEqual(mentionsIn('@Builder and @builder. Ask @w2-pb5-pi, not me@host or a/@b'), ['builder', 'w2-pb5-pi']);
 });
 
+test('my own last word is never news to me', () => {
+  const mine = thread('t', { unread_for_human: true, message_count: 4, contributors: [owner, bot('builder')], created_at: NOW - 100 });
+  assert.equal(attentionOf(mine, owner, NOW - 200), ATTENTION.seen);
+  assert.equal(attentionOf({ ...mine, contributors: [bot('builder'), owner] }, owner, NOW), ATTENTION.news);
+});
+
+test('a form shows its newest answer, so that answer is not a reply too, and an earlier one stays', () => {
+  const say = (id, kind, via = 'agent') => ({ id, kind, via, body: id, author_handle: via === 'human' ? 'owner' : 'builder' });
+  const messages = [say('ask', 'form'), say('one', 'form_answer', 'human'), say('text', 'message'), say('two', 'form_answer', 'human')];
+  const answered = form('f', { message_count: 4, record: { state: { phase: 'waiting_agent' } } });
+  assert.deepEqual(repliesOf(answered, messages).map((message) => message.id), ['one', 'text']);
+  assert.equal(replyCount(answered, messages), 2);
+  assert.equal(replyCount(answered, [...messages, say('step', 'progress')]), 2, 'a step of the work is not a reply');
+  const again = form('f', { message_count: 4 });
+  assert.deepEqual(repliesOf(again, messages).map((message) => message.id), ['one', 'text', 'two'], 'the form asks again, so its card shows no answer');
+});
+
 test('the first message of a text thread is the post, and a file has only replies', () => {
   const messages = [{ id: '1', author_handle: 'owner', via: 'human' }, { id: '2', author_handle: 'builder', via: 'agent' }];
   assert.deepEqual(authorOf(thread('t'), messages), owner);

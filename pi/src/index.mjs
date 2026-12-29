@@ -24,6 +24,7 @@ import {
 import { createDirectory } from "./directory.mjs";
 import { createInboxFeed, eventSeconds, openInboxOverlay } from "./inbox_tui.mjs";
 import { onPaintProblem } from "./render_text.mjs";
+import { createWorkReporter } from "./channels.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
@@ -1028,7 +1029,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     else if (run === "Idle" || run === "Starting") watchForIdle();
   };
 
-  pi.on("agent_start", () => {
+  const work = createWorkReporter(client, { onError: reportError });
+  pi.on("agent_start", (_event, ctx) => {
+    if (sessionStarted) work.start(ctx);
     run = "Running";
     clearTimeout(heldTimer);
     heldTimer = null;
@@ -1138,6 +1141,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       except: new Set(start ? [...held].map((wake) => wake.forum?.id).filter(Boolean) : []),
     });
     run = "Idle";
+    if (sessionStarted) work.settle(ctx);
     if (sessionStarted) deliverHeld(start);
     unread = false;
     if (sessionStarted && lastRegisterInfo && !lastRegisterInfo.forum_listening && canRecoverForum()) {
@@ -1224,8 +1228,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (omit.size) return { messages: messages.filter((_, i) => !omit.has(i)) };
   });
 
-  pi.on("turn_end", ({ outcome }) => {
+  pi.on("turn_end", ({ outcome }, ctx) => {
     if (!sessionStarted) return;
+    work.turn(ctx);
     if (outcome === "completed") {
       for (const wake of allLedgerWakes(ledger)) {
         if (

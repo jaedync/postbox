@@ -94,7 +94,7 @@ export function threadRow(ctx, thread, { note = null } = {}) {
   const last = messages?.at(-1);
   const author = last ? { handle: last.author_handle, via: last.via } : authorOf(thread, messages);
   const place = channelOf(thread, ctx.data.directory);
-  const node = link({ place: ctx.view.place.tag === 'You' ? ctx.view.place : { tag: 'Channel', name: place }, pane: { tag: 'Thread', id: thread.id, tab: replyCount(thread) || !thread.artifact_id ? 'replies' : 'file' } }, 'row',
+  const node = link({ place: ctx.view.place.tag === 'You' ? ctx.view.place : { tag: 'Channel', name: place }, pane: { tag: 'Thread', id: thread.id, tab: replyCount(thread, messages) || !thread.artifact_id ? 'replies' : 'file' } }, 'row',
     face(author, 36),
     el('span', 'row-text',
       el('span', 'row-head', el('span', 'row-name', nameOf(ctx, author)), el('span', 'post-place', '#' + place), el('span', 'post-time', note ?? minutes(ctx, last?.created_at ?? thread.updated_at))),
@@ -112,7 +112,8 @@ export function youRows(ctx) {
   const later = ctx.threads.filter((thread) => thread.record?.state?.phase === 'snoozed').sort((a, b) => a.record.state.wake_at - b.record.state.wake_at);
   const working = ctx.agents.filter((agent) => agent.state === 'Working');
   const silent = ctx.agents.filter((agent) => agent.state === 'Silent');
-  const rows = [{ key: 'now', sig: JSON.stringify(working.concat(silent).map((agent) => [agent.handle, agent.note, agent.steps, minutes(ctx, agent.since)])), build: () => nowCard(ctx, working, silent) }];
+  const brief = waits.length > 0;
+  const rows = [{ key: 'now', sig: JSON.stringify([brief, ...working.concat(silent).map((agent) => (brief ? agent.handle : [agent.handle, agent.note, agent.steps, minutes(ctx, agent.since)]))]), build: () => nowCard(ctx, working, silent, brief) }];
   if (waits.length) rows.push(section('waits', 'Waits for your answer', String(waits.length)));
   rows.push(...waits.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, 'you'), build: () => renderPost(ctx, thread, { showChannel: true }) })));
   if (news.length) rows.push(section('news', 'New replies to you'));
@@ -123,11 +124,13 @@ export function youRows(ctx) {
   return rows;
 }
 
-function nowCard(ctx, working, silent) {
+/** What the agents do now. It is one line while something waits for the reader, so the question stays on top. */
+function nowCard(ctx, working, silent, brief) {
   const card = el('section', 'now');
   card.setAttribute('aria-label', 'Agents now');
-  const head = link({ place: { tag: 'Agents' } }, 'now-head', el('span', null, working.length ? `${working.length} ${working.length === 1 ? 'agent works' : 'agents work'}` : 'No agent works now'), silent.length ? el('span', 'now-silent', `${silent.length} silent`) : null);
+  const head = link({ place: { tag: 'Agents' } }, 'now-head', brief && working.length ? el('span', 'faces', ...working.slice(0, 4).map((agent) => face(agent, 24))) : null, el('span', null, working.length ? `${working.length} ${working.length === 1 ? 'agent' : 'agents'} at work` : 'No agent is at work'), silent.length ? el('span', 'now-silent', `${silent.length} silent`) : null);
   card.append(head);
+  if (brief) return card;
   for (const agent of [...working.slice(0, 4), ...silent.slice(0, 2)]) card.append(agentLine(ctx, agent));
   return card;
 }
@@ -170,7 +173,7 @@ export function repliesRows(ctx, thread) {
     if (row.type === 'fold' && ctx.ui.expanded.has(row.key)) {
       rows.push(...row.messages.map((message) => replyRow(ctx, thread, message, false)));
     } else if (row.type === 'fold') {
-      rows.push({ key: row.key, sig: String(row.messages.length), build: () => button('fold', `Show ${row.messages.length} more replies`, () => { ctx.ui.expanded.add(row.key); ctx.redraw(); }, `${row.messages.length} more replies between agents`) });
+      rows.push({ key: row.key, sig: String(row.messages.length), build: () => button('fold', `Show ${row.messages.length} more replies`, () => { ctx.ui.expanded.add(row.key); ctx.redraw(); }, `${row.messages.length} more replies`) });
     } else if (row.type === 'progress') {
       rows.push({ key: row.key, sig: minutes(ctx, row.message.created_at), build: () => renderProgress(ctx, row.message) });
     } else rows.push(replyRow(ctx, thread, row.message, row.compact, sig));

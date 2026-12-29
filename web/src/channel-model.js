@@ -40,6 +40,8 @@ export function attentionOf(thread, viewer, seenAt = 0) {
   if (phase === 'settled' || phase === 'snoozed') return ATTENTION.seen;
   const unread = thread.unread_for_human === true;
   if (unread && viewer?.handle && mentionsIn(thread.last_message_preview ?? '').includes(viewer.handle.toLowerCase())) return ATTENTION.needs;
+  const newest = thread.contributors?.[0];
+  if (isPerson(newest) && newest.handle === viewer?.handle) return ATTENTION.seen;
   if (thread.created_at > seenAt && !isPerson(authorOf(thread))) return ATTENTION.news;
   if (!unread || replyCount(thread) === 0) return ATTENTION.seen;
   return takesPart(thread) ? ATTENTION.news : ATTENTION.quiet;
@@ -90,13 +92,28 @@ export function authorOf(thread, messages = null) {
   return sender ? { handle: sender, via: 'agent' } : { handle: 'unknown', via: 'agent' };
 }
 
-/** The first message of a thread without a file is the post itself, so it is not a reply. */
+/**
+ * The first message of a thread without a file is the post itself, so it is not a reply. The card of a form shows
+ * its questions and its newest answer, so the messages with the same words are not replies.
+ */
 export function repliesOf(thread, messages) {
-  return thread.artifact_id ? messages : messages.slice(1);
+  if (!thread.artifact_id) return messages.slice(1);
+  const shown = thread.artifact_kind === 'form' && !isRequest(thread) ? messages.findLast((message) => message.kind === 'form_answer') : null;
+  return messages.filter((message) => message.kind !== 'form' && message !== shown);
 }
 
-export function replyCount(thread) {
-  return Math.max(0, (thread.message_count ?? 0) - (thread.artifact_id ? 0 : 1));
+/** A step of the work is not a reply. Without the messages, the count of the hub is the best answer. */
+export function replyCount(thread, messages = null) {
+  if (messages) return repliesOf(thread, messages).filter((message) => message.kind !== 'progress').length;
+  const inCard = !thread.artifact_id || (thread.artifact_kind === 'form' && !isRequest(thread));
+  return Math.max(0, (thread.message_count ?? 0) - (inCard ? 1 : 0));
+}
+
+/** The words of an answer that a form sent: `Submitted answers for "Title":` and one line for each question. */
+export function formAnswerOf(message) {
+  if (message.kind !== 'form_answer') return null;
+  const [, title, rest] = /^Submitted answers for "([\s\S]*?)":\s*\n([\s\S]*)$/.exec(message.body) ?? [];
+  return title ? { title, body: rest } : null;
 }
 
 export function titleFrom(text) {

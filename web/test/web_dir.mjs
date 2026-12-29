@@ -14,10 +14,10 @@ export async function webFromDisk(context) {
   if (!folder) return;
   const file = (type, ...path) => (route) => route.fulfill({ path: join(folder, ...path, nameOf(route)), contentType: type });
   await context.route(/\/src\/[a-z-]+\.js(?:\?|$)/, file('text/javascript', 'src'));
-  await context.route(/\/(?:styles|agents)\.css(?:\?|$)/, file('text/css'));
+  await context.route(/\/(?:styles|agents|channels)\.css(?:\?|$)/, file('text/css'));
   await context.route(/\/first-paint\.js(?:\?|$)/, file('text/javascript'));
   const script = readFileSync(join(folder, 'first-paint.js'), 'utf8');
-  const isDocument = (url) => /^\/(?:$|index\.html$|login$|landing\.html$|[at]\/)/.test(url.pathname);
+  const isDocument = (url) => /^\/(?:$|channels$|index\.html$|login$|landing\.html$|[at]\/)/.test(url.pathname);
   await context.route(isDocument, async (route) => {
     const request = route.request();
     if (!request.isNavigationRequest() || request.frame().parentFrame()) return route.fallback();

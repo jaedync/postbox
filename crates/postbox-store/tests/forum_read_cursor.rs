@@ -46,6 +46,17 @@ fn late_read_of_first_post_does_not_cover_second_post() {
 }
 
 #[test]
+fn a_step_of_the_work_is_not_news_and_its_result_is() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let thread = topic(&mut store);
+    let author = Principal::Agent { id: "writer".into() };
+    store.append_message(&thread, &author, "progress", "1/2 Build", 1).unwrap();
+    assert_unread(&store, &thread, false);
+    post(&mut store, &thread, 2);
+    assert_unread(&store, &thread, true);
+}
+
+#[test]
 fn out_of_order_receipts_do_not_rewind_the_returned_or_stored_cursor() {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     for second_at in [1, 2] {

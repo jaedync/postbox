@@ -3,7 +3,7 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, parseProgress, replyCount, repliesOf, splitPost, talkSummary,
+  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, parseProgress, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
@@ -14,7 +14,8 @@ import { ICONS, el, icon } from './viewers.js';
 const LATE_PICKUP_SECS = 45;
 const LONG_CHARS = 420;
 const LONG_LINES = 7;
-// A form of this size fits a phone screen, so the reader answers it in the conversation.
+// A form of this size fits a phone screen, so the reader answers it in the conversation. A long background is
+// folded in the form itself.
 const INLINE_FIELDS = 2;
 const INLINE_OPTIONS = 8;
 
@@ -176,8 +177,8 @@ function openPostMenu(ctx, anchor, thread, message, { reply }) {
 
 function tools(ctx, thread, message, { reply }) {
   const more = iconButton('More', ART.more, (_, node) => openPostMenu(ctx, node, thread, message, { reply }), 'post-tool');
-  const react = message && iconButton('React', ART.smile, (_, node) => openMenu(node, [reactionRow(ctx, thread, message)], { label: 'React' }), 'post-tool is-hover');
-  const answer = reply && iconButton('Reply', ART.reply, () => ctx.openThread(thread, 'replies'), 'post-tool is-hover');
+  const react = message ? iconButton('React', ART.smile, (_, node) => openMenu(node, [reactionRow(ctx, thread, message)], { label: 'React' }), 'post-tool is-hover') : null;
+  const answer = reply ? iconButton('Reply', ART.reply, () => ctx.openThread(thread, 'replies'), 'post-tool is-hover') : null;
   return el('div', 'post-tools', react, answer, more);
 }
 
@@ -192,7 +193,7 @@ function posterOf(thread, artifact) {
 
 function excerptOf(artifact) {
   if (artifact?.kind !== 'markdown') return '';
-  const text = String(artifact.markdown ?? '').replace(/^\s*#\s+.*\n+/, '');
+  const text = String(artifact.markdown ?? '').replace(/^\s*#\s+.*\n+/, '').replace(/^\s*\|.*$/gm, ''); // A table says nothing in one line.
   return stripMarkdownPreview(text).replace(/[|*_-]{3,}/g, ' ').slice(0, 220);
 }
 
@@ -210,7 +211,7 @@ export function fileCard(ctx, thread) {
     thread.artifact_rev > 1 ? 'version ' + thread.artifact_rev : null].filter(Boolean).join(' · ');
   const excerpt = excerptOf(artifact);
   const text = el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', facts), excerpt ? el('span', 'file-excerpt', excerpt) : null);
-  const open = button('file-card' + (poster ? ' has-poster' : ''), `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), poster ? null : el('span', 'file-tile', icon(...art)), text);
+  const open = button('doc-card' + (poster ? ' has-poster' : ''), `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), poster ? null : el('span', 'file-tile', icon(...art)), text);
   if (poster) {
     const image = el('img', 'file-poster');
     image.src = poster;
@@ -227,7 +228,7 @@ export function fileCard(ctx, thread) {
 function fitsInline(artifact) {
   const options = artifact.fields.reduce((sum, field) => sum + (field.options?.length ?? 2), 0);
   const media = (artifact.media?.length ?? 0) + artifact.fields.reduce((sum, field) => sum + (field.media?.length ?? 0), 0);
-  return artifact.fields.length <= INLINE_FIELDS && options <= INLINE_OPTIONS && !media && (artifact.description ?? '').length <= LONG_CHARS;
+  return artifact.fields.length <= INLINE_FIELDS && options <= INLINE_OPTIONS && !media;
 }
 
 /** The form itself, the same one as in Mail. Its answer goes out as the person who is signed in. */
@@ -246,7 +247,7 @@ export function wholeForm(ctx, thread, artifact) {
 function answerLine(ctx, thread, artifact) {
   const rows = answerRows(artifact.fields, artifact.answers);
   const shown = rows.slice(0, 2);
-  const lines = shown.map((row) => el('span', 'answer-row', rows.length > 1 ? el('span', 'answer-label', row.label) : null, el('span', 'answer-value', row.values.join(', '))));
+  const lines = shown.map((row) => el('span', 'answer-value', row.values.join(', ').replace(/\s*\(recommended\)\s*/i, ' ').trim()));
   const rest = rows.length - shown.length;
   const status = formatDeliveryStatus(thread.delivery);
   const facts = [rest > 0 ? `${rest} more` : null, artifact.feedback ? 'with a note' : null, status?.label ?? null].filter(Boolean).join(' · ');
@@ -258,9 +259,10 @@ function answerLine(ctx, thread, artifact) {
 export function formCard(ctx, thread, { inPane = false } = {}) {
   const { value: artifact } = ctx.store.file(thread);
   if (!artifact) return el('div', 'form-card is-loading');
-  const waits = isRequest(thread) || artifact.editing;
+  // A form that nobody answered stays open, also when its thread does not wait for the reader.
+  const waits = isRequest(thread) || artifact.editing || (!artifact.submittedAt && thread.record?.state?.phase !== 'settled');
   if (!waits && artifact.submittedAt) return answerLine(ctx, thread, artifact);
-  if (!waits) return button('file-card', `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), el('span', 'file-tile', icon(...ART.form)), el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', 'Questions · closed')));
+  if (!waits) return button('doc-card', `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), el('span', 'file-tile', icon(...ART.form)), el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', 'Questions · closed')));
   const card = el('section', 'form-card');
   card.setAttribute('aria-label', thread.title);
   if (inPane || !fitsInline(artifact)) {
@@ -341,7 +343,7 @@ function stateTag(ctx, thread) {
 }
 
 function replyBar(ctx, thread, messages, unread) {
-  const count = replyCount(thread);
+  const count = replyCount(thread, messages);
   if (!count) return null;
   const replies = repliesOf(thread, messages ?? []).filter((message) => message.kind !== 'progress');
   const people = [];
@@ -375,7 +377,7 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   node.dataset.thread = thread.id;
   const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at));
   if (showChannel) head.append(el('span', 'post-place', '#' + channelOf(thread, ctx.data.directory)));
-  const tag = stateTag(ctx, thread);
+  const tag = showChannel ? null : stateTag(ctx, thread);
   if (tag) head.append(tag);
   const main = el('div', 'post-main', head);
   if (thread.artifact_kind === 'form') {
@@ -405,7 +407,9 @@ export function renderReply(ctx, thread, message, { compact = false } = {}) {
   node.dataset.message = message.id;
   const main = el('div', 'post-main');
   if (!compact) main.append(el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(message.created_at)));
-  main.append(...textBody(ctx, message.id, message.body));
+  const answer = formAnswerOf(message);
+  if (answer) main.append(el('p', 'answer-to', icon(...ART.check), 'Answered “' + answer.title + '”'));
+  main.append(...textBody(ctx, message.id, answer?.body ?? message.body));
   const receipt = receiptLine(ctx, thread, message);
   if (receipt) main.append(receipt);
   const reactions = pills(ctx, thread, message);
@@ -423,9 +427,9 @@ export function renderProgress(ctx, message) {
 /** All that agents said to each other between two posts, in one quiet line. */
 export function renderTalk(ctx, row) {
   const { names, messages } = talkSummary(row.items);
-  const shown = names.slice(0, 2).join(' and ') + (names.length > 2 ? ` and ${names.length - 2} more` : '');
+  const shown = names.length > 2 ? `${names[0]} and ${names.length - 1} more` : names.join(' and ');
   return button('talk-line', `Open what ${shown} said`, () => ctx.open({ place: ctx.view.place, pane: { tag: 'Talk', id: row.items[0].id } }),
-    el('span', 'faces', ...names.slice(0, 3).map((handle) => face({ handle, via: 'agent' }, 20))),
+    el('span', 'faces', ...names.slice(0, 2).map((handle) => face({ handle, via: 'agent' }, 20))),
     el('span', 'talk-text', el('span', null, shown), el('span', 'talk-count', messages === 1 ? ' · 1 message' : ` · ${messages} messages`)),
     timeNode(row.items.at(-1).at));
 }
