@@ -1,7 +1,7 @@
 # Formal Verification Models
 
 The `formal/` folder holds the Quint models, TLC check manifests, and verification records for Postbox's core protocols.
-CI checks all three models for drift against covered Rust files. Each model guide gives the commands for its own checks.
+CI checks the wired models for drift against covered Rust files. Each model guide gives the commands for its own checks.
 
 ## Models
 
@@ -10,6 +10,7 @@ CI checks all three models for drift against covered Rust files. Each model guid
 | [thread-engine/](thread-engine/README.md) | `postbox.qnt` | Thread state machine, exclusive leases, human approval gates, anti-storm hop caps, and Rust trace replay (`2,404,181` states). |
 | [auth-toctou/](auth-toctou/README.md) | `postbox_protocol.qnt` | Password rotation CAS, event ticket revocation, passwordless LAN access, delivery monotonicity, and relay isolation. |
 | [peer-wait-graph/](peer-wait-graph/README.md) | `peerWaitGraph.qnt` | Ask deadlines, parallel waits, cycles, peer presence, handle cleanup, reply routing, and Rust replay. |
+| [delivery-and-approval-scopes/](delivery-and-approval-scopes/README.md) | `deliveryApprovalScopes.qnt` | Form delivery, approval scopes, consent withdrawal, trash and restore, legacy backfill, and Rust replay. |
 
 ## Running Checks
 

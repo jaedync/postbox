@@ -1,0 +1,738 @@
+{
+  "spec": "deliveryApprovalScopes.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "liveOrder",
+    "exactVersion",
+    "oldFormIsolated",
+    "trashPreservesScope",
+    "freshGate",
+    "scopeSound",
+    "explicitConsent",
+    "decisionComplete",
+    "matchingWithdrawal",
+    "unrelatedConsentStable",
+    "staleWriteRefused",
+    "ackTargetExact",
+    "monotoneAck",
+    "pickupLocked",
+    "legacyFailClosed",
+    "backfillOnce",
+    "stageAcrossSwitch",
+    "pickupAcrossSwitch",
+    "withdrawalAfterRestore",
+    "sameSecondReask"
+  ],
+  "syncCommit": "c0876ef675e47aac0f921afd29f2a8b78eeba12c",
+  "covers": [
+    {
+      "path": "crates/postbox-store/src/delivery.rs",
+      "what": "14-58,60-279,310-567,570-897,1102-1149: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
+    },
+    {
+      "path": "crates/postbox-store/src/trash.rs",
+      "what": "64-86,216-329,369-470: soft trash and restore for threads and forms"
+    },
+    {
+      "path": "crates/postbox-store/src/artifacts/publish.rs",
+      "what": "108-139,152-185,213-275,291-325,360-473,608-642: creation order, revisions and synchronization"
+    },
+    {
+      "path": "crates/postbox-store/src/artifacts/forms.rs",
+      "what": "69-169: version checks, required fields, row ID and server revision"
+    },
+    {
+      "path": "crates/postbox-store/src/lib.rs",
+      "what": "444-455,830-882,1466-1559,1708-1712,1738-1765,1814-1852: thread creation, commands, transactions and views"
+    },
+    {
+      "path": "crates/postbox-core/src/machine.rs",
+      "what": "317-331,367-380,398-434: claim, ask, approval, answer, withdrawal and handoff"
+    },
+    {
+      "path": "crates/postbox-artifacts/src/form.rs",
+      "what": "221-255: required answers and partial submission"
+    },
+    {
+      "path": "crates/postbox-server/src/artifacts_api.rs",
+      "what": "53-72,289-331,398-405,751-1006: publication, form decisions and HTTP receipts"
+    },
+    {
+      "path": "crates/postbox-server/src/lib.rs",
+      "what": "749-770,1125-1159: status mapping and claim pickup"
+    },
+    {
+      "path": "crates/postbox-server/src/trash_api.rs",
+      "what": "71-126,156-203: trash and restore routes"
+    },
+    {
+      "path": "crates/postbox-server/src/password_auth.rs",
+      "what": "909-1026: target mapping and delivery acknowledgment"
+    },
+    {
+      "path": "crates/postbox-server/src/events.rs",
+      "what": "1552-1600: answer transaction"
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Check live properties separately from the four finding checks.",
+      "invariants": [
+        "liveOrder",
+        "exactVersion",
+        "oldFormIsolated",
+        "trashPreservesScope",
+        "freshGate",
+        "scopeSound",
+        "explicitConsent",
+        "decisionComplete",
+        "matchingWithdrawal",
+        "unrelatedConsentStable",
+        "staleWriteRefused",
+        "ackTargetExact",
+        "monotoneAck",
+        "pickupLocked",
+        "legacyFailClosed",
+        "backfillOnce"
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "at-sync-f1-stage",
+      "base": "at-sync",
+      "why": "Check delivery rank across live form changes.",
+      "expect": {
+        "violates": "stageAcrossSwitch"
+      }
+    },
+    {
+      "name": "at-sync-f1-pickup",
+      "base": "at-sync",
+      "why": "Check the pickup agent across live form changes.",
+      "expect": {
+        "violates": "pickupAcrossSwitch"
+      }
+    },
+    {
+      "name": "at-sync-f2-withdrawal",
+      "base": "at-sync",
+      "why": "Check a withdrawal while the thread is in trash.",
+      "expect": {
+        "violates": "withdrawalAfterRestore"
+      }
+    },
+    {
+      "name": "at-sync-f3-legacy-tie",
+      "base": "at-sync",
+      "why": "Check a later request in the same second as a legacy answer.",
+      "expect": {
+        "violates": "sameSecondReask"
+      }
+    },
+    {
+      "name": "fixed",
+      "base": "at-sync",
+      "why": "Keep per-form receipts, process withdrawals for hidden threads and preserve ambiguous legacy gates.",
+      "replace": [
+        {
+          "from": "pure val KEEP_BOTH = false",
+          "to": "pure val KEEP_BOTH = true"
+        },
+        {
+          "from": "pure val REVOKE_HIDDEN = false",
+          "to": "pure val REVOKE_HIDDEN = true"
+        },
+        {
+          "from": "pure val GUARD_TIES = false",
+          "to": "pure val GUARD_TIES = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-oldest",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:17 reverses creation order",
+      "replace": [
+        {
+          "from": "if (w.forms.get(2).life == Active) 2 else if (w.forms.get(1).life == Active) 1",
+          "to": "if (w.forms.get(1).life == Active) 1 else if (w.forms.get(2).life == Active) 2"
+        }
+      ],
+      "expect": {
+        "violates": "liveOrder"
+      }
+    },
+    {
+      "name": "mutant-include-trash",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:17 includes hidden forms",
+      "replace": [
+        {
+          "from": "if (w.forms.get(2).life == Active) 2 else if (w.forms.get(1).life == Active) 1 else 0",
+          "to": "if (w.forms.get(2).life != Absent) 2 else if (w.forms.get(1).life != Absent) 1 else 0"
+        }
+      ],
+      "expect": {
+        "violates": "liveOrder"
+      }
+    },
+    {
+      "name": "mutant-wrong-version",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:595 joins by ID alone",
+      "replace": [
+        {
+          "from": "r.id == id and r.server == f.server) r",
+          "to": "r.id == id) { ...r, server: f.server }"
+        }
+      ],
+      "expect": {
+        "violates": "exactVersion"
+      }
+    },
+    {
+      "name": "mutant-borrow-row",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:595 joins by server revision alone",
+      "replace": [
+        {
+          "from": "r.id == id and r.server == f.server) r",
+          "to": "r.id != 0 and r.server == f.server) { ...r, id: id }"
+        }
+      ],
+      "expect": {
+        "violates": "exactVersion"
+      }
+    },
+    {
+      "name": "mutant-skip-sync",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:578 omits the durable save",
+      "replace": [
+        {
+          "from": "if (v.id == id) upsert(w, v)",
+          "to": "if (false) upsert(w, v)"
+        }
+      ],
+      "expect": {
+        "violates": "exactVersion"
+      }
+    },
+    {
+      "name": "mutant-old-edit",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:578 saves the live view on an unrelated edit",
+      "replace": [
+        {
+          "from": "if (v.id == id) upsert(w, v)",
+          "to": "if (true) upsert(w, v)"
+        }
+      ],
+      "expect": {
+        "violates": "oldFormIsolated"
+      }
+    },
+    {
+      "name": "mutant-keep-trash",
+      "base": "at-sync",
+      "mirrors": "trash.rs:459 leaves the trash timestamp on restore",
+      "replace": [
+        {
+          "from": "life: newLife",
+          "to": "life: if (hide) newLife else old"
+        }
+      ],
+      "expect": {
+        "violates": "trashPreservesScope"
+      }
+    },
+    {
+      "name": "mutant-keep-thread",
+      "base": "at-sync",
+      "mirrors": "trash.rs:272 leaves the thread active",
+      "replace": [
+        {
+          "from": "thread: newLife",
+          "to": "thread: if (hide) old else newLife"
+        }
+      ],
+      "expect": {
+        "violates": "trashPreservesScope"
+      }
+    },
+    {
+      "name": "mutant-reset-floor",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:50 stores zero for the answer floor",
+      "replace": [
+        {
+          "from": "pending: true, floor: s.seq",
+          "to": "pending: true, floor: 0"
+        }
+      ],
+      "expect": {
+        "violates": "freshGate"
+      }
+    },
+    {
+      "name": "mutant-old-stamp",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:53 retains the prior artifact ID",
+      "replace": [
+        {
+          "from": "pending: true, floor: s.seq",
+          "to": "pending: true, floor: s.seq, id: s.gate.id"
+        }
+      ],
+      "expect": {
+        "violates": "freshGate"
+      }
+    },
+    {
+      "name": "mutant-allow-older",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:697 omits live form selection",
+      "replace": [
+        {
+          "from": "live(w) == id and not(first",
+          "to": "not(first"
+        }
+      ],
+      "expect": {
+        "violates": "scopeSound"
+      }
+    },
+    {
+      "name": "mutant-floor-edge",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:712 excludes the answer at the floor",
+      "replace": [
+        {
+          "from": "first <= floor",
+          "to": "first < floor"
+        }
+      ],
+      "expect": {
+        "violates": "scopeSound"
+      }
+    },
+    {
+      "name": "mutant-unbound",
+      "base": "at-sync",
+      "mirrors": "Server artifacts_api.rs:821,835 omits the revision binding",
+      "replace": [
+        {
+          "from": "bound(a) and c == Positive",
+          "to": "c == Positive"
+        }
+      ],
+      "expect": {
+        "violates": "explicitConsent"
+      }
+    },
+    {
+      "name": "mutant-missing-confirm",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:354 treats a missing confirm as true",
+      "replace": [
+        {
+          "from": "Set(Yes, UnboundYes).contains(a)",
+          "to": "Set(Yes, UnboundYes, Omitted, UnboundOmitted).contains(a)"
+        }
+      ],
+      "expect": {
+        "violates": "explicitConsent"
+      }
+    },
+    {
+      "name": "mutant-partial",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:345 and Server artifacts_api.rs:802 accept a missing required answer",
+      "replace": [
+        {
+          "from": "Set(Yes, UnboundYes).contains(a)",
+          "to": "Set(Yes, UnboundYes, Partial).contains(a)"
+        }
+      ],
+      "expect": {
+        "violates": "explicitConsent"
+      }
+    },
+    {
+      "name": "mutant-no-decline",
+      "base": "at-sync",
+      "mirrors": "Server artifacts_api.rs:836 reports a decline as a plain answer",
+      "replace": [
+        {
+          "from": "if (c == Negative) Declined else Answered",
+          "to": "if (c == Negative) Answered else Answered"
+        }
+      ],
+      "expect": {
+        "violates": "decisionComplete"
+      }
+    },
+    {
+      "name": "mutant-skip-withdrawal",
+      "base": "at-sync",
+      "mirrors": "Server artifacts_api.rs:855 skips the revoke command",
+      "replace": [
+        {
+          "from": "c != Positive and matches",
+          "to": "false and matches"
+        }
+      ],
+      "expect": {
+        "violates": "matchingWithdrawal"
+      }
+    },
+    {
+      "name": "mutant-other-revision",
+      "base": "at-sync",
+      "mirrors": "Server artifacts_api.rs:857 compares only the artifact ID",
+      "replace": [
+        {
+          "from": "g.id == id and g.rev == w.forms.get(id).rev",
+          "to": "g.id == id"
+        }
+      ],
+      "expect": {
+        "violates": "unrelatedConsentStable"
+      }
+    },
+    {
+      "name": "mutant-other-artifact",
+      "base": "at-sync",
+      "mirrors": "Server artifacts_api.rs:857 compares only the revision",
+      "replace": [
+        {
+          "from": "g.id == id and g.rev == w.forms.get(id).rev",
+          "to": "g.rev == w.forms.get(id).rev"
+        }
+      ],
+      "expect": {
+        "violates": "unrelatedConsentStable"
+      }
+    },
+    {
+      "name": "mutant-wrong-conflict",
+      "base": "at-sync",
+      "mirrors": "Server artifacts_api.rs:63-64 maps a form revision conflict to not found",
+      "replace": [
+        {
+          "from": "expectedRev != f.rev or expectedServer != f.server) Conflict",
+          "to": "expectedRev != f.rev) NotFound else if (expectedServer != f.server) Conflict"
+        }
+      ],
+      "expect": {
+        "violates": "staleWriteRefused"
+      }
+    },
+    {
+      "name": "mutant-wrong-target",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:159 permits any artifact target",
+      "replace": [
+        {
+          "from": "t != OtherArtifact and t != OtherAnswer",
+          "to": "t != OtherAnswer"
+        }
+      ],
+      "expect": {
+        "violates": "ackTargetExact"
+      }
+    },
+    {
+      "name": "mutant-ignore-version",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:163 ignores the answer revision",
+      "replace": [
+        {
+          "from": "val rightRev = t != OldAnswer",
+          "to": "val rightRev = true"
+        },
+        {
+          "from": "if (t == OldAnswer) s else mark",
+          "to": "if (false) s else mark"
+        }
+      ],
+      "expect": {
+        "violates": "ackTargetExact"
+      }
+    },
+    {
+      "name": "mutant-accept-waiting",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:869 skips the waiting check",
+      "replace": [
+        {
+          "from": "else if (r.stage == WaitingHuman) Invalid",
+          "to": "else if (false) Invalid"
+        }
+      ],
+      "expect": {
+        "violates": "ackTargetExact"
+      }
+    },
+    {
+      "name": "mutant-no-live-answer",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:859 returns invalid for a missing versioned target",
+      "replace": [
+        {
+          "from": "if (versioned) Stale else Invalid",
+          "to": "if (versioned) Invalid else Invalid"
+        }
+      ],
+      "expect": {
+        "violates": "ackTargetExact"
+      }
+    },
+    {
+      "name": "mutant-stale-mark",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:231 applies an automatic receipt to an old answer",
+      "replace": [
+        {
+          "from": "if (t == OldAnswer) s else mark",
+          "to": "if (false) s else mark"
+        }
+      ],
+      "expect": {
+        "violates": "monotoneAck"
+      }
+    },
+    {
+      "name": "mutant-skip-direct",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:248 requires delivery before pickup",
+      "replace": [
+        {
+          "from": "(r.stage == Sent or r.stage == Delivered)",
+          "to": "(r.stage == Delivered)"
+        }
+      ],
+      "expect": {
+        "violates": "monotoneAck"
+      }
+    },
+    {
+      "name": "mutant-replace-pickup",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:248 changes the owner on duplicate pickup",
+      "replace": [
+        {
+          "from": "(r.stage == Sent or r.stage == Delivered)",
+          "to": "(r.stage != WaitingHuman)"
+        }
+      ],
+      "expect": {
+        "violates": "pickupLocked"
+      }
+    },
+    {
+      "name": "mutant-lose-delivery",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:235 omits the delivered agent",
+      "replace": [
+        {
+          "from": "stage: Delivered, delivered: who }\n    else if",
+          "to": "stage: Delivered, delivered: 0 }\n    else if"
+        }
+      ],
+      "expect": {
+        "violates": "monotoneAck"
+      }
+    },
+    {
+      "name": "mutant-approve-legacy",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:507 stamps an approval during migration",
+      "replace": [
+        {
+          "from": "if (close) CLOSED else s.gate",
+          "to": "if (close) { ...CLOSED, approved: true } else s.gate"
+        }
+      ],
+      "expect": {
+        "violates": "legacyFailClosed"
+      }
+    },
+    {
+      "name": "mutant-late-request",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:497 ignores a later request",
+      "replace": [
+        {
+          "from": "s.data == Accepted and not(later)",
+          "to": "s.data == Accepted"
+        }
+      ],
+      "expect": {
+        "violates": "legacyFailClosed"
+      }
+    },
+    {
+      "name": "mutant-declined-legacy",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:497 ignores a false confirm",
+      "replace": [
+        {
+          "from": "s.data == Accepted and not(later)",
+          "to": "s.data != Malformed and not(later)"
+        }
+      ],
+      "expect": {
+        "violates": "legacyFailClosed"
+      }
+    },
+    {
+      "name": "mutant-malformed-legacy",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:499 closes on malformed data",
+      "replace": [
+        {
+          "from": "s.data == Accepted and not(later)",
+          "to": "s.data != Rejected and not(later)"
+        }
+      ],
+      "expect": {
+        "violates": "legacyFailClosed"
+      }
+    },
+    {
+      "name": "mutant-miss-reply",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:530 excludes the agent reply at the answer timestamp",
+      "replace": [
+        {
+          "from": "if (s.reply) advance(view",
+          "to": "if (false) advance(view"
+        }
+      ],
+      "expect": {
+        "violates": "legacyFailClosed"
+      }
+    },
+    {
+      "name": "mutant-repeat-backfill",
+      "base": "at-sync",
+      "mirrors": "delivery.rs:409 selects threads with an existing row",
+      "replace": [
+        {
+          "from": "val needed = s.row.id == 0",
+          "to": "val needed = true"
+        }
+      ],
+      "expect": {
+        "violates": "backfillOnce"
+      }
+    },
+    {
+      "name": "mutant-one-slot",
+      "base": "fixed",
+      "mirrors": "delivery.rs:20-22 restores the single thread row",
+      "replace": [
+        {
+          "from": "pure val KEEP_BOTH = true",
+          "to": "pure val KEEP_BOTH = false"
+        }
+      ],
+      "expect": {
+        "violates": "stageAcrossSwitch"
+      }
+    },
+    {
+      "name": "mutant-discard-hidden",
+      "base": "fixed",
+      "mirrors": "Server artifacts_api.rs:776-779 excludes a hidden parent again",
+      "replace": [
+        {
+          "from": "pure val REVOKE_HIDDEN = true",
+          "to": "pure val REVOKE_HIDDEN = false"
+        }
+      ],
+      "expect": {
+        "violates": "withdrawalAfterRestore"
+      }
+    },
+    {
+      "name": "mutant-trust-tie",
+      "base": "fixed",
+      "mirrors": "delivery.rs:470 restores a strict time comparison",
+      "replace": [
+        {
+          "from": "pure val GUARD_TIES = true",
+          "to": "pure val GUARD_TIES = false"
+        }
+      ],
+      "expect": {
+        "violates": "sameSecondReask"
+      }
+    },
+    {
+      "name": "mutant-forget-pickup",
+      "base": "fixed",
+      "mirrors": "delivery.rs:589-591 omits the pickup owner when reading the other form in the fixed variant",
+      "replace": [
+        {
+          "from": "w.reserve.id == id) w.reserve else w.row",
+          "to": "w.reserve.id == id) { ...w.reserve, picked: 0 } else w.row"
+        }
+      ],
+      "expect": {
+        "violates": "pickupAcrossSwitch"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 240,
+    "steps": 8,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessRevise",
+      "witnessClaim",
+      "witnessAsk",
+      "witnessBound",
+      "witnessDecline",
+      "witnessIncomplete",
+      "witnessUnbound",
+      "witnessWithdrawal",
+      "witnessReask",
+      "witnessSuperseded",
+      "witnessNewRevision",
+      "witnessOtherForm",
+      "witnessOlderWithdrawal",
+      "witnessStamp",
+      "witnessSwitchBack",
+      "witnessPickupLoss",
+      "witnessHiddenEdit",
+      "witnessHiddenAck",
+      "witnessStale",
+      "witnessOtherAnswer",
+      "witnessAnswerAck",
+      "witnessArtifactAck",
+      "witnessWaiting",
+      "witnessConflict",
+      "witnessTrashReject",
+      "witnessDelivered",
+      "witnessDirectPickup",
+      "witnessBothAgents",
+      "witnessAuto",
+      "witnessRetry",
+      "witnessAutomaticStale",
+      "witnessInspect",
+      "witnessBackfill",
+      "witnessLegacyDecline",
+      "witnessLegacyLater",
+      "witnessLegacyTie",
+      "witnessLegacyMalformed",
+      "witnessOldWrite",
+      "witnessRestoredLoss"
+    ]
+  }
+}
