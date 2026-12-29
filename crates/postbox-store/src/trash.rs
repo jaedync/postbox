@@ -267,6 +267,9 @@ impl Store {
         else {
             unreachable!("trash transition always yields Trashed");
         };
+        let trashed_at = trashed_at.min(i64::MAX as u64);
+        let purge_at = purge_at.min(i64::MAX as u64);
+        let now_i64 = now.min(i64::MAX as u64) as i64;
 
         tx.execute(
             "UPDATE threads SET trashed_at = ?1, purge_at = ?2, trashed_by = ?3, updated_at = ?4 WHERE id = ?5",
@@ -274,13 +277,13 @@ impl Store {
                 trashed_at as i64,
                 purge_at as i64,
                 trashed_by,
-                now as i64,
+                now_i64,
                 thread_id
             ],
         )?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,'human',?3,'trash_thread',?4)",
-            params![now as i64, thread_id, actor, format!("purge_at={purge_at}")],
+            params![now_i64, thread_id, actor, format!("purge_at={purge_at}")],
         )?;
         tx.commit()?;
 
@@ -315,13 +318,14 @@ impl Store {
         let current = state_from_columns(t_at, p_at, t_by);
         let _ = transition_trash_state(&current, TrashCommand::Restore)?;
 
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         tx.execute(
             "UPDATE threads SET trashed_at = NULL, purge_at = NULL, trashed_by = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now as i64, thread_id],
+            params![now_i64, thread_id],
         )?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,'human',?3,'restore_thread','restored')",
-            params![now as i64, thread_id, actor],
+            params![now_i64, thread_id, actor],
         )?;
         tx.commit()?;
 
@@ -353,10 +357,11 @@ impl Store {
         let current = state_from_columns(t_at, p_at, t_by);
         let _ = transition_trash_state(&current, TrashCommand::Purge { force })?;
 
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         purge_thread_rows(&tx, thread_id)?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,'human',?3,'purge_thread',?4)",
-            params![now as i64, thread_id, actor, format!("force={force}")],
+            params![now_i64, thread_id, actor, format!("force={force}")],
         )?;
         tx.commit()?;
         if let Some(notify) = &self.on_purge {
@@ -403,6 +408,9 @@ impl Store {
         else {
             unreachable!("trash transition always yields Trashed");
         };
+        let trashed_at = trashed_at.min(i64::MAX as u64);
+        let purge_at = purge_at.min(i64::MAX as u64);
+        let now_i64 = now.min(i64::MAX as u64) as i64;
 
         tx.execute(
             "UPDATE artifacts SET trashed_at = ?1, purge_at = ?2, trashed_by = ?3, updated_at = ?4 WHERE id = ?5",
@@ -410,7 +418,7 @@ impl Store {
                 trashed_at as i64,
                 purge_at as i64,
                 trashed_by,
-                now as i64,
+                now_i64,
                 artifact_id
             ],
         )?;
@@ -418,7 +426,7 @@ impl Store {
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'trash_artifact',?3)",
             params![
-                now as i64,
+                now_i64,
                 actor,
                 format!("artifact_id={artifact_id} purge_at={purge_at}")
             ],
@@ -456,14 +464,15 @@ impl Store {
         let current = state_from_columns(t_at, p_at, t_by);
         let _ = transition_trash_state(&current, TrashCommand::Restore)?;
 
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         tx.execute(
             "UPDATE artifacts SET trashed_at = NULL, purge_at = NULL, trashed_by = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now as i64, artifact_id],
+            params![now_i64, artifact_id],
         )?;
         crate::delivery::sync_after_form_visibility_change(&tx, artifact_id)?;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'restore_artifact',?3)",
-            params![now as i64, actor, format!("artifact_id={artifact_id}")],
+            params![now_i64, actor, format!("artifact_id={artifact_id}")],
         )?;
         tx.commit()?;
 
@@ -502,10 +511,11 @@ impl Store {
         if let Some(tid) = form_thread {
             crate::delivery::sync_live_row(&tx, &tid)?;
         }
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         tx.execute(
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,NULL,'human',?2,'purge_artifact',?3)",
             params![
-                now as i64,
+                now_i64,
                 actor,
                 format!("artifact_id={artifact_id} force={force}")
             ],
@@ -646,7 +656,7 @@ impl Store {
                  FROM threads
                  WHERE trashed_at IS NOT NULL AND purge_at IS NOT NULL AND purge_at <= ?1",
             )?;
-            stmt.query_map(params![now as i64], |r| {
+            stmt.query_map(params![now_i64], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -667,7 +677,7 @@ impl Store {
                  FROM artifacts
                  WHERE trashed_at IS NOT NULL AND purge_at IS NOT NULL AND purge_at <= ?1",
             )?;
-            stmt.query_map(params![now as i64], |r| {
+            stmt.query_map(params![now_i64], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -712,6 +722,7 @@ fn delete_artifact_fts(tx: &rusqlite::Transaction<'_>, artifact_id: &str) -> rus
 // Artifacts outlive the thread. A stale link would suppress their next journal event.
 fn purge_thread_rows(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     tx.execute("UPDATE artifacts SET thread_id = NULL WHERE thread_id = ?1", params![id])?;
+    tx.execute("DELETE FROM approval_scopes WHERE thread_id = ?1", params![id])?;
     tx.execute(
         "DELETE FROM fts_search WHERE rowid IN (
              SELECT sp.hit FROM search_posts sp

@@ -11,14 +11,31 @@ use uuid::Uuid;
 
 use crate::{Store, StoreError};
 
-/// Maximum number of retained rows in `peer_traffic` after pruning.
+/// Maximum number of retained non-pending rows in `peer_traffic` after pruning.
 pub const ACTIVITY_RETENTION_CAP: usize = 5_000;
-/// Row count threshold that triggers pruning down to [`ACTIVITY_RETENTION_CAP`].
+/// Non-pending row count threshold that triggers pruning down to [`ACTIVITY_RETENTION_CAP`].
 pub const ACTIVITY_PRUNE_THRESHOLD: usize = 5_200;
+/// Maximum number of open pending `ask` rows protected from traffic ring eviction.
+pub const MAX_PROTECTED_PENDING_ASKS: usize = 2_000;
+/// Pending-ask row count threshold that triggers oldest-pending eviction down to [`MAX_PROTECTED_PENDING_ASKS`].
+const PENDING_ASK_PRUNE_THRESHOLD: usize = MAX_PROTECTED_PENDING_ASKS + 200;
 /// Default number of activity items returned by [`Store::query_activity`].
 pub const DEFAULT_ACTIVITY_LIMIT: usize = 100;
 /// Maximum number of activity items returned by [`Store::query_activity`].
 pub const MAX_ACTIVITY_LIMIT: usize = 500;
+/// Maximum number of peer-pair conversations returned by [`Store::query_activity`].
+pub const MAX_ACTIVITY_CONVERSATIONS: usize = 200;
+/// Maximum number of directed graph edges returned by [`Store::query_activity`].
+pub const MAX_ACTIVITY_GRAPH_EDGES: usize = 500;
+/// Maximum number of graph nodes returned by [`Store::query_activity`].
+pub const MAX_ACTIVITY_GRAPH_NODES: usize = 500;
+/// Maximum UTF-8 byte length of `ConversationSummary::last_body` previews.
+pub const MAX_CONVERSATION_BODY_BYTES: usize = 512;
+
+/// Explicit non-NULL sentinel stored in `peer_traffic.{from,to}_owner_principal_id` when a newly
+/// inserted row has no unique durable owner in `peer_ownership`, distinguishing newly written
+/// unowned/remote/RPC endpoints from pre-migration `NULL` rows.
+const UNOWNED_PEER_OWNER_SENTINEL: &str = "";
 
 pub const ACTIVITY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS peer_traffic (
@@ -40,6 +57,11 @@ CREATE TABLE IF NOT EXISTS peer_traffic (
 );
 CREATE INDEX IF NOT EXISTS idx_peer_traffic_created ON peer_traffic(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_peer_traffic_corr ON peer_traffic(correlation_id);
+CREATE INDEX IF NOT EXISTS idx_peer_traffic_from ON peer_traffic(from_peer);
+CREATE INDEX IF NOT EXISTS idx_peer_traffic_to ON peer_traffic(to_peer);
+CREATE INDEX IF NOT EXISTS idx_peer_traffic_pending_ask
+    ON peer_traffic(created_at DESC)
+    WHERE kind = 'ask' AND status = 'pending';
 
 CREATE TABLE IF NOT EXISTS peer_ownership (
     address TEXT PRIMARY KEY,
@@ -339,18 +361,112 @@ fn migrate_activity_ownership(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn normalize_stored_owner(raw: Option<String>) -> Option<String> {
+    raw.filter(|s| !s.trim().is_empty())
+}
+
+fn normalize_peer_lookup_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((name, machine)) = trimmed.split_once('@') {
+        format!("{}@{}", name.trim(), machine.trim())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// SQL expression matching [`normalize_peer_lookup_key`] on `peer_ownership.address`,
+/// collapsing ASCII whitespace (` `, `\t`, `\n`, `\r`) around `@` and at the ends.
+const SQL_NORMALIZED_PEER_ADDRESS: &str = "CASE \
+    WHEN instr(TRIM(address, ' ' || char(9) || char(10) || char(13)), '@') > 0 THEN \
+        TRIM(substr(TRIM(address, ' ' || char(9) || char(10) || char(13)), 1, \
+             instr(TRIM(address, ' ' || char(9) || char(10) || char(13)), '@') - 1), \
+             ' ' || char(9) || char(10) || char(13)) \
+        || '@' || \
+        TRIM(substr(TRIM(address, ' ' || char(9) || char(10) || char(13)), \
+             instr(TRIM(address, ' ' || char(9) || char(10) || char(13)), '@') + 1), \
+             ' ' || char(9) || char(10) || char(13)) \
+    ELSE TRIM(address, ' ' || char(9) || char(10) || char(13)) \
+END";
+
 fn lookup_peer_owner_on_conn(conn: &Connection, address: &str) -> Result<Option<String>, StoreError> {
-    let trimmed = address.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_peer_lookup_key(address);
+    if normalized.is_empty() {
         return Ok(None);
     }
-    Ok(conn
+    let exact = conn
         .query_row(
             "SELECT owner_principal_id FROM peer_ownership WHERE address = ?1",
-            params![trimmed],
+            params![normalized],
             |r| r.get::<_, String>(0),
         )
+        .optional()?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    let sql = format!(
+        "SELECT owner_principal_id
+         FROM peer_ownership
+         WHERE {SQL_NORMALIZED_PEER_ADDRESS} = ?1
+         ORDER BY claimed_at ASC, address ASC
+         LIMIT 1"
+    );
+    Ok(conn
+        .query_row(&sql, params![normalized], |r| r.get::<_, String>(0))
         .optional()?)
+}
+
+/// Resolve an immutable owner principal when stamping a newly inserted `peer_traffic` row.
+///
+/// 1. Exact (or whitespace-normalized `name@machine`) match in `peer_ownership`.
+/// 2. For an unqualified short name (no `@`), if a unique `owner_principal_id` owns any
+///    matching address in `peer_ownership`, stamp that owner so the row is not left unowned.
+/// 3. Otherwise return `None` (caller writes [`UNOWNED_PEER_OWNER_SENTINEL`], never `NULL`).
+fn resolve_peer_owner_for_activity(
+    conn: &Connection,
+    address: &str,
+) -> Result<Option<String>, StoreError> {
+    if let Some(exact) = lookup_peer_owner_on_conn(conn, address)? {
+        return Ok(Some(exact));
+    }
+    let normalized = normalize_peer_lookup_key(address);
+    if normalized.is_empty() || normalized.contains('@') {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT owner_principal_id
+         FROM peer_ownership
+         WHERE TRIM(address) = ?1
+            OR (instr(TRIM(address), '@') > 0
+                AND TRIM(substr(TRIM(address), 1, instr(TRIM(address), '@') - 1)) = ?1)
+         LIMIT 2",
+    )?;
+    let owners = stmt
+        .query_map(params![normalized], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if owners.len() == 1 {
+        Ok(owners.into_iter().next())
+    } else {
+        Ok(None)
+    }
+}
+
+/// Closed policy for stamping `from_owner_principal_id` / `to_owner_principal_id` on insert.
+enum OwnerStamp {
+    /// Resolve from `peer_ownership` (and optional `sender_hint` for `from_peer`).
+    Lookup,
+    /// Preserve an already-decided owner (`Some(owner)`) or explicitly unowned (`None`).
+    Explicit(Option<String>),
 }
 
 fn sender_owner_from_key(sender: &str, peer: &str) -> Option<String> {
@@ -414,42 +530,72 @@ pub fn parse_pair_filter(raw: &str) -> Result<(String, String), StoreError> {
 }
 
 fn prune_if_needed(conn: &Connection) -> Result<usize, StoreError> {
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM peer_traffic", [], |r| r.get(0))?;
-    if count > ACTIVITY_PRUNE_THRESHOLD as i64 {
-        let deleted = conn.execute(
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM peer_traffic", [], |r| r.get(0))?;
+    if total <= PENDING_ASK_PRUNE_THRESHOLD as i64 {
+        return Ok(0);
+    }
+    let pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM peer_traffic WHERE kind = 'ask' AND status = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    let non_pending = total.saturating_sub(pending);
+    let mut deleted = 0usize;
+    if non_pending > ACTIVITY_PRUNE_THRESHOLD as i64 {
+        deleted += conn.execute(
             "DELETE FROM peer_traffic
-             WHERE rowid NOT IN (
-                 SELECT rowid FROM peer_traffic
-                 ORDER BY created_at DESC, rowid DESC
-                 LIMIT ?1
-             )",
+             WHERE NOT (kind = 'ask' AND status = 'pending')
+               AND rowid NOT IN (
+                   SELECT rowid FROM peer_traffic
+                   WHERE NOT (kind = 'ask' AND status = 'pending')
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT ?1
+               )",
             params![ACTIVITY_RETENTION_CAP as i64],
         )?;
-        return Ok(deleted);
     }
-    Ok(0)
+    if pending > PENDING_ASK_PRUNE_THRESHOLD as i64 {
+        deleted += conn.execute(
+            "DELETE FROM peer_traffic
+             WHERE kind = 'ask' AND status = 'pending'
+               AND rowid NOT IN (
+                   SELECT rowid FROM peer_traffic
+                   WHERE kind = 'ask' AND status = 'pending'
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT ?1
+               )",
+            params![MAX_PROTECTED_PENDING_ASKS as i64],
+        )?;
+    }
+    Ok(deleted)
 }
 
 fn insert_activity_row(
     conn: &Connection,
     input: &NewActivity,
     sender_hint: Option<&str>,
-    explicit_from_owner: Option<String>,
-    explicit_to_owner: Option<String>,
+    from_stamp: OwnerStamp,
+    to_stamp: OwnerStamp,
 ) -> Result<ActivityItem, StoreError> {
     let id = Uuid::now_v7().to_string();
-    let from_owner = match explicit_from_owner {
-        Some(owner) => Some(owner),
-        None => lookup_peer_owner_on_conn(conn, &input.from_peer)?
+    let from_owner = match from_stamp {
+        OwnerStamp::Explicit(owner) => normalize_stored_owner(owner),
+        OwnerStamp::Lookup => resolve_peer_owner_for_activity(conn, &input.from_peer)?
             .or_else(|| sender_hint.and_then(|s| sender_owner_from_key(s, &input.from_peer))),
     };
-    let to_owner = match explicit_to_owner {
-        Some(owner) => Some(owner),
-        None => match input.to_peer.as_deref() {
-            Some(peer) => lookup_peer_owner_on_conn(conn, peer)?,
+    let to_owner = match to_stamp {
+        OwnerStamp::Explicit(owner) => normalize_stored_owner(owner),
+        OwnerStamp::Lookup => match input.to_peer.as_deref() {
+            Some(peer) => resolve_peer_owner_for_activity(conn, peer)?,
             None => None,
         },
     };
+    let from_owner_sql = from_owner.as_deref().unwrap_or(UNOWNED_PEER_OWNER_SENTINEL);
+    let to_owner_sql = to_owner.as_deref().unwrap_or(UNOWNED_PEER_OWNER_SENTINEL);
+    let clamped_latency = input.latency_ms.map(|v| v.min(i64::MAX as u64));
+    let clamped_created = input.created_at.min(i64::MAX as u64);
+    let latency_sql = clamped_latency.map(|v| v as i64);
+    let created_sql = clamped_created as i64;
     conn.execute(
         "INSERT INTO peer_traffic(
             id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
@@ -468,10 +614,10 @@ fn insert_activity_row(
             input.thread_title.as_deref(),
             input.body,
             input.status.as_str(),
-            input.latency_ms.map(|v| v as i64),
-            input.created_at as i64,
-            from_owner.as_deref(),
-            to_owner.as_deref(),
+            latency_sql,
+            created_sql,
+            from_owner_sql,
+            to_owner_sql,
         ],
     )?;
     prune_if_needed(conn)?;
@@ -487,8 +633,8 @@ fn insert_activity_row(
         thread_title: input.thread_title.clone(),
         body: input.body.clone(),
         status: input.status,
-        latency_ms: input.latency_ms,
-        created_at: input.created_at,
+        latency_ms: clamped_latency,
+        created_at: clamped_created,
         from_owner_principal_id: from_owner,
         to_owner_principal_id: to_owner,
     })
@@ -531,8 +677,8 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityItem> {
         status,
         latency_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
         created_at: r.get::<_, i64>(12)?.max(0) as u64,
-        from_owner_principal_id: r.get(13)?,
-        to_owner_principal_id: r.get(14)?,
+        from_owner_principal_id: normalize_stored_owner(r.get(13)?),
+        to_owner_principal_id: normalize_stored_owner(r.get(14)?),
     })
 }
 
@@ -607,8 +753,8 @@ fn find_ask_row(conn: &Connection, correlation_id: &str) -> Result<Option<Stored
             thread_title,
             status: ActivityStatus::from_str(&status_raw)?,
             created_at,
-            from_owner_principal_id,
-            to_owner_principal_id,
+            from_owner_principal_id: normalize_stored_owner(from_owner_principal_id),
+            to_owner_principal_id: normalize_stored_owner(to_owner_principal_id),
         })),
         None => Ok(None),
     }
@@ -636,7 +782,13 @@ impl PeerActivity<'_> {
     pub(crate) fn insert(self, conn: &Connection, sender: &str, at: u64) -> Result<(), StoreError> {
         match self {
             Self::Message(activity) => {
-                insert_activity_row(conn, activity, Some(sender), None, None)?;
+                insert_activity_row(
+                    conn,
+                    activity,
+                    Some(sender),
+                    OwnerStamp::Lookup,
+                    OwnerStamp::Lookup,
+                )?;
                 Ok(())
             }
             Self::Reply {
@@ -688,33 +840,44 @@ fn insert_reply(
             now.saturating_sub(row.created_at).saturating_mul(1000)
         })
     });
-    let (to_peer, to_handle, thread_id, thread_title, ask_from_owner, ask_to_peer, ask_to_owner) =
-        if let Some(ask_row) = ask {
-            let Some(next_status) =
-                transition_activity_status(ask_row.status, ActivityStatus::Replied)
-            else {
-                // Ask is already terminal (replied or failed); never insert a contradictory reply row.
-                return Ok(());
-            };
-            conn.execute(
-                "UPDATE peer_traffic SET status = ?1, latency_ms = ?2
-                 WHERE correlation_id = ?3 AND kind = 'ask' AND status = 'pending'",
-                params![next_status.as_str(), latency_ms as i64, correlation_id],
-            )?;
-            (
-                Some(ask_row.from_peer),
-                Some(ask_row.from_handle),
-                ask_row.thread_id,
-                ask_row.thread_title,
-                ask_row.from_owner_principal_id,
-                ask_row.to_peer,
-                ask_row.to_owner_principal_id,
-            )
-        } else {
-            (None, None, None, None, None, None, None)
+    let (
+        to_peer,
+        to_handle,
+        thread_id,
+        thread_title,
+        to_stamp,
+        ask_to_peer,
+        ask_to_owner,
+    ) = if let Some(ask_row) = ask {
+        let Some(next_status) =
+            transition_activity_status(ask_row.status, ActivityStatus::Replied)
+        else {
+            // Ask is already terminal (replied or failed); never insert a contradictory reply row.
+            return Ok(());
         };
+        conn.execute(
+            "UPDATE peer_traffic SET status = ?1, latency_ms = ?2
+             WHERE correlation_id = ?3 AND kind = 'ask' AND status = 'pending'",
+            params![
+                next_status.as_str(),
+                latency_ms.min(i64::MAX as u64) as i64,
+                correlation_id
+            ],
+        )?;
+        (
+            Some(ask_row.from_peer),
+            Some(ask_row.from_handle),
+            ask_row.thread_id,
+            ask_row.thread_title,
+            OwnerStamp::Explicit(ask_row.from_owner_principal_id),
+            ask_row.to_peer,
+            ask_row.to_owner_principal_id,
+        )
+    } else {
+        (None, None, None, None, OwnerStamp::Explicit(None), None, None)
+    };
 
-    let explicit_from_owner = lookup_peer_owner_on_conn(conn, reply_from_peer)?
+    let explicit_from_owner = resolve_peer_owner_for_activity(conn, reply_from_peer)?
         .or_else(|| sender_hint.and_then(|s| sender_owner_from_key(s, reply_from_peer)))
         .or_else(|| {
             ask_to_peer
@@ -738,7 +901,13 @@ fn insert_reply(
         latency_ms: Some(latency_ms),
         created_at: now,
     };
-    insert_activity_row(conn, &reply_input, sender_hint, explicit_from_owner, ask_from_owner)?;
+    insert_activity_row(
+        conn,
+        &reply_input,
+        sender_hint,
+        OwnerStamp::Explicit(explicit_from_owner),
+        to_stamp,
+    )?;
     Ok(())
 }
 
@@ -760,9 +929,9 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT address, owner_principal_id
              FROM peer_ownership
-             WHERE address = ?1
-                OR (instr(address, '@') > 0
-                    AND substr(address, 1, instr(address, '@') - 1) = ?1)
+             WHERE TRIM(address) = ?1
+                OR (instr(TRIM(address), '@') > 0
+                    AND TRIM(substr(TRIM(address), 1, instr(TRIM(address), '@') - 1)) = ?1)
              ORDER BY address ASC",
         )?;
         let rows = stmt
@@ -787,9 +956,9 @@ impl Store {
             "SELECT EXISTS(
                 SELECT 1 FROM peer_ownership
                 WHERE owner_principal_id != ?2
-                  AND (address = ?1
-                       OR (instr(address, '@') > 0
-                           AND substr(address, 1, instr(address, '@') - 1) = ?1))
+                  AND (TRIM(address) = ?1
+                       OR (instr(TRIM(address), '@') > 0
+                           AND TRIM(substr(TRIM(address), 1, instr(TRIM(address), '@') - 1)) = ?1))
              )",
             params![name, caller],
             |r| r.get(0),
@@ -798,6 +967,8 @@ impl Store {
     }
 
     /// Atomically claim durable ownership of `address` for `owner_principal_id` inside `BEGIN IMMEDIATE`.
+    /// Normalizes `name @ machine` to `name@machine` and deduplicates any matching legacy spaced
+    /// rows inside the transaction so overrides never silently miss or leave duplicate rows.
     /// When `allow_override` is false (ordinary `Agent`), refuses takeover of any address owned by
     /// another principal. When `allow_override` is true (`Human`), updates the recorded owner.
     pub fn claim_peer_ownership(
@@ -807,7 +978,7 @@ impl Store {
         allow_override: bool,
         now: u64,
     ) -> Result<ClaimPeerOutcome, StoreError> {
-        let addr = address.trim();
+        let addr = normalize_peer_lookup_key(address);
         let owner = owner_principal_id.trim();
         if addr.is_empty() || owner.is_empty() {
             return Err(StoreError::InvalidInput(
@@ -815,26 +986,72 @@ impl Store {
             ));
         }
         let tx = self.begin_write()?;
-        let existing = lookup_peer_owner_on_conn(&tx, addr)?;
-        let outcome = match existing {
-            Some(cur) if cur == owner => ClaimPeerOutcome::AlreadyOwned,
-            Some(_) if allow_override => {
+        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let match_sql = format!(
+            "SELECT address, owner_principal_id
+             FROM peer_ownership
+             WHERE address = ?1 OR {SQL_NORMALIZED_PEER_ADDRESS} = ?1
+             ORDER BY (address = ?1) DESC, claimed_at ASC, address ASC"
+        );
+        let matches: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(&match_sql)?;
+            stmt.query_map(params![addr], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let foreign_owner = matches
+            .iter()
+            .find(|(_, existing_owner)| existing_owner != owner)
+            .map(|(_, existing_owner)| existing_owner.clone());
+
+        let outcome = if matches.is_empty() {
+            tx.execute(
+                "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at) VALUES(?1, ?2, ?3)",
+                params![addr, owner, now_i64],
+            )?;
+            ClaimPeerOutcome::Claimed
+        } else if let Some(cur) = foreign_owner {
+            if allow_override {
+                for (matched_addr, _) in &matches {
+                    if matched_addr != &addr {
+                        tx.execute(
+                            "DELETE FROM peer_ownership WHERE address = ?1",
+                            params![matched_addr],
+                        )?;
+                    }
+                }
                 tx.execute(
-                    "UPDATE peer_ownership SET owner_principal_id = ?2, claimed_at = ?3 WHERE address = ?1",
-                    params![addr, owner, now as i64],
+                    "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(address) DO UPDATE SET
+                       owner_principal_id = excluded.owner_principal_id,
+                       claimed_at = excluded.claimed_at",
+                    params![addr, owner, now_i64],
                 )?;
                 ClaimPeerOutcome::Claimed
+            } else {
+                ClaimPeerOutcome::OwnedByOther {
+                    owner_principal_id: cur,
+                }
             }
-            Some(cur) => ClaimPeerOutcome::OwnedByOther {
-                owner_principal_id: cur,
-            },
-            None => {
+        } else {
+            let has_non_canonical = matches.iter().any(|(matched_addr, _)| matched_addr != &addr);
+            if has_non_canonical {
+                for (matched_addr, _) in &matches {
+                    if matched_addr != &addr {
+                        tx.execute(
+                            "DELETE FROM peer_ownership WHERE address = ?1",
+                            params![matched_addr],
+                        )?;
+                    }
+                }
                 tx.execute(
-                    "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at) VALUES(?1, ?2, ?3)",
-                    params![addr, owner, now as i64],
+                    "INSERT INTO peer_ownership(address, owner_principal_id, claimed_at)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(address) DO NOTHING",
+                    params![addr, owner, now_i64],
                 )?;
-                ClaimPeerOutcome::Claimed
             }
+            ClaimPeerOutcome::AlreadyOwned
         };
         tx.commit()?;
         Ok(outcome)
@@ -857,7 +1074,7 @@ impl Store {
     /// Persist one activity item and enforce the bounded retention cap.
     pub fn record_activity(&mut self, input: NewActivity) -> Result<ActivityItem, StoreError> {
         let tx = self.begin_write()?;
-        let item = insert_activity_row(&tx, &input, None, None, None)?;
+        let item = insert_activity_row(&tx, &input, None, OwnerStamp::Lookup, OwnerStamp::Lookup)?;
         tx.commit()?;
         Ok(item)
     }
@@ -922,8 +1139,8 @@ impl Store {
             to_handle,
             thread_id,
             thread_title,
-            explicit_from_owner,
-            explicit_to_owner,
+            from_stamp,
+            to_stamp,
         ) = if let Some(ask_row) = ask {
             let Some(next_status) =
                 transition_activity_status(ask_row.status, ActivityStatus::Failed)
@@ -944,8 +1161,8 @@ impl Store {
                 ask_row.to_handle,
                 ask_row.thread_id,
                 ask_row.thread_title,
-                ask_row.from_owner_principal_id,
-                ask_row.to_owner_principal_id,
+                OwnerStamp::Explicit(ask_row.from_owner_principal_id),
+                OwnerStamp::Explicit(ask_row.to_owner_principal_id),
             )
         } else if let Some((fp, fh, tp, th)) = fallback_peers {
             (
@@ -955,8 +1172,8 @@ impl Store {
                 Some(th.to_string()),
                 None,
                 None,
-                None,
-                None,
+                OwnerStamp::Lookup,
+                OwnerStamp::Lookup,
             )
         } else {
             (
@@ -966,8 +1183,8 @@ impl Store {
                 None,
                 None,
                 None,
-                None,
-                None,
+                OwnerStamp::Explicit(None),
+                OwnerStamp::Explicit(None),
             )
         };
 
@@ -985,13 +1202,7 @@ impl Store {
             latency_ms: None,
             created_at: now,
         };
-        insert_activity_row(
-            &tx,
-            &failed_input,
-            None,
-            explicit_from_owner,
-            explicit_to_owner,
-        )?;
+        insert_activity_row(&tx, &failed_input, None, from_stamp, to_stamp)?;
         tx.commit()?;
         Ok(())
     }
@@ -1065,8 +1276,8 @@ impl Store {
                     AskPeers {
                         asker: r.get(1)?,
                         target: r.get(2)?,
-                        from_owner_principal_id: r.get(3)?,
-                        to_owner_principal_id: r.get(4)?,
+                        from_owner_principal_id: normalize_stored_owner(r.get(3)?),
+                        to_owner_principal_id: normalize_stored_owner(r.get(4)?),
                     },
                 ))
             })?
@@ -1174,8 +1385,19 @@ impl Store {
         }
 
         if let Some(since) = filter.since {
+            let Ok(since_i64) = i64::try_from(since) else {
+                // No stored SQLite INTEGER timestamp can satisfy `created_at >= since`.
+                return Ok(ActivityFeed {
+                    items: Vec::new(),
+                    conversations: Vec::new(),
+                    graph: ActivityGraph {
+                        nodes: Vec::new(),
+                        edges: Vec::new(),
+                    },
+                });
+            };
             let ps = bind_values.len() + 1;
-            bind_values.push(SqlValue::Integer(since as i64));
+            bind_values.push(SqlValue::Integer(since_i64));
             base_conditions.push(format!("created_at >= ?{ps}"));
         }
 
@@ -1200,26 +1422,23 @@ impl Store {
                 } else {
                     let pp = bind_values.len() + 1;
                     bind_values.push(SqlValue::Text(p.to_string()));
-                    let side = |peer_col: &str, owner_col: &str, short_idx: Option<usize>| {
-                        if let Some(pshort) = short_idx {
-                            format!(
-                                "({owner_col} = ?{pp} OR ({owner_col} IS NULL AND {peer_col} IS NOT NULL AND (TRIM({peer_col}) = ?{pp} OR TRIM({peer_col}) = ?{pshort})))"
-                            )
+                    // Legacy NULL-owner fallback applies ONLY to pre-migration rows where BOTH
+                    // owner columns are NULL. Newly inserted rows always stamp either an explicit
+                    // owner principal or the empty non-NULL sentinel, preventing cross-tenant
+                    // short-name disclosure across machines.
+                    let legacy_peer_match = |peer_col: &str| {
+                        if p.contains('@') {
+                            format!("({peer_col} IS NOT NULL AND TRIM({peer_col}) = ?{pp})")
                         } else {
                             format!(
-                                "({owner_col} = ?{pp} OR ({owner_col} IS NULL AND {peer_col} IS NOT NULL AND (TRIM({peer_col}) = ?{pp} OR (instr(TRIM({peer_col}), '@') > 0 AND substr(TRIM({peer_col}), 1, instr(TRIM({peer_col}), '@') - 1) = ?{pp}))))"
+                                "({peer_col} IS NOT NULL AND (TRIM({peer_col}) = ?{pp} OR (instr(TRIM({peer_col}), '@') > 0 AND substr(TRIM({peer_col}), 1, instr(TRIM({peer_col}), '@') - 1) = ?{pp})))"
                             )
                         }
                     };
-                    let short_idx = p.split_once('@').map(|(p_name, _)| {
-                        let idx = bind_values.len() + 1;
-                        bind_values.push(SqlValue::Text(p_name.to_string()));
-                        idx
-                    });
                     format!(
-                        "({} OR {})",
-                        side("from_peer", "from_owner_principal_id", short_idx),
-                        side("to_peer", "to_owner_principal_id", short_idx),
+                        "(from_owner_principal_id = ?{pp} OR to_owner_principal_id = ?{pp} OR (from_owner_principal_id IS NULL AND to_owner_principal_id IS NULL AND ({} OR {})))",
+                        legacy_peer_match("from_peer"),
+                        legacy_peer_match("to_peer"),
                     )
                 };
                 let item_vis = format!(
@@ -1239,6 +1458,17 @@ impl Store {
         let pair_where_sql = format!(" WHERE {}", pair_conditions.join(" AND "));
         let to_node_where_sql = format!(" WHERE {}", to_node_conditions.join(" AND "));
 
+        // Hold one WAL read-only snapshot across all 4 queries so `items`, `conversations`,
+        // `edges`, and `nodes` observe a single consistent state even under concurrent writes.
+        let _read_tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?)
+        } else {
+            None
+        };
+
         // 1. Fetch only the requested `limit` rows for `items` (never hydrate all 5,200 bodies).
         let limit_param = bind_values.len() + 1;
         let items_sql = format!(
@@ -1257,10 +1487,13 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
-        // 2. Aggregate peer-pair conversations in SQL and join only the newest row per pair for `last_body`/`last_kind`.
+        // 2. Aggregate bounded peer-pair conversations in SQL and truncate `last_body` previews
+        //    in SQL before hydrating across FFI.
+        let body_chars_param = bind_values.len() + 1;
+        let conv_limit_param = bind_values.len() + 2;
         let conv_sql = format!(
             "WITH filtered AS (
-                 SELECT rowid AS rid, kind, from_peer, from_handle, to_handle, status, created_at,
+                 SELECT rowid AS rid, kind, from_handle, to_handle, status, created_at,
                         TRIM(from_peer) AS fp, TRIM(to_peer) AS tp
                  FROM peer_traffic{pair_where_sql}
              ),
@@ -1268,10 +1501,8 @@ impl Store {
                  SELECT rid, kind, status, created_at,
                         CASE WHEN fp <= tp THEN fp ELSE tp END AS peer_a,
                         CASE WHEN fp <= tp THEN tp ELSE fp END AS peer_b,
-                        CASE WHEN from_peer = (CASE WHEN fp <= tp THEN fp ELSE tp END)
-                             THEN from_handle ELSE COALESCE(to_handle, '') END AS obs_ha,
-                        CASE WHEN from_peer = (CASE WHEN fp <= tp THEN fp ELSE tp END)
-                             THEN COALESCE(to_handle, '') ELSE from_handle END AS obs_hb,
+                        CASE WHEN fp <= tp THEN from_handle ELSE COALESCE(to_handle, '') END AS obs_ha,
+                        CASE WHEN fp <= tp THEN COALESCE(to_handle, '') ELSE from_handle END AS obs_hb,
                         printf('%020d%020d', MAX(created_at, 0), rid) AS ord_key
                  FROM filtered
              ),
@@ -1287,18 +1518,23 @@ impl Store {
                  GROUP BY peer_a, peer_b
              )
              SELECT a.peer_a, a.peer_b, a.best_ha, a.best_hb, a.message_count, a.pending_asks,
-                    p.body, p.kind, a.last_at
+                    substr(p.body, 1, ?{body_chars_param}), p.kind, a.last_at
              FROM agg a
              JOIN peer_traffic p ON p.rowid = CAST(substr(a.max_ord, 21, 20) AS INTEGER)
-             ORDER BY a.last_at DESC, (a.peer_a || '|' || a.peer_b) ASC"
+             ORDER BY a.last_at DESC, (a.peer_a || '|' || a.peer_b) ASC
+             LIMIT ?{conv_limit_param}"
         );
+        let mut conv_binds = bind_values.clone();
+        conv_binds.push(SqlValue::Integer(MAX_CONVERSATION_BODY_BYTES as i64));
+        conv_binds.push(SqlValue::Integer(MAX_ACTIVITY_CONVERSATIONS as i64));
         let conversations: Vec<ConversationSummary> = {
             let mut stmt = self.conn.prepare(&conv_sql)?;
-            stmt.query_map(params_from_iter(bind_values.clone()), |r| {
+            stmt.query_map(params_from_iter(conv_binds), |r| {
                 let peer_a: String = r.get(0)?;
                 let peer_b: String = r.get(1)?;
                 let handle_a = extract_tagged_handle(r.get(2)?);
                 let handle_b = extract_tagged_handle(r.get(3)?);
+                let raw_body: String = r.get(6)?;
                 let kind_raw: String = r.get(7)?;
                 let last_kind = ActivityKind::from_str(&kind_raw).map_err(|_| {
                     rusqlite::Error::FromSqlConversionFailure(
@@ -1318,7 +1554,7 @@ impl Store {
                     handle_b,
                     message_count: r.get::<_, i64>(4)?.max(0) as u64,
                     pending_asks: r.get::<_, i64>(5)?.max(0) as u64,
-                    last_body: r.get(6)?,
+                    last_body: truncate_utf8_bytes(&raw_body, MAX_CONVERSATION_BODY_BYTES),
                     last_kind,
                     last_at: r.get::<_, i64>(8)?.max(0) as u64,
                 })
@@ -1326,16 +1562,20 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?
         };
 
-        // 3. Aggregate directed graph edges and nodes in SQL without touching message bodies.
+        // 3. Aggregate bounded directed graph edges and nodes in SQL without touching bodies.
+        let edge_limit_param = bind_values.len() + 1;
         let edges_sql = format!(
-            "SELECT from_peer, to_peer, COUNT(*) AS cnt, MAX(created_at) AS last_at
+            "SELECT TRIM(from_peer) AS fp, TRIM(to_peer) AS tp, COUNT(*) AS cnt, MAX(created_at) AS last_at
              FROM peer_traffic{pair_where_sql}
-             GROUP BY from_peer, to_peer
-             ORDER BY last_at DESC, from_peer ASC, to_peer ASC"
+             GROUP BY fp, tp
+             ORDER BY last_at DESC, fp ASC, tp ASC
+             LIMIT ?{edge_limit_param}"
         );
+        let mut edge_binds = bind_values.clone();
+        edge_binds.push(SqlValue::Integer(MAX_ACTIVITY_GRAPH_EDGES as i64));
         let edges: Vec<ActivityGraphEdge> = {
             let mut stmt = self.conn.prepare(&edges_sql)?;
-            stmt.query_map(params_from_iter(bind_values.clone()), |r| {
+            stmt.query_map(params_from_iter(edge_binds), |r| {
                 Ok(ActivityGraphEdge {
                     from: r.get(0)?,
                     to: r.get(1)?,
@@ -1346,24 +1586,28 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?
         };
 
+        let node_limit_param = bind_values.len() + 1;
         let nodes_sql = format!(
             "SELECT peer,
                     SUM(sent_cnt) AS message_count,
                     MAX(created_at) AS last_seen_at,
                     MAX(CASE WHEN handle != '' THEN printf('%020d%020d%d', MAX(created_at, 0), rid, prio) || char(0) || handle END) AS best_handle
              FROM (
-                 SELECT from_peer AS peer, from_handle AS handle, 1 AS sent_cnt, created_at, rowid AS rid, 1 AS prio
+                 SELECT TRIM(from_peer) AS peer, from_handle AS handle, 1 AS sent_cnt, created_at, rowid AS rid, 1 AS prio
                  FROM peer_traffic{where_sql}
                  UNION ALL
-                 SELECT to_peer AS peer, COALESCE(to_handle, '') AS handle, 0 AS sent_cnt, created_at, rowid AS rid, 0 AS prio
+                 SELECT TRIM(to_peer) AS peer, COALESCE(to_handle, '') AS handle, 0 AS sent_cnt, created_at, rowid AS rid, 0 AS prio
                  FROM peer_traffic{to_node_where_sql}
              )
              GROUP BY peer
-             ORDER BY peer ASC"
+             ORDER BY last_seen_at DESC, peer ASC
+             LIMIT ?{node_limit_param}"
         );
-        let nodes: Vec<ActivityGraphNode> = {
+        let mut node_binds = bind_values;
+        node_binds.push(SqlValue::Integer(MAX_ACTIVITY_GRAPH_NODES as i64));
+        let mut nodes: Vec<ActivityGraphNode> = {
             let mut stmt = self.conn.prepare(&nodes_sql)?;
-            stmt.query_map(params_from_iter(bind_values), |r| {
+            stmt.query_map(params_from_iter(node_binds), |r| {
                 Ok(ActivityGraphNode {
                     id: r.get(0)?,
                     handle: extract_tagged_handle(r.get(3)?),
@@ -1379,6 +1623,7 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
 
         Ok(ActivityFeed {
             items,
@@ -1776,5 +2021,129 @@ mod tests {
             .query_activity_with_visibility(ActivityFilter::default(), ActivityVisibility::All)
             .unwrap();
         assert_eq!(feed_all.items.len(), 4);
+    }
+
+    #[test]
+    fn pb_aud_11_query_activity_executes_all_four_selects_in_one_read_transaction() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        store
+            .record_activity(NewActivity {
+                kind: ActivityKind::Send,
+                correlation_id: None,
+                from_peer: "a@h".into(),
+                from_handle: "a".into(),
+                to_peer: Some("b@h".into()),
+                to_handle: Some("b".into()),
+                thread_id: None,
+                thread_title: None,
+                body: "hello".into(),
+                status: ActivityStatus::Sent,
+                latency_ms: None,
+                created_at: 100,
+            })
+            .unwrap();
+
+        thread_local! {
+            static ACTIVITY_SQL: std::cell::RefCell<Vec<String>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn record_activity_sql(ev: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = ev {
+                ACTIVITY_SQL.with_borrow_mut(|log| {
+                    log.push(sql.trim().trim_end_matches(';').to_ascii_uppercase())
+                });
+            }
+        }
+        ACTIVITY_SQL.with_borrow_mut(Vec::clear);
+        store.conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(record_activity_sql),
+        );
+        let feed = store.query_activity(ActivityFilter::default()).unwrap();
+        store.conn.trace_v2(TraceEventCodes::empty(), None);
+        assert_eq!(feed.items.len(), 1);
+        assert!(store.is_autocommit());
+
+        let sql = ACTIVITY_SQL.take();
+        let begin_pos = sql
+            .iter()
+            .position(|s| s.starts_with("BEGIN"))
+            .expect("PB-AUD-11: query_activity must open a read snapshot transaction");
+        let end_pos = sql
+            .iter()
+            .rposition(|s| s == "ROLLBACK" || s == "COMMIT")
+            .expect("PB-AUD-11: query_activity must close its read snapshot transaction");
+        let selects_inside = sql[begin_pos..end_pos]
+            .iter()
+            .filter(|s| s.starts_with("SELECT") || s.starts_with("WITH"))
+            .count();
+        assert_eq!(
+            selects_inside, 4,
+            "PB-AUD-11: all 4 activity SELECT queries must run inside one snapshot tx: {sql:?}"
+        );
+    }
+
+    #[test]
+    fn pb_aud_03_partial_null_and_qualified_legacy_fallback_stay_isolated() {
+        let store = Store::open_in_memory(Config::default()).unwrap();
+
+        // 1. Pre-fix row with non-NULL from_owner and NULL to_owner must NOT leak to unrelated `worker`.
+        store
+            .conn
+            .execute(
+                "INSERT INTO peer_traffic(
+                    id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
+                    thread_id, thread_title, body, status, latency_ms, created_at,
+                    from_owner_principal_id, to_owner_principal_id
+                 ) VALUES('partial-null-1', 'send', NULL, 'alice@hub1', 'alice', 'worker@hub2', 'worker',
+                          NULL, NULL, 'PARTIAL-NULL-SECRET', 'sent', NULL, 100, 'agent-a', NULL)",
+                [],
+            )
+            .unwrap();
+
+        let leaked = store
+            .query_activity_with_visibility(
+                ActivityFilter::default(),
+                ActivityVisibility::Agent {
+                    principal_id: "worker",
+                },
+            )
+            .unwrap();
+        assert!(
+            leaked.items.is_empty(),
+            "PB-AUD-03: partial NULL-owner row must not leak via short-name fallback: {:?}",
+            leaked.items
+        );
+
+        // 2. Pre-migration both-NULL row with unqualified `to_peer = 'victim'` must NOT leak
+        //    to qualified caller `victim@other`.
+        store
+            .conn
+            .execute(
+                "INSERT INTO peer_traffic(
+                    id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
+                    thread_id, thread_title, body, status, latency_ms, created_at,
+                    from_owner_principal_id, to_owner_principal_id
+                 ) VALUES('legacy-short-1', 'send', NULL, 'sender@hub1', 'sender', 'victim', 'victim',
+                          NULL, NULL, 'LEGACY-SHORT-SECRET', 'sent', NULL, 101, NULL, NULL)",
+                [],
+            )
+            .unwrap();
+
+        let leaked_q = store
+            .query_activity_with_visibility(
+                ActivityFilter::default(),
+                ActivityVisibility::Agent {
+                    principal_id: "victim@other",
+                },
+            )
+            .unwrap();
+        assert!(
+            leaked_q.items.is_empty(),
+            "PB-AUD-03: qualified principal must not match unqualified NULL-owner row: {:?}",
+            leaked_q.items
+        );
     }
 }

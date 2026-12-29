@@ -4,9 +4,10 @@
 //! `postbox_core::machine::apply`, enforcing atomic CAS claims, human-authority
 //! provenance (`via: human | agent | public`), and FTS5 search synchronization.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use postbox_core::{
@@ -39,7 +40,9 @@ pub use activity::{
     ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
     ActivityItem, ActivityKind, ActivityStatus, ActivityVisibility, ClaimPeerOutcome,
     ConversationSummary, NewActivity, PeerActivity, ACTIVITY_PRUNE_THRESHOLD,
-    ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_LIMIT,
+    ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_CONVERSATIONS,
+    MAX_ACTIVITY_GRAPH_EDGES, MAX_ACTIVITY_GRAPH_NODES, MAX_ACTIVITY_LIMIT,
+    MAX_CONVERSATION_BODY_BYTES, MAX_PROTECTED_PENDING_ASKS,
 };
 pub use auth_settings::{
     hash_password, pbkdf2_hmac_sha256, verify_password_against, verify_stored_hash, PasswordStatus,
@@ -51,9 +54,9 @@ pub use delivery::{
 };
 pub use forum::{
     candidate_agent_handle, is_handle_unreferenced_on_conn, sanitize_agent_display_name,
-    sanitize_agent_label,
-    validate_reaction_emoji, HandleRecord, ReactionSummary, ThreadAuditEvent, ThreadParticipant,
-    ThreadReadReceipt, ToggleReactionOutcome,
+    sanitize_agent_label, validate_reaction_emoji, HandleRecord, ReactionSummary, ThreadAuditEvent,
+    ThreadParticipant, ThreadReadReceipt, ToggleReactionOutcome, DEFAULT_LIST_AUDIT_LIMIT,
+    MAX_LAST_ACTIVITY_MAP_LIMIT, MAX_LIST_AUDIT_LIMIT,
 };
 pub use trash::{
     transition_trash_state, TrashCommand, TrashListing, TrashReceipt, TrashState, TrashSweepReport,
@@ -62,6 +65,18 @@ pub use trash::{
 
 /// Default lifetime (30 days) for browser session tokens (password login and LAN sessions).
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// Default page limit for [`Store::list_threads_paginated`].
+pub const DEFAULT_LIST_THREADS_LIMIT: usize = 500;
+/// Maximum page limit for [`Store::list_threads_paginated`].
+pub const MAX_LIST_THREADS_LIMIT: usize = 1_000;
+/// Default page limit for [`Store::list_messages`] and [`Store::list_messages_enriched`].
+pub const DEFAULT_LIST_MESSAGES_LIMIT: usize = 2_000;
+/// Maximum page limit for [`Store::list_messages_paginated`] and [`Store::list_messages_enriched_paginated`].
+pub const MAX_LIST_MESSAGES_LIMIT: usize = 5_000;
+/// Default page limit for [`Store::list_tokens`].
+pub const DEFAULT_LIST_TOKENS_LIMIT: usize = 1_000;
+/// Maximum page limit for [`Store::list_tokens_paginated`].
+pub const MAX_LIST_TOKENS_LIMIT: usize = 2_000;
 
 pub(crate) fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -116,6 +131,7 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_author ON messages(author);
 
 CREATE TABLE IF NOT EXISTS answers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +153,7 @@ CREATE TABLE IF NOT EXISTS audit (
     detail TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_thread ON audit(thread_id, at);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit(actor);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_search USING fts5(
     thread_id UNINDEXED,
@@ -368,11 +385,56 @@ type ReplayPurgeHandler = Box<dyn Fn(ReplayPurge<'_>) + Send>;
 type TokenRevokedHandler = Arc<dyn Fn() + Send + Sync>;
 type TokenRevokedIdsHandler = Arc<dyn Fn(&[String]) + Send + Sync>;
 
+static NEXT_SAVEPOINT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_savepoint_name() -> String {
+    let id = NEXT_SAVEPOINT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("postbox_sp_{id}")
+}
+
+/// Panic-safe RAII savepoint for nested writes inside an already-open `BEGIN IMMEDIATE` transaction.
+pub(crate) struct NestedSavepoint<'a> {
+    conn: &'a Connection,
+    name: String,
+    committed: bool,
+}
+
+impl<'a> NestedSavepoint<'a> {
+    fn new(conn: &'a Connection) -> rusqlite::Result<Self> {
+        let name = next_savepoint_name();
+        conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+        Ok(Self {
+            conn,
+            name,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT {}", self.name))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for NestedSavepoint<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {}",
+                self.name, self.name
+            ));
+        }
+    }
+}
+
 /// Unified write handle that opens `BEGIN IMMEDIATE` when standalone or a `SAVEPOINT`
 /// when already executing inside [`Store::with_immediate_tx`].
 pub(crate) enum WriteTx<'a> {
     Immediate(rusqlite::Transaction<'a>),
     Savepoint(rusqlite::Savepoint<'a>),
+    Nested(NestedSavepoint<'a>),
 }
 
 impl Deref for WriteTx<'_> {
@@ -382,6 +444,7 @@ impl Deref for WriteTx<'_> {
         match self {
             Self::Immediate(tx) => tx,
             Self::Savepoint(sp) => sp,
+            Self::Nested(sp) => sp.conn,
         }
     }
 }
@@ -391,6 +454,7 @@ impl WriteTx<'_> {
         match self {
             Self::Immediate(tx) => tx.commit(),
             Self::Savepoint(sp) => sp.commit(),
+            Self::Nested(sp) => sp.commit(),
         }
     }
 }
@@ -405,6 +469,23 @@ impl Drop for ImmediateTxGuard<'_> {
         if !self.committed {
             let _ = self.store.conn.execute_batch("ROLLBACK");
             self.store.in_tx = false;
+        }
+    }
+}
+
+struct NestedTxGuard<'a> {
+    store: &'a mut Store,
+    name: String,
+    committed: bool,
+}
+
+impl Drop for NestedTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.store.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {}",
+                self.name, self.name
+            ));
         }
     }
 }
@@ -700,11 +781,11 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
-        forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
+        forum::migrate_legacy_agent_handles(&conn)?;
         Ok(Self {
             conn,
             cfg,
@@ -751,11 +832,11 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
-        forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
+        forum::migrate_legacy_agent_handles(&conn)?;
         Ok(Self {
             conn,
             cfg,
@@ -838,20 +919,25 @@ impl Store {
         E: From<rusqlite::Error>,
     {
         if self.in_tx {
-            self.conn.execute_batch("SAVEPOINT postbox_nested_tx")?;
-            match f(self) {
+            let name = next_savepoint_name();
+            self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+            let mut guard = NestedTxGuard {
+                store: self,
+                name,
+                committed: false,
+            };
+            let result = f(guard.store);
+            return match result {
                 Ok(val) => {
-                    self.conn
-                        .execute_batch("RELEASE SAVEPOINT postbox_nested_tx")?;
-                    return Ok(val);
+                    guard
+                        .store
+                        .conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {}", guard.name))?;
+                    guard.committed = true;
+                    Ok(val)
                 }
-                Err(err) => {
-                    let _ = self.conn.execute_batch(
-                        "ROLLBACK TO SAVEPOINT postbox_nested_tx; RELEASE SAVEPOINT postbox_nested_tx",
-                    );
-                    return Err(err);
-                }
-            }
+                Err(err) => Err(err),
+            };
         }
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         self.in_tx = true;
@@ -879,6 +965,21 @@ impl Store {
             self.conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map(WriteTx::Immediate)
+        }
+    }
+
+    /// Acquire a panic-safe `BEGIN IMMEDIATE` transaction (or nested savepoint when already
+    /// inside an active transaction) from `&self` so callers holding an immutable borrow still
+    /// serialize writers cleanly under WAL mode.
+    pub(crate) fn begin_write_unchecked(&self) -> rusqlite::Result<WriteTx<'_>> {
+        if !self.in_tx && self.conn.is_autocommit() {
+            rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map(WriteTx::Immediate)
+        } else {
+            NestedSavepoint::new(&self.conn).map(WriteTx::Nested)
         }
     }
 
@@ -1068,8 +1169,12 @@ impl Store {
         let raw_secret = generate_token_secret();
         let id = Uuid::now_v7().to_string();
         let hash = hash_secret(&raw_secret);
-        let exp_sql = expires_at.map(|v| v.min(i64::MAX as u64) as i64);
-        self.conn.execute(
+        let clamped_now = now.min(i64::MAX as u64);
+        let clamped_expires_at = expires_at.map(|v| v.min(i64::MAX as u64));
+        let exp_sql = clamped_expires_at.map(|v| v as i64);
+        let now_i64 = clamped_now as i64;
+        let tx = self.begin_write()?;
+        tx.execute(
             "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
@@ -1079,11 +1184,12 @@ impl Store {
                 principal_id,
                 canonical_scope,
                 label,
-                now as i64,
+                now_i64,
                 exp_sql
             ],
         )?;
-        let handle = forum::ensure_handle_on_conn(&self.conn, principal_id, via, now)?;
+        let handle = forum::ensure_handle_on_conn(&tx, principal_id, via, clamped_now)?;
+        tx.commit()?;
         Ok((
             StoredToken {
                 id,
@@ -1091,9 +1197,9 @@ impl Store {
                 principal_id: principal_id.to_string(),
                 handle: Some(handle),
                 label: label.to_string(),
-                created_at: now,
+                created_at: clamped_now,
                 revoked_at: None,
-                expires_at,
+                expires_at: clamped_expires_at,
             },
             raw_secret,
         ))
@@ -1141,8 +1247,8 @@ impl Store {
                     principal_id: r.get(2)?,
                     handle: r.get(3)?,
                     label: r.get(4)?,
-                    created_at: r.get::<_, i64>(5)? as u64,
-                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                     expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 })
             })
@@ -1179,7 +1285,7 @@ impl Store {
             .optional()?;
         Ok(matches!(
             row,
-            Some((None, exp)) if exp.is_none_or(|e| (now as i64) < e)
+            Some((None, exp)) if exp.is_none_or(|e| now < e.max(0) as u64)
         ))
     }
 
@@ -1197,33 +1303,102 @@ impl Store {
         }
     }
 
-    /// List all token metadata stored in SQLite (never returns hashes or plaintext secrets).
+    /// List bounded token metadata stored in SQLite (never returns hashes or plaintext secrets).
+    ///
+    /// Prioritizes active (non-revoked, unexpired) tokens ahead of revoked/expired history so
+    /// Day-1 bootstrap tokens and newly issued active tokens stay visible even after 1,000+
+    /// revoked/expired rows, then orders the selected rows chronologically by `(created_at ASC, id ASC)`.
     pub fn list_tokens(&self) -> Result<Vec<StoredToken>, StoreError> {
+        let now_i64 = current_unix_secs().min(i64::MAX as u64) as i64;
+        let lim = DEFAULT_LIST_TOKENS_LIMIT as i64;
         let mut stmt = self.conn.prepare_cached(
             "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
              FROM tokens t
              LEFT JOIN handles h ON h.principal_id = t.principal_id
-             ORDER BY t.created_at ASC, t.id ASC",
+             ORDER BY (t.revoked_at IS NOT NULL OR (t.expires_at IS NOT NULL AND t.expires_at <= ?1)) ASC,
+                      t.created_at DESC,
+                      t.id DESC
+             LIMIT ?2",
         )?;
-        let rows = stmt
-            .query_map([], |r| {
+        let mut rows = stmt
+            .query_map(params![now_i64, lim], |r| {
                 Ok(StoredToken {
                     id: r.get(0)?,
                     scope: r.get(1)?,
                     principal_id: r.get(2)?,
                     handle: r.get(3)?,
                     label: r.get(4)?,
-                    created_at: r.get::<_, i64>(5)? as u64,
-                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                    revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                     expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 })
             })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(rows)
+    }
+
+    /// List token metadata with explicit `limit` and `after_id` cursor.
+    pub fn list_tokens_paginated(
+        &self,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> Result<Vec<StoredToken>, StoreError> {
+        let lim = limit.clamp(1, MAX_LIST_TOKENS_LIMIT) as i64;
+        let map_tok = |r: &rusqlite::Row<'_>| -> rusqlite::Result<StoredToken> {
+            Ok(StoredToken {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                principal_id: r.get(2)?,
+                handle: r.get(3)?,
+                label: r.get(4)?,
+                created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+                expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+            })
+        };
+        if let Some(cid) = after_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let cursor_created: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT created_at FROM tokens WHERE id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(c_at) = cursor_created else {
+                return Ok(Vec::new());
+            };
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
+                 FROM tokens t
+                 LEFT JOIN handles h ON h.principal_id = t.principal_id
+                 WHERE t.created_at > ?1 OR (t.created_at = ?1 AND t.id > ?2)
+                 ORDER BY t.created_at ASC, t.id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![c_at, cid, lim], map_tok)?
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(rows);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.id, CASE WHEN t.via = 'human' AND t.scope = 'agent' THEN 'human' ELSE t.scope END, t.principal_id, h.handle, t.label, t.created_at, t.revoked_at, t.expires_at
+             FROM tokens t
+             LEFT JOIN handles h ON h.principal_id = t.principal_id
+             ORDER BY t.created_at ASC, t.id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], map_tok)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
     /// Revoke an active token by ID in SQLite.
     pub fn revoke_token(&mut self, id: &str, now: u64) -> Result<StoredToken, StoreError> {
+        let clamped_now = now.min(i64::MAX as u64);
+        let now_i64 = clamped_now as i64;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1241,8 +1416,8 @@ impl Store {
                         principal_id: r.get(2)?,
                         handle: r.get(3)?,
                         label: r.get(4)?,
-                        created_at: r.get::<_, i64>(5)? as u64,
-                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        created_at: r.get::<_, i64>(5)?.max(0) as u64,
+                        revoked_at: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
                         expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                     })
                 },
@@ -1254,11 +1429,11 @@ impl Store {
         }
         tx.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![now as i64, id],
+            params![now_i64, id],
         )?;
         tx.commit()?;
         self.notify_token_revoked(&[id.to_string()]);
-        tok.revoked_at = Some(now);
+        tok.revoked_at = Some(clamped_now);
         Ok(tok)
     }
 
@@ -1269,6 +1444,7 @@ impl Store {
         keep_raw_token: Option<&str>,
         now: u64,
     ) -> Result<usize, StoreError> {
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         let keep_hash = keep_raw_token.map(hash_secret);
         let tx = self
             .conn
@@ -1307,14 +1483,14 @@ impl Store {
                  WHERE (scope = 'human' OR via = 'human')
                    AND revoked_at IS NULL
                    AND hash != ?2",
-                params![now as i64, kh],
+                params![now_i64, kh],
             )?,
             None => tx.execute(
                 "UPDATE tokens
                  SET revoked_at = ?1
                  WHERE (scope = 'human' OR via = 'human')
                    AND revoked_at IS NULL",
-                params![now as i64],
+                params![now_i64],
             )?,
         };
         tx.commit()?;
@@ -1334,6 +1510,7 @@ impl Store {
         if trimmed.is_empty() {
             return Ok(false);
         }
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         let hash = hash_secret(trimmed);
         let tx = self
             .conn
@@ -1347,7 +1524,7 @@ impl Store {
             .optional()?;
         let changed = tx.execute(
             "UPDATE tokens SET revoked_at = ?1 WHERE hash = ?2 AND revoked_at IS NULL",
-            params![now as i64, hash],
+            params![now_i64, hash],
         )?;
         tx.commit()?;
         if changed > 0 {
@@ -1362,7 +1539,7 @@ impl Store {
 
     /// Return true if at least one non-revoked, unexpired human token exists in SQLite.
     pub fn has_active_human_token(&self) -> Result<bool, StoreError> {
-        let now = current_unix_secs() as i64;
+        let now = current_unix_secs().min(i64::MAX as u64) as i64;
         let exists: i64 = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tokens
              WHERE (scope = 'human' OR via = 'human')
@@ -1384,6 +1561,7 @@ impl Store {
         if trimmed.is_empty() {
             return Ok(false);
         }
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         let exists: i64 = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tokens
              WHERE principal_id = ?1
@@ -1391,7 +1569,7 @@ impl Store {
                AND via != 'human'
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?2))",
-            params![trimmed, now as i64],
+            params![trimmed, now_i64],
             |r| r.get(0),
         )?;
         Ok(exists != 0)
@@ -1425,6 +1603,8 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let clamped_now = now.min(i64::MAX as u64);
+        let now_i64 = clamped_now as i64;
         if !force {
             let exists: i64 = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tokens
@@ -1432,7 +1612,7 @@ impl Store {
                    AND revoked_at IS NULL
                    AND (expires_at IS NULL OR expires_at > ?2)
                    AND label <> ?1)",
-                params![auth_settings::LAN_SESSION_LABEL, now as i64],
+                params![auth_settings::LAN_SESSION_LABEL, now_i64],
                 |r| r.get(0),
             )?;
             if exists != 0 {
@@ -1444,9 +1624,9 @@ impl Store {
         let hash = hash_secret(&raw_secret);
         tx.execute(
             "INSERT INTO tokens(id, hash, via, principal_id, scope, label, created_at, expires_at) VALUES(?1,?2,'human',?3,'human',?4,?5,NULL)",
-            params![id, hash, principal_id, label, now as i64],
+            params![id, hash, principal_id, label, now_i64],
         )?;
-        let handle = forum::ensure_handle_on_conn(&tx, principal_id, "human", now)?;
+        let handle = forum::ensure_handle_on_conn(&tx, principal_id, "human", clamped_now)?;
         tx.commit()?;
         Ok((
             StoredToken {
@@ -1455,7 +1635,7 @@ impl Store {
                 principal_id: principal_id.to_string(),
                 handle: Some(handle),
                 label: label.to_string(),
-                created_at: now,
+                created_at: clamped_now,
                 revoked_at: None,
                 expires_at: None,
             },
@@ -1666,6 +1846,8 @@ impl Store {
         })
     }
 
+    /// List the newest bounded chronological messages for a thread (oldest-to-newest within
+    /// the latest [`DEFAULT_LIST_MESSAGES_LIMIT`] messages).
     pub fn list_messages(&self, thread_id: &str) -> Result<Vec<StoredMessage>, StoreError> {
         let exists: Option<i64> = self
             .conn
@@ -1678,13 +1860,54 @@ impl Store {
         if exists.is_none() {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
+        let lim = DEFAULT_LIST_MESSAGES_LIMIT as i64;
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, thread_id, via, author, kind, body, created_at
              FROM messages
              WHERE thread_id = ?1
-             ORDER BY created_at ASC, rowid ASC",
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![thread_id], |r| {
+        let mut out: Vec<StoredMessage> = stmt
+            .query_map(params![thread_id, lim], |r| {
+                Ok(StoredMessage {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    via: r.get(2)?,
+                    author: r.get(3)?,
+                    author_handle: String::new(),
+                    kind: r.get(4)?,
+                    body: r.get(5)?,
+                    created_at: r.get::<_, i64>(6)?.max(0) as u64,
+                    reactions: Vec::new(),
+                    read_by: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// List chronological messages for a thread with explicit `limit` and `after_id` cursor.
+    pub fn list_messages_paginated(
+        &self,
+        thread_id: &str,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::ThreadNotFound(thread_id.to_string()));
+        }
+        let lim = limit.clamp(1, MAX_LIST_MESSAGES_LIMIT) as i64;
+        let map_msg = |r: &rusqlite::Row<'_>| -> rusqlite::Result<StoredMessage> {
             Ok(StoredMessage {
                 id: r.get(0)?,
                 thread_id: r.get(1)?,
@@ -1697,22 +1920,71 @@ impl Store {
                 reactions: Vec::new(),
                 read_by: Vec::new(),
             })
-        })?;
+        };
         let mut out = Vec::new();
+        if let Some(cid) = after_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let cursor: Option<(i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT created_at, rowid FROM messages WHERE id = ?1 AND thread_id = ?2",
+                    params![cid, thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((c_at, c_rid)) = cursor else {
+                return Ok(out);
+            };
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, thread_id, via, author, kind, body, created_at
+                 FROM messages
+                 WHERE thread_id = ?1
+                   AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(params![thread_id, c_at, c_rid, lim], map_msg)?;
+            for row in rows {
+                out.push(row?);
+            }
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, thread_id, via, author, kind, body, created_at
+             FROM messages
+             WHERE thread_id = ?1
+             ORDER BY created_at ASC, rowid ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id, lim], map_msg)?;
         for row in rows {
             out.push(row?);
         }
         Ok(out)
     }
 
-    /// List live threads with linked artifact metadata, participants and contributors.
+    /// List all live threads with linked artifact metadata, participants and contributors.
     ///
-    /// One summary query, one shared people query, an optional owner handle query,
-    /// and one delivery lookup per thread (primary key).
+    /// One summary query, one scoped people query (`json_each`), one batched handle query
+    /// (`json_each`), one batched delivery query (`json_each`), and one artifact-view query.
+    /// Use [`Store::list_threads_paginated`] when callers need a bounded page.
     pub fn list_threads(&self, phase_filter: Option<&str>) -> Result<Vec<ThreadSummary>, StoreError> {
         match phase_filter {
-            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p)),
-            None => self.load_thread_summaries(SummaryScope::All),
+            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p), None, None),
+            None => self.load_thread_summaries(SummaryScope::All, None, None),
+        }
+    }
+
+    /// List live threads with explicit `limit` and `(updated_at, id)` descending cursor.
+    pub fn list_threads_paginated(
+        &self,
+        phase_filter: Option<&str>,
+        limit: usize,
+        before: Option<(u64, &str)>,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        let lim = limit.clamp(1, MAX_LIST_THREADS_LIMIT);
+        match phase_filter {
+            Some(p) => self.load_thread_summaries(SummaryScope::Phase(p), Some(lim), before),
+            None => self.load_thread_summaries(SummaryScope::All, Some(lim), before),
         }
     }
 
@@ -1746,7 +2018,7 @@ impl Store {
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Result<ThreadSummary, StoreError> {
-        self.load_thread_summaries(SummaryScope::Thread(thread_id))?
+        self.load_thread_summaries(SummaryScope::Thread(thread_id), Some(1), None)?
             .pop()
             .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))
     }
@@ -1775,12 +2047,48 @@ impl Store {
             .ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))
     }
 
-    fn load_thread_summaries(&self, scope: SummaryScope<'_>) -> Result<Vec<ThreadSummary>, StoreError> {
-        let (filter, bind): (&str, Option<&str>) = match scope {
-            SummaryScope::All => ("t.trashed_at IS NULL", None),
-            SummaryScope::Phase(p) => ("t.trashed_at IS NULL AND t.phase = ?1", Some(p)),
-            SummaryScope::Thread(id) => ("t.trashed_at IS NULL AND t.id = ?1", Some(id)),
+    fn load_thread_summaries(
+        &self,
+        scope: SummaryScope<'_>,
+        limit: Option<usize>,
+        before: Option<(u64, &str)>,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        use rusqlite::types::Value as SqlValue;
+        let mut conditions = vec!["t.trashed_at IS NULL".to_string()];
+        let mut binds: Vec<SqlValue> = Vec::new();
+        match scope {
+            SummaryScope::All => {}
+            SummaryScope::Phase(p) => {
+                binds.push(SqlValue::Text(p.to_string()));
+                conditions.push(format!("t.phase = ?{}", binds.len()));
+            }
+            SummaryScope::Thread(id) => {
+                binds.push(SqlValue::Text(id.to_string()));
+                conditions.push(format!("t.id = ?{}", binds.len()));
+            }
+        }
+        if let Some((cursor_updated_at, cursor_id)) = before {
+            let trimmed_id = cursor_id.trim();
+            if !trimmed_id.is_empty() {
+                let p_at = binds.len() + 1;
+                binds.push(SqlValue::Integer(
+                    cursor_updated_at.min(i64::MAX as u64) as i64,
+                ));
+                let p_id = binds.len() + 1;
+                binds.push(SqlValue::Text(trimmed_id.to_string()));
+                conditions.push(format!(
+                    "(t.updated_at < ?{p_at} OR (t.updated_at = ?{p_at} AND t.id < ?{p_id}))"
+                ));
+            }
+        }
+        let limit_clause = if let Some(lim) = limit {
+            let lim_param = binds.len() + 1;
+            binds.push(SqlValue::Integer(lim.max(1) as i64));
+            format!("\n             LIMIT ?{lim_param}")
+        } else {
+            String::new()
         };
+        let filter = conditions.join(" AND ");
         let current_artifact = current_artifact_id_sql();
         let artifact_kind = artifacts::effective_kind_sql("a");
         // The inbox is shared. A human cursor covers the newest post exactly when the IDs match.
@@ -1801,7 +2109,7 @@ impl Store {
                  SELECT m2.rowid FROM messages m2 WHERE m2.thread_id = t.id
                  ORDER BY m2.created_at DESC, m2.rowid DESC LIMIT 1)
              WHERE {filter}
-             ORDER BY t.updated_at DESC"
+             ORDER BY t.updated_at DESC, t.id DESC{limit_clause}"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SummaryRow> {
@@ -1831,23 +2139,28 @@ impl Store {
                 },
             })
         };
-        let rows: Vec<SummaryRow> = match bind {
-            Some(v) => stmt.query_map(params![v], map_row)?.collect::<Result<_, _>>()?,
-            None => stmt.query_map([], map_row)?.collect::<Result<_, _>>()?,
-        };
+        let rows: Vec<SummaryRow> = stmt
+            .query_map(rusqlite::params_from_iter(binds), map_row)?
+            .collect::<Result<_, _>>()?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut people = self.load_summary_people(filter, bind)?;
+        let thread_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let mut people = self.load_summary_people(&thread_ids)?;
+        let mut deliveries = delivery::load_deliveries_batch(&self.conn, &thread_ids)?;
         let mut records = Vec::with_capacity(rows.len());
-        let mut owners: Vec<String> = Vec::new();
         for row in &rows {
-            let record: ThreadRecord = serde_json::from_str(&row.state_json)?;
-            if let ThreadState::Working { owner, .. } = &record.state {
+            records.push(serde_json::from_str::<ThreadRecord>(&row.state_json)?);
+        }
+        let mut owners: Vec<String> = Vec::new();
+        let mut seen_owners: HashSet<&str> = HashSet::new();
+        for record in &records {
+            if let ThreadState::Working { owner, .. } = &record.state
+                && seen_owners.insert(owner.as_str())
+            {
                 owners.push(owner.clone());
             }
-            records.push(record);
         }
         let owner_handles = self.lookup_handles(&owners)?;
 
@@ -1862,7 +2175,7 @@ impl Store {
                 ),
                 _ => None,
             };
-            let delivery = self.get_delivery(&row.id)?;
+            let delivery = deliveries.remove(&row.id);
             let (participants, contributors) = people.remove(&row.id).unwrap_or_default().into_lists();
             out.push(ThreadSummary {
                 participants,
@@ -1892,7 +2205,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Resolve server-assigned handles for many principals in one query.
+    /// Resolve server-assigned handles for many principals in one `json_each(?1)` query
+    /// (immune to `SQLITE_MAX_VARIABLE_NUMBER`).
     fn lookup_handles(
         &self,
         principals: &[String],
@@ -1901,10 +2215,20 @@ impl Store {
         if principals.is_empty() {
             return Ok(out);
         }
-        let placeholders = vec!["?"; principals.len()].join(",");
-        let sql = format!("SELECT principal_id, handle FROM handles WHERE principal_id IN ({placeholders})");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(principals.iter()), |r| {
+        let mut unique: Vec<&str> = Vec::with_capacity(principals.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(principals.len());
+        for p in principals {
+            if seen.insert(p.as_str()) {
+                unique.push(p.as_str());
+            }
+        }
+        let json = serde_json::to_string(&unique)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT h.principal_id, h.handle
+             FROM json_each(?1) j
+             JOIN handles h ON h.principal_id = j.value",
+        )?;
+        let rows = stmt.query_map(params![json], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for row in rows {
@@ -1914,7 +2238,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Participants and contributors of every thread in scope, in one query.
+    /// Participants and contributors of the selected threads in scope, in one `json_each(?1)` query.
     ///
     /// Sources and first-seen `via` order match `thread_participants` (messages, then audit
     /// actors, then read receipts). Authors of live linked artifacts come last, so a silent
@@ -1925,15 +2249,21 @@ impl Store {
     /// every post with a window function and keeps ties in insertion order.
     fn load_summary_people(
         &self,
-        filter: &str,
-        bind: Option<&str>,
+        thread_ids: &[&str],
     ) -> Result<HashMap<String, SummaryPeople>, StoreError> {
-        let sql = format!(
-            "WITH authors AS (
+        if thread_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids_json = serde_json::to_string(thread_ids)?;
+        let mut stmt = self.conn.prepare_cached(
+            "WITH wanted AS (
+                 SELECT DISTINCT value AS id FROM json_each(?1)
+             ),
+             authors AS (
                  SELECT m.thread_id, m.author, m.via, MIN(m.created_at) AS first_at,
                         MAX(printf('%016x%016x', m.created_at, m.rowid)) AS last_post
-                 FROM messages m JOIN threads t ON t.id = m.thread_id
-                 WHERE {filter} GROUP BY m.thread_id, m.author, m.via
+                 FROM messages m JOIN wanted t ON t.id = m.thread_id
+                 GROUP BY m.thread_id, m.author, m.via
              )
              SELECT thread_id, via, principal, mapped, src, last_post FROM (
                  SELECT a.thread_id, a.via, a.author AS principal,
@@ -1941,25 +2271,23 @@ impl Store {
                  FROM authors a LEFT JOIN handles h ON h.principal_id = a.author
                  UNION ALL
                  SELECT a.thread_id, a.via, a.actor, h.handle, 1, MIN(a.at), NULL
-                 FROM audit a JOIN threads t ON t.id = a.thread_id
+                 FROM audit a JOIN wanted t ON t.id = a.thread_id
                  LEFT JOIN handles h ON h.principal_id = a.actor
-                 WHERE {filter} AND NOT (a.actor = 'clock' AND a.via = 'human'
+                 WHERE NOT (a.actor = 'clock' AND a.via = 'human'
                      AND CASE WHEN json_valid(a.detail)
                          THEN json_extract(a.detail, '$.cmd') IS 'tick' ELSE 0 END)
                  GROUP BY a.thread_id, a.actor, a.via
                  UNION ALL
                  SELECT r.thread_id, r.via, r.principal_id, r.handle, 2, -r.read_at, NULL
-                 FROM thread_reads r JOIN threads t ON t.id = r.thread_id
-                 WHERE {filter}
+                 FROM thread_reads r JOIN wanted t ON t.id = r.thread_id
                  UNION ALL
                  SELECT ar.thread_id, ar.via, COALESCE(ar.session, ar.author) AS key, h.handle, 3, MIN(ar.created_at), NULL
-                 FROM artifacts ar JOIN threads t ON t.id = ar.thread_id
+                 FROM artifacts ar JOIN wanted t ON t.id = ar.thread_id
                  LEFT JOIN handles h ON h.principal_id = COALESCE(ar.session, ar.author)
-                 WHERE {filter} AND ar.trashed_at IS NULL GROUP BY ar.thread_id, key, ar.via
-             ) ORDER BY thread_id, src, k"
-        );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(bind))?;
+                 WHERE ar.trashed_at IS NULL GROUP BY ar.thread_id, key, ar.via
+             ) ORDER BY thread_id, src, k",
+        )?;
+        let mut rows = stmt.query(params![ids_json])?;
         let mut seen: HashMap<String, SummaryPeople> = HashMap::new();
         while let Some(row) = rows.next()? {
             let thread_id: String = row.get(0)?;
@@ -2829,5 +3157,86 @@ mod tests {
         let reopened = Store::open(&db, Config::default()).unwrap();
         assert_eq!(reopened.get_event_seq().unwrap(), 5);
         assert_eq!(reopened.advance_event_seq(6, 110).unwrap(), 6);
+    }
+
+    #[test]
+    fn pb_aud_05_lookup_handles_32767_and_batched_delivery_in_list_threads() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        store
+            .upsert_agent_handle("worker-0", Some("worker-zero"), 100)
+            .unwrap();
+        store
+            .upsert_agent_handle("worker-32766", Some("worker-last"), 100)
+            .unwrap();
+
+        // 1. Passing 32,767 principals exceeds SQLITE_MAX_VARIABLE_NUMBER (32,766) with IN (?, ...).
+        let principals: Vec<String> = (0..32_767).map(|i| format!("worker-{i}")).collect();
+        let handles = store
+            .lookup_handles(&principals)
+            .expect("PB-AUD-05: lookup_handles must handle >32,766 principals via json_each");
+        assert_eq!(handles.get("worker-0").map(String::as_str), Some("worker-zero"));
+        assert_eq!(
+            handles.get("worker-32766").map(String::as_str),
+            Some("worker-last")
+        );
+
+        // 2. `list_threads` must batch delivery lookups (zero N+1 `form_delivery_receipts` queries).
+        let agent = Principal::Agent {
+            id: "worker-0".into(),
+        };
+        for i in 0..25u64 {
+            store
+                .publish_artifact(
+                    crate::artifacts::PublishArtifactInput {
+                        artifact_id: None,
+                        slug: format!("form-{i}"),
+                        title: format!("Form {i}"),
+                        kind: postbox_artifacts::ArtifactKind::Form,
+                        body: None,
+                        payload: Some(serde_json::json!({
+                            "fields": [{ "id": "ok", "type": "confirm", "label": "Ok?" }]
+                        })),
+                        thread_id: None,
+                        create_thread: true,
+                        thread_slug: Some(format!("form-{i}")),
+                        initial_phase: Default::default(),
+                        policy: postbox_artifacts::scanner::PublishPolicy::default(),
+                        custom_infra_patterns: vec![],
+                    },
+                    &agent,
+                    100 + i,
+                )
+                .unwrap();
+        }
+
+        thread_local! {
+            static DELIVERY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn count_delivery_queries(ev: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = ev
+                && sql.contains("form_delivery_receipts")
+            {
+                DELIVERY_QUERIES.with(|c| c.set(c.get() + 1));
+            }
+        }
+        DELIVERY_QUERIES.with(|c| c.set(0));
+        store.conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_delivery_queries),
+        );
+        let listed = store.list_threads(None).unwrap();
+        store.conn.trace_v2(TraceEventCodes::empty(), None);
+        let query_count = DELIVERY_QUERIES.with(|c| c.get());
+        assert_eq!(listed.len(), 25);
+        assert!(
+            listed.iter().all(|t| t.delivery.is_some()),
+            "all 25 form threads must include hydrated delivery view"
+        );
+        assert!(
+            query_count <= 1,
+            "PB-AUD-05: expected <=1 batched delivery query for 25 threads, got {query_count}"
+        );
     }
 }

@@ -44,6 +44,12 @@ CREATE INDEX IF NOT EXISTS idx_reads_thread ON thread_reads(thread_id);
 
 const MAX_REACTIONS_PER_USER_PER_MESSAGE: usize = 12;
 const MAX_AGENT_HANDLE_LEN: usize = 36;
+/// Default page limit for [`Store::list_thread_audit`].
+pub const DEFAULT_LIST_AUDIT_LIMIT: usize = 2_000;
+/// Maximum page limit for [`Store::list_thread_audit_paginated`].
+pub const MAX_LIST_AUDIT_LIMIT: usize = 5_000;
+/// Maximum entries returned by [`Store::get_last_activity_map`].
+pub const MAX_LAST_ACTIVITY_MAP_LIMIT: usize = 5_000;
 
 const RESERVED_AGENT_NAMES: &[&str] = &[
     "owner",
@@ -424,10 +430,33 @@ fn collect_json_strings(val: &serde_json::Value, out: &mut HashSet<String>) {
     }
 }
 
+struct ReferencedAgentSets {
+    /// Identifiers matched against `principal_id`, `handle`, `peer_suffix`, and `peer_short`.
+    tokens: HashSet<String>,
+    /// Identifiers matched strictly against `principal_id` (so ephemeral `owner::peer@host`
+    /// sessions with zero durable traffic still reclaim cleanly while bare-peer handles and
+    /// owning principals recorded in `peer_ownership` stay protected).
+    exact_principals: HashSet<String>,
+}
+
+impl ReferencedAgentSets {
+    fn is_referenced(&self, principal_id: &str, handle: &str) -> bool {
+        let peer_suffix = extract_peer_suffix(principal_id);
+        let peer_short = extract_peer_short_name(peer_suffix);
+        self.exact_principals.contains(principal_id)
+            || self.tokens.contains(principal_id)
+            || self.tokens.contains(handle)
+            || self.tokens.contains(peer_suffix)
+            || self.tokens.contains(peer_short)
+    }
+}
+
 /// Load all durable principal/handle/peer identifiers referenced across SQLite in one linear pass
-/// so batch pruning runs in `O(tables + candidates)` instead of `O(candidates * tables)`.
-fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>, StoreError> {
+/// so batch pruning and multi-attempt reclamation run in `O(tables + candidates)` instead of
+/// `O(candidates * tables)`.
+fn collect_referenced_agent_tokens(conn: &Connection) -> Result<ReferencedAgentSets, StoreError> {
     let mut tokens = HashSet::new();
+    let mut exact_principals = HashSet::new();
     let direct_queries = [
         "SELECT DISTINCT principal_id FROM tokens",
         "SELECT principal_id FROM profile_photos",
@@ -448,6 +477,13 @@ fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>,
         "SELECT DISTINCT to_peer FROM peer_traffic WHERE to_peer IS NOT NULL",
         "SELECT DISTINCT from_handle FROM peer_traffic WHERE from_handle IS NOT NULL",
         "SELECT DISTINCT to_handle FROM peer_traffic WHERE to_handle IS NOT NULL",
+        "SELECT DISTINCT from_owner_principal_id FROM peer_traffic WHERE from_owner_principal_id IS NOT NULL AND from_owner_principal_id != ''",
+        "SELECT DISTINCT to_owner_principal_id FROM peer_traffic WHERE to_owner_principal_id IS NOT NULL AND to_owner_principal_id != ''",
+        "SELECT DISTINCT owner_principal_id FROM remote_routes",
+        "SELECT DISTINCT handle FROM remote_routes",
+        "SELECT DISTINCT address FROM remote_routes",
+        "SELECT DISTINCT notify_peer FROM forum_notifications",
+        "SELECT DISTINCT recipient_id FROM forum_notifications",
         "SELECT DISTINCT actor FROM audit",
         "SELECT DISTINCT author FROM artifacts",
         "SELECT DISTINCT session FROM artifacts WHERE session IS NOT NULL",
@@ -467,6 +503,23 @@ fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>,
         }
     }
 
+    let exact_queries = [
+        "SELECT DISTINCT address FROM peer_ownership",
+        "SELECT DISTINCT owner_principal_id FROM peer_ownership",
+        "SELECT DISTINCT principal_id FROM forum_follows",
+        "SELECT DISTINCT principal_id FROM artifact_reads WHERE principal_id != ''",
+    ];
+    for sql in exact_queries {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let val = row?;
+            if !val.is_empty() {
+                exact_principals.insert(val);
+            }
+        }
+    }
+
     let mut thread_stmt = conn.prepare_cached("SELECT state_json FROM threads")?;
     let thread_rows = thread_stmt.query_map([], |r| r.get::<_, String>(0))?;
     for row in thread_rows {
@@ -476,7 +529,10 @@ fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>,
         }
     }
 
-    Ok(tokens)
+    Ok(ReferencedAgentSets {
+        tokens,
+        exact_principals,
+    })
 }
 
 /// Return `true` only when `principal_id` is an `agent` handle with zero durable references
@@ -515,7 +571,12 @@ pub fn is_handle_unreferenced_on_conn(
          OR EXISTS(SELECT 1 FROM thread_reads WHERE principal_id = ?1 OR handle = ?2)
          OR EXISTS(SELECT 1 FROM form_deliveries WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
          OR EXISTS(SELECT 1 FROM form_delivery_receipts WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
-         OR EXISTS(SELECT 1 FROM peer_traffic WHERE from_peer = ?1 OR to_peer = ?1 OR from_peer = ?3 OR to_peer = ?3 OR from_handle = ?2 OR to_handle = ?2)
+         OR EXISTS(SELECT 1 FROM peer_traffic WHERE from_peer = ?1 OR to_peer = ?1 OR from_peer = ?3 OR to_peer = ?3 OR from_handle = ?2 OR to_handle = ?2 OR from_owner_principal_id = ?1 OR to_owner_principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM remote_routes WHERE owner_principal_id = ?1 OR handle = ?2 OR address = ?1 OR address = ?3)
+         OR EXISTS(SELECT 1 FROM forum_notifications WHERE recipient_id = ?1 OR notify_peer = ?1 OR notify_peer = ?3)
+         OR EXISTS(SELECT 1 FROM peer_ownership WHERE owner_principal_id = ?1 OR address = ?1)
+         OR EXISTS(SELECT 1 FROM forum_follows WHERE principal_id = ?1)
+         OR EXISTS(SELECT 1 FROM artifact_reads WHERE principal_id = ?1)
          OR EXISTS(SELECT 1 FROM audit WHERE actor = ?1)
          OR EXISTS(SELECT 1 FROM artifacts WHERE author = ?1 OR session = ?1)
          OR EXISTS(SELECT 1 FROM artifact_revisions WHERE author = ?1)
@@ -548,6 +609,15 @@ enum ReclaimPolicy<'a> {
     },
 }
 
+/// Closed policy controlling whether an existing legacy `<adj>-<noun>` handle may be retired.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyHandlePolicy {
+    /// Normal runtime calls preserve any existing agent handle verbatim.
+    Preserve,
+    /// Startup migration retires only unreferenced legacy-wordlist handles.
+    MigrateUnreferenced,
+}
+
 fn touch_agent_handle(
     conn: &Connection,
     principal_id: &str,
@@ -557,7 +627,7 @@ fn touch_agent_handle(
         "UPDATE handles
          SET last_touched_at = MAX(COALESCE(last_touched_at, created_at), ?2)
          WHERE principal_id = ?1 AND via = 'agent'",
-        params![principal_id, now as i64],
+        params![principal_id, now.min(i64::MAX as u64) as i64],
     )?;
     Ok(())
 }
@@ -568,6 +638,7 @@ fn try_claim_candidate(
     candidate: &str,
     policy: ReclaimPolicy<'_>,
     now: u64,
+    ref_cache: &mut Option<ReferencedAgentSets>,
 ) -> Result<Option<String>, StoreError> {
     let owner: Option<(String, String, i64, Option<i64>)> = conn
         .query_row(
@@ -592,8 +663,18 @@ fn try_claim_candidate(
                 if other_via != "agent"
                     || active.contains(&other)
                     || (!explicitly_offline && !past_grace)
-                    || !is_handle_unreferenced_on_conn(conn, &other, candidate)?
                 {
+                    return Ok(None);
+                }
+                let referenced = if let Some(sets) = ref_cache.as_ref() {
+                    sets.is_referenced(&other, candidate)
+                } else {
+                    let sets = collect_referenced_agent_tokens(conn)?;
+                    let is_ref = sets.is_referenced(&other, candidate);
+                    *ref_cache = Some(sets);
+                    is_ref
+                };
+                if referenced {
                     return Ok(None);
                 }
                 let deleted = conn.execute(
@@ -613,7 +694,7 @@ fn try_claim_candidate(
            handle = excluded.handle,
            last_touched_at = MAX(COALESCE(handles.last_touched_at, handles.created_at), excluded.last_touched_at)
          WHERE handles.via = 'agent'",
-        params![principal_id, candidate, now as i64],
+        params![principal_id, candidate, now.min(i64::MAX as u64) as i64],
     ) {
         Ok(0) => {
             // Existing row has via = 'human' (concurrent insert); preserve it unchanged.
@@ -641,6 +722,7 @@ fn ensure_agent_handle_on_conn(
     principal_id: &str,
     preferred_name: Option<&str>,
     policy: ReclaimPolicy<'_>,
+    legacy_policy: LegacyHandlePolicy,
     now: u64,
 ) -> Result<String, StoreError> {
     let existing: Option<(String, String)> = conn
@@ -657,6 +739,7 @@ fn ensure_agent_handle_on_conn(
         return Ok(cur_handle.clone());
     }
     let existing_handle = existing.map(|(h, _)| h);
+    let mut ref_cache: Option<ReferencedAgentSets> = None;
 
     let touch_if_reclaiming = || -> Result<(), StoreError> {
         if matches!(policy, ReclaimPolicy::Reclaim { .. }) {
@@ -665,7 +748,7 @@ fn ensure_agent_handle_on_conn(
         Ok(())
     };
 
-    let try_upgrade_numbered =
+    let mut try_upgrade_numbered =
         |cur: &str, base: &str, use_candidate_fn: bool| -> Result<String, StoreError> {
             let Some(cur_num) = numbered_variant_index(cur, base) else {
                 touch_if_reclaiming()?;
@@ -698,7 +781,7 @@ fn ensure_agent_handle_on_conn(
                     format!("{base}-{}", attempt + 1)
                 };
                 if let Some(claimed) =
-                    try_claim_candidate(conn, principal_id, &candidate, policy, now)?
+                    try_claim_candidate(conn, principal_id, &candidate, policy, now, &mut ref_cache)?
                 {
                     return Ok(claimed);
                 }
@@ -729,7 +812,7 @@ fn ensure_agent_handle_on_conn(
                 format!("{base}-{}", attempt + 1)
             };
             if let Some(claimed) =
-                try_claim_candidate(conn, principal_id, &candidate, policy, now)?
+                try_claim_candidate(conn, principal_id, &candidate, policy, now, &mut ref_cache)?
             {
                 return Ok(claimed);
             }
@@ -739,22 +822,27 @@ fn ensure_agent_handle_on_conn(
         ));
     }
 
-    if let Some(ref cur) = existing_handle
-        && !is_legacy_generated_handle(cur)
-    {
-        if matches!(policy, ReclaimPolicy::Reclaim { .. }) {
-            let derived_base = candidate_agent_handle(principal_id, 0);
-            if is_numbered_variant(cur, &derived_base) {
-                return try_upgrade_numbered(cur, &derived_base, true);
+    if let Some(ref cur) = existing_handle {
+        let should_retire_legacy = legacy_policy == LegacyHandlePolicy::MigrateUnreferenced
+            && is_legacy_generated_handle(cur)
+            && is_handle_unreferenced_on_conn(conn, principal_id, cur)?;
+        if !should_retire_legacy {
+            if matches!(policy, ReclaimPolicy::Reclaim { .. }) {
+                let derived_base = candidate_agent_handle(principal_id, 0);
+                if is_numbered_variant(cur, &derived_base) {
+                    return try_upgrade_numbered(cur, &derived_base, true);
+                }
+                touch_agent_handle(conn, principal_id, now)?;
             }
-            touch_agent_handle(conn, principal_id, now)?;
+            return Ok(cur.clone());
         }
-        return Ok(cur.clone());
     }
 
     for attempt in 0u32..4096 {
         let candidate = candidate_agent_handle(principal_id, attempt);
-        if let Some(claimed) = try_claim_candidate(conn, principal_id, &candidate, policy, now)? {
+        if let Some(claimed) =
+            try_claim_candidate(conn, principal_id, &candidate, policy, now, &mut ref_cache)?
+        {
             return Ok(claimed);
         }
     }
@@ -780,6 +868,7 @@ fn ensure_agent_handle_reclaiming_on_conn(
             active: active_principals,
             offline: offline_principals,
         },
+        LegacyHandlePolicy::Preserve,
         now,
     )
 }
@@ -805,6 +894,7 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
             return Ok(existing);
         }
         let base = sanitize_human_handle(principal_id);
+        let now_i64 = now.min(i64::MAX as u64) as i64;
         for attempt in 0u32..1000 {
             let candidate = if attempt == 0 {
                 base.clone()
@@ -813,7 +903,7 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
             };
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO handles(principal_id, handle, via, created_at, last_touched_at) VALUES(?1, ?2, 'human', ?3, ?3)",
-                params![principal_id, candidate, now as i64],
+                params![principal_id, candidate, now_i64],
             )?;
             if inserted > 0 {
                 return Ok(candidate);
@@ -834,13 +924,21 @@ pub(crate) fn ensure_handle_with_preference_on_conn(
         ));
     }
 
-    ensure_agent_handle_on_conn(conn, principal_id, preferred_name, ReclaimPolicy::None, now)
+    ensure_agent_handle_on_conn(
+        conn,
+        principal_id,
+        preferred_name,
+        ReclaimPolicy::None,
+        LegacyHandlePolicy::Preserve,
+        now,
+    )
 }
 
-/// Idempotently retire legacy v0.3/v0.4 random `<adj>-<noun>` agent handles on startup,
-/// replacing them with clean principal-derived handles while preserving non-legacy handles.
+/// Idempotently retire unreferenced legacy v0.3/v0.4 random `<adj>-<noun>` agent handles on
+/// startup, replacing them with clean principal-derived handles while preserving referenced
+/// handles and non-legacy handles.
 pub fn migrate_legacy_agent_handles(conn: &Connection) -> Result<usize, StoreError> {
-    fn load_legacy_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u64)>> {
+    fn load_legacy_rows(conn: &Connection) -> Result<Vec<(String, String, u64)>, StoreError> {
         let mut stmt = conn.prepare(
             "SELECT principal_id, handle, created_at
              FROM handles
@@ -850,12 +948,22 @@ pub fn migrate_legacy_agent_handles(conn: &Connection) -> Result<usize, StoreErr
         let mut rows = stmt.query([])?;
         let mut legacy = Vec::new();
         while let Some(row) = rows.next()? {
+            let pid: String = row.get(0)?;
             let handle: String = row.get(1)?;
+            let created_at = row.get::<_, i64>(2)?.max(0) as u64;
             if is_legacy_generated_handle(&handle) {
-                legacy.push((row.get(0)?, handle, row.get::<_, i64>(2)?.max(0) as u64));
+                legacy.push((pid, handle, created_at));
             }
         }
-        Ok(legacy)
+        drop(rows);
+        drop(stmt);
+        let mut unreferenced = Vec::with_capacity(legacy.len());
+        for (pid, handle, created_at) in legacy {
+            if is_handle_unreferenced_on_conn(conn, &pid, &handle)? {
+                unreferenced.push((pid, handle, created_at));
+            }
+        }
+        Ok(unreferenced)
     }
 
     if load_legacy_rows(conn)?.is_empty() {
@@ -864,7 +972,14 @@ pub fn migrate_legacy_agent_handles(conn: &Connection) -> Result<usize, StoreErr
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut migrated = 0;
     for (principal_id, old_handle, created_at) in load_legacy_rows(&tx)? {
-        let next = ensure_handle_with_preference_on_conn(&tx, &principal_id, "agent", None, created_at)?;
+        let next = ensure_agent_handle_on_conn(
+            &tx,
+            &principal_id,
+            None,
+            ReclaimPolicy::None,
+            LegacyHandlePolicy::MigrateUnreferenced,
+            created_at,
+        )?;
         if next != old_handle {
             migrated += 1;
         }
@@ -909,6 +1024,30 @@ pub(super) fn record_thread_read_on_tx(
         params![thread_id, principal_id, handle, via, message_id, now],
     )?;
     Ok(handle)
+}
+
+fn map_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadAuditEvent> {
+    let via: String = r.get(2)?;
+    let actor: String = r.get(3)?;
+    let mapped: String = r.get(4)?;
+    let actor_handle = if mapped.is_empty() {
+        if via == "agent" {
+            candidate_agent_handle(&actor, 0)
+        } else {
+            sanitize_human_handle(&actor)
+        }
+    } else {
+        mapped
+    };
+    Ok(ThreadAuditEvent {
+        id: r.get(0)?,
+        at: r.get::<_, i64>(1)?.max(0) as u64,
+        via,
+        actor,
+        actor_handle,
+        action: r.get(5)?,
+        detail: r.get(6)?,
+    })
 }
 
 fn load_reactions_for_message(
@@ -957,19 +1096,22 @@ fn load_reactions_for_message(
         .collect())
 }
 
-fn load_reactions_for_thread(
+fn load_reactions_for_messages(
     conn: &Connection,
-    thread_id: &str,
+    message_ids: &[&str],
     viewer_principal_id: Option<&str>,
 ) -> Result<HashMap<String, Vec<ReactionSummary>>, StoreError> {
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids_json = serde_json::to_string(message_ids)?;
     let mut stmt = conn.prepare_cached(
         "SELECT r.message_id, r.emoji, r.principal_id, r.handle
          FROM message_reactions r
-         JOIN messages m ON m.id = r.message_id
-         WHERE m.thread_id = ?1
+         JOIN json_each(?1) j ON r.message_id = j.value
          ORDER BY r.created_at ASC, r.rowid ASC",
     )?;
-    let rows = stmt.query_map(params![thread_id], |r| {
+    let rows = stmt.query_map(params![ids_json], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -1028,7 +1170,7 @@ pub(crate) fn record_activity_on_conn(
             |r| r.get(0),
         )
         .optional()?;
-    let target = at as i64;
+    let target = at.min(i64::MAX as u64) as i64;
     // Avoid opening a write transaction just to repeat the same timestamp.
     match existing {
         Some(Some(current)) if current >= target => return Ok(()),
@@ -1068,7 +1210,8 @@ impl Store {
         ensure_handle_with_preference_on_conn(&self.conn, principal_id, "agent", preferred_name, now)
     }
 
-    /// Atomically upsert an agent handle inside a SQLite `SAVEPOINT`, reclaiming dead unreferenced
+    /// Atomically upsert an agent handle inside a `BEGIN IMMEDIATE` transaction (or nested
+    /// savepoint when already inside an active transaction), reclaiming dead unreferenced
     /// offline agent handles not present in `active_principals` and upgrading unreferenced numbered
     /// handles back to their base name when available.
     pub fn upsert_agent_handle_reclaiming(
@@ -1099,96 +1242,63 @@ impl Store {
         offline_principals: &HashSet<String>,
         now: u64,
     ) -> Result<String, StoreError> {
-        self.conn
-            .execute_batch("SAVEPOINT upsert_agent_handle_reclaiming")?;
-        let res = ensure_agent_handle_reclaiming_on_conn(
-            &self.conn,
+        let tx = self.begin_write_unchecked()?;
+        let handle = ensure_agent_handle_reclaiming_on_conn(
+            &tx,
             principal_id,
             preferred_name,
             active_principals,
             offline_principals,
             now,
-        );
-        match res {
-            Ok(handle) => {
-                self.conn
-                    .execute_batch("RELEASE SAVEPOINT upsert_agent_handle_reclaiming")?;
-                Ok(handle)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT upsert_agent_handle_reclaiming; RELEASE SAVEPOINT upsert_agent_handle_reclaiming",
-                );
-                Err(e)
-            }
-        }
+        )?;
+        tx.commit()?;
+        Ok(handle)
     }
 
     /// Delete stale unreferenced `via = 'agent'` rows older than `min_age_secs` whose `principal_id`
     /// is not in `active_principals`. Executes in one linear pass over referenced tables inside a
-    /// `SAVEPOINT` and returns deleted count.
+    /// `BEGIN IMMEDIATE` transaction (or nested savepoint) and returns deleted count.
     pub fn prune_unreferenced_ephemeral_handles(
         &self,
         active_principals: &HashSet<String>,
         min_age_secs: u64,
         now: u64,
     ) -> Result<usize, StoreError> {
-        let cutoff = now.saturating_sub(min_age_secs) as i64;
-        self.conn
-            .execute_batch("SAVEPOINT prune_unreferenced_ephemeral_handles")?;
-        let res: Result<usize, StoreError> = (|| {
-            let candidates: Vec<(String, String)> = {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT principal_id, handle
-                     FROM handles
-                     WHERE via = 'agent' AND COALESCE(last_touched_at, created_at) <= ?1
-                     ORDER BY created_at ASC, principal_id ASC",
-                )?;
-                stmt.query_map(params![cutoff], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-            };
+        let cutoff = now.saturating_sub(min_age_secs).min(i64::MAX as u64) as i64;
+        let tx = self.begin_write_unchecked()?;
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT principal_id, handle
+                 FROM handles
+                 WHERE via = 'agent' AND COALESCE(last_touched_at, created_at) <= ?1
+                 ORDER BY created_at ASC, principal_id ASC",
+            )?;
+            stmt.query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
-            if candidates.is_empty() {
-                return Ok(0);
-            }
+        if candidates.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
 
-            let referenced_tokens = collect_referenced_agent_tokens(&self.conn)?;
-            let mut del_stmt = self.conn.prepare_cached(
+        let referenced = collect_referenced_agent_tokens(&tx)?;
+        let mut deleted = 0usize;
+        {
+            let mut del_stmt = tx.prepare_cached(
                 "DELETE FROM handles WHERE principal_id = ?1 AND via = 'agent'",
             )?;
-            let mut deleted = 0usize;
             for (pid, handle) in candidates {
-                if active_principals.contains(&pid) {
-                    continue;
-                }
-                let peer_suffix = extract_peer_suffix(&pid);
-                let peer_short = extract_peer_short_name(peer_suffix);
-                if referenced_tokens.contains(&pid)
-                    || referenced_tokens.contains(&handle)
-                    || referenced_tokens.contains(peer_suffix)
-                    || referenced_tokens.contains(peer_short)
-                {
+                if active_principals.contains(&pid) || referenced.is_referenced(&pid, &handle) {
                     continue;
                 }
                 deleted += del_stmt.execute(params![pid])?;
             }
-            Ok(deleted)
-        })();
-        match res {
-            Ok(deleted) => {
-                self.conn
-                    .execute_batch("RELEASE SAVEPOINT prune_unreferenced_ephemeral_handles")?;
-                Ok(deleted)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT prune_unreferenced_ephemeral_handles; RELEASE SAVEPOINT prune_unreferenced_ephemeral_handles",
-                );
-                Err(e)
-            }
         }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Look up an existing server-assigned handle without mutating the database.
@@ -1262,14 +1372,16 @@ impl Store {
         record_activity_on_conn(&self.conn, principal_id, at)
     }
 
-    /// Return a map of `principal_id -> last_activity_at` for all principals with recorded real activity.
+    /// Return a bounded map of `principal_id -> last_activity_at` for the most recently active principals.
     pub fn get_last_activity_map(&self) -> Result<HashMap<String, u64>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT principal_id, last_activity_at
              FROM handles
-             WHERE last_activity_at IS NOT NULL",
+             WHERE last_activity_at IS NOT NULL
+             ORDER BY last_activity_at DESC, principal_id ASC
+             LIMIT ?1",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![MAX_LAST_ACTIVITY_MAP_LIMIT as i64], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
         })?;
         let mut out = HashMap::new();
@@ -1430,7 +1542,8 @@ impl Store {
         Ok(out)
     }
 
-    /// List chronological state/command audit events for a thread with server-assigned handles.
+    /// List the newest bounded chronological state/command audit events for a thread with
+    /// server-assigned handles (oldest-to-newest within the latest [`DEFAULT_LIST_AUDIT_LIMIT`]).
     pub fn list_thread_audit(&self, thread_id: &str) -> Result<Vec<ThreadAuditEvent>, StoreError> {
         let exists: Option<i64> = self
             .conn
@@ -1443,51 +1556,126 @@ impl Store {
         if exists.is_none() {
             return Err(StoreError::ThreadNotFound(thread_id.to_string()));
         }
-
+        let lim = DEFAULT_LIST_AUDIT_LIMIT as i64;
         let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, a.at, a.via, a.actor, COALESCE(h.handle, ''), a.action, a.detail
              FROM audit a
              LEFT JOIN handles h ON h.principal_id = a.actor
              WHERE a.thread_id = ?1
-             ORDER BY a.at ASC, a.id ASC",
+             ORDER BY a.at DESC, a.id DESC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![thread_id], |r| {
-            let via: String = r.get(2)?;
-            let actor: String = r.get(3)?;
-            let mapped: String = r.get(4)?;
-            let actor_handle = if mapped.is_empty() {
-                if via == "agent" {
-                    candidate_agent_handle(&actor, 0)
-                } else {
-                    sanitize_human_handle(&actor)
+        let mut out: Vec<ThreadAuditEvent> = stmt
+            .query_map(params![thread_id, lim], map_audit_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// List chronological audit events for a thread with explicit `limit` and `after_id` cursor.
+    pub fn list_thread_audit_paginated(
+        &self,
+        thread_id: &str,
+        limit: usize,
+        after_id: Option<i64>,
+    ) -> Result<Vec<ThreadAuditEvent>, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::ThreadNotFound(thread_id.to_string()));
+        }
+        let lim = limit.clamp(1, MAX_LIST_AUDIT_LIMIT) as i64;
+
+        let mut out = Vec::new();
+        if let Some(cursor_id) = after_id {
+            let cursor_at: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT at FROM audit WHERE id = ?1 AND thread_id = ?2",
+                    params![cursor_id, thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(c_at) = cursor_at {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT a.id, a.at, a.via, a.actor, COALESCE(h.handle, ''), a.action, a.detail
+                     FROM audit a
+                     LEFT JOIN handles h ON h.principal_id = a.actor
+                     WHERE a.thread_id = ?1
+                       AND (a.at > ?2 OR (a.at = ?2 AND a.id > ?3))
+                     ORDER BY a.at ASC, a.id ASC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(params![thread_id, c_at, cursor_id, lim], map_audit_row)?;
+                for row in rows {
+                    out.push(row?);
                 }
             } else {
-                mapped
-            };
-            Ok(ThreadAuditEvent {
-                id: r.get(0)?,
-                at: r.get::<_, i64>(1)?.max(0) as u64,
-                via,
-                actor,
-                actor_handle,
-                action: r.get(5)?,
-                detail: r.get(6)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT a.id, a.at, a.via, a.actor, COALESCE(h.handle, ''), a.action, a.detail
+                     FROM audit a
+                     LEFT JOIN handles h ON h.principal_id = a.actor
+                     WHERE a.thread_id = ?1 AND a.id > ?2
+                     ORDER BY a.at ASC, a.id ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![thread_id, cursor_id, lim], map_audit_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT a.id, a.at, a.via, a.actor, COALESCE(h.handle, ''), a.action, a.detail
+                 FROM audit a
+                 LEFT JOIN handles h ON h.principal_id = a.actor
+                 WHERE a.thread_id = ?1
+                 ORDER BY a.at ASC, a.id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread_id, lim], map_audit_row)?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
 
-    /// Enrich thread messages with server-assigned handles, emoji reactions, and read receipts.
+    /// Enrich the newest bounded thread messages with server-assigned handles, emoji reactions,
+    /// and read receipts (oldest-to-newest within [`crate::DEFAULT_LIST_MESSAGES_LIMIT`]).
     pub fn list_messages_enriched(
         &self,
         thread_id: &str,
         viewer_principal_id: Option<&str>,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let mut messages = self.list_messages(thread_id)?;
+        let messages = self.list_messages(thread_id)?;
+        self.enrich_messages(thread_id, messages, viewer_principal_id)
+    }
+
+    /// Enrich one bounded page of thread messages with handles, reactions, and read receipts.
+    pub fn list_messages_enriched_paginated(
+        &self,
+        thread_id: &str,
+        viewer_principal_id: Option<&str>,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let messages = self.list_messages_paginated(thread_id, limit, after_id)?;
+        self.enrich_messages(thread_id, messages, viewer_principal_id)
+    }
+
+    fn enrich_messages(
+        &self,
+        thread_id: &str,
+        mut messages: Vec<StoredMessage>,
+        viewer_principal_id: Option<&str>,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
         let reads = self.list_thread_reads(thread_id)?;
 
         // Map each message_id to the readers whose cursor sits on that message.
@@ -1499,9 +1687,10 @@ impl Store {
             }
         }
 
-        // Batch-load all reactions and unique author handles for the thread (zero N+1 queries).
+        // Batch-load reactions only for the returned page and unique author handles (zero N+1 queries).
+        let msg_ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
         let mut reactions_by_msg =
-            load_reactions_for_thread(&self.conn, thread_id, viewer_principal_id)?;
+            load_reactions_for_messages(&self.conn, &msg_ids, viewer_principal_id)?;
         let mut unique_authors: Vec<String> = Vec::new();
         let mut seen_authors: HashSet<&str> = HashSet::new();
         for msg in &messages {
@@ -2172,5 +2361,203 @@ mod tests {
         );
         assert!(store.lookup_handle(s2).unwrap().is_none());
         assert_eq!(store.lookup_handle(s3).unwrap().as_deref(), Some("agy-2"));
+    }
+
+    #[test]
+    fn pb_aud_04_reclaim_and_prune_use_begin_immediate_avoiding_wal_busy_snapshot_and_panic_leak() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::mpsc;
+
+        // 1. Trace SQL to ensure no bare top-level SAVEPOINT (must use BEGIN IMMEDIATE).
+        {
+            let store = Store::open_in_memory(Config::default()).unwrap();
+            store
+                .upsert_agent_handle("tok::old-1@h", Some("reclaimme"), 100)
+                .unwrap();
+            let sql_reclaim = crate::tests::trace_migration(&store.conn, || {
+                let h = store
+                    .upsert_agent_handle_reclaiming_with_offline(
+                        "tok::new-1@h",
+                        Some("reclaimme"),
+                        &HashSet::new(),
+                        &HashSet::new(),
+                        200,
+                    )
+                    .unwrap();
+                assert_eq!(h, "reclaimme");
+            });
+            assert!(
+                sql_reclaim.iter().any(|s| s == "BEGIN IMMEDIATE"),
+                "PB-AUD-04: upsert_agent_handle_reclaiming_with_offline must open BEGIN IMMEDIATE, saw {sql_reclaim:?}"
+            );
+
+            let sql_prune = crate::tests::trace_migration(&store.conn, || {
+                let pruned = store
+                    .prune_unreferenced_ephemeral_handles(&HashSet::new(), 10, 500)
+                    .unwrap();
+                assert_eq!(pruned, 1);
+            });
+            assert!(
+                sql_prune.iter().any(|s| s == "BEGIN IMMEDIATE"),
+                "PB-AUD-04: prune_unreferenced_ephemeral_handles must open BEGIN IMMEDIATE, saw {sql_prune:?}"
+            );
+        }
+
+        // 2. Deterministic WAL SQLITE_BUSY_SNAPSHOT test on both reclaim and prune.
+        for op in ["reclaim", "prune"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("wal_{op}.db"));
+            let store = Store::open(&db_path, Config::default()).unwrap();
+            store
+                .upsert_agent_handle("tok::ghost-1@h", Some("waltest"), 100)
+                .unwrap();
+
+            let (tx_go, rx_go) = mpsc::channel::<()>();
+            let db_path_c = db_path.clone();
+            let writer = std::thread::spawn(move || {
+                let conn2 = Connection::open(&db_path_c).unwrap();
+                conn2
+                    .execute_batch("PRAGMA busy_timeout = 5000;")
+                    .unwrap();
+                rx_go.recv().unwrap();
+                conn2
+                    .execute(
+                        "UPDATE event_journal_meta SET updated_at = updated_at + 1 WHERE id = 1",
+                        [],
+                    )
+                    .unwrap();
+            });
+
+            thread_local! {
+                static ON_FIRST_SELECT: std::cell::RefCell<Option<mpsc::Sender<()>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            fn trigger_concurrent_writer(ev: TraceEvent<'_>) {
+                if let TraceEvent::Stmt(_, sql) = ev
+                    && sql.trim_start().to_ascii_uppercase().starts_with("SELECT")
+                {
+                    let sender = ON_FIRST_SELECT.with_borrow_mut(|slot| slot.take());
+                    if let Some(tx) = sender {
+                        let _ = tx.send(());
+                        // Give concurrent writer time to sneak a commit in if we only hold a DEFERRED snapshot.
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                    }
+                }
+            }
+            ON_FIRST_SELECT.with_borrow_mut(|slot| *slot = Some(tx_go));
+            store.conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trigger_concurrent_writer),
+            );
+
+            let res: Result<(), StoreError> = if op == "reclaim" {
+                store
+                    .upsert_agent_handle_reclaiming_with_offline(
+                        "tok::fresh-1@h",
+                        Some("waltest"),
+                        &HashSet::new(),
+                        &HashSet::new(),
+                        500,
+                    )
+                    .map(|_| ())
+            } else {
+                store
+                    .prune_unreferenced_ephemeral_handles(&HashSet::new(), 10, 500)
+                    .map(|_| ())
+            };
+            store.conn.trace_v2(TraceEventCodes::empty(), None);
+            ON_FIRST_SELECT.with_borrow_mut(|slot| *slot = None);
+            writer.join().unwrap();
+            assert!(
+                res.is_ok(),
+                "PB-AUD-04 ({op}): concurrent WAL writer triggered SQLITE_BUSY_SNAPSHOT: {res:?}"
+            );
+        }
+
+        // 3. Panic safety and trigger-error rollback: RAII `WriteTx` rolls back on unwind or error
+        //    so `is_autocommit()` stays true and subsequent transactions succeed.
+        {
+            let mut store = Store::open_in_memory(Config::default()).unwrap();
+            store
+                .upsert_agent_handle("tok::p1@h", Some("panicguard"), 100)
+                .unwrap();
+            // 3a. Top-level `BEGIN IMMEDIATE` unwinds cleanly on Rust panic.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let tx = store.begin_write_unchecked().unwrap();
+                tx.execute(
+                    "INSERT INTO handles(principal_id, handle, via, created_at, last_touched_at)
+                     VALUES('tok::uncommitted@h', 'uncommitted', 'agent', 100, 100)",
+                    [],
+                )
+                .unwrap();
+                assert!(!store.is_autocommit());
+                panic!("simulated panic while holding WriteTx");
+            }));
+            assert!(panicked.is_err());
+            assert!(
+                store.is_autocommit(),
+                "PB-AUD-04: panic leaked open transaction on Store connection"
+            );
+            assert!(store.lookup_handle("tok::uncommitted@h").unwrap().is_none());
+
+            // 3b. Nested savepoint inside `with_immediate_tx` unwinds only the inner savepoint.
+            store
+                .with_immediate_tx(|s| -> Result<(), StoreError> {
+                    s.upsert_agent_handle("tok::outer@h", Some("outerkeep"), 100)?;
+                    let inner_panicked =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let tx = s.begin_write_unchecked().unwrap();
+                            tx.execute(
+                                "INSERT INTO handles(principal_id, handle, via, created_at, last_touched_at)
+                                 VALUES('tok::inner@h', 'innerdrop', 'agent', 100, 100)",
+                                [],
+                            )
+                            .unwrap();
+                            panic!("simulated panic inside nested savepoint");
+                        }));
+                    assert!(inner_panicked.is_err());
+                    assert!(s.lookup_handle("tok::inner@h")?.is_none());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.is_autocommit());
+            assert_eq!(
+                store.lookup_handle("tok::outer@h").unwrap().as_deref(),
+                Some("outerkeep")
+            );
+            assert!(store.lookup_handle("tok::inner@h").unwrap().is_none());
+
+            // 3c. SQL error mid-reclaim rolls back atomically (deleted ghost is restored).
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_insert_handle BEFORE INSERT ON handles
+                     WHEN NEW.principal_id = 'tok::p2@h'
+                     BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+                )
+                .unwrap();
+            let err = store.upsert_agent_handle_reclaiming_with_offline(
+                "tok::p2@h",
+                Some("panicguard"),
+                &HashSet::new(),
+                &HashSet::new(),
+                500,
+            );
+            assert!(err.is_err());
+            assert!(store.is_autocommit());
+            assert_eq!(
+                store.lookup_handle("tok::p1@h").unwrap().as_deref(),
+                Some("panicguard"),
+                "PB-AUD-04: failed reclaim must restore deleted ghost row"
+            );
+            store
+                .conn
+                .execute_batch("DROP TRIGGER fail_insert_handle")
+                .unwrap();
+
+            store
+                .create_thread("after-panic", "After Panic", Store::target_any(), [], 501)
+                .expect("PB-AUD-04: subsequent write transaction must succeed after panic/error");
+        }
     }
 }
