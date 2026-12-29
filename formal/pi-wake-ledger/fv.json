@@ -119,6 +119,13 @@
       }
     },
     {
+      "name": "at-sync-snapshot",
+      "why": "A second stale response ends replay without the 129 spilled events.",
+      "expect": {
+        "violates": "SnapshotFence"
+      }
+    },
+    {
       "name": "at-sync-rest",
       "invariants": [
         "NoLostOrDuplicateDelivery",
@@ -138,7 +145,6 @@
         "RecoveryAddress",
         "PickupResult",
         "ReplayOrder",
-        "SnapshotFence",
         "RebaseClearsQueue",
         "ClosedIsFinal",
         "PeerReplayFailClosed",
@@ -674,6 +680,9 @@
       "witnessLate",
       "witnessSpill",
       "witnessStaleSpill",
+      "witnessDoubleDrain",
+      "witnessDoubleBatch",
+      "witnessSuffixOnly",
       "witnessShort",
       "witnessTimeout",
       "witnessTail",

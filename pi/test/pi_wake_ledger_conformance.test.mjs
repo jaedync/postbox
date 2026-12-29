@@ -349,9 +349,13 @@ async function identityFixture() {
 const range = (lo, hi) => lo ? Array.from({ length: hi - lo + 1 }, (_, i) => lo + i) : [];
 function replayFixture(full) {
   let state = initialReplay(0), ready = [], head = 0, delivered = [];
+  const staleResponses = [];
   let subscription = { phase: "Active", lastSeq: 0 };
   const frame = seq => post(seq, label(seq));
   function apply(event) {
+    if (event.type === "DRAIN" || (event.type === "BATCH" && !event.events.length)) {
+      staleResponses.push(event.type);
+    }
     const result = transitionReplay(state, event);
     state = result.state;
     ready = result.ready.map(e => e.seq);
@@ -396,7 +400,10 @@ function replayFixture(full) {
     assert.deepEqual((state.pending ?? []).map(e => e.seq), range(head - r.count + 1, head));
     assert.deepEqual(ready, range(r.lo, r.hi));
     assert.equal(subscription.lastSeq, r.delivered);
-    assert.deepEqual(delivered, range(1, r.delivered));
+    assert.equal(staleResponses.length, r.checks);
+    assert.equal(staleResponses[0] === "DRAIN", r.firstTimeout);
+    // A lone surviving suffix at 130 must not imply delivery of the missing prefix.
+    assert.deepEqual(delivered, range(r.first, r.delivered));
   }
   return { drive, check };
 }

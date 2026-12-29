@@ -225,14 +225,41 @@ function spill(stale = false) {
   return { spilled, through, lastEventSeq: 200, hasMore: true, phase: state.phase };
 }
 
+// replay.mjs:59-65,88-92. A second stale answer can follow a spill even
+// when both answers use the same cursor. Observe both HTTP response forms.
+function doubleShort(first, second) {
+  let state = initialReplay(0);
+  let count = 0;
+  function step(event) {
+    const result = transitionReplay(state, event);
+    state = result.state;
+    count += result.ready.length;
+  }
+  step({ type: "OPEN", cursor: "0" });
+  for (let seq = 1; seq <= 129; seq++) step({ type: "FRAME", payload: frame(seq) });
+  assert.equal(state.through, 129);
+  const stale = type => step({ type, events: [], lastSeq: 0, hasMore: false });
+  stale(first);
+  const { spilled, through, after } = state;
+  stale(second);
+  return { first, second, spilled, through, after, phase: state.phase, delivered: count };
+}
+
 // Delay the first HTTP response until the real watcher has seen 129 SSE frames.
 // The stream can still supply 201 even when the client stops reading HTTP pages.
-async function watcherOverlap() {
+async function watcherOverlap(stale = false) {
   const requests = [], replies = [];
   let stream, first;
   const send = seq => stream.write("id: " + seq + "\ndata: " + JSON.stringify(frame(seq)) + "\n\n");
-  const reply = (res, since) => res.end(JSON.stringify({ events: page(since),
-    last_seq: Math.min(since + 100, 201), has_more: since + 100 < 201 }));
+  const reply = (res, since) => {
+    if (stale && requests.length <= 2) {
+      res.end(JSON.stringify({ events: [], last_seq: 0, has_more: false }));
+      if (requests.length === 2) send(130);
+      return;
+    }
+    res.end(JSON.stringify({ events: page(since),
+      last_seq: Math.min(since + 100, 201), has_more: since + 100 < 201 }));
+  };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/api/events") {
@@ -242,7 +269,7 @@ async function watcherOverlap() {
     } else if (url.pathname === "/api/events/replay") {
       const since = Number(url.searchParams.get("since"));
       requests.push(since);
-      if (since) return reply(res, since);
+      if (requests.length > 1) return reply(res, since);
       first = res;
       for (let seq = 1; seq <= 129; seq++) send(seq);
     } else res.writeHead(404).end();
@@ -257,15 +284,15 @@ async function watcherOverlap() {
       watcher.on("reply", e => {
         replies.push(e.seq);
         if (e.seq === 200) send(201);
-        if (e.seq === 201) resolve();
+        if (e.seq === (stale ? 130 : 201)) resolve();
       });
       AbortSignal.timeout(10000).addEventListener("abort", () => reject(new Error("watcher timeout")));
     });
     watcher.subscribe({ target: { thread_id: "notes" }, since: 0, once: false });
     watcher.start();
     await done;
-    assert.deepEqual(replies, Array.from({ length: 201 }, (_, i) => i + 1));
-    return { requests, delivered: replies.length };
+    if (!stale) assert.deepEqual(replies, Array.from({ length: 201 }, (_, i) => i + 1));
+    return { requests, delivered: replies.length, first: replies[0] };
   } finally {
     watcher.stop();
     server.closeAllConnections();
@@ -289,7 +316,10 @@ try {
 } finally { mock.timers.reset(); }
 observations.spill = spill();
 observations.staleSpill = spill(true);
+const responses = ["DRAIN", "BATCH"];
+observations.doubleShort = responses.flatMap(a => responses.map(b => doubleShort(a, b)));
 observations.watcher = await watcherOverlap();
+observations.staleWatcher = await watcherOverlap(true);
 console.log(JSON.stringify(observations, null, 2));
 if (process.argv.includes("--require-safe")) {
   const failures = [
@@ -300,6 +330,8 @@ if (process.argv.includes("--require-safe")) {
     !observations.boundaryThrow.history && "boundaryThrow",
     observations.spill.phase === "Live" && "spill",
     observations.staleSpill.phase === "Live" && "stale spill",
+    observations.doubleShort.some(o => o.phase === "Live" && o.delivered < 129) && "lost prefix",
+    observations.staleWatcher.first !== 1 && "watcher gap",
   ].filter(Boolean);
   assert.deepEqual(failures, [], "wake safety");
 }

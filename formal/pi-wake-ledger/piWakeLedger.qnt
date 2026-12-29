@@ -43,7 +43,7 @@ module piWakeLedger {
   // A contiguous interval [lo, hi] represents actual ordered output. 0,0 means empty.
   // debt is a ghost: the last dropped SSE position until a complete snapshot covers it.
   type Replay = { phase: Phase, delivered: int, after: int, through: int, count: int, spilled: bool, head: int,
-                  lo: int, hi: int, debt: int, rebased: bool, checked: bool, exact: bool }
+                  lo: int, hi: int, debt: int, rebased: bool, checks: int, first: int, firstTimeout: bool, exact: bool }
   type Link = Disconnected | Connecting | Streaming | Backoff
   type Effect = None | Dial | Schedule | Ignore | Suppress | Deliver | Shut
   type Connection = { kind: Link, cursor: int, attempt: int, delay: int, effect: Effect, observed: int }
@@ -65,7 +65,7 @@ module piWakeLedger {
   pure def initialReplay(full: bool): Replay = {
     phase: if (full) Replaying else Waiting, delivered: 0, after: 0, through: if (full) 0 else -1,
     count: if (full) MAX_PENDING - 1 else 0, head: if (full) MAX_PENDING - 1 else 0,
-    spilled: false, debt: 0, lo: 0, hi: 0, rebased: false, checked: false, exact: true
+    spilled: false, debt: 0, lo: 0, hi: 0, rebased: false, checks: 0, first: 0, firstTimeout: false, exact: true
   }
   // index.mjs:1037-1043,1068-1097,1318-1341,1495-1518; connection.mjs:25-30.
   // Pickup seeds two separate branches, each with an outstanding RPC for one delivery ID.
@@ -114,7 +114,7 @@ module piWakeLedger {
       timer: defer or (retry.length() > 0 and running == Idle),
       unread: x.unread or (not(start) and sent.length() > 0), fault: if (refuse) Throw else x.fault }
   }
-  // index.mjs:967,1024-1029. AS:1173-1180,1564-1576. Preparation already makes Pi busy.
+  // index.mjs:967,1024-1029. AS:1173-1180,1564-1577. Preparation already makes Pi busy.
   pure def enqueue(x: Wake, id: int, refuse: bool): Wake = {
     val y = { ...x, held: x.held.append(id) }
     if (x.stage == Rest) dispatch(y, true, refuse)
@@ -167,7 +167,7 @@ module piWakeLedger {
     w.timer, w.held.length() > 0, Set(Rest, Compaction).contains(w.stage),
     wake(dispatch({ ...w, stage: Rest }, true, false), CheckIdle),
   }
-  // index.mjs:1031-1035. AS:797-803,1005-1008. Deferred actions run after settlement.
+  // index.mjs:1031-1035. AS:797-806,1005-1008. Deferred actions run after settlement.
   action start = all {
     Set(Preparing, Deferred).contains(w.stage),
     wake({ ...w, stage: BeforeRequest, runState: Running, timer: false }, Start),
@@ -237,13 +237,13 @@ module piWakeLedger {
     c.b == Calling,
     race({ ...c, b: Committed, owner: if (c.owner == Free) B else c.owner }, CommitB),
   }
-  // index.mjs:353-370,1042-1050,1086-1090; forum.mjs:17-22. An empty receipt retires the loser.
+  // index.mjs:353-370,1042-1049,1086-1090; forum.mjs:17-22. An empty receipt retires the loser.
   action replyA = {
     val won = c.owner == A
     all { c.a == Committed,
       race({ ...c, a: if (won) Won else Denied, accepted: won, recorded: c.recorded + 1 }, ReplyA) }
   }
-  // index.mjs:353-370,1042-1050,1086-1090. Independent response order for B.
+  // index.mjs:353-370,1042-1049,1086-1090. Independent response order for B.
   action replyB = all {
     c.b == Committed, race({ ...c, b: if (c.owner == B) Won else Denied }, ReplyB),
   }
@@ -259,7 +259,7 @@ module piWakeLedger {
   action retry = all {
     c.a == Delay, race({ ...c, a: Calling, calls: c.calls + 1, invalid: false }, Retry),
   }
-  // index.mjs:1040-1043,1475-1478,1514-1516,1577-1608. A reload discards volatile backoff.
+  // index.mjs:1040-1043,1326-1327,1475-1478,1514-1516,1577-1608,1638. A reload discards volatile backoff.
   action rename = all {
     c.calls == 1, Set(Delay, Calling, Committed).contains(c.a),
     race({ ...c, a: Calling, calls: c.calls + 1, renamed: true, recover: true, invalid: false,
@@ -314,7 +314,7 @@ module piWakeLedger {
     gap({ ...g, phase: if (g.visible) SecondRPC else Blocked, visible: false,
           calls: if (g.visible) 2 else 1 }, Deadline),
   }
-  // index.mjs:1043-1048,1086-1091,1119. The second acceptance reaches an idle dispatcher.
+  // index.mjs:1043-1048,1086-1090,1119. The second acceptance reaches an idle dispatcher.
   action secondReceipt = all {
     g.phase == SecondRPC, gap({ ...g, phase: Sent }, SecondReceipt),
   }
@@ -324,18 +324,20 @@ module piWakeLedger {
   pure def terminal(x: Replay, phase: Phase, lo: int, hi: int): Replay = {
     ...x, phase: phase, after: -1, through: -1, spilled: false, count: 0, lo: lo, hi: hi
   }
-  // client.mjs:869-878,1224-1241. A repeating subscription emits each new sequence once.
+  // client.mjs:870-879,1224-1241. A repeating subscription emits each new sequence once.
   // The contiguous ready interval determines progress independently of the JS subscription.
   action replay(x: Replay, e: Op): bool = {
     val forward = x.hi > r.delivered
     val last = if (e == Rebase) 0 else if (forward) x.hi else r.delivered
-    record({ ...s, r: { ...x, delivered: last } }, e)
+    // A surviving suffix can begin at 130. Its cursor alone cannot prove delivery of 1..129.
+    val first = if (e == Rebase) 0 else if (r.first == 0) x.lo else r.first
+    record({ ...s, r: { ...x, delivered: last, first: first } }, e)
   }
   // replay.mjs:37-46; client.mjs:1244-1249. The small stream opens at sequence 5.
   action open = all {
     r.phase == Waiting, replay({ ...r, phase: Replaying, head: SMALL_HEAD, through: SMALL_HEAD }, Open),
   }
-  // replay.mjs:47-57; client.mjs:1214-1226. An overflow transfers the entire prefix to replay.
+  // replay.mjs:47-57; client.mjs:1214-1222,1224-1241. An overflow transfers the entire prefix to replay.
   action frame = {
     val seq = r.head + 1
     val spill = r.count == MAX_PENDING
@@ -345,7 +347,7 @@ module piWakeLedger {
         debt: if (r.count == MAX_PENDING) seq else r.debt, lo: 0, hi: 0 }, Frame) }
   }
   // replay.mjs:66-87; client.mjs:1276-1311,1318-1325. last_seq equals the last match on a full page.
-  // crates/postbox-server/src/events.rs:2079-2096. Final snapshots can instead report the head.
+  // crates/postbox-server/src/events.rs:2079-2098. Final snapshots can instead report the head.
   action page(single: bool): bool = {
     val span = if (s.fixture == Spill) PAGE_SIZE else if (single) 1 else 3
     val last = r.after + span
@@ -366,10 +368,12 @@ module piWakeLedger {
   action shortPage(timeout: bool): bool = {
     val behind = r.spilled and 0 < r.through
     val updated = if (behind) { ...r, after: 0, spilled: FIXED, lo: 0, hi: 0 }
-      else terminal(r, Live, if (r.count == 0) 0 else r.head - r.count + 1, r.head)
+      else if (r.count == 0) terminal(r, Live, 0, 0)
+      else terminal(r, Live, r.head - r.count + 1, r.head)
     all {
-      r.phase == Replaying, s.fixture == Spill, r.after == 0, not(r.checked),
-      replay({ ...updated, checked: true }, if (timeout) Timeout else Short),
+      r.phase == Replaying, s.fixture == Spill, r.after == 0, r.checks < 2,
+      replay({ ...updated, checks: r.checks + 1, firstTimeout: if (r.checks == 0) timeout else r.firstTimeout },
+             if (timeout) Timeout else Short),
     }
   }
   // replay.mjs:88-92; client.mjs:1305-1312. The final page contains the rest of the journal.
@@ -392,13 +396,13 @@ module piWakeLedger {
   // replay.mjs:33. A frame in a closed reducer cannot re-open it.
   action afterClose = all { r.phase == Closed, replay(r, AfterClose) }
 
-  // connection.mjs:139-154; client.mjs:1355-1373. Record effects with their transition.
+  // connection.mjs:147-155; client.mjs:1355-1373. Record effects with their transition.
   action link(x: Connection, e: Op): bool = record({ ...s, k: x }, e)
-  // connection.mjs:147-176. Client transport is HTTP. Cursor zero is the initial string "0".
+  // connection.mjs:157-168. Client transport is HTTP. Cursor zero is the initial string "0".
   action connect = all {
     k.kind == Disconnected, link({ ...k, kind: Connecting, attempt: 1, effect: Dial }, Connect),
   }
-  // connection.mjs:170-177. No new baseline in the response.
+  // connection.mjs:170-178. No new baseline in the response.
   action connected = all {
     k.kind == Connecting, link({ ...k, kind: Streaming, attempt: 0, effect: None }, Connected),
   }
@@ -421,7 +425,7 @@ module piWakeLedger {
     all { k.kind == Streaming, k.cursor < 2,
       link({ ...k, cursor: k.cursor + 1, effect: effect, observed: k.observed + 1 }, e) }
   }
-  // connection.mjs:147-154. A closed connection preserves its resume cursor.
+  // connection.mjs:147-155. A closed connection preserves its resume cursor.
   action disconnect = all {
     k.kind != Disconnected,
     link({ ...k, kind: Disconnected, attempt: 0, delay: 0, effect: Shut }, Disconnect),
@@ -456,7 +460,7 @@ module piWakeLedger {
 
   // index.mjs:539-558. Read-only inspection lets TLC check terminal states without deadlock.
   action inspect = record(s, Inspect)
-  // index.mjs:1005-1022,1449-1472; client.mjs:1244-1276. Timers, replies and callbacks can interleave.
+  // index.mjs:1005-1022,1449-1472; client.mjs:1244-1328. Timers, replies and callbacks can interleave.
   action step = any {
     all { ledger, not(w.reboot), any {
       receive, quiet(false), quiet(true), reject, reset, another(false), another(true), duplicate,
@@ -551,8 +555,12 @@ module piWakeLedger {
   val witnessReceipt = not(c.invalid)
   val witnessRetry = not(c.a == Won and c.calls == MAX_ATTEMPT and not(c.renamed))
   val witnessLate = not(c.owner == A and c.a == Retired)
-  val witnessSpill = not(op == More and r.debt > 0 and not(r.checked) and r.phase == Live and r.hi == 200)
-  val witnessStaleSpill = not(op == More and r.debt > 0 and r.checked and r.phase == Live)
+  val witnessSpill = not(op == More and r.debt > 0 and r.checks == 0 and r.phase == Live and r.hi == 200)
+  val witnessStaleSpill = not(op == More and r.debt > 0 and r.checks > 0 and r.phase == Live)
+  val lostPrefix = r.checks == 2 and r.phase == Live and r.debt == 129 and r.delivered == 0
+  val witnessDoubleDrain = not(lostPrefix and r.firstTimeout and op == Timeout)
+  val witnessDoubleBatch = not(lostPrefix and not(r.firstTimeout) and op == Short)
+  val witnessSuffixOnly = not(r.checks == 2 and r.phase == Live and r.first == 130)
   val witnessShort = not(op == Short and r.phase == Replaying)
   val witnessTimeout = not(op == Timeout and r.phase == Replaying)
   val witnessTail = not(op == Final and s.fixture == Pages and r.head == 7)

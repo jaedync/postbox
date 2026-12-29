@@ -37,7 +37,7 @@ The model checks both maps and preserves that decision across reload.
 4. Submit a fresh note on the same topic.
 5. Advance the clock by another 5,000 ms.
 
-The extension clears `held` before dispatch and leaves the overlay at `Queued` (`index.mjs:979-1000,1086-1091`).
+The extension clears `held` before dispatch and leaves the overlay at `Queued` (`index.mjs:979-1000,1086-1090`).
 The first durable batch stays `Ready`. The fresh note stays `Waiting`.
 The injected exception produced one attempt and zero history messages at idle and at a busy turn boundary.
 
@@ -45,20 +45,27 @@ Pi 1.12.0 also reports a rejected `_prepareRun` through `send_message`, outside 
 The probe recorded the same stall. At a busy boundary, Postbox requested a continuation after the only send failed. Pi rejected the request because the context had no new input.
 The model assumes a failure signal and restores the failed item to `held`. It schedules a retry at the next boundary or idle check.
 
-### 3. Replay enters live mode with another page available
+### 3. Two stale responses after overflow lose 129 events
 
 1. Open replay at sequence zero.
-2. Buffer 129 matching live frames.
-3. Return a full HTTP page that ends at 100 with `hasMore: true`.
-4. Return a second page that ends at 200 with `hasMore: true`.
+2. Send matching frames 1 through 129 to exceed `MAX_PENDING = 128`.
+3. Return a timeout or an empty batch with `lastSeq: 0`.
+4. Return another timeout or empty batch at zero.
+5. Send frame 130.
 
-Frame 129 exceeds the 128-frame cap and sets `through` to 129.
-The second page reaches that boundary. Replay enters `Live` despite the outstanding page (`replay.mjs:52-56,76-91`).
-An older timeout or short snapshot can also clear `spilled` before the next page.
+At step 2, the reducer sets `through = 129` and `spilled = true`, then clears `pending`.
+The first response clears `spilled` but leaves `through = 129` and `after = 0`.
+The second response enters `Live` with zero ready events (`replay.mjs:61-64,88-91`). All four response pairs lost events 1 through 129.
 
-The real watcher requested offsets 0 and 100. SSE supplied event 201, so the probe received all 201 events.
-The code stops at overlap by design. This trace violates the stronger snapshot requirement, not delivery on that healthy stream.
-The model preserves the spill boundary until a complete snapshot covers it. It also removes buffered matches that an intermediate page returns.
+The real `PostboxWatcher` requested offsets 0 and 0 from an HTTP fixture. It delivered only event 130.
+The fixture supplied two stale empty pages. The probe confirms client data loss under that input, not that a consistent hub produces it.
+
+`witnessDoubleDrain` and `witnessDoubleBatch` each end with zero deliveries. In `witnessSuffixOnly`, frame 130 arrives before the replies. Only that frame survives.
+
+Normal overlap gives a different result. Full pages through 100 and 200 both set `hasMore: true`.
+The second page reaches the spill boundary and ends HTTP replay (`replay.mjs:76-91`).
+SSE supplied event 201, so the watcher delivered all 201 events.
+The proposed model keeps the spill boundary until a complete snapshot covers the missing range.
 
 ### 4. A fresh post between Esc and settlement can stay blocked
 
@@ -130,6 +137,7 @@ TLC explores eleven separate fixtures:
 - `Pickup` starts two sessions with separate batches for one notification. The first session can rename once and issue two requests.
   A delayed transaction can run before or after a recovery request.
 - `Spill` starts with frames 1 through 127. It accepts up to 130 live frames and reads up to 201 matches in pages of 100.
+  `shortPage` permits two stale replies at cursor zero (`r.checks < 2`). Each can be a timeout or an empty batch.
   `Pages` opens at head 5 and tests smaller pages, reset, overlap and cancellation. Both use consecutive sequences.
 - `Transport` allows two frames and two attempts per retry sequence. `Access` checks ten release and presence cases.
   `Identity` permits one direct message and one forum reply before verification.
@@ -145,14 +153,16 @@ A wake needs a matching request before completion. A send attempt alone does not
 | `at-sync-send` | Violates `BusyDeliveryLivenessSafety`. |
 | `at-sync-spill` and `at-sync-buffer` | Violate `ReplaySpillCompleteness` and the boundary clause of `BufferBound`. |
 | `at-sync-esc` and `at-sync-boundary` | Violate `FreshTopicProgress` and `BoundaryContinuation`. |
-| `at-sync-rest` | The other 27 properties hold. |
+| `at-sync-snapshot` | A second stale response violates `SnapshotFence`. |
+| `at-sync-rest` | The other 26 properties hold. |
 | `fixed` | All 34 properties hold under the proposed policies. |
 | 34 model mutants | Each change to `fixed` breaks its named property. |
 
-The corpus contains 260 random walks and 37 witnesses from `at-sync` with seed `0x5eed` and at most 22 steps each.
-Node checks 6,094 steps, including 3,809 read-only inspections. The test adds an observation method in memory and compares the live ledger with the branch fold.
+The corpus contains 260 random walks and 40 witnesses from `at-sync` with seed `0x5eed` and at most 22 steps each.
+The SHA-256 of `traces.itf.jsonl.gz` is `e0b9ceb21c965cf21011429ecfbc916b1e07d58d68a715c36decf9fe1392f12b`.
+Node checks 6,112 steps, including 3,814 read-only inspections. The test adds an observation method in memory and compares the live ledger with the branch fold.
 The [session fixture](session.mjs) controls transport, timers, pending responses and Pi callbacks.
-The test compares subscription progress with the model cursor, not with the client cursor alone.
+The test compares the first and last deliveries with the model. A cursor of 130 alone cannot establish delivery of earlier frames.
 It simulates rejected preparation before the first request. The history observation counts accepted messages, not disk writes.
 
 The address change reuses the callback closure to exercise the ledger guard. A Pi reload normally creates a new runtime.
@@ -167,21 +177,27 @@ The [hub probe](hub.mjs) checks competing pickups, saved results and three snaps
 
 ## Run the checks
 
-Run these commands from the repository root. Use Node.js 22.15 or later.
+Run these commands in Bash from the repository root. Use Node.js 22.15 or later.
 Set `FV_MJS` to the formal verification script. Set `PI_PACKAGE` to the Pi 1.12.0 package folder.
 Set `POSTBOX_BIN` to a prebuilt Postbox binary before the full Pi tests.
 
-```sh
+```bash
 export JAVA_TOOL_OPTIONS=-Xmx2g _JAVA_OPTIONS=-Xmx2g
 node "$FV_MJS" drift formal/pi-wake-ledger/fv.json
 node "$FV_MJS" check formal/pi-wake-ledger/fv.json --workers 1
-node "$FV_MJS" check formal/pi-wake-ledger/fv.json --only at-sync-spill --workers 1 --trace
+node "$FV_MJS" check formal/pi-wake-ledger/fv.json --only at-sync-snapshot --workers 1 --trace
 node "$FV_MJS" traces formal/pi-wake-ledger/fv.json
 node --test pi/test/pi_wake_ledger_conformance.test.mjs
 node formal/pi-wake-ledger/code_mutants.mjs
 node formal/pi-wake-ledger/live.mjs
 node formal/pi-wake-ledger/hub.mjs
-test -x "$POSTBOX_BIN" && node --test pi/test/*.test.mjs
+test -x "$POSTBOX_BIN" || exit 1
+pi_timed=pi/test/live_daemon.test.mjs
+[[ -f "$pi_timed" ]] || { echo "verify-all error: ${pi_timed} is missing" >&2; exit 1; }
+pi_tests=()
+for file in pi/test/*.test.mjs; do [[ "$file" == "$pi_timed" ]] || pi_tests+=("$file"); done
+node --test "${pi_tests[@]}"
+node --test "$pi_timed"
 ```
 
 ## See Also
