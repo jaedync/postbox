@@ -405,7 +405,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("photo.bin");
+        let file = dir.path().canonicalize().unwrap().join("photo.bin");
         let bytes = vec![0xABu8; 4096];
         std::fs::write(&file, &bytes).unwrap();
         let blob = hash_file(&file).unwrap();
@@ -477,5 +477,53 @@ mod tests {
             .and_then(|b| serde_json::from_str::<Value>(b).ok())
             .and_then(|v| v["sha256"][0].as_str().map(str::to_string))
             .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn pb_m1_intermediate_directory_symlink_swap_blocked_on_hash_and_read_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("site");
+        let sub = root.join("sub");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = sub.join("data.txt");
+        let outside_file = outside.join("data.txt");
+        std::fs::write(&inside_file, b"safe-inside-payload").unwrap();
+        std::fs::write(&outside_file, b"TOP_SECRET_OUTSIDE_DIR").unwrap();
+
+        // 1. Walk folder, then swap intermediate subdir `site/sub` with symlink to `outside` before hashing.
+        let mut set = FileSet::default();
+        set.add_folder(&root, "").unwrap();
+        let walked_path = set.files.get("sub/data.txt").unwrap().clone();
+
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+
+        let hash_err = hash_file(&walked_path).unwrap_err();
+        assert!(
+            matches!(hash_err, HubError::File { .. }),
+            "hash_file must reject intermediate directory symlink swap, got: {hash_err:?}"
+        );
+
+        // 2. Restore real subdir, hash file, hardlink same inode into `outside/data.txt`,
+        // then swap `site/sub` with symlink to `outside` before `read_part`.
+        // Even with matching (dev, ino), step-by-step openat must refuse the symlinked subdir.
+        std::fs::remove_file(&sub).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&inside_file, b"safe-inside-payload-2").unwrap();
+        let blob = hash_file(&walked_path).unwrap();
+
+        std::fs::remove_file(&outside_file).unwrap();
+        std::fs::hard_link(&inside_file, &outside_file).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+
+        let part_err = read_part(&blob, 0).await.unwrap_err();
+        assert!(
+            matches!(part_err, HubError::File { .. }),
+            "read_part must reject intermediate directory symlink swap even with identical inode, got: {part_err:?}"
+        );
     }
 }

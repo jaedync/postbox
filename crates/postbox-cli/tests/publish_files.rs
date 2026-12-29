@@ -349,3 +349,37 @@ async fn the_page_check_reports_errors_and_saves_a_poster() {
     let text = stderr(&checked(&hub, &home, &["m.glb"]));
     assert_eq!(text, "warning: the viewer cannot open the file: bad glTF\n");
 }
+
+#[test]
+fn pb_m6_stdin_publish_rejects_oversized_input_before_uploading() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_postbox"))
+        .env_clear()
+        .args(["--server", "http://127.0.0.1:1", "publish", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..33 {
+            if stdin.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    let out = child.wait_with_output().unwrap();
+    let _ = writer.join();
+    assert!(!out.status.success(), "oversized stdin must fail");
+    let err = stderr(&out);
+    assert!(
+        err.contains("larger than"),
+        "oversized stdin must fail with a size-limit error, got: {err}"
+    );
+}

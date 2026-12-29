@@ -277,3 +277,331 @@ test("L3: swapping a file with a symlink or new inode before upload fails closed
   );
   assert.equal(putPayloads.length, 0, `swapped regular file bytes must never be uploaded: ${JSON.stringify(putPayloads)}`);
 });
+
+test("PB-H4: folder symlinks, page references, and explicit paths cannot bypass .env and SKIPPED_NAMES exclusions", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink test");
+  const dir = folder(t, {
+    "site/index.html": "<title>Safe</title>",
+    "site/sub/ok.txt": "ok",
+    "site/ok.png": "png",
+    "site/.env": "SECRET=1",
+    "site/.ENV.local": "SECRET=2",
+    "site/.git/config": "[core]\n",
+    "site/.venv/pyvenv.cfg": "home = /usr/bin\n",
+    "site/page.html": '<a href=".env">a</a>\n<a href=".ENV.local">b</a>\n<img src=".git/config">\n<a href="config.bin">c</a>\n<a href="sub/git_link">d</a>\n<img src="ok.png">',
+  });
+  const site = path.join(dir, "site");
+  fs.symlinkSync(path.join(site, ".env"), path.join(site, "config.bin"));
+  fs.symlinkSync(path.join(site, ".ENV.local"), path.join(site, "sub/env_local.txt"));
+  fs.symlinkSync(path.join(site, ".git/config"), path.join(site, "sub/git_link"));
+  fs.symlinkSync(path.join(site, ".venv/pyvenv.cfg"), path.join(site, "venv_link"));
+
+  const folderDraft = await draftPaths(["site"], { cwd: dir });
+  assert.deepEqual([...folderDraft.files.keys()].sort(), ["index.html", "ok.png", "page.html", "sub/ok.txt"]);
+
+  const pageDraft = await draftPaths(["site/page.html"], { cwd: dir });
+  assert.deepEqual([...pageDraft.files.keys()].sort(), ["ok.png"]);
+  assert.equal(pageDraft.warnings.length, 5, JSON.stringify(pageDraft.warnings));
+
+  for (const blocked of ["site/.env", "site/.ENV.local", "site/.git/config", "site/config.bin", "site/sub/git_link"]) {
+    await assert.rejects(
+      draftPaths([blocked], { cwd: dir }),
+      (err) => err?.name === "PublishError",
+      `draftPaths([${blocked}]) must reject excluded path`,
+    );
+  }
+});
+
+test("PB-M1: intermediate-directory symlink swap fails closed even with identical inode", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink TOCTOU test");
+  const dir = folder(t, {
+    "site/sub/data.txt": "safe-inside-bytes",
+    "outside/other.txt": "placeholder",
+  });
+  const subDir = path.join(dir, "site/sub");
+  const insideFile = path.join(subDir, "data.txt");
+  const outsideDir = path.join(dir, "outside");
+  const outsideHardlink = path.join(outsideDir, "data.txt");
+  fs.linkSync(insideFile, outsideHardlink);
+
+  const putPayloads = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url, "http://hub");
+    if (url.pathname === "/api/blobs/check") {
+      fs.rmSync(subDir, { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, subDir);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ missing: JSON.parse(body).sha256 }));
+      return;
+    }
+    if (req.method === "PUT") {
+      putPayloads.push(body.toString("utf8"));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ offset: body.length, complete: true }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ artifact: { id: "A", kind: "files", current_rev: 1 }, warnings: [] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  await assert.rejects(
+    publishPaths({ paths: ["site"], cwd: dir, baseUrl, headers: {}, check: false }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link|outside|changed/i.test(err.message),
+  );
+  assert.equal(putPayloads.length, 0, "intermediate-directory symlink target bytes must never be uploaded");
+});
+
+test("PB-M6: growing a file past INLINE_BODY_BYTES between stat and read does not inline an oversized body", async (t) => {
+  const dir = folder(t, {
+    "site/page.html": '<title>Grow</title><img src="a.png">',
+    "site/a.png": "png",
+  });
+  const pagePath = path.join(dir, "site/page.html");
+  const imgPath = path.join(dir, "site/a.png");
+  const origRealpath = fs.promises.realpath;
+  let grew = false;
+  fs.promises.realpath = async function wrappedRealpath(target, ...rest) {
+    if (!grew && path.resolve(String(target)) === imgPath) {
+      grew = true;
+      fs.appendFileSync(pagePath, "x".repeat(1024 * 1024 + 512));
+    }
+    return origRealpath.call(this, target, ...rest);
+  };
+  t.after(() => {
+    fs.promises.realpath = origRealpath;
+  });
+
+  const draft = await draftPaths(["site/page.html"], { cwd: dir });
+  assert.equal(grew, true, "test hook must have grown page.html");
+  assert.equal(draft.body, undefined, "grown >1 MiB HTML file must not be inlined as body");
+  assert.equal(draft.entry, "page.html");
+  assert.ok(draft.files.has("page.html"));
+});
+
+test("PB-M6: growing a document after fstat past MAX_DOCUMENT_BYTES or INLINE_BODY_BYTES stays bounded", async (t) => {
+  const dir = folder(t, {
+    "big.diff": "--- a\n+++ b\n",
+    "form.json": '{"fields":[]}',
+  });
+  const diffPath = path.join(dir, "big.diff");
+  const formPath = path.join(dir, "form.json");
+
+  const origOpen = fs.promises.open;
+  let diffGrew = false;
+  let jsonGrew = false;
+  fs.promises.open = async function wrappedOpen(target, ...rest) {
+    const handle = await origOpen.call(this, target, ...rest);
+    const resolved = path.resolve(String(target));
+    if (resolved === diffPath && !diffGrew) {
+      const origStat = handle.stat.bind(handle);
+      handle.stat = async () => {
+        const st = await origStat();
+        if (!diffGrew) {
+          diffGrew = true;
+          fs.appendFileSync(diffPath, "x".repeat(16 * 1024 * 1024 + 1024));
+        }
+        return st;
+      };
+    } else if (resolved === formPath && !jsonGrew) {
+      const origStat = handle.stat.bind(handle);
+      handle.stat = async () => {
+        const st = await origStat();
+        if (!jsonGrew) {
+          jsonGrew = true;
+          fs.writeFileSync(formPath, `{"fields":[],"pad":"${"y".repeat(1024 * 1024 + 1024)}"}`);
+        }
+        return st;
+      };
+    }
+    return handle;
+  };
+  t.after(() => {
+    fs.promises.open = origOpen;
+  });
+
+  await assert.rejects(
+    draftPaths(["big.diff"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /16 MB/i.test(err.message),
+  );
+  assert.equal(diffGrew, true);
+
+  const jsonDraft = await draftPaths(["form.json"], { cwd: dir });
+  assert.equal(jsonGrew, true);
+  assert.equal(jsonDraft.kind, "files", "JSON file growing past INLINE_BODY_BYTES during inferKind must fall back to files");
+});
+
+test("PB-M1: post-lstat pre-open intermediate-directory symlink race is caught by /proc/self/fd verification on Linux", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux /proc/self/fd verification test");
+  const dir = folder(t, {
+    "site/sub/data.txt": "safe-inside-bytes",
+    "outside/placeholder.txt": "x",
+  });
+  const subDir = path.join(dir, "site/sub");
+  const insideFile = path.join(subDir, "data.txt");
+  const outsideDir = path.join(dir, "outside");
+  fs.linkSync(insideFile, path.join(outsideDir, "data.txt"));
+
+  const origOpen = fs.promises.open;
+  let swapped = false;
+  fs.promises.open = async function wrappedOpen(target, ...rest) {
+    // Swap `site/sub` AFTER pre-open `assertNoSymlinkSegments` lstat checks have already passed!
+    if (!swapped && path.resolve(String(target)) === insideFile) {
+      swapped = true;
+      fs.rmSync(subDir, { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, subDir);
+    }
+    return origOpen.call(this, target, ...rest);
+  };
+  t.after(() => {
+    fs.promises.open = origOpen;
+  });
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ missing: [] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  await assert.rejects(
+    publishPaths({
+      paths: ["site"],
+      cwd: dir,
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      headers: {},
+      check: false,
+    }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link|outside/i.test(err.message),
+  );
+  assert.equal(swapped, true);
+});
+
+test("PB-H4: explicit file inside user .cache folder remains publishable while folder walk still skips .cache", async (t) => {
+  const dir = folder(t, {
+    ".cache/project/report.md": "# Cached report\nBody",
+    "site/index.html": "<title>Site</title>",
+    "site/.cache/junk.txt": "skip me",
+  });
+  const cached = await draftPaths([".cache/project/report.md"], { cwd: dir });
+  assert.equal(cached.kind, "markdown");
+  assert.equal(cached.title, "Cached report");
+
+  const site = await draftPaths(["site"], { cwd: dir });
+  assert.deepEqual([...site.files.keys()], ["index.html"]);
+});
+
+test("R1-H1: addFile and fileDraft reject symlinked excluded reference roots (.git, .env*) while keeping .cache parents publishable", async (t) => {
+  if (process.platform === "win32") return t.skip("Unix symlink test");
+  const dir = folder(t, {
+    "workspace/.git/config": "[core]\n",
+    "workspace/.env.dir/secret.txt": "SECRET=1\n",
+    "workspace/public/page.html": '<title>R</title><img src="config">',
+    "workspace/public/envpage.html": '<title>E</title><img src="secret.txt">',
+    "workspace/public/item.diff": "--- a\n+++ b\n",
+    ".cache/report.html": '<title>Top Cache</title><img src="pic.png">',
+    ".cache/pic.png": "png",
+    ".cache/project/report.html": '<title>Nested Cache</title><img src="pic.png">',
+    ".cache/project/pic.png": "png",
+  });
+  const ws = path.join(dir, "workspace");
+  fs.symlinkSync(path.join(ws, "public/page.html"), path.join(ws, ".git/page.html"));
+  fs.symlinkSync(path.join(ws, "public/item.diff"), path.join(ws, ".git/item.diff"));
+  fs.symlinkSync(path.join(ws, ".git"), path.join(ws, "docs"));
+  fs.symlinkSync(path.join(ws, "public/envpage.html"), path.join(ws, ".env.dir/page.html"));
+  fs.symlinkSync(path.join(ws, ".env.dir"), path.join(ws, "envdocs"));
+
+  await assert.rejects(
+    draftPaths(["workspace/docs/page.html"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+  await assert.rejects(
+    draftPaths(["page.html"], { cwd: path.join(ws, ".git") }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+  await assert.rejects(
+    draftPaths(["workspace/docs/item.diff"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /excluded path/i.test(err.message),
+  );
+  await assert.rejects(
+    draftPaths(["workspace/envdocs/page.html"], { cwd: dir }),
+    (err) => err?.name === "PublishError" && /secrets/i.test(err.message),
+  );
+
+  const topCache = await draftPaths([".cache/report.html"], { cwd: dir });
+  assert.equal(topCache.kind, "html");
+  assert.equal(topCache.title, "Top Cache");
+  assert.deepEqual([...topCache.files.keys()], ["pic.png"]);
+
+  const nestedCache = await draftPaths([".cache/project/report.html"], { cwd: dir });
+  assert.equal(nestedCache.kind, "html");
+  assert.equal(nestedCache.title, "Nested Cache");
+  assert.deepEqual([...nestedCache.files.keys()], ["pic.png"]);
+});
+
+test("R1-L1: procfs-less Linux fallback executes post-open symlink and inode verification", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux procfs fallback test");
+  const dir = folder(t, {
+    "site/sub/data.txt": "safe-inside-bytes",
+    "outside/placeholder.txt": "x",
+  });
+  const subDir = path.join(dir, "site/sub");
+  const insideFile = path.join(subDir, "data.txt");
+  const outsideDir = path.join(dir, "outside");
+  fs.linkSync(insideFile, path.join(outsideDir, "data.txt"));
+
+  const origOpen = fs.promises.open;
+  const origReadlink = fs.promises.readlink;
+  const origExistsSync = fs.existsSync;
+  let swapped = false;
+
+  fs.existsSync = function wrappedExistsSync(target) {
+    if (String(target) === "/proc/self/fd") return false;
+    return origExistsSync.call(this, target);
+  };
+  fs.promises.readlink = async function wrappedReadlink(target, ...rest) {
+    if (String(target).startsWith("/proc/self/fd/")) {
+      const err = new Error("ENOENT: no procfs");
+      err.code = "ENOENT";
+      throw err;
+    }
+    return origReadlink.call(this, target, ...rest);
+  };
+  fs.promises.open = async function wrappedOpen(target, ...rest) {
+    if (!swapped && path.resolve(String(target)) === insideFile) {
+      swapped = true;
+      fs.rmSync(subDir, { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, subDir);
+    }
+    return origOpen.call(this, target, ...rest);
+  };
+  t.after(() => {
+    fs.promises.open = origOpen;
+    fs.promises.readlink = origReadlink;
+    fs.existsSync = origExistsSync;
+  });
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ missing: [] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+
+  await assert.rejects(
+    publishPaths({
+      paths: ["site"],
+      cwd: dir,
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      headers: {},
+      check: false,
+    }),
+    (err) => err?.name === "PublishError" && /cannot read|ELOOP|symbolic link|changed/i.test(err.message),
+  );
+  assert.equal(swapped, true);
+});
