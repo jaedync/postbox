@@ -1037,27 +1037,42 @@ async fn m5_bounded_inboxes_device_codes_and_sse_ticket_caps() {
     assert_eq!(rpc_msgs.first().unwrap()["text"], "rpc-14");
     assert_eq!(rpc_msgs.last().unwrap()["text"], "rpc-269");
 
-    // 3. Device codes cap at 1,024 active sessions and reject the 1,025th with 429.
+    // 3. Device codes cap at 1,024 active sessions across clients and reject the 1,025th with 429.
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
     for i in 0..1024u32 {
-        let (st, _) = h
-            .req(
-                "POST",
-                "/api/auth/device/start",
-                None,
-                Some(json!({"label":format!("dev-{i}"),"expires_in":300})),
-            )
-            .await;
-        assert_eq!(st, StatusCode::OK, "device_start #{i} should succeed");
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/device/start")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"label":format!("dev-{i}"),"expires_in":300}).to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from((
+            [198, 51, ((i / 256) + 1) as u8, (i % 256) as u8],
+            40000,
+        ))));
+        let resp = h.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "device_start #{i} from distinct client IP should succeed"
+        );
     }
-    let (st, _) = h
-        .req(
-            "POST",
-            "/api/auth/device/start",
-            None,
-            Some(json!({"label":"overflow","expires_in":300})),
-        )
-        .await;
-    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    let mut overflow_req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/device/start")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"label":"overflow","expires_in":300}).to_string(),
+        ))
+        .unwrap();
+    overflow_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([198, 51, 99, 99], 40000))));
+    let overflow_resp = h.app.clone().oneshot(overflow_req).await.unwrap();
+    assert_eq!(overflow_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // 4. SSE tickets cap at 2,048 active tickets and reject the 2,049th with 429.
     for i in 0..2048u32 {

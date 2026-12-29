@@ -89,7 +89,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/peers/reply", post(relay::peer_reply))
         .route(
             "/api/peers/inbox/{peer}",
-            get(relay::peer_inbox).post(relay::peer_inbox),
+            get(relay::peer_inbox)
+                .head(relay::peer_inbox_head_not_allowed)
+                .post(relay::peer_inbox),
         )
         .route("/api/federation/forward", post(forward::federation_forward))
         .with_state(state)

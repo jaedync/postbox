@@ -1,6 +1,6 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `86b4fcb`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `38a1620`. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
@@ -22,7 +22,7 @@ Password verification can run while a different request changes the password or 
 Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 
 1. **Tickets (PB-FV01).** The server reads the token generation before authentication. It checks that generation again under the ticket lock.
-   See `federation/auth.rs:374-419` and `federation/state.rs:378-386,876-913`.
+   See `federation/auth.rs:379-424` and `federation/state.rs:380-388,878-915`.
 2. **Login (PB-FV02, PB-BV02).** Login has no built-in password. After PBKDF2, the server checks the stored hash again under the store lock.
    See `password_auth.rs:565-632`.
 3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
@@ -38,7 +38,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
    See `password_auth.rs:716-732,864-907` and `auth_settings.rs:289-321,452-475`.
 6. **Live streams (D1).** Open SSE streams and `/api/wait` requests subscribe to the token generation watch channel and re-verify the token right after journal subscription.
    Token revocation, password rotation and token expiry close the stream before another event is sent.
-   See `federation/state.rs:24-110,383-386` and `events.rs:2513-2810,2828-3025`.
+   See `federation/state.rs:24-110,385-388` and `events.rs:2513-2810,2828-3025`.
 
 ## Scope and bounds
 

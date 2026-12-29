@@ -1,11 +1,12 @@
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, Path as AxumPath, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 /// Optional [`AuthContext`] injected into request extensions by [`auth_scope_middleware`].
@@ -35,7 +36,11 @@ use super::validation::{lock_inner, require_human};
 
 const DEFAULT_DEVICE_TTL_SECS: u64 = 300;
 const MAX_DEVICE_TTL_SECS: u64 = 900;
-const MAX_PENDING_DEVICE_SESSIONS: usize = 1024;
+pub(super) const MAX_PENDING_DEVICE_SESSIONS: usize = 1024;
+pub(super) const MAX_ACTIVE_DEVICE_SESSIONS_PER_IP: usize = 16;
+pub(super) const DEVICE_START_WINDOW_SECS: u64 = 60;
+pub(super) const MAX_DEVICE_STARTS_PER_IP_WINDOW: usize = 16;
+pub(super) const MAX_TRACKED_DEVICE_START_KEYS: usize = 1024;
 
 fn is_public_artifact_get(path: &str) -> bool {
     if path == "/api/artifacts" {
@@ -317,10 +322,10 @@ pub async fn auth_scope_middleware(
     let is_keep_route = is_exact_keep_route(&method, &path);
 
     if used_cookie_auth {
-        if method == Method::GET && path.starts_with("/api/peers/inbox/") {
+        if matches!(method, Method::GET | Method::HEAD) && path.starts_with("/api/peers/inbox/") {
             return Err((
                 StatusCode::FORBIDDEN,
-                "cookie auth cannot drain peer inbox via GET; use POST or Authorization header"
+                "cookie auth cannot drain peer inbox via GET or HEAD; use POST or Authorization header"
                     .into(),
             ));
         }
@@ -486,13 +491,119 @@ pub(super) fn sweep_expired_devices(inner: &mut FederationInner, now: u64) {
         .retain(|_, dev_code| valid_codes.contains(dev_code));
 }
 
+fn prune_device_start_queue(queue: &mut VecDeque<u64>, now: u64) {
+    let cutoff = now.saturating_sub(DEVICE_START_WINDOW_SECS);
+    while let Some(&front) = queue.front() {
+        if front <= cutoff {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn evict_device_start_keys_if_full(inner: &mut FederationInner, key: &str, now: u64) {
+    if inner.device_start_attempts.contains_key(key)
+        || inner.device_start_attempts.len() < MAX_TRACKED_DEVICE_START_KEYS
+    {
+        return;
+    }
+    inner.device_start_attempts.retain(|_, q| {
+        prune_device_start_queue(q, now);
+        !q.is_empty()
+    });
+    if inner.device_start_attempts.len() >= MAX_TRACKED_DEVICE_START_KEYS {
+        // Prefer evicting an under-limit key over an actively rate-limited key.
+        let victim = inner
+            .device_start_attempts
+            .iter()
+            .filter(|(_, q)| q.len() < MAX_DEVICE_STARTS_PER_IP_WINDOW)
+            .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+            .or_else(|| {
+                inner
+                    .device_start_attempts
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(oldest_key) = victim {
+            inner.device_start_attempts.remove(&oldest_key);
+        }
+    }
+}
+
+/// Enforce per-IP sliding-window rate limit, per-IP active-session quota, and global session cap.
+pub(super) fn admit_device_start(
+    inner: &mut FederationInner,
+    client_key: &str,
+    now: u64,
+) -> Result<(), (u64, &'static str)> {
+    sweep_expired_devices(inner, now);
+
+    if let Some(queue) = inner.device_start_attempts.get_mut(client_key) {
+        prune_device_start_queue(queue, now);
+        if queue.len() >= MAX_DEVICE_STARTS_PER_IP_WINDOW {
+            let oldest = queue.front().copied().unwrap_or(now);
+            let retry_after = oldest
+                .saturating_add(DEVICE_START_WINDOW_SECS)
+                .saturating_sub(now)
+                .max(1);
+            return Err((retry_after, "too many device login attempts from this client"));
+        }
+        if queue.is_empty() {
+            inner.device_start_attempts.remove(client_key);
+        }
+    }
+
+    let mut per_ip_active = 0usize;
+    let mut earliest_ip_expiry = u64::MAX;
+    for rec in inner.device_by_code.values() {
+        if rec.client_key == client_key {
+            per_ip_active += 1;
+            earliest_ip_expiry = earliest_ip_expiry.min(rec.expires_at);
+        }
+    }
+    if per_ip_active >= MAX_ACTIVE_DEVICE_SESSIONS_PER_IP {
+        let retry_after = earliest_ip_expiry.saturating_sub(now).max(1);
+        return Err((
+            retry_after,
+            "too many pending device login sessions for this client",
+        ));
+    }
+
+    if inner.device_by_code.len() >= MAX_PENDING_DEVICE_SESSIONS {
+        let earliest_global = inner
+            .device_by_code
+            .values()
+            .map(|rec| rec.expires_at)
+            .min()
+            .unwrap_or(now);
+        let retry_after = earliest_global.saturating_sub(now).max(1);
+        return Err((retry_after, "too many pending device login sessions"));
+    }
+
+    evict_device_start_keys_if_full(inner, client_key, now);
+    let queue = inner
+        .device_start_attempts
+        .entry(client_key.to_string())
+        .or_default();
+    prune_device_start_queue(queue, now);
+    queue.push_back(now);
+    Ok(())
+}
+
 pub(super) async fn device_start(
     State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
     Json(body): Json<DeviceStartBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Response {
     let label = body.label.trim().to_string();
     if label.is_empty() || label.len() > 128 {
-        return Err((StatusCode::BAD_REQUEST, "label must be 1..=128 chars".into()));
+        return crate::password_auth::json_err(
+            StatusCode::BAD_REQUEST,
+            "label must be 1..=128 chars",
+        );
     }
     let ttl = body
         .expires_in
@@ -500,6 +611,8 @@ pub(super) async fn device_start(
         .clamp(1, MAX_DEVICE_TTL_SECS);
     let now = now_secs();
     let expires_at = now.saturating_add(ttl);
+    let peer_ip = crate::lan_access::peer_ip(&extensions);
+    let client_key = crate::password_auth::client_rate_limit_key(&headers, peer_ip);
 
     // Anti-phishing guard (H5): unauthenticated requesters cannot request `human` or `relay` scope
     // or choose `principal_id`. Cap requested scope at `agent`; only a human approver
@@ -509,10 +622,28 @@ pub(super) async fn device_start(
         other => other,
     };
 
+    let mut inner = match lock_inner(&state) {
+        Ok(guard) => guard,
+        Err((status, msg)) => return crate::password_auth::json_err(status, msg),
+    };
+    if let Err((retry_after, msg)) = admit_device_start(&mut inner, &client_key, now) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(serde_json::json!({
+                "error": msg,
+                "retry_after": retry_after,
+            })),
+        )
+            .into_response();
+    }
+
     let device_code = generate_device_code();
     let user_code = generate_user_code();
 
     let record = DeviceAuthRecord {
+        user_code: user_code.clone(),
+        client_key,
         requested_scope,
         label,
         created_at: now,
@@ -521,26 +652,22 @@ pub(super) async fn device_start(
         plaintext_token: None,
     };
 
-    let mut inner = lock_inner(&state)?;
-    sweep_expired_devices(&mut inner, now);
-    if inner.device_by_code.len() >= MAX_PENDING_DEVICE_SESSIONS {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many pending device login sessions".into(),
-        ));
-    }
     inner
         .device_code_by_user
         .insert(user_code.clone(), device_code.clone());
     inner.device_by_code.insert(device_code.clone(), record);
 
-    Ok(Json(serde_json::json!({
-        "device_code": device_code,
-        "user_code": user_code,
-        "scope": requested_scope,
-        "expires_in": ttl,
-        "expires_at": expires_at,
-    })))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "device_code": device_code,
+            "user_code": user_code,
+            "scope": requested_scope,
+            "expires_in": ttl,
+            "expires_at": expires_at,
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /api/auth/devices` (human-only): list pending unexpired device-code requests without exposing `device_code`.
@@ -810,29 +937,55 @@ pub(super) async fn device_deny(
     })))
 }
 
-pub(super) async fn device_poll(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<DevicePollBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let now = now_secs();
-    let mut inner = lock_inner(&state)?;
-    let rec = inner
-        .device_by_code
-        .get_mut(body.device_code.trim())
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device_code".into()))?;
+/// Poll a device-code session at `now`, expiring and scrubbing any record past `rec.expires_at`
+/// (including `Approved` sessions) before any bearer token can be returned.
+pub(super) fn poll_device_session(
+    inner: &mut FederationInner,
+    raw_code: &str,
+    now: u64,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let code = raw_code.trim();
+    let is_expired = {
+        let rec = inner
+            .device_by_code
+            .get_mut(code)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device_code".into()))?;
+        let past_expiry = now >= rec.expires_at
+            || matches!(rec.state, DeviceAuthState::Pending { expires_at } if now >= expires_at);
+        if past_expiry {
+            rec.plaintext_token = None;
+            if let Ok(expired) = transition_device_auth(&rec.state, DeviceAuthCommand::Expire, now)
+            {
+                rec.state = expired;
+            }
+            true
+        } else {
+            false
+        }
+    };
 
-    if let DeviceAuthState::Pending { expires_at } = rec.state
-        && now >= expires_at
-        && let Ok(expired) = transition_device_auth(&rec.state, DeviceAuthCommand::Expire, now)
-    {
-        rec.state = expired;
+    if is_expired {
+        if let Some(removed) = inner.device_by_code.remove(code) {
+            if !removed.user_code.is_empty() {
+                inner.device_code_by_user.remove(&removed.user_code);
+            } else {
+                inner
+                    .device_code_by_user
+                    .retain(|_, dev_code| dev_code != code);
+            }
+        }
+        return Ok(serde_json::json!({ "status": "expired" }));
     }
 
+    let rec = inner
+        .device_by_code
+        .get_mut(code)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown device_code".into()))?;
     match &rec.state {
-        DeviceAuthState::Pending { expires_at } => Ok(Json(serde_json::json!({
+        DeviceAuthState::Pending { expires_at } => Ok(serde_json::json!({
             "status": "pending",
             "expires_at": expires_at,
-        }))),
+        })),
         DeviceAuthState::Approved { token_id, scope } => {
             // One-time atomic consume: subsequent polls never see the plaintext token.
             let one_time_token = rec.plaintext_token.take();
@@ -846,11 +999,20 @@ pub(super) async fn device_poll(
             if let Some(tok) = one_time_token {
                 resp["token"] = serde_json::Value::String(tok);
             }
-            Ok(Json(resp))
+            Ok(resp)
         }
-        DeviceAuthState::Denied => Ok(Json(serde_json::json!({ "status": "denied" }))),
-        DeviceAuthState::Expired => Ok(Json(serde_json::json!({ "status": "expired" }))),
+        DeviceAuthState::Denied => Ok(serde_json::json!({ "status": "denied" })),
+        DeviceAuthState::Expired => Ok(serde_json::json!({ "status": "expired" })),
     }
+}
+
+pub(super) async fn device_poll(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<DevicePollBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let now = now_secs();
+    let mut inner = lock_inner(&state)?;
+    poll_device_session(&mut inner, &body.device_code, now).map(Json)
 }
 
 pub(super) async fn create_token(

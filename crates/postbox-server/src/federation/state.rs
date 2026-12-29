@@ -182,6 +182,7 @@ pub const MAX_PENDING_REMOTE_REPLIES: usize = 2048;
 pub(super) struct FederationInner {
     pub(super) device_by_code: HashMap<String, DeviceAuthRecord>,
     pub(super) device_code_by_user: HashMap<String, String>,
+    pub(super) device_start_attempts: HashMap<String, VecDeque<u64>>,
     pub(super) kept_threads: HashSet<String>,
     pub(super) peers: HashMap<String, FederatedPeerRecord>,
     pub(super) inboxes: HashMap<String, VecDeque<RelayMessage>>,
@@ -194,6 +195,7 @@ impl FederationInner {
         Self {
             device_by_code: HashMap::new(),
             device_code_by_user: HashMap::new(),
+            device_start_attempts: HashMap::new(),
             kept_threads: HashSet::new(),
             peers: HashMap::new(),
             inboxes: HashMap::new(),

@@ -3,7 +3,7 @@
 An agent ask opens a directed wait edge from the asker to the target. A cycle can block all peers in the ring.
 A reply, cancellation, route removal, or failure must remove one edge and notify the correct waiter.
 
-At `78dca3d`, eleven of the twelve safety invariants hold on the live implementation.
+At `38a1620`, eleven of the twelve safety invariants hold on the live implementation.
 Fixes for F2, F3, F4, and F5 are active in the server and covered by regression mutants.
 Only F1 stays an open policy variant because existing integration tests expect asks to unknown local peers to queue.
 
@@ -31,7 +31,7 @@ Each mutant starts from `at-sync`, `at-sync-return-success`, or `strict-unknown-
 | `targetRouting` | Known routes select the correct transport. Inbound replies use a separate return route. Strict mode rejects unknown targets. | `local-remote`, `stuck-forward` |
 | `checkBeforeWait` | Admission to a stale or offline target exposes no temporary wait edge. | `late-presence` |
 
-## Open policy variant at `78dca3d`
+## Open policy variant at `38a1620`
 
 Source references start at `crates/postbox-server/src/` unless specified.
 The [API guide](../../docs/API.md) allows unregistered local targets to queue.
@@ -42,13 +42,13 @@ The [API guide](../../docs/API.md) allows unregistered local targets to queue.
 2. Send an ask from `a` to `b@node` with `wait: false`.
 
 `unknown_target_at_sync` gets HTTP 202, a pending record, and one edge.
-`federation/state.rs:241-284` and `federation/relay.rs:167-184,622-648` resolve the address to `Unknown`.
+`federation/state.rs:243-286` and `federation/relay.rs:167-184,622-648` resolve the address to `Unknown`.
 `federation/peers.rs:253-288` queues the message locally. Existing integration tests rely on this queuing rule.
 
 The `at-sync-f1-unknown-target` check records this violation of `targetRouting`.
 The `strict-unknown-policy` variant sets `REJECT_UNKNOWN = true` and passes all twelve invariants.
 
-## Fixed protocol guarantees at `78dca3d`
+## Fixed protocol guarantees at `38a1620`
 
 - **F2 (Removed remote routes):** `federation/peers.rs:1584-1646` removes the route and calls `fail_pending_asks_for_target` (`liveness.rs:664-730`) under `federation.inner`. Pending asks for that address fail immediately with `PeerOffline`, emit `AskFailed`, and drop their edges. Asks to unregistered local peers stay pending.
 - **F3 (Retained terminal IDs):** `liveness.rs:362-364` rejects any `ask_id` already present in `inner.asks`, whether pending or terminal. Retained records stay immutable and `terminal_order` keeps one entry per retained ID.
@@ -91,7 +91,7 @@ It excludes cross-hub cycles, restart recovery, watcher grace, inbound route exp
 
 ## Verification record
 
-At `78dca3d`, the manifest defines 29 checks. Four checks pass across all reachable states, one records F1, and 24 mutants break their target invariant.
+At `38a1620`, the manifest defines 29 checks. Four checks pass across all reachable states, one records F1, and 24 mutants break their target invariant.
 
 | TLC variant | Requirement | Distinct states | Depth |
 |---|---|---:|---:|

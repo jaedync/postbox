@@ -713,10 +713,11 @@ pub(super) fn parse_peer_identity(
     Ok((format!("{valid_n}@{valid_m}"), valid_n, valid_m))
 }
 
-pub(super) async fn validate_endpoint_with(
-    endpoint: &str,
-    allow_local: bool,
-) -> Result<String, (StatusCode, String)> {
+pub(super) const ENDPOINT_DNS_LOOKUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Normalize and validate federation endpoint URL syntax without performing DNS lookups.
+pub(super) fn normalize_endpoint_syntax(endpoint: &str) -> Result<String, (StatusCode, String)> {
     let trimmed = endpoint.trim().trim_end_matches('/');
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err((
@@ -731,7 +732,51 @@ pub(super) async fn validate_endpoint_with(
     {
         return Err((StatusCode::BAD_REQUEST, "endpoint URL is invalid".into()));
     }
-    let (host, port) = parse_endpoint_host_port(trimmed)?;
+    let _ = parse_endpoint_host_port(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+/// Validate a caller-supplied `reply_endpoint` without triggering outbound DNS lookups or
+/// host/IP oracle errors for unregistered endpoints when a registered peer match is required.
+pub(super) async fn validate_reply_endpoint(
+    state: &AppState,
+    endpoint: &str,
+    relay_machine: Option<&str>,
+) -> Result<String, (StatusCode, String)> {
+    let normalized = normalize_endpoint_syntax(endpoint)?;
+    let allow_local = state.federation.allows_local_federation();
+    if !allow_local || relay_machine.is_some() {
+        let registered = {
+            let inner = lock_inner(state)?;
+            inner.peers.values().any(|p| {
+                p.endpoint.as_deref() == Some(normalized.as_str())
+                    && relay_machine.is_none_or(|m| p.machine == m)
+            })
+        };
+        if !registered {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "reply_endpoint must match a registered peer endpoint".into(),
+            ));
+        }
+    }
+    validate_endpoint_with(&normalized, allow_local).await
+}
+
+pub(super) async fn validate_endpoint_with(
+    endpoint: &str,
+    allow_local: bool,
+) -> Result<String, (StatusCode, String)> {
+    validate_endpoint_with_timeout(endpoint, allow_local, ENDPOINT_DNS_LOOKUP_TIMEOUT).await
+}
+
+pub(super) async fn validate_endpoint_with_timeout(
+    endpoint: &str,
+    allow_local: bool,
+    dns_timeout: std::time::Duration,
+) -> Result<String, (StatusCode, String)> {
+    let trimmed = normalize_endpoint_syntax(endpoint)?;
+    let (host, port) = parse_endpoint_host_port(&trimmed)?;
     if trimmed.starts_with("http://") {
         if !allow_local {
             return Err((
@@ -762,15 +807,22 @@ pub(super) async fn validate_endpoint_with(
                 ));
             }
         } else {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(|_| {
-                    (
-                        StatusCode::FORBIDDEN,
-                        "endpoint hostname could not be resolved".into(),
-                    )
-                })?
-                .collect();
+            let addrs: Vec<SocketAddr> =
+                tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host.as_str(), port)))
+                    .await
+                    .map_err(|_| {
+                        (
+                            StatusCode::FORBIDDEN,
+                            "endpoint hostname DNS lookup timed out".into(),
+                        )
+                    })?
+                    .map_err(|_| {
+                        (
+                            StatusCode::FORBIDDEN,
+                            "endpoint hostname could not be resolved".into(),
+                        )
+                    })?
+                    .collect();
             if addrs.is_empty() {
                 return Err((
                     StatusCode::FORBIDDEN,
@@ -787,12 +839,21 @@ pub(super) async fn validate_endpoint_with(
             }
         }
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed)
 }
 
 pub(super) async fn ensure_outbound_host_allowed_with(
     endpoint: &str,
     allow_local: bool,
+) -> Result<Vec<SocketAddr>, (StatusCode, String)> {
+    ensure_outbound_host_allowed_with_timeout(endpoint, allow_local, ENDPOINT_DNS_LOOKUP_TIMEOUT)
+        .await
+}
+
+pub(super) async fn ensure_outbound_host_allowed_with_timeout(
+    endpoint: &str,
+    allow_local: bool,
+    dns_timeout: std::time::Duration,
 ) -> Result<Vec<SocketAddr>, (StatusCode, String)> {
     let is_plain_http = endpoint.starts_with("http://");
     let (host, port) = parse_endpoint_host_port(endpoint)?;
@@ -826,15 +887,22 @@ pub(super) async fn ensure_outbound_host_allowed_with(
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::BAD_GATEWAY,
-                "remote federation host DNS lookup failed".into(),
-            )
-        })?
-        .collect();
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host.as_str(), port)))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "remote federation host DNS lookup timed out".into(),
+                )
+            })?
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "remote federation host DNS lookup failed".into(),
+                )
+            })?
+            .collect();
     if addrs.is_empty() {
         return Err((
             StatusCode::BAD_GATEWAY,
