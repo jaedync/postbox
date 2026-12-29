@@ -1,0 +1,186 @@
+// The box at the bottom of a conversation. It always says which agent gets the text, before the reader sends it.
+
+import { recipientFor } from './channel-model.js';
+import { ART, button, face } from './channel-parts.js';
+import { openMenu } from './overlay.js';
+import { el, icon } from './viewers.js';
+
+const MAX_ROWS_PX = 220;
+const MAX_NAMES = 6;
+const finePointer = () => globalThis.matchMedia?.('(pointer: fine)').matches ?? true;
+
+/** Editing -> Sending -> Editing. A failed send keeps the text. */
+export function transitionComposer(state, event) {
+  if (state === 'Editing' && event === 'send') return 'Sending';
+  if (state === 'Sending' && (event === 'sent' || event === 'failed')) return 'Editing';
+  return state;
+}
+
+/** The name that the writer types now: the text between the last @ and the caret. */
+export function nameAtCaret(text, caret) {
+  const found = /(?:^|[\s(])@([\w.-]*)$/.exec(text.slice(0, caret));
+  return found ? { query: found[1].toLowerCase(), start: caret - found[1].length } : null;
+}
+
+export function matchingAgents(agents, query, near = () => false) {
+  const points = (agent) => (agent.handle.toLowerCase().startsWith(query) ? 4 : 0) + (agent.listening ? 2 : 0) + (near(agent) ? 3 : 0);
+  return agents.filter((agent) => agent.handle.toLowerCase().includes(query)).sort((a, b) => points(b) - points(a) || a.handle.localeCompare(b.handle)).slice(0, MAX_NAMES);
+}
+
+export function recipientText(to) {
+  switch (to.tag) {
+    case 'Agent': return { lead: 'Goes to', name: to.handle };
+    case 'Away': return { lead: 'Not listening:', name: to.handle };
+    default: return { lead: 'Wakes nobody', name: null };
+  }
+}
+
+/**
+ * `context()` gives { agents, thread, lead, near }. `drafts` keeps the text and the choice for each conversation,
+ * so a switch of channel loses nothing.
+ */
+export function createComposer({ id, placeholder, drafts, context, send, onError }) {
+  const draft = drafts.get(id) ?? { text: '', chosen: null };
+  drafts.set(id, draft);
+  let state = 'Editing';
+  let names = { items: [], at: 0, start: 0 };
+
+  const input = el('textarea', 'composer-input');
+  input.rows = 1;
+  input.value = draft.text;
+  input.placeholder = placeholder;
+  input.setAttribute('aria-label', placeholder);
+  const list = el('div', 'name-list');
+  list.hidden = true;
+  list.setAttribute('role', 'listbox');
+  const target = button('goes-to', 'Who gets this', chooseTarget, el('span'));
+  const submit = button('btn btn-primary composer-send', 'Send', () => void run(), icon(...ART.send));
+  const node = el('div', 'composer', list, el('div', 'composer-box', input, el('div', 'composer-foot', target, submit)));
+
+  const recipient = () => recipientFor({ text: input.value, chosen: draft.chosen, ...context() });
+
+  function grow() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, MAX_ROWS_PX) + 'px';
+  }
+
+  function sync() {
+    const to = recipient();
+    const { lead, name } = recipientText(to);
+    target.replaceChildren(...[to.tag === 'Agent' ? face({ handle: to.handle, via: 'agent' }, 18) : icon(...ART.bell), el('span', 'goes-lead', lead), name ? el('strong', null, name) : null].filter(Boolean));
+    target.dataset.to = to.tag;
+    target.title = to.tag === 'Agent' ? `${to.handle}: ${to.why}` : to.tag === 'Away' ? 'It can read the post later. Choose an agent that listens to get an answer now.' : 'The post stays in the channel. Name an agent with @ to wake it.';
+    submit.disabled = state === 'Sending' || !input.value.trim();
+    node.classList.toggle('is-sending', state === 'Sending');
+  }
+
+  function chooseTarget() {
+    const { agents, near } = context();
+    const items = matchingAgents(agents.filter((agent) => agent.listening), '', near).map((agent) => ({ label: agent.handle, note: agent.state === 'Working' ? 'works' : '', checked: recipient().handle === agent.handle, icon: face(agent, 22), run: () => choose(agent.handle) }));
+    openMenu(target, [items, [{ label: 'Wake nobody', icon: icon(...ART.bell), checked: recipient().tag === 'Nobody', run: () => choose('nobody') }]], { label: 'Who gets this', align: 'start' });
+  }
+
+  function choose(handle) {
+    draft.chosen = handle;
+    sync();
+    input.focus();
+  }
+
+  function closeNames() {
+    names = { items: [], at: 0, start: 0 };
+    list.hidden = true;
+    list.replaceChildren();
+  }
+
+  function showNames() {
+    const typed = nameAtCaret(input.value, input.selectionStart);
+    if (!typed) return closeNames();
+    const { agents, near } = context();
+    const items = matchingAgents(agents, typed.query, near);
+    if (!items.length) return closeNames();
+    names = { items, at: 0, start: typed.start };
+    list.hidden = false;
+    paintNames();
+    return undefined;
+  }
+
+  function paintNames() {
+    list.replaceChildren(...names.items.map((agent, at) => {
+      const row = button('name-row', agent.handle, () => take(agent), face(agent, 24), el('span', 'name-handle', agent.handle), el('span', 'name-note', agent.listening ? agent.note ?? '' : 'does not listen'));
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(at === names.at));
+      row.tabIndex = -1;
+      // The keyboard of a phone closes when the text field loses the focus.
+      row.addEventListener('pointerdown', (event) => event.preventDefault());
+      return row;
+    }));
+  }
+
+  function take(agent) {
+    const caret = input.selectionStart;
+    input.setRangeText(agent.handle + ' ', names.start, caret, 'end');
+    closeNames();
+    changed();
+    input.focus();
+  }
+
+  function changed() {
+    draft.text = input.value;
+    grow();
+    sync();
+  }
+
+  async function run() {
+    const text = input.value.trim();
+    const next = transitionComposer(state, 'send');
+    if (next === state || !text) return;
+    const to = recipient();
+    state = next;
+    sync();
+    try {
+      await send(text, to);
+      state = transitionComposer(state, 'sent');
+      if (input.value.trim() === text) input.value = '';
+      draft.chosen = null;
+      changed();
+    } catch (error) {
+      state = transitionComposer(state, 'failed');
+      sync();
+      onError(error);
+    }
+  }
+
+  input.addEventListener('input', () => { changed(); showNames(); });
+  input.addEventListener('click', showNames);
+  input.addEventListener('blur', () => setTimeout(closeNames, 150));
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (names.items.length) {
+      const move = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (move) {
+        event.preventDefault();
+        names.at = (names.at + move + names.items.length) % names.items.length;
+        return paintNames();
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') { event.preventDefault(); return take(names.items[names.at]); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); return closeNames(); }
+    }
+    // Enter sends with a real keyboard. On a touch keyboard it makes a new line, and the button sends.
+    if (event.key === 'Enter' && !event.shiftKey && !event.repeat && (finePointer() || event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      void run();
+    }
+    return undefined;
+  });
+  sync();
+  return {
+    id, node, sync, grow,
+    focus: () => input.focus(),
+    /** Starts a post to one agent, from its row in a list. */
+    address(handle) {
+      if (!input.value.includes('@' + handle)) input.value = `@${handle} ${input.value}`;
+      changed();
+      input.focus();
+    },
+  };
+}

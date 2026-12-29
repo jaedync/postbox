@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  homesOf, talkOf,
+  ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
+  recipientFor, replyCount, repliesOf, splitPost, switchTargets, talkSummary, threadRows, titleFrom,
+} from '../src/channel-model.js';
+
+const NOW = 1_800_000_000;
+const owner = { handle: 'owner', via: 'human' };
+const bot = (handle) => ({ handle, via: 'agent' });
+const thread = (id, more = {}) => ({ id, title: id, created_at: NOW - 100, updated_at: NOW - 100, message_count: 1, contributors: [bot('builder')], record: { state: { phase: 'waiting_agent' } }, ...more });
+const form = (id, more = {}) => thread(id, { artifact_id: 'a-' + id, artifact_kind: 'form', message_count: 0, record: { state: { phase: 'inbox' }, approval: { pending: true } }, ...more });
+const directory = (placements = {}, more = {}) => ({ channels: [{ name: 'infra', purpose: '', state: 'open', created_at: NOW }, { name: 'postbox', purpose: 'The hub', lead: 'builder', state: 'open', created_at: NOW }], placements, work: [], views: [], ...more });
+
+test('only a thing that the reader must answer has the level Needs', () => {
+  const level = (item, seenAt = NOW) => attentionOf(item, owner, seenAt);
+  assert.equal(level(form('f')), ATTENTION.needs);
+  assert.equal(level(thread('t')), ATTENTION.seen);
+  assert.equal(level(thread('t'), NOW - 200), ATTENTION.news);
+  assert.equal(level(thread('t', { contributors: [owner] }), NOW - 200), ATTENTION.seen, 'my own post is not new to me');
+  assert.equal(level(thread('t', { unread_for_human: true })), ATTENTION.seen, 'I saw its channel');
+  const agents = thread('t', { unread_for_human: true, message_count: 9 });
+  assert.equal(level(agents), ATTENTION.quiet);
+  assert.equal(level({ ...agents, contributors: [bot('builder'), owner] }), ATTENTION.news);
+  assert.equal(level({ ...agents, last_message_preview: 'Ready. @owner can you look?' }), ATTENTION.needs);
+  assert.equal(level({ ...agents, record: { state: { phase: 'settled' } } }), ATTENTION.seen);
+});
+
+test('a channel is bold for news, has a number for requests, and a mute keeps the number', () => {
+  const threads = [form('f'), thread('n', { created_at: NOW - 10 }), thread('q', { unread_for_human: true, message_count: 9 })];
+  const views = [{ channel: 'postbox', seen_at: NOW - 50, muted: false }];
+  const place = directory({ f: 'postbox', n: 'postbox', q: 'infra' }, { views });
+  const [infra, postbox] = channelRows({ directory: place, threads, viewer: owner, now: NOW });
+  assert.deepEqual([infra.name, infra.needs, infra.news], ['infra', 0, false]);
+  assert.deepEqual([postbox.name, postbox.needs, postbox.news], ['postbox', 1, true]);
+  const mute = { ...place, views: [{ ...views[0], muted: true }] };
+  const muted = channelRows({ directory: mute, threads, viewer: owner, now: NOW })[1];
+  assert.deepEqual([muted.needs, muted.news], [1, false]);
+});
+
+test('a thread without a channel is in general, and general stays away while it is empty', () => {
+  const names = (threads, placements) => channelRows({ directory: directory(placements), threads, viewer: owner, now: NOW }).map((row) => row.name);
+  assert.deepEqual(names([thread('t')], {}), [GENERAL, 'infra', 'postbox']);
+  assert.deepEqual(names([thread('t')], { t: 'infra' }), ['infra', 'postbox']);
+});
+
+test('names in a text count once, and an address or a mail is not a name', () => {
+  assert.deepEqual(mentionsIn('@Builder and @builder. Ask @w2-pb5-pi, not me@host or a/@b'), ['builder', 'w2-pb5-pi']);
+});
+
+test('the first message of a text thread is the post, and a file has only replies', () => {
+  const messages = [{ id: '1', author_handle: 'owner', via: 'human' }, { id: '2', author_handle: 'builder', via: 'agent' }];
+  assert.deepEqual(authorOf(thread('t'), messages), owner);
+  assert.equal(repliesOf(thread('t'), messages).length, 1);
+  assert.equal(replyCount(thread('t', { message_count: 2 })), 1);
+  assert.equal(replyCount(form('f', { message_count: 2 })), 2);
+  assert.equal(repliesOf(form('f'), messages).length, 2);
+});
+
+test('the first line of a post is its title and shows once', () => {
+  const long = 'Please check the web socket path of the hub and tell me why it closes after ten minutes of quiet';
+  const title = titleFrom(long);
+  assert.ok(title.length <= 80 && title.endsWith('…'));
+  assert.deepEqual(splitPost(title, long), { title: null, body: long });
+  assert.deepEqual(splitPost('Daily digest', 'All is well'), { title: 'Daily digest', body: 'All is well' });
+});
+
+test('all agent talk between two posts is one line', () => {
+  const say = (id, at, from = 'a', to = 'b') => ({ id, at, from_handle: from, to_handle: to });
+  const posts = [thread('one', { created_at: NOW - 50 }), thread('two', { created_at: NOW - 10 })];
+  const rows = channelTimeline({ threads: posts, talk: [say('x', NOW - 40), say('y', NOW - 30, 'a', 'c'), say('z', NOW - 5)], firstNew: 'two' });
+  assert.deepEqual(rows.map((row) => row.type), ['day', 'post', 'talk', 'new', 'post', 'talk']);
+  assert.deepEqual(talkSummary(rows[2].items), { names: ['a', 'b', 'c'], messages: 2, from: NOW - 40, to: NOW - 30 });
+});
+
+test('notices that differ only in their numbers take one place, and a post with a person or a file never does', () => {
+  const notice = (id, title, at, more = {}) => thread(id, { title, created_at: NOW - at, contributors: [bot('watcher')], ...more });
+  const posts = [notice('n1', 'PR #543 unreviewed (4.1 h)', 400), notice('n2', 'PR #544 unreviewed (5.8 h)', 300), thread('talk', { created_at: NOW - 200 }),
+    notice('n3', 'PR #543 unreviewed (9.3 h)', 100), notice('n4', 'PR #545 unreviewed (6 h)', 90, { contributors: [bot('watcher'), owner] }), notice('n5', 'PR #546 unreviewed (1 h)', 80, { artifact_id: 'a' })];
+  const rows = channelTimeline({ threads: posts, firstNew: 'n2' });
+  assert.deepEqual(rows.map((row) => row.key), ['day-' + new Date(NOW * 1000).toDateString(), 'new', 'talk', 'n3', 'n4', 'n5'].sort((a, b) => rows.findIndex((row) => row.key === a) - rows.findIndex((row) => row.key === b)));
+  assert.deepEqual(rows.find((row) => row.key === 'n3').earlier.map((item) => item.id), ['n2', 'n1']);
+  assert.equal(rows.find((row) => row.key === 'talk').earlier.length, 0);
+  assert.ok(rows.findIndex((row) => row.type === 'new') < rows.findIndex((row) => row.key === 'talk'), 'the line for new posts stays where the first new post was');
+});
+
+test('progress has steps, a percentage or only a note', () => {
+  assert.deepEqual(parseProgress('4/9 Run the checks'), { done: 4, total: 9, note: 'Run the checks' });
+  assert.deepEqual(parseProgress('40%: Build'), { done: 40, total: 100, note: 'Build' });
+  assert.deepEqual(parseProgress('9/4 odd'), { done: null, total: null, note: '9/4 odd' });
+});
+
+const post = (id, author, more = {}) => ({ id, author_handle: author, via: author === 'owner' ? 'human' : 'agent', kind: 'comment', body: id, created_at: NOW + Number(id) * 1000, ...more });
+
+test('a new update replaces the last one, and a post of the same agent ends it', () => {
+  const steps = [post('1', 'a', { kind: 'progress' }), post('2', 'a', { kind: 'progress' }), post('3', 'b')];
+  assert.deepEqual(threadRows(steps).map((row) => [row.type, row.key]), [['progress', '2'], ['post', '3']]);
+  assert.deepEqual(threadRows([...steps, post('4', 'a')]).map((row) => row.key), ['3', '4']);
+});
+
+test('a long run of agent posts keeps its first and newest ones, and never hides a call to the reader', () => {
+  const run = [1, 2, 3, 4, 5, 6].map((n) => post(String(n), 'a'));
+  const folded = threadRows([post('0', 'owner'), ...run]);
+  assert.deepEqual(folded.map((row) => row.key), ['0', '1', 'fold-2', '5', '6']);
+  assert.equal(folded[2].messages.length, 3);
+  run[2] = post('3', 'a', { body: '@owner please choose' });
+  assert.ok(threadRows(run, { viewer: owner }).some((row) => row.key === '3'));
+  assert.ok(threadRows(run, { viewer: owner }).every((row) => row.type === 'post'));
+});
+
+test('an agent that reported work and then sent nothing is silent', () => {
+  const peer = { handle: 'a', status: 'online', last_activity_at: NOW - 4000 };
+  assert.equal(agentStateOf(peer, { state: 'working', at: NOW - 60 }, NOW), 'Working');
+  assert.equal(agentStateOf(peer, { state: 'working', at: NOW - 3600 }, NOW), 'Silent');
+  assert.equal(agentStateOf(peer, { state: 'idle', at: NOW - 60 }, NOW), 'Idle');
+  assert.equal(agentStateOf({ ...peer, status: 'offline' }, null, NOW), 'Offline');
+});
+
+test('an agent is in the channel that it reports, or else in the one of its newest post', () => {
+  const peers = ['a', 'b', 'c'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
+  const place = directory({ t: 'infra' }, { work: [{ handle: 'a', state: 'working', at: NOW, since: NOW - 60, channel: 'postbox' }] });
+  const rows = agentRows({ peers, directory: place, threads: [thread('t', { contributors: [bot('a'), bot('b')] })], now: NOW });
+  assert.deepEqual(rows.map((row) => [row.handle, row.state, row.channel]), [['a', 'Working', 'postbox'], ['b', 'Idle', 'infra'], ['c', 'Idle', null]]);
+});
+
+test('talk goes to the channel of the end with fewer partners, so one coordinator does not pull all of it', () => {
+  const place = directory({ x: 'infra', y: 'postbox', z: 'infra' });
+  const homes = homesOf({ directory: place, threads: [thread('x', { contributors: [bot('boss')] }), thread('y', { contributors: [bot('b')] })] });
+  const say = (id, to) => ({ id, at: NOW, from_handle: 'boss', to_handle: to });
+  const talk = [say('1', 'b'), say('2', 'nohome')];
+  assert.deepEqual(talkOf(talk, homes, 'postbox').map((item) => item.id), ['1']);
+  assert.deepEqual(talkOf(talk, homes, 'infra').map((item) => item.id), ['2']);
+  assert.equal(homesOf({ directory: { ...place, work: [{ handle: 'b', channel: 'infra' }] }, threads: [] }).get('b'), 'infra');
+});
+
+const agents = ['builder', 'reviewer', 'late'].map((handle) => ({ handle, address: handle + '@m', listening: handle !== 'late' }));
+
+test('one agent gets a post: the named one, the worker, the one that asked, the newest writer, the lead', () => {
+  const to = (more) => { const found = recipientFor({ agents, ...more }); return [found.tag, found.handle]; };
+  assert.deepEqual(to({ text: 'Hi @reviewer', lead: 'builder' }), ['Agent', 'reviewer']);
+  assert.deepEqual(to({ text: 'Hi @late', lead: 'builder' }), ['Away', 'late']);
+  assert.deepEqual(to({ thread: thread('t', { owner_handle: 'reviewer' }) }), ['Agent', 'reviewer']);
+  assert.deepEqual(to({ thread: form('f', { artifact_author: bot('reviewer') }) }), ['Agent', 'reviewer']);
+  assert.deepEqual(to({ thread: thread('t', { contributors: [bot('late'), bot('reviewer')] }) }), ['Agent', 'reviewer']);
+  assert.deepEqual(to({ lead: 'builder' }), ['Agent', 'builder']);
+  assert.deepEqual(to({ lead: 'builder', chosen: 'nobody' }), ['Nobody', undefined]);
+  assert.deepEqual(to({}), ['Nobody', undefined]);
+});
+
+test('quick switch puts channels first and takes # and @', () => {
+  const data = { channels: [{ name: 'postbox' }, { name: 'infra' }], agents: [{ handle: 'postbox-review', state: 'Idle' }], threads: [thread('postbox release')], directory: directory() };
+  assert.deepEqual(switchTargets('post', data).map((item) => item.type), ['channel', 'agent', 'thread']);
+  assert.deepEqual(switchTargets('@post', data).map((item) => item.type), ['agent']);
+  assert.deepEqual(switchTargets('#', data).map((item) => item.name), ['infra', 'postbox']);
+  assert.deepEqual(switchTargets('(', data), []);
+});

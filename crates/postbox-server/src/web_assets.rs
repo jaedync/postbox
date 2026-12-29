@@ -21,11 +21,13 @@ pub const UI_VERSION_HEADER: HeaderName = HeaderName::from_static("x-postbox-ui-
 const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const CHANNELS_HTML: &str = include_str!("../../../web/channels.html");
 const WORKSPACE_CSP: &str = include_str!("../../../web/workspace.csp");
 const LANDING_HTML: &str = include_str!("../../../web/landing.html");
 const FIRST_PAINT_JS: &str = include_str!("../../../web/first-paint.js");
 const STYLES_CSS: &str = include_str!("../../../web/styles.css");
 const AGENTS_CSS: &str = include_str!("../../../web/agents.css");
+const CHANNELS_CSS: &str = include_str!("../../../web/channels.css");
 const MANIFEST_JSON: &str = include_str!("../../../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../../../web/icon.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("../../../web/favicon.ico");
@@ -52,6 +54,15 @@ const MODULES: &[(&str, &str)] = modules![
     "avatars.js",
     "calm-pick.js",
     "calm.js",
+    "channel-composer.js",
+    "channel-data.js",
+    "channel-file.js",
+    "channel-model.js",
+    "channel-parts.js",
+    "channel-route.js",
+    "channel-switcher.js",
+    "channel-views.js",
+    "channels.js",
     "decisions.js",
     "demo-library.js",
     "diff.js",
@@ -97,7 +108,7 @@ pub fn ui_version() -> &'static str {
     static UI_VER: OnceLock<String> = OnceLock::new();
     UI_VER.get_or_init(|| {
         let mut combined = Vec::with_capacity(2 * 1024 * 1024);
-        let pages = [INDEX_HTML, WORKSPACE_CSP, LANDING_HTML, FIRST_PAINT_JS, STYLES_CSS, AGENTS_CSS, SW_JS];
+        let pages = [INDEX_HTML, WORKSPACE_CSP, LANDING_HTML, FIRST_PAINT_JS, STYLES_CSS, AGENTS_CSS, SW_JS, CHANNELS_HTML, CHANNELS_CSS];
         let files = pages.iter().map(|text| text.as_bytes());
         let files = files.chain(MODULES.iter().map(|(_, script)| script.as_bytes()));
         for file in files.chain(FONTS.iter().map(|(_, font)| *font)) {
@@ -124,13 +135,18 @@ fn with_first_paint(html: &str) -> String {
 
 fn rendered_index_html() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
-    RENDERED.get_or_init(|| {
-        let page = with_first_paint(INDEX_HTML).replace(UI_VERSION_PLACEHOLDER, ui_version());
-        ["src/", "fonts/", "styles.css", "agents.css"]
-            .iter()
-            .fold(page, |page, path| {
-                page.replace(&format!("\"./{path}"), &format!("\"./ui/{}/{path}", ui_version()))
-            })
+    RENDERED.get_or_init(|| rendered_document(INDEX_HTML))
+}
+
+fn rendered_channels_html() -> &'static str {
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    RENDERED.get_or_init(|| rendered_document(CHANNELS_HTML))
+}
+
+fn rendered_document(html: &str) -> String {
+    let page = with_first_paint(html).replace(UI_VERSION_PLACEHOLDER, ui_version());
+    ["src/", "fonts/", "styles.css", "agents.css", "channels.css"].iter().fold(page, |page, path| {
+        page.replace(&format!("\"./{path}"), &format!("\"./ui/{}/{path}", ui_version()))
     })
 }
 
@@ -286,6 +302,24 @@ async fn index_html(
     resp
 }
 
+/// Channels show the threads of Mail in a second page, so Mail stays as it is. A browser without a session
+/// gets the sign-in page, which loads this address again after the sign-in.
+async fn channels_html(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if !may_open_workspace(&state, &headers, &extensions) {
+        return landing_html_response();
+    }
+    let mut resp = static_response(rendered_channels_html(), "text/html; charset=utf-8");
+    apply_private_auth_cache_headers(&mut resp, "no-store");
+    resp.headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, workspace_csp().clone());
+    attach_ui_version_header(&mut resp);
+    resp
+}
+
 /// The files of this release. WebKit can run a script that it holds in memory without a question to
 /// the hub, also after a reload. With the release in each address, `app.js` of an earlier release
 /// cannot run with the other scripts of this one.
@@ -319,7 +353,7 @@ fn compressed_body(path: &str, body: &'static [u8]) -> Option<&'static [u8]> {
     static FILES: OnceLock<HashMap<String, OnceLock<Vec<u8>>>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
         let scripts = MODULES.iter().map(|(name, _)| format!("src/{name}"));
-        let styles = ["styles.css", "agents.css"].map(String::from);
+        let styles = ["styles.css", "agents.css", "channels.css"].map(String::from);
         scripts.chain(styles).map(|name| (name, OnceLock::new())).collect()
     });
     let file = files.get(path)?.get_or_init(|| {
@@ -350,6 +384,7 @@ fn release_body(path: &str) -> Option<(&'static [u8], &'static str)> {
     match path {
         "styles.css" => return Some((STYLES_CSS.as_bytes(), "text/css; charset=utf-8")),
         "agents.css" => return Some((AGENTS_CSS.as_bytes(), "text/css; charset=utf-8")),
+        "channels.css" => return Some((CHANNELS_CSS.as_bytes(), "text/css; charset=utf-8")),
         _ => {}
     }
     if let Some(name) = path.strip_prefix("src/") {
@@ -502,6 +537,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(index_html))
         .route("/index.html", get(index_html))
+        .route("/channels", get(channels_html))
         .route("/a/{id}", get(artifact_deep_link))
         .route("/ui/{version}/{*path}", get(release_file))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
@@ -742,6 +778,27 @@ mod tests {
             let file = app.clone().oneshot(local_get(&href[1..])).await.unwrap();
             assert_eq!(file.status(), StatusCode::OK, "{href}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_channel_page_is_served_with_the_files_of_this_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
+        let app = crate::router(AppState::new(store));
+        let page = app.clone().oneshot(local_get("/channels")).await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(page.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        let bytes = axum::body::to_bytes(page.into_body(), 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        for path in ["src/channels.js", "channels.css", "styles.css"] {
+            let address = format!("/ui/{}/{path}", ui_version());
+            assert!(html.contains(&format!("\".{address}\"")), "{path}");
+            assert_eq!(app.clone().oneshot(local_get(&address)).await.unwrap().status(), StatusCode::OK, "{path}");
+        }
+        let stranger = Request::builder().uri("/channels").body(Body::empty()).unwrap();
+        let landing = app.oneshot(stranger).await.unwrap();
+        let bytes = axum::body::to_bytes(landing.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("side-list"));
     }
 
     #[tokio::test]

@@ -28,6 +28,7 @@ const SSE_EVENT_NAMES = [
   "federation_peer_send",
   "federation_peer_ask",
   "federation_peer_reply",
+  "channel_updated",
   // The hub lost events for this stream. Lists must be reloaded.
   "resync",
 ];
@@ -2100,11 +2101,26 @@ export function createApiClient({
     async getArtifactAnswers(artifactId) {
       return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}/answers`);
     },
-    async sendCommand(threadId, action) {
-      const body =
-        action === "snooze"
-          ? { action: "snooze", wake_at: Math.floor(Date.now() / 1000) + 3600 }
-          : { action };
+    /** The channels, the channel of each thread, the marks of the reader and the work that agents report. */
+    async listChannels() {
+      const data = await requestJson("/api/channels");
+      const list = (key) => (Array.isArray(data?.[key]) ? data[key] : []);
+      return { channels: list("channels"), work: list("work"), views: list("views"), placements: data?.placements ?? {} };
+    },
+    async createChannel(name, purpose = "") {
+      return requestCommand("/api/channels", "POST", { name, purpose });
+    },
+    async changeChannel(name, change) {
+      return requestCommand(`/api/channels/${encodeURIComponent(name)}`, "PATCH", change);
+    },
+    async changeChannelView(name, change) {
+      return requestCommand(`/api/channels/${encodeURIComponent(name)}/view`, "PUT", change);
+    },
+    async placeThread(threadId, channel) {
+      return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/channel`, "PUT", { channel });
+    },
+    async sendCommand(threadId, action, { wakeAt = Math.floor(Date.now() / 1000) + 3600 } = {}) {
+      const body = action === "snooze" ? { action: "snooze", wake_at: wakeAt } : { action };
       return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/command`, "POST", body);
     },
     listProfilePhotos() {
