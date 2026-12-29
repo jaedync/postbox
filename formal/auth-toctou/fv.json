@@ -25,7 +25,7 @@
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
-      "what": "Resolve server mode and LAN policy at startup (:423-451)"
+      "what": "Resolve server mode and LAN policy at startup (:453-474)"
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",
@@ -65,7 +65,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:810-1074)"
+      "what": "post_answers human gate (:813-1077)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",

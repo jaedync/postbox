@@ -87,16 +87,18 @@ pub struct ApprovalState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub lease_ttl: u64,
-    pub max_hops: u32,
-    pub max_wakes_per_agent: u32,
+    #[serde(default)]
+    pub max_hops: Option<u32>,
+    #[serde(default)]
+    pub max_wakes_per_agent: Option<u32>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            lease_ttl: 300,
-            max_hops: 3,
-            max_wakes_per_agent: 64,
+            lease_ttl: 1800,
+            max_hops: None,
+            max_wakes_per_agent: None,
         }
     }
 }
@@ -178,6 +180,9 @@ pub enum Command {
     HumanRevoke {
         principal: Principal,
     },
+    /// Clear prior human approval when a linked artifact publishes a new revision.
+    /// Never grants consent, never closes a pending gate, and never changes thread phase.
+    ClearApproval,
     HumanHandoff {
         principal: Principal,
         next_target: Target,
@@ -248,7 +253,8 @@ fn dispatch_deliveries(
     enforce_hop_cap: bool,
     cfg: Config,
 ) -> Vec<DeliveryEvent> {
-    let can_wake_hop = !enforce_hop_cap || next.hop_count < cfg.max_hops;
+    let can_wake_hop = !enforce_hop_cap
+        || cfg.max_hops.is_none_or(|cap| next.hop_count < cap);
     let mut deliveries = Vec::new();
     let mut woke_any = false;
 
@@ -262,9 +268,13 @@ fn dispatch_deliveries(
         }
         let wakes_so_far = next.wakes_sent.get(peer).copied().unwrap_or(0);
         let digests_so_far = next.digests_sent.get(peer).copied().unwrap_or(0);
+        let under_wake_cap = cfg
+            .max_wakes_per_agent
+            .is_none_or(|cap| wakes_so_far < cap);
         match mode {
-            SubMode::Wake if can_wake_hop && wakes_so_far < cfg.max_wakes_per_agent => {
-                next.wakes_sent.insert(peer.clone(), wakes_so_far + 1);
+            SubMode::Wake if can_wake_hop && under_wake_cap => {
+                next.wakes_sent
+                    .insert(peer.clone(), wakes_so_far.saturating_add(1));
                 deliveries.push(DeliveryEvent {
                     agent: peer.clone(),
                     kind: DeliveryKind::Wake,
@@ -272,8 +282,12 @@ fn dispatch_deliveries(
                 woke_any = true;
             }
             SubMode::Wake if !can_wake_hop => {
-                if digests_so_far < cfg.max_wakes_per_agent {
-                    next.digests_sent.insert(peer.clone(), digests_so_far + 1);
+                if cfg
+                    .max_wakes_per_agent
+                    .is_none_or(|cap| digests_so_far < cap)
+                {
+                    next.digests_sent
+                        .insert(peer.clone(), digests_so_far.saturating_add(1));
                 }
                 deliveries.push(DeliveryEvent {
                     agent: peer.clone(),
@@ -281,8 +295,12 @@ fn dispatch_deliveries(
                 });
             }
             SubMode::Digest => {
-                if digests_so_far < cfg.max_wakes_per_agent {
-                    next.digests_sent.insert(peer.clone(), digests_so_far + 1);
+                if cfg
+                    .max_wakes_per_agent
+                    .is_none_or(|cap| digests_so_far < cap)
+                {
+                    next.digests_sent
+                        .insert(peer.clone(), digests_so_far.saturating_add(1));
                 }
                 deliveries.push(DeliveryEvent {
                     agent: peer.clone(),
@@ -294,7 +312,7 @@ fn dispatch_deliveries(
     }
 
     if enforce_hop_cap && woke_any {
-        next.hop_count += 1;
+        next.hop_count = next.hop_count.saturating_add(1);
     }
     deliveries
 }
@@ -420,6 +438,12 @@ pub fn apply(
             }
             next.approval.approved_by = None;
         }
+        Command::ClearApproval => {
+            if current.approval.pending || current.approval.approved_by.is_none() {
+                return Err(TransitionError::InvalidState);
+            }
+            next.approval.approved_by = None;
+        }
         Command::HumanHandoff {
             principal,
             next_target,
@@ -494,8 +518,8 @@ mod tests {
     fn agent_cannot_forge_human_approval() {
         let cfg = Config {
             lease_ttl: 2,
-            max_hops: 2,
-            max_wakes_per_agent: 8,
+            max_hops: Some(2),
+            max_wakes_per_agent: Some(8),
         };
         let r0 = ThreadRecord::new(["a1".into(), "a2".into()]);
         let r1 = apply(
@@ -649,6 +673,166 @@ mod tests {
     }
 
     #[test]
+    fn default_config_uses_1800s_lease_and_no_default_wake_or_hop_caps() {
+        let cfg = Config::default();
+        assert_eq!(cfg.lease_ttl, 1800, "default lease_ttl must be 1800 seconds");
+
+        let mut rec = ThreadRecord::new(["a1".into(), "a2".into()]);
+        for round in 0..80u32 {
+            let cur = if round % 2 == 0 { "a1" } else { "a2" };
+            let next_peer = if round % 2 == 0 { "a2" } else { "a1" };
+            let claimed = apply(
+                &rec,
+                &Command::AgentClaim { agent: cur.into() },
+                cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                claimed.next.state,
+                ThreadState::Working {
+                    owner: cur.into(),
+                    lease_until: 1800,
+                }
+            );
+            let out = apply(
+                &claimed.next,
+                &Command::AgentHandoff {
+                    agent: cur.into(),
+                    next_target: Target::Agent(next_peer.into()),
+                },
+                cfg,
+            )
+            .unwrap();
+            assert_eq!(
+                out.deliveries,
+                vec![DeliveryEvent {
+                    agent: next_peer.into(),
+                    kind: DeliveryKind::Wake,
+                }],
+                "round {round} must emit Wake without default hop or wake caps"
+            );
+            rec = out.next;
+        }
+        assert_eq!(rec.hop_count, 80);
+        assert_eq!(rec.wakes_sent["a1"], 40);
+        assert_eq!(rec.wakes_sent["a2"], 40);
+        assert_eq!(cfg.max_hops, None);
+        assert_eq!(cfg.max_wakes_per_agent, None);
+    }
+
+    #[test]
+    fn explicit_wake_and_hop_caps_override_uncapped_defaults() {
+        let cfg = Config {
+            lease_ttl: 60,
+            max_hops: Some(2),
+            max_wakes_per_agent: Some(1),
+        };
+        let mut rec = ThreadRecord::new(["a1".into(), "a2".into()]);
+
+        // Round 0: a1 -> a2 wakes a2 (a2 wakes = 1, hops = 1).
+        rec = apply(&rec, &Command::AgentClaim { agent: "a1".into() }, cfg)
+            .unwrap()
+            .next;
+        let out0 = apply(
+            &rec,
+            &Command::AgentHandoff {
+                agent: "a1".into(),
+                next_target: Target::Agent("a2".into()),
+            },
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            out0.deliveries,
+            vec![DeliveryEvent {
+                agent: "a2".into(),
+                kind: DeliveryKind::Wake,
+            }]
+        );
+        rec = out0.next;
+
+        // Round 1: a2 -> a1 wakes a1 (a1 wakes = 1, hops = 2).
+        rec = apply(&rec, &Command::AgentClaim { agent: "a2".into() }, cfg)
+            .unwrap()
+            .next;
+        let out1 = apply(
+            &rec,
+            &Command::AgentHandoff {
+                agent: "a2".into(),
+                next_target: Target::Agent("a1".into()),
+            },
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            out1.deliveries,
+            vec![DeliveryEvent {
+                agent: "a1".into(),
+                kind: DeliveryKind::Wake,
+            }]
+        );
+        rec = out1.next;
+
+        // Round 2: hop cap 2 reached -> downgrades Wake to Digest.
+        rec = apply(&rec, &Command::AgentClaim { agent: "a1".into() }, cfg)
+            .unwrap()
+            .next;
+        let out2 = apply(
+            &rec,
+            &Command::AgentHandoff {
+                agent: "a1".into(),
+                next_target: Target::Agent("a2".into()),
+            },
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            out2.deliveries,
+            vec![DeliveryEvent {
+                agent: "a2".into(),
+                kind: DeliveryKind::Digest,
+            }]
+        );
+        assert_eq!(out2.next.hop_count, 2);
+
+        // Human handoff resets hops, but per-agent wake cap (1) still suppresses a2 wake.
+        let out3 = apply(
+            &out2.next,
+            &Command::HumanHandoff {
+                principal: human(),
+                next_target: Target::Agent("a2".into()),
+            },
+            cfg,
+        )
+        .unwrap();
+        assert!(out3.deliveries.is_empty());
+        assert_eq!(out3.next.wakes_sent["a2"], 1);
+    }
+
+    #[test]
+    fn clear_approval_removes_stamped_consent_and_preserves_state() {
+        let cfg = Config::default();
+        let pending = asked(cfg);
+        // Refused while pending or unapproved.
+        assert_eq!(
+            apply(&pending, &Command::ClearApproval, cfg).unwrap_err(),
+            TransitionError::InvalidState
+        );
+        let approved = apply(&pending, &Command::HumanApprove { principal: human() }, cfg)
+            .unwrap()
+            .next;
+        let cleared = apply(&approved, &Command::ClearApproval, cfg).unwrap().next;
+        assert_eq!(cleared.approval.approved_by, None);
+        assert!(!cleared.approval.pending);
+        assert_eq!(cleared.state, ThreadState::Settled);
+        // Repeated clear returns InvalidState (idempotent refusal).
+        assert_eq!(
+            apply(&cleared, &Command::ClearApproval, cfg).unwrap_err(),
+            TransitionError::InvalidState
+        );
+    }
+
+    #[test]
     fn human_settle_never_grants_consent() {
         let cfg = Config::default();
         let r = asked(cfg);
@@ -662,102 +846,116 @@ mod tests {
 
     #[test]
     fn randomized_property_fuzz_1000_sequences() {
-        let cfg = Config {
-            lease_ttl: 3,
-            max_hops: 2,
-            max_wakes_per_agent: 10,
-        };
+        let configs = [
+            Config {
+                lease_ttl: 3,
+                max_hops: Some(2),
+                max_wakes_per_agent: Some(10),
+            },
+            Config {
+                lease_ttl: 3,
+                max_hops: None,
+                max_wakes_per_agent: None,
+            },
+        ];
         let agents = ["a1", "a2", "a3"];
         let mut rng = StdRng::seed_from_u64(0x5057_B0A7);
 
-        for _ in 0..1000 {
-            let mut rec = ThreadRecord::new(agents.iter().map(|s| s.to_string()));
-            for _ in 0..40 {
-                let a = agents[rng.random_range(0..agents.len())].to_string();
-                let target = match rng.random_range(0..4) {
-                    0 => Target::Any,
-                    i => Target::Agent(agents[i - 1].to_string()),
-                };
-                let cmd = match rng.random_range(0..14) {
-                    0 => Command::SetSubscription {
-                        agent: a,
-                        mode: match rng.random_range(0..3) {
-                            0 => SubMode::Wake,
-                            1 => SubMode::Digest,
-                            _ => SubMode::Silent,
+        for cfg in configs {
+            for _ in 0..1000 {
+                let mut rec = ThreadRecord::new(agents.iter().map(|s| s.to_string()));
+                for _ in 0..40 {
+                    let a = agents[rng.random_range(0..agents.len())].to_string();
+                    let target = match rng.random_range(0..4) {
+                        0 => Target::Any,
+                        i => Target::Agent(agents[i - 1].to_string()),
+                    };
+                    let cmd = match rng.random_range(0..15) {
+                        0 => Command::SetSubscription {
+                            agent: a,
+                            mode: match rng.random_range(0..3) {
+                                0 => SubMode::Wake,
+                                1 => SubMode::Digest,
+                                _ => SubMode::Silent,
+                            },
                         },
-                    },
-                    1 => Command::AgentClaim { agent: a },
-                    2 => Command::AgentRenew { agent: a },
-                    3 => Command::AgentHandoff {
-                        agent: a,
-                        next_target: target,
-                    },
-                    4 => Command::AgentAskHuman { agent: a },
-                    5 => Command::AgentSettle { agent: a },
-                    6 => Command::AgentAck { agent: a },
-                    7 => Command::HumanApprove {
-                        principal: Principal::Human { id: "h".into() },
-                    },
-                    8 => Command::HumanHandoff {
-                        principal: Principal::Human { id: "h".into() },
-                        next_target: target,
-                    },
-                    9 => Command::HumanSnooze {
-                        principal: Principal::Human { id: "h".into() },
-                        wake_at: rec.clock + 1,
-                    },
-                    10 => Command::HumanSettle {
-                        principal: Principal::Human { id: "h".into() },
-                    },
-                    11 => Command::HumanAnswer {
-                        principal: Principal::Human { id: "h".into() },
-                    },
-                    12 => Command::HumanRevoke {
-                        principal: Principal::Human { id: "h".into() },
-                    },
-                    _ => Command::Tick { now: rec.clock + 1 },
-                };
+                        1 => Command::AgentClaim { agent: a },
+                        2 => Command::AgentRenew { agent: a },
+                        3 => Command::AgentHandoff {
+                            agent: a,
+                            next_target: target,
+                        },
+                        4 => Command::AgentAskHuman { agent: a },
+                        5 => Command::AgentSettle { agent: a },
+                        6 => Command::AgentAck { agent: a },
+                        7 => Command::HumanApprove {
+                            principal: Principal::Human { id: "h".into() },
+                        },
+                        8 => Command::HumanHandoff {
+                            principal: Principal::Human { id: "h".into() },
+                            next_target: target,
+                        },
+                        9 => Command::HumanSnooze {
+                            principal: Principal::Human { id: "h".into() },
+                            wake_at: rec.clock + 1,
+                        },
+                        10 => Command::HumanSettle {
+                            principal: Principal::Human { id: "h".into() },
+                        },
+                        11 => Command::HumanAnswer {
+                            principal: Principal::Human { id: "h".into() },
+                        },
+                        12 => Command::HumanRevoke {
+                            principal: Principal::Human { id: "h".into() },
+                        },
+                        13 => Command::ClearApproval,
+                        _ => Command::Tick { now: rec.clock + 1 },
+                    };
 
-                let prev_by = rec.approval.approved_by.clone();
-                if let Ok(outcome) = apply(&rec, &cmd, cfg) {
-                    // Check every invariant after every valid step.
-                    if let Command::AgentHandoff { ref agent, .. } = cmd {
-                        assert!(
-                            !outcome
-                                .deliveries
-                                .iter()
-                                .any(|d| d.agent == *agent && d.kind == DeliveryKind::Wake),
-                            "self-wake detected"
-                        );
-                    }
-                    rec = outcome.next;
-                    assert!(rec.hop_count <= cfg.max_hops);
-                    assert!(rec.approval.approved_by.is_none()
-                        || rec.approval.approved_by.as_deref() == Some("human"));
-                    if rec.state == ThreadState::Settled {
-                        assert!(!rec.approval.pending);
-                    }
-                    // A live gate never carries consent from an earlier gate.
-                    if rec.approval.pending {
-                        assert!(rec.approval.approved_by.is_none());
-                    }
-                    // Only HumanApprove may stamp consent.
-                    if rec.approval.approved_by.is_some() {
-                        assert!(
-                            matches!(cmd, Command::HumanApprove { .. })
-                                || prev_by.is_some(),
-                            "consent appeared without HumanApprove: {cmd:?}"
-                        );
-                    }
-                    if let ThreadState::Working { lease_until, .. } = rec.state {
-                        assert!(lease_until > rec.clock);
-                    }
-                    if let ThreadState::Snoozed { wake_at } = rec.state {
-                        assert!(wake_at > rec.clock);
-                    }
-                    for w in rec.wakes_sent.values() {
-                        assert!(*w <= cfg.max_wakes_per_agent);
+                    let prev_by = rec.approval.approved_by.clone();
+                    if let Ok(outcome) = apply(&rec, &cmd, cfg) {
+                        // Check every invariant after every valid step.
+                        if let Command::AgentHandoff { ref agent, .. } = cmd {
+                            assert!(
+                                !outcome
+                                    .deliveries
+                                    .iter()
+                                    .any(|d| d.agent == *agent && d.kind == DeliveryKind::Wake),
+                                "self-wake detected"
+                            );
+                        }
+                        rec = outcome.next;
+                        if let Some(max_hops) = cfg.max_hops {
+                            assert!(rec.hop_count <= max_hops);
+                        }
+                        assert!(rec.approval.approved_by.is_none()
+                            || rec.approval.approved_by.as_deref() == Some("human"));
+                        if rec.state == ThreadState::Settled {
+                            assert!(!rec.approval.pending);
+                        }
+                        // A live gate never carries consent from an earlier gate.
+                        if rec.approval.pending {
+                            assert!(rec.approval.approved_by.is_none());
+                        }
+                        // Only HumanApprove may stamp consent.
+                        if rec.approval.approved_by.is_some() {
+                            assert!(
+                                matches!(cmd, Command::HumanApprove { .. })
+                                    || prev_by.is_some(),
+                                "consent appeared without HumanApprove: {cmd:?}"
+                            );
+                        }
+                        if let ThreadState::Working { lease_until, .. } = rec.state {
+                            assert!(lease_until > rec.clock);
+                        }
+                        if let ThreadState::Snoozed { wake_at } = rec.state {
+                            assert!(wake_at > rec.clock);
+                        }
+                        if let Some(max_wakes) = cfg.max_wakes_per_agent {
+                            for w in rec.wakes_sent.values() {
+                                assert!(*w <= max_wakes);
+                            }
+                        }
                     }
                 }
             }

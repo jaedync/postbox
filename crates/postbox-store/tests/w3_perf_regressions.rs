@@ -12,8 +12,8 @@ use postbox_store::{ActivityFilter, ActivityKind, ActivityStatus, NewActivity, S
 fn b01_sweep_due_skips_non_due_threads_and_emits_zero_quiet_audit_rows() {
     let mut store = Store::open_in_memory(Config {
         lease_ttl: 600,
-        max_hops: 2,
-        max_wakes_per_agent: 8,
+        max_hops: Some(2),
+        max_wakes_per_agent: Some(8),
     })
     .unwrap();
     let agent = Principal::Agent { id: "worker".into() };

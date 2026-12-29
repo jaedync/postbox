@@ -270,6 +270,20 @@
       }
     },
     {
+      "name": "mutant-retain-revised-approval",
+      "base": "faithful",
+      "mirrors": "ClearApproval keeps the prior human approval after a new revision",
+      "replace": [
+        {
+          "from": "update({ ...rec, approved_by: \"\" }, actor, RevisionCleared)",
+          "to": "update(rec, actor, RevisionCleared)"
+        }
+      ],
+      "expect": {
+        "violates": "humanAuthorityOnly"
+      }
+    },
+    {
       "name": "mutant-answer-grants-consent",
       "base": "faithful",
       "mirrors": "HumanAnswer grants consent",
@@ -309,7 +323,8 @@
       "witnessGateWithOwner",
       "witnessAgentSettledWithHops",
       "witnessPlainAnswer",
-      "witnessRevoked"
+      "witnessRevoked",
+      "witnessRevisionCleared"
     ]
   }
 }

@@ -49,7 +49,7 @@ REPLAY_MUTANTS = (
     ("skip-notification", LIVE, ((808, "let _ = tx.send(AskResolution::Failed(reason));", "drop((tx, reason));"),)),
     ("skip-reply-wake", LIVE, ((589, "let _ = sender.send(AskResolution::Replied { from, text });", "drop((sender, from, text));"),)),
     ("prune-early", PEERS, ((92, "PEER_PRUNE_AFTER_SECS", "PEER_OFFLINE_AFTER_SECS"),)),
-    ("keep-removed-route-asks", PEERS, ((1614, "removed_db || removed", "false && (removed_db || removed)"),)),
+    ("keep-removed-route-asks", PEERS, ((1625, "removed_db || removed", "false && (removed_db || removed)"),)),
     ("lose-remote", STATE, ((250, "==", "!="),)),
     ("foreign-reply", RELAY, ((1074, "enforce_ask_target(state, principal, &input.correlation_id)?;", ""),)),
     ("stuck-forward", RELAY, ((1152, "RetryForward", "BeginForward"),)),

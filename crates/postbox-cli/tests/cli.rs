@@ -4447,3 +4447,74 @@ async fn q17_slow_reader_write_progress_timeout_releases_connection_permits() {
         "hub never recovered /healthz 200 while slow readers held permits past write timeout"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_peer_release_and_transfer_enforce_human_scope() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let (_, human_tok) = store.issue_scoped_token("human", "owner", "owner-cli", 1).unwrap();
+    let (_, agent_tok) = store.issue_scoped_token("agent", "agent-1", "a1", 2).unwrap();
+    store
+        .claim_peer_ownership("dev@host-a", "agent-1", false, 10)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let run = |tok: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .env_clear()
+            .env("POSTBOX_TOKEN", tok)
+            .args(["--server", &url])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Agent token is rejected with 403 for both transfer and release.
+    let agent_xfer = run(&agent_tok, &["peer", "transfer", "dev@host-a", "--to", "agent-2"]);
+    assert!(
+        !agent_xfer.status.success(),
+        "agent token must not transfer peer"
+    );
+    let agent_xfer_err = String::from_utf8_lossy(&agent_xfer.stderr);
+    assert!(
+        agent_xfer_err.contains("403"),
+        "expected HTTP 403 for agent transfer, got: {agent_xfer_err}"
+    );
+
+    let agent_rel = run(&agent_tok, &["peer", "release", "dev@host-a"]);
+    assert!(
+        !agent_rel.status.success(),
+        "agent token must not release peer"
+    );
+    let agent_rel_err = String::from_utf8_lossy(&agent_rel.stderr);
+    assert!(
+        agent_rel_err.contains("403"),
+        "expected HTTP 403 for agent release, got: {agent_rel_err}"
+    );
+
+    // Human token transfers dev@host-a to agent-2, then releases it.
+    let human_xfer = run(&human_tok, &["peer", "transfer", "dev@host-a", "--to", "agent-2"]);
+    assert!(
+        human_xfer.status.success(),
+        "human transfer failed: {}",
+        String::from_utf8_lossy(&human_xfer.stderr)
+    );
+    let xfer_json: serde_json::Value = serde_json::from_slice(&human_xfer.stdout).unwrap();
+    assert_eq!(xfer_json["transferred"], true);
+    assert_eq!(xfer_json["owner_principal_id"], "agent-2");
+
+    let human_rel = run(&human_tok, &["peer", "release", "dev@host-a"]);
+    assert!(
+        human_rel.status.success(),
+        "human release failed: {}",
+        String::from_utf8_lossy(&human_rel.stderr)
+    );
+    let rel_json: serde_json::Value = serde_json::from_slice(&human_rel.stdout).unwrap();
+    assert_eq!(rel_json["released"], true);
+    assert_eq!(rel_json["previous_owner"], "agent-2");
+
+    server.abort();
+}

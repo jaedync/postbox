@@ -452,7 +452,17 @@ The peer list reports this capability separately from connection status.
 ### `POST /api/peers/heartbeat`
 
 Requires `human` or `agent` scope.
-Refreshes a registered peer's heartbeat timestamp and optional forum-listening capability.
+Refreshes a registered peer's heartbeat timestamp, optional forum-listening capability, and active working thread leases (1800 s default TTL).
+
+### `POST /api/peers/release`
+
+Requires `human` scope (`403 Forbidden` for `agent` and other scopes).
+Releases durable and in-memory ownership for a local `name@machine` peer address, clears queued messages for the prior owner, and fails pending asks targeting that peer.
+
+### `POST /api/peers/transfer`
+
+Requires `human` scope (`403 Forbidden` for `agent` and other scopes).
+Transfers durable and in-memory ownership for a local `name@machine` peer address to a new `principal_id`, and clears queued messages from the prior owner.
 
 ### `POST /api/peers/disconnect`
 

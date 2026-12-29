@@ -28,8 +28,9 @@ Unless noted, server and store line numbers refer to `2d07800`. Core line number
 - `thread post` appends a message to an existing thread. It does not run a command. The replay projects only its effect on `ThreadRecord`. The standalone [store probe](store_probe.rs) checks real message writes in all five phases with synthetic human and agent authors.
 - Each step models a call to `apply`, a message post or the answer composition below. The model includes successful commands, busy and mistargeted claims, a blocked owner settle and both settle retries. Other invalid inputs are outside the model. The replay also checks stale owners against renew, handoff, ask and settle.
 - `AgentAskHuman` opens a new gate in `Inbox`. Handoff, snooze, wake, expiry and claim preserve it. A human can also resolve it directly with approve, answer or settle. Only approval grants consent. The model starts with typed actors. It does not check how the server obtains those actors.
-- `LEASE_TTL = 2`, `MAX_CLOCK = 5`. Ticks advance by one. Claims and renewals must fit the clock bound. This allows renewal, expiry, a second claim and another expiry. A snooze lasts one tick. The Rust property test also uses longer snoozes and clock jumps.
-- `MAX_HOPS = 2`, `MAX_WAKES = 3`. A wake beyond the hop limit becomes a digest. Digest counters saturate, but a digest can still be emitted. Human handoffs reset hops, not the per-agent budgets.
+- `LEASE_TTL = 2`, `MAX_CLOCK = 5`. Ticks advance by one. Claims and renewals must fit the clock bound. This allows renewal, expiry, a second claim and another expiry. A snooze lasts one tick. Production `Config::default()` sets `lease_ttl = 1800`. The Rust property test also uses longer snoozes and clock jumps.
+- `MAX_HOPS = 2`, `MAX_WAKES = 3`. These model explicit caller overrides (`Some(2)` and `Some(3)`). Production `Config::default()` sets `max_hops = None` and `max_wakes_per_agent = None`. A wake beyond an explicit hop limit becomes a digest. Digest counters saturate, but a digest can still be emitted. Human handoffs reset hops, not the per-agent budgets.
+- `ClearApproval` clears `approved_by` when a linked artifact publishes a new revision. It requires `approved_by` to be set and no pending gate, and it leaves thread phase and active leases unchanged.
 
 ### What `form_answered` means here
 
@@ -75,15 +76,16 @@ Rust returned `Working` with a deadline equal to its clock. It now returns `NotC
 |---|---:|---:|---:|---:|---:|
 | `2d07800` | 0 through 3 | 4 | 29,439,469 | 2,428,146 | 29 |
 | `e1518b0` | 0 through 5 | 7 | 48,022,086 | 2,404,181 | 27 |
+| Current (`ClearApproval`) | 0 through 5 | 7 | - | 2,720,981 | 26 |
 
-Both searches passed their stated checks. With parallel workers, TLC reported depth 26 or 27 for the same reachable states. State counts include more than the Rust record. The previous model kept permanent flags for past witness events. The current model keeps short observations and typed replies. It also excludes the stale stamp. The counts do not measure relative coverage.
+All searches passed their stated checks. With parallel workers, TLC reported depth 26 or 27 for the same reachable states. State counts include more than the Rust record. The previous model kept permanent flags for past witness events. The current model keeps short observations and typed replies. It also excludes the stale stamp. The counts do not measure relative coverage.
 
-The [manifest](fv.json) defines each mutant as a single change to the model. All 19 checks gave the expected result. The unmodified model passed. Each of the 18 mutants violated the named invariant. The table omits the `mutant-` prefix.
+The [manifest](fv.json) defines each mutant as a single change to the model. All 20 checks gave the expected result. The unmodified model passed. Each of the 19 mutants violated the named invariant. The table omits the `mutant-` prefix.
 
 | Invariant | Mutants |
 |---|---|
 | `claimExclusivity` | `skip-cas-claim`, `ignore-claim-target`, `foreign-settle`, `keep-owner-on-expire` |
-| `humanAuthorityOnly` | `agent-settles-pending-approval`, `claim-drops-gate`, `stale-approval`, `settle-grants-consent`, `retain-revoked-consent`, `answer-grants-consent` |
+| `humanAuthorityOnly` | `agent-settles-pending-approval`, `claim-drops-gate`, `stale-approval`, `settle-grants-consent`, `retain-revoked-consent`, `retain-revised-approval`, `answer-grants-consent` |
 | `antiStormBounded` | `allow-self-wake`, `skip-hop-cap` |
 | `stateConsistency` | `keep-wake-on-snooze-end` |
 | `postPreservesThread` | `post-clears-gate` |
@@ -92,10 +94,10 @@ The [manifest](fv.json) defines each mutant as a single change to the model. All
 
 ### Rust replay
 
-- Quint generated 200 random traces and 19 witnesses with seed `0x5eed`, up to 25 steps each. The 219 traces cover all four openings and all 16 actions.
-- Rust matched 5,250 steps: 4,590 successful results and 660 refusals. These include 111 `NotClaimable`, 274 `NotActiveOwner`, 273 `InvalidState` and two `ApprovalPending`.
+- Quint generated 200 random traces and 20 witnesses with seed `0x5eed`, up to 25 steps each. The 220 traces cover all four openings and all 17 actions.
+- Rust matched 5,248 steps: 4,615 successful results and 633 refusals. These include 88 `NotClaimable`, 280 `NotActiveOwner`, 264 `InvalidState` and one `ApprovalPending`.
 - Each step checks the typed reply and all record fields. For a success, the replay also checks deliveries. It verifies each witness against the last Rust transition, not just its label.
-- Separate witnesses cover approval, a plain answer, a decline and withdrawal of consent.
+- Separate witnesses cover approval, a plain answer, a decline, withdrawal of consent and revision approval clearing (`witnessRevisionCleared`).
 
 [Workflow properties](../../crates/postbox-core/tests/workflow.rs) use five synthetic agents, 256 sequences of 100 valid steps and seed `0x50175eed`. They include 296 accepts and 274 declines with pending gates. The original 1,000 mixed sequences remain in `machine.rs`.
 

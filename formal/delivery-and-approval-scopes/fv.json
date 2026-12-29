@@ -21,7 +21,8 @@
     "stageAcrossSwitch",
     "pickupAcrossSwitch",
     "withdrawalAfterRestore",
-    "sameSecondReask"
+    "sameSecondReask",
+    "revisionClearsApproval"
   ],
   "syncCommit": "c3a440ca218d4b13c71541f04d62e236a0eddff3",
   "covers": [
@@ -35,7 +36,7 @@
     },
     {
       "path": "crates/postbox-store/src/artifacts/publish.rs",
-      "what": "191-313,315-409,443-583,718-752: creation order, revisions and synchronization"
+      "what": "191-313,315-456,496-636,770-804: creation order, revisions, approval invalidation and synchronization"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -55,7 +56,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "41-113,281-465,810-1074: publication, form decisions and HTTP receipts"
+      "what": "41-113,281-468,813-1077: publication, form decisions and HTTP receipts"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -323,17 +324,17 @@
       }
     },
     {
-      "name": "mutant-other-revision",
+      "name": "mutant-revision-keeps-approval",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:924 compares only the artifact ID",
+      "mirrors": "artifacts/publish.rs:595 omits clear_thread_approval_on_tx on new artifact revisions",
       "replace": [
         {
-          "from": "g.id == id and g.rev == w.forms.get(id).rev",
-          "to": "g.id == id"
+          "from": "pure val CLEAR_APPROVAL_ON_REVISION = true",
+          "to": "pure val CLEAR_APPROVAL_ON_REVISION = false"
         }
       ],
       "expect": {
-        "violates": "unrelatedConsentStable"
+        "violates": "revisionClearsApproval"
       }
     },
     {
@@ -638,7 +639,7 @@
       "witnessWithdrawal",
       "witnessReask",
       "witnessSuperseded",
-      "witnessNewRevision",
+      "witnessRevisionClearsApproval",
       "witnessOtherForm",
       "witnessOlderWithdrawal",
       "witnessStamp",
