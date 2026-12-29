@@ -90,7 +90,7 @@ module deliveryApprovalScopes {
     }
   }
 
-  // Server events.rs:1552-1689 and lib.rs:830-883. Nested writes join the outer transaction.
+  // Server events.rs:1599-1736 and lib.rs:830-883. Nested writes join the outer transaction.
   action commit(w: World, out: Result, tests: Checks, revoke: bool): bool = {
     val v = load(w)
     val best = peak.get(v.id)

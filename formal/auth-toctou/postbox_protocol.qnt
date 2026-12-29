@@ -117,7 +117,7 @@ module postbox_protocol {
   var deliveryStage: int
   var deliveryMaxStage: int
 
-  // Peer traffic & event journal state (events.rs:374-430, 2147-2426; federation/forward.rs:264-474)
+  // Peer traffic & event journal state (events.rs:374-430, 2166-2445; federation/forward.rs:264-474)
   var p1PrivateEventExists: bool
   var replayOps: int
 
@@ -915,7 +915,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 10: GET /api/events/replay (events.rs:2147-2426, JournalFilter::allows_visibility :374-430).
+  // Action 10: GET /api/events/replay (events.rs:2166-2445, JournalFilter::allows_visibility :374-430).
   action eventsReplay(tid: str, target: str): bool = all {
     TOKENS.contains(tid),
     Set("all", "peer_p1", "thread_1").contains(target),
