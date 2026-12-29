@@ -118,7 +118,7 @@ module deliveryApprovalScopes {
       superseded: top or (w.row == old.row and v == load(old)) }
   }
 
-  // artifacts/publish.rs:108-230,232-326,360-473. Server artifacts_api.rs:281-406.
+  // artifacts/publish.rs:191-313,315-409,443-583. Server artifacts_api.rs:281-463.
   action publish(id: int): bool = {
     val f = s.forms.get(id)
     val newForm = f.life == Absent
@@ -199,7 +199,7 @@ module deliveryApprovalScopes {
     val first = w.forms.get(id).first
     live(w) == id and not(first < w.seq and first <= floor)
   }
-  // Server artifacts_api.rs:751-1015, Core machine.rs:303-486, lib.rs:1506-1599 and delivery.rs:819-851.
+  // Server artifacts_api.rs:808-1072, Core machine.rs:303-486, lib.rs:1506-1599 and delivery.rs:819-851.
   // The stamp remains historical after withdrawal. The next ask clears it.
   pure def decide(w: World, id: int, a: Input): Result = {
     val g = w.gate
@@ -218,7 +218,7 @@ module deliveryApprovalScopes {
     else if (d == Withdrawn) { ...g, approved: false }
     else g
 
-  // artifacts/forms.rs:69-169. Server artifacts_api.rs:751-1015. One commit per HTTP submission.
+  // artifacts/forms.rs:69-169. Server artifacts_api.rs:808-1072. One commit per HTTP submission.
   action answer(id: int, a: Input): bool = {
     val f = s.forms.get(id)
     val seq = s.seq + 1

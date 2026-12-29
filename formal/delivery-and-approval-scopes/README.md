@@ -68,7 +68,7 @@ An immediate purge also updates the live row. Rust tests cover both cases outsid
 7. Restore the thread.
 
 Fixed result: `withdrawal_during_thread_trash_at_sync` confirms step 6 returns `gate_decision: "withdrawn"`, omits `thread`, and records `"withdrawn"` in `form_answer_events`. Step 7 restores the thread with `approved_by` cleared at `server_rev 2`.
-For a human answer without consent, `post_answers` calls `revoke_trashed_form_approval` on `ThreadNotFound` (`crates/postbox-server/src/artifacts_api.rs:751-1015`).
+For a human answer without consent, `post_answers` calls `revoke_trashed_form_approval` on `ThreadNotFound` (`crates/postbox-server/src/artifacts_api.rs:808-1072`).
 `revoke_trashed_form_approval` checks `(artifact_id, artifact_rev)` against `approval_scopes` on the trashed thread and runs `HumanRevoke` without ticking a hidden lease (`lib.rs:1536-1560`).
 Answer and revocation share one transaction, so a failed revoke rolls back the answer (`crates/postbox-server/tests/integration/consent_semantics.rs`).
 `witnessHiddenEdit` covers hidden withdrawal followed by restore. Mutant `discard-hidden` guards this fix.
