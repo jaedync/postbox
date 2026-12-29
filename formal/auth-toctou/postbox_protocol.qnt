@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 997e7ac537388d8ea35de5942d5a1120b5138034 (CLI, server and store).
+// Sync commit: 92acdec2744c298797bc37ff9f6f08f22406d175 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -29,7 +29,7 @@ module postbox_protocol {
   pure val STAGE_DELIVERED = 2
   pure val STAGE_PICKED_UP = 3
 
-  // TOCTOU and password setup checks at 997e7ac:
+  // TOCTOU and password setup checks at 92acdec:
   // - PB-FV01 (federation/auth.rs:374-419, federation/state.rs:288-290,648-684):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:565-632):
@@ -113,7 +113,7 @@ module postbox_protocol {
   var deliveryStage: int
   var deliveryMaxStage: int
 
-  // Peer traffic & event journal state (events.rs:374-430, 2147-2426; federation/forward.rs:211-410)
+  // Peer traffic & event journal state (events.rs:374-430, 2147-2426; federation/forward.rs:264-474)
   var p1PrivateEventExists: bool
   var replayOps: int
 
@@ -947,7 +947,7 @@ module postbox_protocol {
   }
 
   // Action 11: POST /api/federation/forward claiming remote sender "remote@m1"
-  // (federation/forward.rs:211-410, enforce_forward_sender :323-360, validation.rs:61-90).
+  // (federation/forward.rs:264-474, enforce_forward_sender :392-426, validation.rs:61-90).
   // Hardened PB-B01 guard: requires Human or Relay bound specifically to machine "m1" (NOT Agent, NOT Relay for "m2").
   action federationForwardForeign(tid: str): bool = all {
     TOKENS.contains(tid),

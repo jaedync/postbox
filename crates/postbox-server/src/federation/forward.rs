@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::extract::State;
@@ -23,23 +23,30 @@ use super::validation::{
 const MAX_FORWARD_CLOCK_SKEW_SECS: u64 = 300;
 const FORWARD_REPLAY_TTL_SECS: u64 = 2 * MAX_FORWARD_CLOCK_SKEW_SECS + 1;
 const MAX_FORWARD_REPLAY_ENTRIES: usize = 8192;
+const MAX_FORWARD_REPLAY_ENTRIES_PER_CALLER: usize = 1024;
 const MAX_FORWARD_NONCE_LEN: usize = 128;
 const MAX_FORWARD_CORRELATION_ID_LEN: usize = 128;
 
-struct ReplayEntry {
+/// Unexpired replay tokens of one caller, each with its expiry. The weak pointer keeps the address
+/// of the store in use, so a later store cannot take over the buckets of a dropped one.
+struct CallerReplayBucket {
     store_alive: Weak<Mutex<Store>>,
-    expires_at: u64,
+    entries: HashMap<String, u64>,
 }
 
+/// Replay tokens by store address and caller. A full cache refuses new tokens and keeps each
+/// unexpired one: an eviction would let a caller replay a request after a flood.
 #[derive(Default)]
 struct ForwardReplayCache {
-    entries: HashMap<(usize, String, String), ReplayEntry>,
+    buckets: HashMap<(usize, String), CallerReplayBucket>,
 }
 
 impl ForwardReplayCache {
     fn sweep(&mut self, now: u64) {
-        self.entries
-            .retain(|_, entry| entry.store_alive.strong_count() > 0 && entry.expires_at > now);
+        self.buckets.retain(|_, bucket| {
+            bucket.entries.retain(|_, exp| *exp > now);
+            bucket.store_alive.strong_count() > 0 && !bucket.entries.is_empty()
+        });
     }
 
     fn claim(
@@ -49,42 +56,72 @@ impl ForwardReplayCache {
         tokens: &[(&str, &'static str, u64)],
         now: u64,
     ) -> Result<(), (StatusCode, String)> {
+        self.claim_with_limits(
+            &state.store,
+            caller_key,
+            tokens,
+            now,
+            MAX_FORWARD_REPLAY_ENTRIES_PER_CALLER,
+            MAX_FORWARD_REPLAY_ENTRIES,
+        )
+    }
+
+    fn claim_with_limits(
+        &mut self,
+        store: &Arc<Mutex<Store>>,
+        caller_key: &str,
+        tokens: &[(&str, &'static str, u64)],
+        now: u64,
+        max_per_caller: usize,
+        max_total: usize,
+    ) -> Result<(), (StatusCode, String)> {
         if tokens.is_empty() {
             return Ok(());
         }
         self.sweep(now);
-        let store_ptr = Arc::as_ptr(&state.store) as usize;
-        for (token, conflict_msg, _) in tokens {
-            let key = (store_ptr, caller_key.to_string(), (*token).to_string());
-            if let Some(existing) = self.entries.get(&key)
-                && existing.store_alive.strong_count() > 0
-                && existing.expires_at > now
-            {
-                return Err((StatusCode::CONFLICT, (*conflict_msg).to_string()));
-            }
+        let store_ptr = Arc::as_ptr(store) as usize;
+        let key = (store_ptr, caller_key.to_string());
+        let claimed = self.buckets.get(&key).map(|bucket| &bucket.entries);
+        if let Some((_, conflict_msg, _)) = tokens
+            .iter()
+            .find(|(token, _, _)| claimed.is_some_and(|entries| entries.contains_key(*token)))
+        {
+            return Err((StatusCode::CONFLICT, (*conflict_msg).to_string()));
         }
-        while self.entries.len().saturating_add(tokens.len()) > MAX_FORWARD_REPLAY_ENTRIES {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&oldest_key);
+
+        let new_count = tokens
+            .iter()
+            .map(|(token, _, _)| *token)
+            .collect::<HashSet<_>>()
+            .len();
+        let caller_len = claimed.map_or(0, HashMap::len);
+        if caller_len.saturating_add(new_count) > max_per_caller {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "federation replay cache full for caller".into(),
+            ));
         }
-        let weak = Arc::downgrade(&state.store);
-        for (token, _, expires_at) in tokens {
-            let key = (store_ptr, caller_key.to_string(), (*token).to_string());
-            self.entries.insert(
-                key,
-                ReplayEntry {
-                    store_alive: weak.clone(),
-                    expires_at: *expires_at,
-                },
-            );
+        let store_total: usize = self
+            .buckets
+            .iter()
+            .filter(|((ptr, _), _)| *ptr == store_ptr)
+            .map(|(_, bucket)| bucket.entries.len())
+            .sum();
+        if store_total.saturating_add(new_count) > max_total {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "federation replay cache full".into(),
+            ));
         }
+
+        self.buckets
+            .entry(key)
+            .or_insert_with(|| CallerReplayBucket {
+                store_alive: Arc::downgrade(store),
+                entries: HashMap::new(),
+            })
+            .entries
+            .extend(tokens.iter().map(|(token, _, exp)| ((*token).to_string(), *exp)));
         Ok(())
     }
 }
@@ -208,6 +245,22 @@ fn record_replay_tokens(
     cache.claim(state, &caller_replay_key(caller), &refs, now)
 }
 
+/// Trim a forwarded ask or message id. The replay guard and the reply route use it as a key, so
+/// each `kind` must name one.
+fn validate_forward_correlation_id(raw: &str, kind: &str) -> Result<String, (StatusCode, String)> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > MAX_FORWARD_CORRELATION_ID_LEN
+        || id.chars().any(char::is_control)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{kind} correlation_id must be a non-empty identifier (1-128 chars)"),
+        ));
+    }
+    Ok(id.to_string())
+}
+
 pub(super) async fn federation_forward(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -219,9 +272,9 @@ pub(super) async fn federation_forward(
     let replay_ref = replay_header
         .as_ref()
         .map(|(ts, nonce)| (*ts, nonce.as_str()));
-    if let ForwardEnvelope::PeerSend { from, .. } | ForwardEnvelope::PeerAsk { from, .. } = &envelope {
-        enforce_forward_sender(&state, &caller, from)?;
-    }
+    // Each arm checks the sender, the ids and the text before `record_replay_tokens`, so a request
+    // that fails there does not use its nonce. The reply endpoint of an ask is checked after it,
+    // because a replay must not start a DNS lookup.
     match envelope {
         ForwardEnvelope::PeerSend {
             correlation_id,
@@ -230,19 +283,11 @@ pub(super) async fn federation_forward(
             text,
             thread_id,
         } => {
+            let from = enforce_forward_sender(&state, &caller, &from)?;
             validate_text_body(&text, "text")?;
-            let corr = correlation_id.trim();
-            if corr.is_empty()
-                || corr.len() > MAX_FORWARD_CORRELATION_ID_LEN
-                || corr.chars().any(char::is_control)
-            {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "peer_send correlation_id must be a non-empty identifier (1-128 chars)".into(),
-                ));
-            }
-            record_replay_tokens(&state, &caller, replay_ref, Some(corr), now)?;
-            forward_peer_send(&state, corr.to_string(), from, to, text, thread_id).await
+            let correlation_id = validate_forward_correlation_id(&correlation_id, "peer_send")?;
+            record_replay_tokens(&state, &caller, replay_ref, Some(&correlation_id), now)?;
+            forward_peer_send(&state, correlation_id, from, to, text, thread_id).await
         }
         ForwardEnvelope::PeerAsk {
             correlation_id,
@@ -252,6 +297,9 @@ pub(super) async fn federation_forward(
             reply_endpoint,
             reply_token,
         } => {
+            let from = enforce_forward_sender(&state, &caller, &from)?;
+            validate_text_body(&text, "text")?;
+            let correlation_id = validate_forward_correlation_id(&correlation_id, "peer_ask")?;
             let relay_machine = match &caller {
                 ForwardCaller::Relay { machine } => Some(machine.as_str()),
                 ForwardCaller::Human(_) => None,
@@ -274,7 +322,9 @@ pub(super) async fn federation_forward(
             from,
             text,
         } => {
-            let from = relayed_answer_sender(&state, &caller, &correlation_id, from)?;
+            let correlation_id = validate_forward_correlation_id(&correlation_id, "peer_reply")?;
+            let from = relayed_answer_sender(&state, &caller, &correlation_id, &from)?;
+            validate_text_body(&text, "text")?;
             record_replay_tokens(&state, &caller, replay_ref, None, now)?;
             forward_peer_reply(&state, correlation_id, from, text).await
         }
@@ -302,6 +352,17 @@ pub(super) async fn federation_forward(
                     }
                 }
             };
+            // A thread has no correlation_id to reject a copy, so only the nonce makes it run once.
+            if replay_ref.is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "thread_handoff requires X-Postbox-Timestamp and X-Postbox-Nonce headers".into(),
+                ));
+            }
+            let source_machine = validate_identifier(&source_machine, "source_machine")?;
+            let slug = validate_identifier(&slug, "slug")?;
+            validate_text_body(&title, "title")?;
+            validate_text_body(&body, "body")?;
             record_replay_tokens(&state, &caller, replay_ref, None, now)?;
             forward_thread_handoff(
                 &state,
@@ -317,21 +378,26 @@ pub(super) async fn federation_forward(
     }
 }
 
-/// PB-B01: Enforce that a `Relay` token can only forward messages from peers registered as
-/// remote endpoints (`endpoint.is_some()`) on that relay's bound machine, and never local peers
-/// or arbitrary unregistered strings.
-fn enforce_forward_sender(
-    state: &AppState,
-    caller: &ForwardCaller,
-    from: &str,
-) -> Result<(), (StatusCode, String)> {
-    let ForwardCaller::Relay { machine } = caller else {
-        return Ok(());
-    };
+fn trimmed_sender(from: &str) -> Result<&str, (StatusCode, String)> {
     let from = from.trim();
     if from.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "from must not be empty".into()));
     }
+    Ok(from)
+}
+
+/// PB-B01: Enforce that a `Relay` token can only forward messages from peers registered as
+/// remote endpoints (`endpoint.is_some()`) on that relay's bound machine, and never local peers
+/// or arbitrary unregistered strings. Returns the trimmed sender, which is the checked one.
+fn enforce_forward_sender(
+    state: &AppState,
+    caller: &ForwardCaller,
+    from: &str,
+) -> Result<String, (StatusCode, String)> {
+    let from = trimmed_sender(from)?;
+    let ForwardCaller::Relay { machine } = caller else {
+        return Ok(from.to_string());
+    };
     let inner = lock_inner(state)?;
     // Reject if `from` matches any local peer on this hub.
     if inner.peers.values().any(|peer| {
@@ -356,7 +422,7 @@ fn enforce_forward_sender(
             ),
         ));
     }
-    Ok(())
+    Ok(from.to_string())
 }
 
 /// Another hub answers only an ask that this hub sent to a remote peer belonging to that relay's
@@ -365,7 +431,7 @@ fn relayed_answer_sender(
     state: &AppState,
     caller: &ForwardCaller,
     correlation_id: &str,
-    from: String,
+    from: &str,
 ) -> Result<String, (StatusCode, String)> {
     let remote = match ask_target(state, correlation_id)? {
         Some(target) if lookup_remote_target(state, &target)?.is_some() => Some(target),
@@ -373,12 +439,10 @@ fn relayed_answer_sender(
     };
     match caller {
         ForwardCaller::Human(_) => {
-            if let Some(asked) = remote.as_ref()
-                && asked.split_once('@').is_some_and(|(name, _)| name == from.trim())
-            {
-                return Ok(asked.clone());
-            }
-            Ok(from)
+            let from = trimmed_sender(from)?;
+            Ok(remote
+                .filter(|asked| asked.split_once('@').is_some_and(|(name, _)| name == from))
+                .unwrap_or_else(|| from.to_string()))
         }
         ForwardCaller::Relay { machine } => {
             let Some(asked) = remote else {
@@ -417,7 +481,6 @@ async fn forward_peer_send(
     text: String,
     thread_id: Option<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    validate_text_body(&text, "text")?;
     let msg = RelayMessage {
         id: Uuid::now_v7().to_string(),
         correlation_id: correlation_id.clone(),
@@ -461,10 +524,9 @@ async fn forward_peer_ask(
     reply_endpoint: Option<String>,
     reply_token: Option<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    validate_text_body(&text, "text")?;
     let validated_reply_endpoint = match reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
-            Some(validate_endpoint_with(ep, state.federation.allows_local_federation())?)
+            Some(validate_endpoint_with(ep, state.federation.allows_local_federation()).await?)
         }
         _ => None,
     };
@@ -578,7 +640,6 @@ async fn forward_peer_reply(
     from: String,
     text: String,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    validate_text_body(&text, "text")?;
     let at = now_secs();
     if let Some(latency_ms) =
         state
@@ -622,11 +683,6 @@ fn forward_thread_handoff(
     body: String,
     subscribers: Vec<(String, SubMode)>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
-    let valid_source = validate_identifier(&source_machine, "source_machine")?;
-    let valid_slug = validate_identifier(&slug, "slug")?;
-    validate_text_body(&title, "title")?;
-    validate_text_body(&body, "body")?;
-
     let now = now_secs();
     let init = ThreadState::WaitingAgent {
         target: target.unwrap_or(Target::Any),
@@ -637,7 +693,7 @@ fn forward_thread_handoff(
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
         let created = store
-            .create_thread(&valid_slug, &title, init, subscribers, now)
+            .create_thread(&slug, &title, init, subscribers, now)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         // Message author is always server-stamped from the authenticated bearer token.
         store
@@ -660,7 +716,7 @@ fn forward_thread_handoff(
         Json(serde_json::json!({
             "status": "accepted",
             "kind": "thread_handoff",
-            "source_machine": valid_source,
+            "source_machine": source_machine,
             "thread_id": summary.id,
             "slug": summary.slug,
             "phase": "waiting_agent",
@@ -672,6 +728,14 @@ fn forward_thread_handoff(
 mod replay_tests {
     use super::*;
     use postbox_core::Config;
+
+    fn new_store() -> Arc<Mutex<Store>> {
+        Arc::new(Mutex::new(Store::open_in_memory(Config::default()).unwrap()))
+    }
+
+    fn status(claim: Result<(), (StatusCode, String)>) -> StatusCode {
+        claim.map_or_else(|(status, _)| status, |()| StatusCode::OK)
+    }
 
     #[test]
     fn r1_l1_replay_cache_covers_inclusive_clock_skew_boundary() {
@@ -710,5 +774,144 @@ mod replay_tests {
         assert_eq!(err.0, StatusCode::CONFLICT);
         // One second later (`boundary + 1`), timestamp validation itself rejects the request.
         assert!(validate_replay_headers(&hdrs, boundary + 1).is_err());
+    }
+
+    #[test]
+    fn s7_f3_flood_from_one_relay_cannot_evict_the_nonce_of_another_relay() {
+        let state = AppState::new(Store::open_in_memory(Config::default()).unwrap());
+        let mut cache = ForwardReplayCache::default();
+        let t0 = 1_700_000_000u64;
+        // The oldest expiry of the cache: an eviction by age takes this entry first.
+        let victim = [("nonce:victim", "replayed", nonce_replay_expires_at(t0))];
+        cache.claim(&state, "relay:m1", &victim, t0).unwrap();
+
+        let far_expiry = nonce_replay_expires_at(t0 + MAX_FORWARD_CLOCK_SKEW_SECS);
+        let refused = (0..MAX_FORWARD_REPLAY_ENTRIES)
+            .filter_map(|n| {
+                let nonce = format!("nonce:flood-{n}");
+                cache
+                    .claim(&state, "relay:m2", &[(&nonce, "replayed", far_expiry)], t0)
+                    .err()
+            })
+            .map(|(status, _)| status)
+            .collect::<Vec<_>>();
+
+        let (status, _) = cache
+            .claim(&state, "relay:m1", &victim, t0 + MAX_FORWARD_CLOCK_SKEW_SECS)
+            .expect_err("a flood from m2 must not make the nonce of m1 usable again");
+        assert_eq!(status, StatusCode::CONFLICT);
+        cache
+            .claim(&state, "relay:m1", &[("nonce:fresh", "replayed", far_expiry)], t0)
+            .expect("m1 can still claim a fresh nonce");
+        assert!(!refused.is_empty(), "the flood must reach the limit of m2");
+        assert!(refused.iter().all(|status| *status == StatusCode::TOO_MANY_REQUESTS));
+    }
+
+    #[test]
+    fn s7_f3_replay_limits_refuse_whole_claims_and_open_again_after_expiry() {
+        let (store, other_store) = (new_store(), new_store());
+        let mut cache = ForwardReplayCache::default();
+        let mut claim = |store: &Arc<Mutex<Store>>, caller: &str, tokens: &[&str], now: u64| {
+            let tokens = tokens.iter().map(|t| (*t, "replayed", 100)).collect::<Vec<_>>();
+            status(cache.claim_with_limits(store, caller, &tokens, now, 3, 5))
+        };
+        const FULL: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+
+        assert_eq!(claim(&store, "m1", &["a", "b"], 1), StatusCode::OK);
+        // Two tokens do not fit, and the refused claim must not keep one of them.
+        assert_eq!(claim(&store, "m1", &["c", "d"], 1), FULL);
+        assert_eq!(claim(&store, "m1", &["c"], 1), StatusCode::OK);
+        assert_eq!(claim(&store, "m1", &["d"], 1), FULL);
+        // A duplicate is a conflict also when the bucket is full.
+        assert_eq!(claim(&store, "m1", &["d", "a"], 1), StatusCode::CONFLICT);
+
+        // The limit of the store holds across callers, and each store has its own.
+        assert_eq!(claim(&store, "m2", &["a", "b"], 1), StatusCode::OK);
+        assert_eq!(claim(&store, "m3", &["a"], 1), FULL);
+        assert_eq!(claim(&other_store, "m3", &["a"], 1), StatusCode::OK);
+
+        assert_eq!(claim(&store, "m1", &["a"], 99), StatusCode::CONFLICT);
+        assert_eq!(claim(&store, "m1", &["a", "b", "c"], 100), StatusCode::OK);
+    }
+
+    #[test]
+    fn s7_f3_sweep_drops_the_buckets_of_a_dropped_store() {
+        let (store, dropped) = (new_store(), new_store());
+        let mut cache = ForwardReplayCache::default();
+        for owner in [&store, &dropped] {
+            cache
+                .claim_with_limits(owner, "m1", &[("a", "replayed", 100)], 1, 3, 5)
+                .unwrap();
+        }
+        drop(dropped);
+        cache.sweep(1);
+        assert_eq!(cache.buckets.len(), 1);
+        cache.sweep(100);
+        assert!(cache.buckets.is_empty());
+    }
+
+    /// Random claims against a plain list of the accepted tokens. An accepted token must stay
+    /// refused until it expires, whatever the other callers do.
+    #[test]
+    fn s7_f3_property_no_order_of_claims_accepts_a_live_token_twice() {
+        const PER_CALLER: usize = 4;
+        const TOTAL: usize = 7;
+        let mut seed: u64 = 0xf3_5eed_0000_0001;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % bound
+        };
+        let stores = [new_store(), new_store()];
+        let mut seen = HashMap::<StatusCode, usize>::new();
+        for _ in 0..60 {
+            let mut cache = ForwardReplayCache::default();
+            let mut accepted: Vec<(usize, u64, String, u64)> = Vec::new();
+            let mut now = 1_000;
+            for _ in 0..80 {
+                now += next(4);
+                let (store, caller) = (next(2) as usize, next(3));
+                let tokens = (0..=next(2))
+                    .map(|_| (format!("t{}", next(8)), now + 1 + next(30)))
+                    .collect::<HashMap<_, _>>();
+                accepted.retain(|(_, _, _, exp)| *exp > now);
+
+                let in_store = accepted.iter().filter(|(s, ..)| *s == store).count();
+                let of_caller = |(s, c, ..): &&(usize, u64, String, u64)| *s == store && *c == caller;
+                let in_bucket = accepted.iter().filter(of_caller).count();
+                let expected = if accepted
+                    .iter()
+                    .filter(of_caller)
+                    .any(|(_, _, token, _)| tokens.contains_key(token))
+                {
+                    StatusCode::CONFLICT
+                } else if in_bucket + tokens.len() > PER_CALLER || in_store + tokens.len() > TOTAL {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::OK
+                };
+
+                let refs = tokens
+                    .iter()
+                    .map(|(token, exp)| (token.as_str(), "replayed", *exp))
+                    .collect::<Vec<_>>();
+                let caller_key = format!("relay:m{caller}");
+                let got = status(cache.claim_with_limits(
+                    &stores[store],
+                    &caller_key,
+                    &refs,
+                    now,
+                    PER_CALLER,
+                    TOTAL,
+                ));
+                assert_eq!(got, expected, "{caller_key} {tokens:?} at {now}: {accepted:?}");
+                *seen.entry(got).or_default() += 1;
+                if got == StatusCode::OK {
+                    accepted.extend(tokens.into_iter().map(|(t, exp)| (store, caller, t, exp)));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 3, "the run must reach each result: {seen:?}");
     }
 }

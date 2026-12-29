@@ -21,9 +21,23 @@ async fn req_json(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    req_json_with(app, method, uri, token, &[], body).await
+}
+
+async fn req_json_with(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         b = b.header("authorization", format!("Bearer {t}"));
+    }
+    for (name, value) in headers {
+        b = b.header(*name, *value);
     }
     let req = match body {
         Some(v) => b
@@ -266,11 +280,13 @@ async fn pb_b01_federation_forward_blocks_agent_spoofing_and_allows_bound_relay(
     .await;
     assert_eq!(st, StatusCode::OK, "legit relay reply failed: {v}");
 
-    let (st, v) = req_json(
+    let sent_at = postbox_server::now_secs().to_string();
+    let (st, v) = req_json_with(
         &app,
         "POST",
         "/api/federation/forward",
         Some(&relay_m9),
+        &[("x-postbox-timestamp", &sent_at), ("x-postbox-nonce", "legit-handoff-1")],
         Some(json!({"kind":"thread_handoff","source_machine":"m9","slug":"legit-h","title":"Legit","body":"ready"})),
     )
     .await;
