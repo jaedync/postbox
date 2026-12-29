@@ -699,9 +699,9 @@ impl Store {
         migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
+        delivery::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
-        delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
@@ -750,9 +750,9 @@ impl Store {
         migrate_threads_next_due_at(&conn)?;
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
+        delivery::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
         auth_settings::init_schema(&conn)?;
-        delivery::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
@@ -1528,6 +1528,46 @@ impl Store {
             current = apply(&current, &Command::Tick { now }, cfg)?.next;
         }
 
+        Self::commit_command(tx, cfg, thread_id, current, cmd, actor, now)
+    }
+
+    /// Only a matching withdrawal can change a hidden parent. Do not tick a
+    /// hidden lease or expose the thread through the normal command path.
+    pub fn revoke_trashed_form_approval(
+        &mut self,
+        thread_id: &str,
+        answer: &artifacts::StoredFormAnswer,
+        actor: &Principal,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let cfg = self.cfg;
+        let tx = self.begin_write()?;
+        let raw: Option<String> = tx.query_row(
+            "SELECT t.state_json FROM threads t JOIN approval_scopes s ON s.thread_id = t.id
+             WHERE t.id = ?1 AND t.trashed_at IS NOT NULL
+               AND s.approved_artifact_id = ?2 AND s.approved_artifact_rev = ?3",
+            params![thread_id, answer.artifact_id, answer.artifact_rev],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(raw) = raw else { return Ok(false) };
+        let current: ThreadRecord = serde_json::from_str(&raw)?;
+        if current.approval.pending || current.approval.approved_by.is_none() {
+            return Ok(false);
+        }
+        let cmd = Command::HumanRevoke { principal: actor.clone() };
+        Self::commit_command(tx, cfg, thread_id, current, &cmd, actor, now)?;
+        Ok(true)
+    }
+
+    fn commit_command(
+        tx: WriteTx<'_>,
+        cfg: Config,
+        thread_id: &str,
+        current: ThreadRecord,
+        cmd: &Command,
+        actor: &Principal,
+        now: u64,
+    ) -> Result<TransitionOutcome, StoreError> {
         let outcome = apply(&current, cmd, cfg)?;
         if matches!(cmd, Command::AgentAskHuman { .. }) {
             // A new gate gets a new decision scope (old answers cannot decide it).

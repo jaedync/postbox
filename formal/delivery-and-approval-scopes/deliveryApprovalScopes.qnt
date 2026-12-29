@@ -1,4 +1,4 @@
-// 38a162043993c046920dfdde0008a9b1ffd35e11. Paths start at crates/postbox-store/src/.
+// e52118449dbd3f32b00ab27d7ade4a4062971c03. Paths start at crates/postbox-store/src/.
 // Server = crates/postbox-server/src/, Core = crates/postbox-core/src/.
 module deliveryApprovalScopes {
   type Fixture = Scope | Archive | Receipts | Combined | Legacy
@@ -8,9 +8,9 @@ module deliveryApprovalScopes {
   pure val MAX_GATES = 2
   pure def limit(f: Fixture): int = if (f == Legacy) 3 else if (f == Receipts) 7 else 8
   pure def answerLimit(f: Fixture): int = if (f == Archive) 3 else 2
-  pure val KEEP_BOTH = false // F1: one durable row per form instead of per thread
-  pure val REVOKE_HIDDEN = false // F2: include a hidden parent in the withdrawal transaction
-  pure val GUARD_TIES = false // F3: preserve pending on ambiguous legacy timestamps
+  pure val KEEP_BOTH = true // Each form keeps a receipt. The thread row mirrors the live form.
+  pure val REVOKE_HIDDEN = true // F2: include a hidden parent in the withdrawal transaction
+  pure val GUARD_TIES = true // F3: preserve pending on ambiguous legacy timestamps
 
   type Life = Absent | Active | Trashed
   type Phase = WaitingAgent | Working | Inbox
@@ -35,7 +35,7 @@ module deliveryApprovalScopes {
   pure val NONE = { id: 0, server: 0, stage: WaitingHuman, delivered: 0, picked: 0 }
   pure val CLOSED = { phase: WaitingAgent, pending: false, approved: false, floor: -1, id: 0, rev: 0 }
   // Independent edge monitors. They never enable operations or supply a database value.
-  type Probe = Plain | Reopened | Superseded | NewVersion | OtherForm | HiddenOlder | Switched | Unbound | Omission | Stamped
+  type Probe = Plain | Reopened | Superseded | NewVersion | OtherForm | HiddenOlder | Switched | Unbound | Omission | Stamped | OlderEdit | HiddenRevoke | RestoredRevoke
   type Checks = {
     probe: Probe, aimed: Target,
     fresh: bool, superseded: bool, trash: bool, opened: bool, scope: bool, consent: bool,
@@ -58,7 +58,7 @@ module deliveryApprovalScopes {
   var beforeAsk: Set[int]
   var owesRevoke: bool
 
-  // delivery.rs:14-17,585-638,754-764. A hidden thread does not hide its artifacts from load_record.
+  // delivery.rs:14-17,684-737,853-863. A hidden thread does not hide its artifacts from load_record.
   pure def live(w: World): int =
     if (w.forms.get(2).life == Active) 2 else if (w.forms.get(1).life == Active) 1 else 0
   pure def load(w: World): Receipt = {
@@ -69,7 +69,8 @@ module deliveryApprovalScopes {
     else if (r.id == id and r.server == f.server) r
     else { ...NONE, id: id, server: f.server, stage: if (f.first > 0) Sent else WaitingHuman }
   }
-  // delivery.rs:640-675. The fixed variant stores the other form's last receipt too.
+  // delivery.rs:19-59,297-384,739-774. row mirrors form_deliveries. The pair
+  // (row, reserve) represents the two keyed receipts, including a superseded version.
   pure def upsert(w: World, r: Receipt): World =
     { ...w, row: r, reserve: if (KEEP_BOTH and w.row.id != r.id) w.row else w.reserve }
   pure def rank(stage: Stage): int =
@@ -77,7 +78,7 @@ module deliveryApprovalScopes {
   pure def sameKey(a: Receipt, b: Receipt): bool = a.id == b.id and a.server == b.server
   pure def prior(a: Receipt, b: Receipt): bool = sameKey(a, b) and rank(a.stage) >= rank(b.stage)
 
-  // lib.rs:1466-1504. One new thread, no other writer of answer IDs, two reserved form slots.
+  // lib.rs:458-492,1466-1504. One new thread, no other writer of answer IDs, two reserved form slots.
   action init = {
     nondet fixture = CASES.oneOf()
     all {
@@ -89,7 +90,7 @@ module deliveryApprovalScopes {
     }
   }
 
-  // Server events.rs:1552-1600 and lib.rs:830-882. Nested writes join the outer transaction.
+  // Server events.rs:1552-1689 and lib.rs:830-883. Nested writes join the outer transaction.
   action commit(w: World, out: Result, tests: Checks, revoke: bool): bool = {
     val v = load(w)
     val best = peak.get(v.id)
@@ -103,7 +104,7 @@ module deliveryApprovalScopes {
     }
   }
 
-  // delivery.rs:570-583. The edit can change the selected row only for the newest live form.
+  // delivery.rs:646-659. The edit can change the selected row only for the newest live form.
   pure def sync(w: World, id: int): World = {
     val v = load(w)
     if (v.id == id) upsert(w, v) else w
@@ -117,38 +118,47 @@ module deliveryApprovalScopes {
       superseded: top or (w.row == old.row and v == load(old)) }
   }
 
-  // artifacts/publish.rs:116-139,213-229,246-275,320-325,375-436. Server artifacts_api.rs:289-331,398-405.
+  // artifacts/publish.rs:108-230,232-326,360-473. Server artifacts_api.rs:281-406.
   action publish(id: int): bool = {
     val f = s.forms.get(id)
     val newForm = f.life == Absent
     val saved = { life: Active, rev: f.rev + 1, server: if (newForm) 0 else f.server + 1, first: 0 }
     val w = sync({ ...s, forms: s.forms.set(id, saved) }, id)
+    val edits = editChecks(s, w, id, WaitingHuman)
     all {
       s.thread == Active, f.life != Trashed, f.rev < MAX_REV,
       id == 1 or (s.fixture != Archive and s.forms.get(1).life != Absent),
-      commit(w, if (newForm) Published else Revised, editChecks(s, w, id, WaitingHuman), false),
+      commit(w, if (newForm) Published else Revised,
+        { ...edits, probe: if (not(newForm) and id != live(w)) OlderEdit else Plain }, false),
     }
   }
 
-  // trash.rs:64-86,233-329,369-470. Server trash_api.rs:71-126,156-203. These writes do not resync.
+  // trash.rs:64-103,216-229,233-329,369-471. Server trash_api.rs:72-126,157-203.
+  // delivery.rs:661-682. Only form visibility can switch the thread row.
   action changeTrash(id: int): bool = {
     val old = if (id == 0) s.thread else s.forms.get(id).life
     val hide = old == Active
     val newLife = if (hide) Trashed else Active
     val changed = { ...s.forms.get(id), life: newLife }
-    val w = if (id == 0) { ...s, thread: newLife } else { ...s, forms: s.forms.set(id, changed) }
+    val visible = if (id == 0) { ...s, thread: newLife } else { ...s, forms: s.forms.set(id, changed) }
+    val v = load(visible)
+    val project = id != 0 and v.id != 0
+    val w = if (project) upsert(visible, v) else visible
+    val preserved = if (not(project)) w.row == s.row and w.reserve == s.reserve
+      else w.row == v and (if (s.row.id == v.id) w.reserve == s.reserve else w.reserve == s.row)
+    val probe = if (view.id == 1 and id == 2 and not(hide)) Switched
+      else if (id == 0 and not(hide) and check.probe == HiddenRevoke) RestoredRevoke else Plain
     val out = if (id == 0) (if (hide) HiddenThread else RestoredThread)
               else if (hide) HiddenForm else RestoredForm
     val actual = if (id == 0) w.thread else w.forms.get(id).life
     all {
       old != Absent,
       commit(w, out, { ...OK, trash: actual == (if (old == Active) Trashed else Active) and
-                         w.row == s.row and w.gate == s.gate,
-        probe: if (view.id == 1 and id == 2 and not(hide)) Switched else Plain }, false),
+                         preserved and w.gate == s.gate, probe: probe }, false),
     }
   }
 
-  // delivery.rs:224-257. A direct pickup from Sent does not synthesize a delivery agent.
+  // delivery.rs:216-295. A direct pickup from Sent does not synthesize a delivery agent.
   pure def advance(r: Receipt, stage: Stage, who: int): Receipt =
     if (stage == Delivered and r.stage == Sent) { ...r, stage: Delivered, delivered: who }
     else if (stage == PickedUp and (r.stage == Sent or r.stage == Delivered))
@@ -158,7 +168,7 @@ module deliveryApprovalScopes {
     val after = advance(r, stage, who)
     if (after.stage != r.stage) upsert(w, after) else w
   }
-  // Core machine.rs:317-331. Server lib.rs:1125-1159. A claim also marks the current delivery.
+  // Core machine.rs:303-486. Server lib.rs:1034-1224. A claim also marks the current delivery.
   action claim = {
     val w = mark({ ...s, gate: { ...s.gate, phase: Working } }, view, PickedUp, 1)
     all {
@@ -167,7 +177,7 @@ module deliveryApprovalScopes {
         (if (view.stage == WaitingHuman) 0 else 3) }, false),
     }
   }
-  // Core machine.rs:367-380, lib.rs:1506-1558 and delivery.rs:45-58. Ask resets the whole scope.
+  // Core machine.rs:303-486, lib.rs:1506-1599 and delivery.rs:61-74. Ask resets the whole scope.
   action ask = {
     val g = { ...CLOSED, phase: Inbox, pending: true, floor: s.seq }
     val w = { ...s, gate: g, asks: s.asks + 1 }
@@ -178,18 +188,18 @@ module deliveryApprovalScopes {
     }
   }
 
-  // delivery.rs:310-362. One required text field and two optional confirms. Either false wins.
+  // delivery.rs:386-438. crates/postbox-artifacts/src/form.rs:221-264. One required text field and two optional confirms. Either false wins.
   pure def consent(a: Input): Consent =
     if (Set(No, PartialNo, UnboundNo).contains(a)) Negative
     else if (Set(Yes, UnboundYes).contains(a)) Positive else Incomplete
   pure def bound(a: Input): bool = not(Set(UnboundYes, UnboundNo, UnboundOmitted).contains(a))
-  // delivery.rs:683-718. The minimum answer ID of this revision suffices for the EXISTS query.
+  // delivery.rs:782-817. The minimum answer ID of this revision suffices for the EXISTS query.
   pure def inScope(w: World, id: int): bool = {
     val floor = if (w.gate.floor < 0) w.seq - 1 else w.gate.floor
     val first = w.forms.get(id).first
     live(w) == id and not(first < w.seq and first <= floor)
   }
-  // Server artifacts_api.rs:775-911, Core machine.rs:398-434 and delivery.rs:720-752.
+  // Server artifacts_api.rs:751-1015, Core machine.rs:303-486, lib.rs:1506-1599 and delivery.rs:819-851.
   // The stamp remains historical after withdrawal. The next ask clears it.
   pure def decide(w: World, id: int, a: Input): Result = {
     val g = w.gate
@@ -208,7 +218,7 @@ module deliveryApprovalScopes {
     else if (d == Withdrawn) { ...g, approved: false }
     else g
 
-  // artifacts/forms.rs:69-167. Server artifacts_api.rs:751-820,937-1006. One commit per HTTP submission.
+  // artifacts/forms.rs:69-169. Server artifacts_api.rs:751-1015. One commit per HTTP submission.
   action answer(id: int, a: Input): bool = {
     val f = s.forms.get(id)
     val seq = s.seq + 1
@@ -225,7 +235,7 @@ module deliveryApprovalScopes {
     val expectNo = a == No or a == PartialNo or a == UnboundNo
     val probe = if (d == Answered and a == Partial) Omission
       else if (d == Answered and a == UnboundYes) Unbound
-      else if (s.thread != Active) Plain
+      else if (s.thread != Active) (if (d == Withdrawn) HiddenRevoke else Plain)
       else if (s.gate.pending and view.id != id and not(beforeAsk.contains(id))) Superseded
       else if (s.gate.pending and view.id == id and beforeAsk.contains(id)) Reopened
       else if (s.gate.approved and a == No and s.gate.id != id and f.rev == s.gate.rev) OtherForm
@@ -244,7 +254,7 @@ module deliveryApprovalScopes {
       commit(w, d, tests, revoke),
     }
   }
-  // artifacts/forms.rs:86-111. Reject writes to trash and obsolete client versions before any change.
+  // artifacts/forms.rs:69-169. Reject writes to trash and obsolete client versions before any change.
   action reject(id: int, staleRev: bool): bool = {
     val f = s.forms.get(id)
     val expectedRev = if (staleRev) f.rev - 1 else f.rev
@@ -256,7 +266,7 @@ module deliveryApprovalScopes {
       commit(s, out, { ...OK, rejected: out == (if (f.life == Trashed) NotFound else Conflict) }, false),
     }
   }
-  // delivery.rs:144-165,829-897. Server password_auth.rs:961-999,1022-1025 and lib.rs:749-770.
+  // delivery.rs:160-182,928-996. Server password_auth.rs:910-1026 and lib.rs:749-779.
   // OtherAnswer uses the same server revision on a different artifact. OldAnswer uses server_rev - 1.
   pure def ackResult(w: World, r: Receipt, t: Target, stage: Stage): Result = {
     val rightId = t != OtherArtifact and t != OtherAnswer
@@ -289,7 +299,7 @@ module deliveryApprovalScopes {
     val w = if (out == Advanced or out == Same) upsert(s, advance(view, stage, who)) else s
     commit(w, out, ackCheck(w, view, t, stage, who, out, false), false)
   }
-  // delivery.rs:766-827. Automatic marks return None on stale, missing and redundant updates.
+  // delivery.rs:865-926. Automatic marks return None on stale, missing and redundant updates.
   action autoMark(t: Target): bool = {
     val stage = if (t == Current) PickedUp else Delivered
     val w = if (t == OldAnswer) s else mark(s, view, stage, 2)
@@ -297,14 +307,14 @@ module deliveryApprovalScopes {
     commit(w, if (out == Advanced) Marked else Ignored, ackCheck(w, view, t, stage, 2, out, true), false)
   }
 
-  // Legacy test database: delivery.rs:1102-1149. SameSecond inserts the ask AFTER the answer.
+  // Legacy test database: delivery.rs:1201-1248. SameSecond inserts the ask AFTER the answer.
   action seedLegacy(data: LegacyData, request: Request, reply: bool): bool = {
     val f = { life: Active, rev: 1, server: 1, first: 1 }
     val g = { ...CLOSED, phase: Inbox, pending: true }
     val w = { ...s, data: data, request: request, reply: reply, gate: g, forms: s.forms.set(1, f), seq: 1 }
     all { s.data == NoData, commit(w, Seeded, OK, false) }
   }
-  // delivery.rs:390-460,462-524,526-567. One eligible human answer. The immediate transaction
+  // delivery.rs:466-644. One eligible human answer. The immediate transaction
   // rechecks row absence. A reply at the answer timestamp counts as pickup.
   action backfill = {
     val later = s.request == Later or (GUARD_TIES and s.request == SameSecond)
@@ -334,7 +344,7 @@ module deliveryApprovalScopes {
                   .union(if (s.forms.get(2).life != Absent) Set(OtherArtifact, OtherAnswer) else Set())
   val autoTargets = if (view.server > 0) Set(Current, Answer, OldAnswer) else Set(Current, Answer)
   val ackEnabled = s.fixture == Receipts or s.fixture == Combined or (s.fixture == Archive and s.thread == Trashed)
-  // Read the final state at the bound (delivery.rs:677-681). Keep every terminal path nonblocking.
+  // Read the final state at the bound (delivery.rs:776-780). Keep every terminal path nonblocking.
   action inspect = all { depth == limit(s.fixture), s' = s, view' = view, depth' = depth,
     peak' = peak, beforeAsk' = beforeAsk, owesRevoke' = owesRevoke, result' = Observed, check' = OK }
   action step = any {
@@ -413,8 +423,8 @@ module deliveryApprovalScopes {
   val witnessOlderWithdrawal = check.probe != HiddenOlder
   val witnessStamp = check.probe != Stamped
   val witnessSwitchBack = check.probe != Switched
-  val witnessPickupLoss = pickupAcrossSwitch
-  val witnessHiddenEdit = withdrawalAfterRestore
+  val witnessPickupReturn = not(result == HiddenForm and view.id == 1 and view.picked != 0)
+  val witnessHiddenEdit = not(check.probe == RestoredRevoke and not(s.gate.approved))
   val witnessHiddenAck = result != Missing
   val witnessStale = not(result == Stale and check.aimed == OldAnswer)
   val witnessOtherAnswer = not(result == Stale and check.aimed == OtherAnswer)
@@ -433,9 +443,10 @@ module deliveryApprovalScopes {
   val witnessBackfill = result != Skipped
   val witnessLegacyDecline = not(result == Migrated and s.data == Rejected)
   val witnessLegacyLater = not(result == Migrated and s.request == Later and s.data == Accepted)
-  val witnessLegacyTie = sameSecondReask
-  // A live view without a matching durable row makes an extraneous upsert observable.
-  val witnessOldWrite = not((result == Revised or result == Unchanged) and view.id == 2 and s.row.id == 1)
-  val witnessRestoredLoss = not(result == RestoredForm and view.id == 2 and not(pickupAcrossSwitch))
+  val witnessLegacyTie = not(result == Migrated and s.request == SameSecond and s.data == Accepted and s.gate.pending)
+  val witnessOldWrite = check.probe != OlderEdit
+  val witnessRestoredPickup = not(check.probe == Switched and view.picked != 0)
+  val witnessEqualVersions = not(view.id == 2 and view.stage == Sent and s.reserve.id == 1 and
+    s.reserve.server == view.server and s.reserve.picked != 0)
   val witnessLegacyMalformed = not(result == Migrated and s.data == Malformed and s.request == Earlier)
 }

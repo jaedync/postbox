@@ -427,6 +427,68 @@ async fn decision_event(g: &Gate, id: &str, revision: u64, answer: u64, value: V
     assert_eq!(event["gate_decision"], expected);
 }
 
+async fn thread_visibility(g: &Gate, action: &str) {
+    let path = format!("/api/threads/{}/{action}", g.tid);
+    let (status, _) = req(&g.app, "POST", &path, &g.human, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn receipt_regression_hidden_withdrawal_requires_the_approved_form_and_nonconsent() {
+    for answers in [json!({"go":false, "z_note":"OK", "a_tags":["a"]}), json!({"go":true})] {
+        let g = gate().await;
+        let (id, rev) = publish(&g, "approved", mixed_form()).await;
+        let complete = json!({"go":true, "z_note":"OK", "a_tags":["a"]});
+        let (_, first) = answer_at(&g, &id, 0, rev, complete.clone()).await;
+        assert_eq!(first["gate_decision"], "approved");
+        let (other, other_rev) = publish(&g, "other", confirm(true)).await;
+        thread_visibility(&g, "trash").await;
+        let cmd = format!("/api/threads/{}/command", g.tid);
+        let (status, _) = req(&g.app, "POST", &cmd, &g.agent, Some(json!({"action":"claim"}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, unrelated) = answer_at(&g, &other, 0, other_rev, json!({"go":false})).await;
+        assert_eq!(unrelated["gate_decision"], "unchanged");
+        let (_, unchanged) = answer_at(&g, &id, 1, rev, complete).await;
+        assert_eq!(unchanged["gate_decision"], "unchanged");
+        let body = json!({"server_rev":2, "artifact_rev":rev, "allow_partial":true, "answers":answers});
+        let path = format!("/api/artifacts/{id}/answers");
+        let (status, saved) = req(&g.app, "POST", &path, &g.human, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["gate_decision"], "withdrawn");
+        assert!(saved.get("thread").is_none());
+        thread_visibility(&g, "restore").await;
+        assert_answered_not_approved(&record(&g).await);
+    }
+}
+
+#[tokio::test]
+async fn receipt_regression_failed_hidden_withdrawal_rolls_back_the_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("gate.sqlite");
+    let mut store = Store::open(&path, Config::default()).unwrap();
+    let (_, human) = store.issue_scoped_token("human", "owner", "test", 1).unwrap();
+    let (_, agent) = store.issue_scoped_token("agent", "worker", "test", 2).unwrap();
+    let tid = store.create_thread("issue", "Question", Store::target_any(), [], 3).unwrap().id;
+    let g = Gate { app: router(AppState::new(store)), human, agent, tid };
+    ask(&g).await;
+    let (id, rev) = publish(&g, "decision", confirm(true)).await;
+    let (_, first) = answer_at(&g, &id, 0, rev, json!({"go":true})).await;
+    assert_eq!(first["gate_decision"], "approved");
+    thread_visibility(&g, "trash").await;
+    let db = postbox_store::rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_revoke BEFORE UPDATE OF state_json ON threads
+        WHEN OLD.trashed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'revoke failed'); END;").unwrap();
+    let (status, _) = answer_at(&g, &id, 1, rev, json!({"go":false})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (count, version): (i64, i64) = db.query_row(
+        "SELECT (SELECT COUNT(*) FROM artifact_form_answers), server_rev FROM artifacts WHERE id=?1",
+        [&id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!((count, version), (1, 1));
+    thread_visibility(&g, "restore").await;
+    assert_eq!(record(&g).await["approval"]["approved_by"], "human");
+}
+
 #[tokio::test]
 async fn replay_reports_gate_effect_and_form_version_separately_from_answer_version() {
     let g = gate().await;

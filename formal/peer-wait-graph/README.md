@@ -3,7 +3,7 @@
 An agent ask opens a directed wait edge from the asker to the target. A cycle can block all peers in the ring.
 A reply, cancellation, route removal, or failure must remove one edge and notify the correct waiter.
 
-At `38a1620`, eleven of the twelve safety invariants hold on the live implementation.
+At `e521184`, eleven of the twelve safety invariants hold on the live implementation.
 Fixes for F2, F3, F4, and F5 are active in the server and covered by regression mutants.
 Only F1 stays an open policy variant because existing integration tests expect asks to unknown local peers to queue.
 
@@ -74,7 +74,8 @@ The model uses eleven separate fixtures. TLC explores all enabled orders inside 
 - One sweep takes a snapshot, resolves pending asks, and prunes peers (`liveness.rs:1005-1019`). At 300 seconds the snapshot still holds the offline peer.
 - A fast heartbeat can update presence without touching SQLite (`federation/peers.rs:972-980,1044-1051,1200-1202,1243-1247`). Replay translates both clocks separately.
 - An offline peer can keep its registry entry at age 240 while its unreferenced handle reaches age 300.
-- Traffic protects handles after peer removal (`crates/postbox-store/src/forum.rs:429-446,1125-1199`). Replay checks the cache and SQLite.
+- Traffic protects handles after peer removal (`crates/postbox-store/src/forum.rs:429-480,1130-1204`). Replay checks the cache and SQLite.
+  At `08fa6c6`, form receipts also protect handles. The peer fixtures use traffic as their only durable reference.
 - The model caps terminal history at two IDs. Replay adds 4,094 unrelated failures to test the real 4,096-entry FIFO (`liveness.rs:28,308-318`).
 
 ### Replay and platform

@@ -1,6 +1,6 @@
 # Authentication, tickets and delivery
 
-[Quint](postbox_protocol.qnt) models the server and store at `38a1620`. [The manifest](fv.json) lists source locations and test variants.
+[Quint](postbox_protocol.qnt) models the server and store at `e521184`, with its projection of one active form unchanged. [The manifest](fv.json) lists source locations and test variants.
 TLC checks every order of the modeled operations within the bounds below.
 
 A LAN session gives the browser owner access. The server must check both the network and the password before it issues that session.
@@ -57,7 +57,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 - A replay in the model is a successful page. If the hub cannot read the reply history, it answers 503 without events and without a cursor.
   Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:1002-1011` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
-  See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [thread model](../thread-engine/) covers consent withdrawal.
+  See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [delivery model](../delivery-and-approval-scopes/) covers consent withdrawal.
 
 ## LAN conformance
 

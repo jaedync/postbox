@@ -440,6 +440,10 @@ fn collect_referenced_agent_tokens(conn: &Connection) -> Result<HashSet<String>,
         "SELECT DISTINCT picked_up_by FROM form_deliveries WHERE picked_up_by IS NOT NULL",
         "SELECT DISTINCT delivered_to_handle FROM form_deliveries WHERE delivered_to_handle IS NOT NULL",
         "SELECT DISTINCT picked_up_by_handle FROM form_deliveries WHERE picked_up_by_handle IS NOT NULL",
+        "SELECT DISTINCT delivered_to FROM form_delivery_receipts WHERE delivered_to IS NOT NULL",
+        "SELECT DISTINCT delivered_to_handle FROM form_delivery_receipts WHERE delivered_to_handle IS NOT NULL",
+        "SELECT DISTINCT picked_up_by FROM form_delivery_receipts WHERE picked_up_by IS NOT NULL",
+        "SELECT DISTINCT picked_up_by_handle FROM form_delivery_receipts WHERE picked_up_by_handle IS NOT NULL",
         "SELECT DISTINCT from_peer FROM peer_traffic WHERE from_peer IS NOT NULL",
         "SELECT DISTINCT to_peer FROM peer_traffic WHERE to_peer IS NOT NULL",
         "SELECT DISTINCT from_handle FROM peer_traffic WHERE from_handle IS NOT NULL",
@@ -510,6 +514,7 @@ pub fn is_handle_unreferenced_on_conn(
          OR EXISTS(SELECT 1 FROM message_reactions WHERE principal_id = ?1 OR handle = ?2)
          OR EXISTS(SELECT 1 FROM thread_reads WHERE principal_id = ?1 OR handle = ?2)
          OR EXISTS(SELECT 1 FROM form_deliveries WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
+         OR EXISTS(SELECT 1 FROM form_delivery_receipts WHERE delivered_to = ?1 OR picked_up_by = ?1 OR delivered_to_handle = ?2 OR picked_up_by_handle = ?2)
          OR EXISTS(SELECT 1 FROM peer_traffic WHERE from_peer = ?1 OR to_peer = ?1 OR from_peer = ?3 OR to_peer = ?3 OR from_handle = ?2 OR to_handle = ?2)
          OR EXISTS(SELECT 1 FROM audit WHERE actor = ?1)
          OR EXISTS(SELECT 1 FROM artifacts WHERE author = ?1 OR session = ?1)

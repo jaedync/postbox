@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "38a162043993c046920dfdde0008a9b1ffd35e11",
+  "syncCommit": "e52118449dbd3f32b00ab27d7ade4a4062971c03",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -65,15 +65,15 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:750-912)"
+      "what": "post_answers human gate (:751-1015)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
-      "what": "submit_form_response require_human_principal (:69-162)"
+      "what": "submit_form_response require_human_principal (:69-169)"
     },
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "DeliveryStage::rank (:90-97), transition_delivery (:200-275), mark_delivery_delivered (:767-788)"
+      "what": "DeliveryStage::rank (:106-113), transition_delivery (:216-295), mark_delivery_delivered (:866-887)"
     }
   ],
   "checks": [
@@ -235,7 +235,7 @@
     {
       "name": "mutant-delivery-regression",
       "base": "faithful",
-      "mirrors": "postbox-store/src/delivery.rs:224-255 allowing Delivered ack to regress PickedUp back to Delivered",
+      "mirrors": "postbox-store/src/delivery.rs:216-295 allowing Delivered ack to regress PickedUp back to Delivered",
       "replace": [
         {
           "from": "(reqStage == STAGE_DELIVERED and deliveryStage == STAGE_SENT) or",
