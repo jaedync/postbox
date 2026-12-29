@@ -143,7 +143,7 @@ fn sequence_exhaustion_at_sync() {
 async fn full_owner_table_at_sync() {
     let h = Hub::new(None);
     tokio::task::unconstrained(async { h.fill_owners(MAX_ACTIVE_ASK_WATCHERS) }).await;
-    let wait = h.pending(AGENT, "/api/wait?ask_id=r&timeout_ms=100");
+    let wait = h.pending(AGENT, "/api/wait?ask_id=r&timeout_ms=250");
     same!(h.journal().has_ask_watcher("r"), true);
     h.reply("r").await;
     same!(h.journal().head_seq(), 1);

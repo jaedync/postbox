@@ -40,7 +40,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "289-312,385-405,1583-1585: in-memory reads, SSE barrier and routing"
+      "what": "289-312,317-341,385-405,1583-1585: in-memory reads, SSE barrier and routing"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",

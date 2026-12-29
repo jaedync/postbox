@@ -11,6 +11,7 @@ CI checks the wired models for drift against covered Rust files. Each model guid
 | [auth-toctou/](auth-toctou/README.md) | `postbox_protocol.qnt` | Password rotation CAS, event ticket revocation, passwordless LAN access, delivery monotonicity, and relay isolation. |
 | [peer-wait-graph/](peer-wait-graph/README.md) | `peerWaitGraph.qnt` | Ask deadlines, parallel waits, cycles, peer presence, handle cleanup, reply routing, and Rust replay. |
 | [delivery-and-approval-scopes/](delivery-and-approval-scopes/README.md) | `deliveryApprovalScopes.qnt` | Form delivery, approval scopes, consent withdrawal, trash and restore, legacy backfill, and Rust replay. |
+| [events-sse-wait/](events-sse-wait/README.md) | `eventsSseWait.qnt` | Journal retention, cursor recovery, SSE and wait delivery, subscription limits, ask watchers, and Rust replay. |
 
 ## Running Checks
 

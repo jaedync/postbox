@@ -77,7 +77,7 @@ A reconnect from that cursor skips the reply.
 
 At lines 1476-1498 and 1943-1950, registration succeeds even when the owner table has no space. This breaks `ownerCoverage`.
 The active key permits the reply (`liveness.rs:867-888`). Without an owner or participants, the filter excludes it (lines 426-454 and 1708-1734).
-This breaks `watchedDelivery`. The positive control leaves one owner slot free and receives HTTP 200.
+This breaks `watchedDelivery`. The positive control (`witnessOwnerSuccess`) leaves one owner slot free and receives HTTP 200.
 
 **Model fix:** `REQUIRE_OWNER` rejects the wait if the server cannot reserve ownership. The server could return HTTP 429 before it accepts the wait.
 
@@ -108,7 +108,7 @@ TLC explores every enabled order within each of 12 fixtures. The checks cover sa
 - Each drain consumes ready items without an intervening writer. A hub frame follows the journal frames in the biased select (lines 2934-3004).
 - The SSE task releases the guard after the response channel closes (lines 2903-2904 and 2937, `sync/mpsc/bounded.rs:862-864`).
 - Rust checks the full 2,048-key registry separately. It also checks lossless recovery from 32 live slots with 2,048 retained events, then one eviction.
-- The expiry trace uses the real 30-second grace period alongside the other traces. The server uses `std::time::Instant` (lines 1423, 1447 and 2089).
+- The expiry trace uses the real 30-second grace period alongside the other traces. The server uses `std::time::Instant` (lines 1424, 1447 and 2089).
 
 The model excludes database recovery, earlier form answers, purges, multiple hubs, token revocation and owner TTL expiry.
 It also excludes pagination, grace-table pressure, heartbeat frames and interleavings inside admission or guard cleanup.
