@@ -371,7 +371,7 @@ export function startChannels(api) {
       flow.scrollTop = flow.scrollHeight;
       // A long form that comes in shows its first line, not its last button. A reader who is further down stays there.
       const over = dom['flow-list'].lastElementChild?.getBoundingClientRect().top - flow.getBoundingClientRect().top;
-      if (shown.follow && over < 0) { flow.scrollTop += over - 12; shown.long = true; }
+      if (shown.follow && over < 0) { flow.scrollTop += over - (dom['news-bar'].hidden ? 12 : 56); shown.long = true; }
     }
   }
 
