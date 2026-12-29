@@ -50,7 +50,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "77-107,242-289,303-388,397-435,516-532,542-548,609-642,697-698,700-759,1533-1713,1718-1781: inbox, directory, disconnect and route removal"
+      "what": "77-107,242-289,303-388,397-435,516-532,542-548,609-642,697-698,700-759,1522-1730,1735-1798: inbox, directory, disconnect and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
@@ -599,7 +599,7 @@
     {
       "name": "mutant-orphan-wait",
       "base": "fixed",
-      "mirrors": "peers.rs:1740: orphan wait",
+      "mirrors": "peers.rs:1757: orphan wait",
       "replace": [
         {
           "from": "val fails = s.life == Waiting",

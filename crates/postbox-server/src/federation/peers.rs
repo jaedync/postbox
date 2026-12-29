@@ -914,7 +914,6 @@ pub(super) async fn heartbeat_peer(
 
     struct HeartbeatSnapshot {
         can_fast_path: bool,
-        fast_handles: HashMap<String, String>,
         matched_targets: Vec<(String, String)>,
         active_principals: HashSet<String>,
         offline_principals: HashSet<String>,
@@ -923,7 +922,6 @@ pub(super) async fn heartbeat_peer(
     let insert_handle_key = resolve_effective_principal_key(&caller_id, Some(&insert_addr));
     let snapshot_inner = |inner: &super::state::FederationInner| -> Result<HeartbeatSnapshot, (StatusCode, String)> {
         let mut out = Vec::new();
-        let mut fast_map = HashMap::new();
         let mut all_fast = true;
         let mut foreign_match = false;
         let mut unticked_offline_checked = false;
@@ -984,9 +982,7 @@ pub(super) async fn heartbeat_peer(
                     && (!is_numbered
                         || (rec.last_handle_sync_epoch == inner.offline_epoch
                             && !any_unticked_offline));
-                if peer_fast_ok {
-                    fast_map.insert(rec.address.clone(), rec.handle.clone());
-                } else {
+                if !peer_fast_ok {
                     all_fast = false;
                 }
                 out.push((rec.address.clone(), rec.owner_principal_id.clone()));
@@ -1007,7 +1003,6 @@ pub(super) async fn heartbeat_peer(
         if all_fast && !out.is_empty() {
             Ok(HeartbeatSnapshot {
                 can_fast_path: true,
-                fast_handles: fast_map,
                 matched_targets: out,
                 active_principals: HashSet::new(),
                 offline_principals: HashSet::new(),
@@ -1028,7 +1023,6 @@ pub(super) async fn heartbeat_peer(
             }
             Ok(HeartbeatSnapshot {
                 can_fast_path: false,
-                fast_handles: HashMap::new(),
                 matched_targets: out,
                 active_principals: active,
                 offline_principals: offline,
@@ -1052,12 +1046,6 @@ pub(super) async fn heartbeat_peer(
 
     let mut fast_renew_targets: Option<Vec<(String, String)>> = None;
     if fast_snapshot.can_fast_path {
-        let precomputed_fast = fast_snapshot
-            .fast_handles
-            .get(&insert_addr)
-            .or_else(|| fast_snapshot.fast_handles.values().next())
-            .cloned()
-            .unwrap_or_else(|| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
         let mut updated_addrs: Vec<String> = Vec::new();
         // Lock in canonical `history -> inner` order.
         let mut history = history::lock(&state)?;
@@ -1110,25 +1098,14 @@ pub(super) async fn heartbeat_peer(
                 response_label = rec.label.clone();
                 response_model = rec.model.clone();
                 response_harness = rec.harness.clone();
-                if let Some(new_h) = fast_snapshot.fast_handles.get(&rec.address) {
-                    if rec.handle != *new_h {
-                        rec.handle = new_h.clone();
-                        handle_changed = true;
-                    }
-                    response_handle = new_h.clone();
-                } else {
-                    response_handle = rec.handle.clone();
-                }
+                response_handle = rec.handle.clone();
                 updated_addrs.push(rec.address.clone());
                 updated = true;
             }
         }
-        if handle_changed {
-            inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
-        }
         if updated {
             if response_handle.is_empty() {
-                response_handle = precomputed_fast;
+                response_handle = postbox_store::candidate_agent_handle(&insert_handle_key, 0);
             }
             let targets = history::targets(&inner, &updated_addrs);
             let renew_targets = collect_heartbeat_renew_targets(&inner, &updated_addrs);
@@ -1475,7 +1452,7 @@ pub(super) async fn heartbeat_peer(
     Ok(Json(resp_obj))
 }
 
-fn prepare_disconnect_insert(
+async fn prepare_disconnect_insert(
     state: &AppState,
     resolved: &str,
     insert_addr: &str,
@@ -1483,49 +1460,61 @@ fn prepare_disconnect_insert(
     is_human: bool,
     now: u64,
 ) -> Result<(String, String), (StatusCode, String)> {
-    let exact_qualified = resolved.contains('@');
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
-    let existing_owner = store
-        .lookup_peer_owner(insert_addr)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if !is_human
-        && existing_owner
-            .as_deref()
-            .is_some_and(|owner| owner != caller_id)
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!("peer `{resolved}` is owned by another principal"),
-        ));
-    }
-    if !is_human && exact_qualified {
-        match store
-            .claim_peer_ownership(insert_addr, caller_id, false, now)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    let store_arc = Arc::clone(&state.store);
+    let resolved = resolved.to_string();
+    let insert_addr = insert_addr.to_string();
+    let caller_id = caller_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let exact_qualified = resolved.contains('@');
+        let mut store = store_arc
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let existing_owner = store
+            .lookup_peer_owner(&insert_addr)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !is_human
+            && existing_owner
+                .as_deref()
+                .is_some_and(|owner| owner != caller_id)
         {
-            postbox_store::ClaimPeerOutcome::Claimed
-            | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
-            postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    format!("peer `{insert_addr}` is owned by another principal"),
-                ));
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("peer `{resolved}` is owned by another principal"),
+            ));
+        }
+        if !is_human && exact_qualified {
+            match store
+                .claim_peer_ownership(&insert_addr, &caller_id, false, now)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                postbox_store::ClaimPeerOutcome::Claimed
+                | postbox_store::ClaimPeerOutcome::AlreadyOwned => {}
+                postbox_store::ClaimPeerOutcome::OwnedByOther { .. } => {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("peer `{insert_addr}` is owned by another principal"),
+                    ));
+                }
             }
         }
-    }
-    let insert_owner = if is_human {
-        existing_owner.unwrap_or_else(|| caller_id.to_string())
-    } else {
-        caller_id.to_string()
-    };
-    let insert_handle_key = resolve_effective_principal_key(&insert_owner, Some(insert_addr));
-    let handle = store
-        .ensure_handle(&insert_handle_key, "agent", now)
-        .unwrap_or_else(|_| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
-    Ok((handle, insert_owner))
+        let insert_owner = if is_human {
+            existing_owner.unwrap_or_else(|| caller_id.clone())
+        } else {
+            caller_id
+        };
+        let insert_handle_key = resolve_effective_principal_key(&insert_owner, Some(&insert_addr));
+        let handle = store
+            .ensure_handle(&insert_handle_key, "agent", now)
+            .unwrap_or_else(|_| postbox_store::candidate_agent_handle(&insert_handle_key, 0));
+        Ok((handle, insert_owner))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("disconnect prepare task failed: {e}"),
+        )
+    })?
 }
 
 /// `POST /api/peers/disconnect` (authenticated): marks caller's peer `Offline` immediately
@@ -1552,154 +1541,182 @@ pub(super) async fn disconnect_peer(
     };
     let exact_qualified = resolved.contains('@');
 
-    // Check `federation.inner` before any SQLite lock so full registries, foreign peers,
-    // remote-only routes, and disconnects of existing peers avoid unneeded or spurious SQLite writes.
-    let mut insert_prep: Option<(String, String)> = {
-        let (has_owned_match, has_local_match, has_remote_match) = {
-            let inner = lock_inner(&state)?;
-            let owned =
-                precheck_liveness_peers(&inner, &resolved, exact_qualified, &caller_id, is_human)?;
-            let mut local_match = false;
-            let mut remote_match = false;
-            for rec in inner.peers.values() {
-                if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
-                    if rec.transport == PeerTransport::RemoteHttp {
-                        remote_match = true;
-                    } else {
-                        local_match = true;
-                    }
-                }
-            }
-            (owned, local_match, remote_match)
-        };
-        if !has_local_match && has_remote_match {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "remote route `{resolved}` cannot be disconnected; remove via DELETE /api/peers/routes/<peer>"
-                ),
-            ));
-        }
-        if has_owned_match {
-            None
-        } else {
-            Some(prepare_disconnect_insert(
-                &state,
-                &resolved,
-                &insert_addr,
-                &caller_id,
-                is_human,
-                now,
-            )?)
-        }
-    };
-
-    let mut updated_addrs: Vec<String> = Vec::new();
-    let mut listener_removed = false;
-    loop {
-        // Lock in canonical `history -> inner` order.
-        let mut history = history::lock(&state)?;
-        let mut inner = lock_inner(&state)?;
-        let mut updated = false;
-        let mut foreign_match = false;
-        let mut remote_match = false;
-        for rec in inner.peers.values_mut() {
-            if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
-                if rec.transport == PeerTransport::RemoteHttp {
-                    if exact_qualified {
-                        return Err((
-                            StatusCode::CONFLICT,
-                            format!(
-                                "remote route `{resolved}` cannot be disconnected; remove via DELETE /api/peers/routes/{resolved}"
-                            ),
-                        ));
-                    }
-                    remote_match = true;
-                    continue;
-                }
-                if !is_human
-                    && !rec.owner_principal_id.is_empty()
-                    && rec.owner_principal_id != caller_id
-                {
-                    foreign_match = true;
-                    continue;
-                }
-                rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
-                rec.rpc_idle = false;
-                listener_removed |= rec.forum_opt_in;
-                rec.forum_opt_in = false;
-                updated_addrs.push(rec.address.clone());
-                updated = true;
-            }
-        }
-        if !updated && foreign_match {
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!("peer `{resolved}` is owned by another principal"),
-            ));
-        }
-        if !updated && remote_match {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "remote route `{resolved}` cannot be disconnected; remove via DELETE /api/peers/routes/<peer>"
-                ),
-            ));
-        }
-        if !updated {
-            if inner.peers.len() >= MAX_TOTAL_PEERS {
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    format!("peer registry full (max {MAX_TOTAL_PEERS})"),
-                ));
-            }
-            let Some((precomputed_handle, insert_owner_for_new)) = insert_prep.take() else {
-                // Concurrent eviction removed the matched peer after the pre-check.
-                // Release registry locks before locking SQLite, then retry once.
-                drop(inner);
-                drop(history);
-                insert_prep = Some(prepare_disconnect_insert(
-                    &state,
+    let listener_removed = {
+        let _ownership_gate = state.federation.lock_ownership().await;
+        // Check `federation.inner` before any SQLite lock so full registries, foreign peers,
+        // remote-only routes, and disconnects of existing peers avoid unneeded or spurious SQLite writes.
+        let mut insert_prep: Option<(String, String)> = {
+            let (has_owned_match, has_local_match, has_remote_match) = {
+                let inner = lock_inner(&state)?;
+                let owned = precheck_liveness_peers(
+                    &inner,
                     &resolved,
-                    &insert_addr,
+                    exact_qualified,
                     &caller_id,
                     is_human,
-                    now,
-                )?);
-                continue;
+                )?;
+                let mut local_match = false;
+                let mut remote_match = false;
+                for rec in inner.peers.values() {
+                    if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
+                        if rec.transport == PeerTransport::RemoteHttp {
+                            remote_match = true;
+                        } else {
+                            local_match = true;
+                        }
+                    }
+                }
+                (owned, local_match, remote_match)
             };
-            updated_addrs.push(insert_addr.clone());
-            inner.peers.insert(
-                insert_addr.clone(),
-                FederatedPeerRecord {
-                    address: insert_addr.clone(),
-                    name: short_name.clone(),
-                    machine: machine.clone(),
-                    handle: precomputed_handle,
-                    label: None,
-                    owner_principal_id: insert_owner_for_new,
-                    status: PeerStatus::Offline,
-                    rpc_idle: false,
-                    forum_opt_in: false,
-                    transport: PeerTransport::LocalUnix,
-                    endpoint: None,
-                    bearer_token: None,
-                    cwd: ".".to_string(),
-                    model: None,
-                    harness: None,
-                    last_seen_at: now,
-                    last_handle_sync_epoch: 0,
-                    last_preferred_name: None,
-                    last_db_touch_at: 0,
-                },
-            );
+            if !has_local_match && has_remote_match {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "remote route `{resolved}` cannot be disconnected; remove via DELETE /api/peers/routes/<peer>"
+                    ),
+                ));
+            }
+            if has_owned_match {
+                None
+            } else {
+                Some(
+                    prepare_disconnect_insert(
+                        &state,
+                        &resolved,
+                        &insert_addr,
+                        &caller_id,
+                        is_human,
+                        now,
+                    )
+                    .await?,
+                )
+            }
+        };
+
+        enum DisconnectStep {
+            Done { listener_removed: bool },
+            NeedsInsertPrep,
         }
-        inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
-        let targets = history::targets(&inner, &updated_addrs);
-        drop(inner);
-        history.observe(&state, &targets, Observation::Disconnect, now);
-        break;
-    }
+        loop {
+            let step = {
+                // Lock in canonical `history -> inner` order; guards stay strictly out of scope across `.await`.
+                let mut history = history::lock(&state)?;
+                let mut inner = lock_inner(&state)?;
+                let mut updated_addrs: Vec<String> = Vec::new();
+                let mut listener_removed = false;
+                let mut updated = false;
+                let mut foreign_match = false;
+                let mut remote_match = false;
+                for rec in inner.peers.values_mut() {
+                    if peer_matches_liveness_target(rec, &resolved, exact_qualified) {
+                        if rec.transport == PeerTransport::RemoteHttp {
+                            if exact_qualified {
+                                return Err((
+                                    StatusCode::CONFLICT,
+                                    format!(
+                                        "remote route `{resolved}` cannot be disconnected; remove via DELETE /api/peers/routes/{resolved}"
+                                    ),
+                                ));
+                            }
+                            remote_match = true;
+                            continue;
+                        }
+                        if !is_human
+                            && !rec.owner_principal_id.is_empty()
+                            && rec.owner_principal_id != caller_id
+                        {
+                            foreign_match = true;
+                            continue;
+                        }
+                        rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
+                        rec.rpc_idle = false;
+                        listener_removed |= rec.forum_opt_in;
+                        rec.forum_opt_in = false;
+                        updated_addrs.push(rec.address.clone());
+                        updated = true;
+                    }
+                }
+                if !updated && foreign_match {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("peer `{resolved}` is owned by another principal"),
+                    ));
+                }
+                if !updated && remote_match {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "remote route `{resolved}` cannot be disconnected; remove via DELETE /api/peers/routes/<peer>"
+                        ),
+                    ));
+                }
+                if !updated {
+                    if inner.peers.len() >= MAX_TOTAL_PEERS {
+                        return Err((
+                            StatusCode::TOO_MANY_REQUESTS,
+                            format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+                        ));
+                    }
+                    if let Some((precomputed_handle, insert_owner_for_new)) = insert_prep.take() {
+                        updated_addrs.push(insert_addr.clone());
+                        inner.peers.insert(
+                            insert_addr.clone(),
+                            FederatedPeerRecord {
+                                address: insert_addr.clone(),
+                                name: short_name.clone(),
+                                machine: machine.clone(),
+                                handle: precomputed_handle,
+                                label: None,
+                                owner_principal_id: insert_owner_for_new,
+                                status: PeerStatus::Offline,
+                                rpc_idle: false,
+                                forum_opt_in: false,
+                                transport: PeerTransport::LocalUnix,
+                                endpoint: None,
+                                bearer_token: None,
+                                cwd: ".".to_string(),
+                                model: None,
+                                harness: None,
+                                last_seen_at: now,
+                                last_handle_sync_epoch: 0,
+                                last_preferred_name: None,
+                                last_db_touch_at: 0,
+                            },
+                        );
+                        inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
+                        let targets = history::targets(&inner, &updated_addrs);
+                        drop(inner);
+                        history.observe(&state, &targets, Observation::Disconnect, now);
+                        DisconnectStep::Done { listener_removed }
+                    } else {
+                        DisconnectStep::NeedsInsertPrep
+                    }
+                } else {
+                    inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
+                    let targets = history::targets(&inner, &updated_addrs);
+                    drop(inner);
+                    history.observe(&state, &targets, Observation::Disconnect, now);
+                    DisconnectStep::Done { listener_removed }
+                }
+            };
+            match step {
+                DisconnectStep::Done { listener_removed } => break listener_removed,
+                DisconnectStep::NeedsInsertPrep => {
+                    insert_prep = Some(
+                        prepare_disconnect_insert(
+                            &state,
+                            &resolved,
+                            &insert_addr,
+                            &caller_id,
+                            is_human,
+                            now,
+                        )
+                        .await?,
+                    );
+                }
+            }
+        }
+    };
 
     if listener_removed {
         state.broadcast_peer_updated(now);

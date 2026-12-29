@@ -1892,6 +1892,21 @@ async fn r1_h1_peer_ownership_gate_serializes_all_ownership_mutations() {
     drop(gate);
     let rpc_resp = rpc_fut.await.unwrap();
     assert_eq!(rpc_resp.status(), StatusCode::OK);
+
+    // 8. disconnect_peer blocks while peer_ownership_gate is held.
+    let gate = state.federation.peer_ownership_gate.lock().await;
+    let mut disc_fut = std::pin::pin!(peers::disconnect_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent2_tok),
+        axum::body::Bytes::from_static(br#"{"peer":"agent-2@host-a"}"#),
+    ));
+    assert!(
+        poll_fn(|cx| Poll::Ready(disc_fut.as_mut().poll(cx).is_pending())).await,
+        "disconnect_peer must wait on peer_ownership_gate"
+    );
+    drop(gate);
+    let _ = disc_fut.await.unwrap();
 }
 
 #[tokio::test]
@@ -1937,7 +1952,7 @@ async fn r1_h1_concurrent_ownership_mutations_preserve_store_memory_and_remote_r
             ))
             .unwrap();
         let target_owner = if round % 2 == 0 { "agent-2" } else { "agent-1" };
-        let (_, _, _, _, _) = tokio::join!(
+        let (_, _, _, _, _, _) = tokio::join!(
             peers::register_peer(
                 State(state.clone()),
                 CachedAuth(None),
@@ -1968,6 +1983,12 @@ async fn r1_h1_concurrent_ownership_mutations_preserve_store_memory_and_remote_r
                 bearer(&agent2_tok),
                 axum::body::Bytes::from_static(br#"{"peer":"race@host-a"}"#),
             ),
+            peers::disconnect_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&agent1_tok),
+                axum::body::Bytes::from_static(br#"{"peer":"race@host-a"}"#),
+            ),
             app.clone().oneshot(rpc_req),
         );
 
@@ -1989,9 +2010,9 @@ async fn r1_h1_concurrent_ownership_mutations_preserve_store_memory_and_remote_r
             );
         }
 
-        // Also race RemoteHttp registration against release/transfer/remove_remote_route.
+        // Also race RemoteHttp registration against release/transfer/remove_remote_route/disconnect.
         let rpeer = "race-rem@host-r";
-        let (_, _, _, _) = tokio::join!(
+        let (_, _, _, _, _) = tokio::join!(
             peers::register_peer(
                 State(state.clone()),
                 CachedAuth(None),
@@ -2022,6 +2043,12 @@ async fn r1_h1_concurrent_ownership_mutations_preserve_store_memory_and_remote_r
                     .unwrap()
                 ),
             ),
+            peers::disconnect_peer(
+                State(state.clone()),
+                CachedAuth(None),
+                bearer(&human_tok),
+                axum::body::Bytes::from_static(br#"{"peer":"race-rem@host-r"}"#),
+            ),
             peers::remove_remote_route(
                 State(state.clone()),
                 CachedAuth(None),
@@ -2050,4 +2077,76 @@ async fn r1_h1_concurrent_ownership_mutations_preserve_store_memory_and_remote_r
             "round {round}: RemoteHttp memory state ({mem_remote:?}) diverged from SQLite ({db_remote})"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_l1_fast_path_heartbeat_never_regresses_concurrent_handle_update() {
+    use axum::{extract::State, http::HeaderMap, Json};
+    use postbox_store::Store;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, agent_tok) = store.issue_scoped_token("agent", "agent-1", "a1", 1).unwrap();
+    let state = AppState::new(store);
+    let bearer = |tok: &str| {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {tok}").parse().unwrap());
+        h
+    };
+
+    let _ = peers::register_peer(
+        State(state.clone()),
+        CachedAuth(None),
+        bearer(&agent_tok),
+        Json(serde_json::from_value(serde_json::json!({ "peer": "fast-ren@host-a" })).unwrap()),
+    )
+    .await
+    .unwrap();
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        let rec = inner.peers.get_mut("fast-ren@host-a").unwrap();
+        rec.handle = "h-0".into();
+        rec.last_preferred_name = None;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_hb = Arc::clone(&stop);
+    let state_hb = state.clone();
+    let hb_headers = bearer(&agent_tok);
+    let hb_task = tokio::spawn(async move {
+        while !stop_hb.load(Ordering::Relaxed) {
+            let res = peers::heartbeat_peer(
+                State(state_hb.clone()),
+                CachedAuth(None),
+                hb_headers.clone(),
+                axum::body::Bytes::from_static(br#"{"peer":"fast-ren@host-a"}"#),
+            )
+            .await
+            .unwrap();
+            assert!(
+                res.0["handle"].as_str().unwrap_or("").starts_with("h-"),
+                "unexpected handle from fast-path heartbeat: {}",
+                res.0
+            );
+        }
+    });
+
+    for i in 0..400usize {
+        let expected = format!("h-{i}");
+        let next = format!("h-{}", i + 1);
+        {
+            let _hist = state.federation.sessions.lock().unwrap();
+            let mut inner = state.federation.inner.lock().unwrap();
+            let rec = inner.peers.get_mut("fast-ren@host-a").unwrap();
+            assert_eq!(
+                rec.handle, expected,
+                "fast-path heartbeat overwrote live rec.handle with a stale snapshot value at step {i}"
+            );
+            rec.handle = next;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    hb_task.await.unwrap();
 }
