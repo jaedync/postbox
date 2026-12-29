@@ -1,6 +1,6 @@
 // Exhaustive formal model of Postbox auth, event ticket, delivery ack,
 // peer isolation, and password-rotation TOCTOU protocol.
-// Sync commit: 38a162043993c046920dfdde0008a9b1ffd35e11 (CLI, server and store).
+// Sync commit: e52118449dbd3f32b00ab27d7ade4a4062971c03 (CLI, server and store).
 // Every action corresponds to one synchronous handler or lock segment cited to file:line.
 
 module postbox_protocol {
@@ -22,7 +22,7 @@ module postbox_protocol {
   // "public" -> unauthenticated network caller
   pure val TOKENS = Set("th1", "th2", "ta1", "ta2", "tr1", "trel2")
 
-  // Delivery stage ranks (crates/postbox-store/src/delivery.rs:90-97):
+  // Delivery stage ranks (crates/postbox-store/src/delivery.rs:106-113):
   // 0 = WaitingHuman, 1 = Sent, 2 = Delivered, 3 = PickedUp
   pure val STAGE_WAITING = 0
   pure val STAGE_SENT = 1
@@ -110,7 +110,7 @@ module postbox_protocol {
   var loginOps: int
   var pwOps: int
 
-  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:750-912, forms.rs:69-162, delivery.rs:200-275)
+  // Form & delivery state for Thread 1 / Form F1 (artifacts_api.rs:751-1015, forms.rs:69-169, delivery.rs:216-295)
   var formPublished: bool
   var gatePending: bool
   var gateSatisfiedBy: str
@@ -832,7 +832,7 @@ module postbox_protocol {
     }
   }
 
-  // Action 7: Publish interactive form on thread T1 (artifacts_api.rs, delivery.rs:206-217).
+  // Action 7: Publish interactive form on thread T1 (artifacts_api.rs, delivery.rs:216-295).
   action publishForm = all {
     not(formPublished),
     all {
@@ -849,7 +849,7 @@ module postbox_protocol {
   }
 
   // Action 8: Submit form answer via POST /api/artifacts/{id}/answers with token `tid`
-  // (artifacts_api.rs:750-912, forms.rs:69-162, require_human_principal).
+  // (artifacts_api.rs:751-1015, forms.rs:69-169, require_human_principal).
   action submitFormAnswer(tid: str): bool = all {
     TOKENS.contains(tid),
     formPublished,
@@ -878,7 +878,7 @@ module postbox_protocol {
   }
 
   // Action 9: Explicit delivery ack via POST /api/threads/{id}/delivery/ack
-  // (password_auth.rs:910-1024, delivery.rs:224-255).
+  // (password_auth.rs:910-1024, delivery.rs:216-295).
   action explicitDeliveryAck(tid: str, reqStage: int): bool = all {
     TOKENS.contains(tid),
     Set(STAGE_DELIVERED, STAGE_PICKED_UP).contains(reqStage),

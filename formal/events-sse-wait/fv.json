@@ -32,7 +32,7 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "c0876ef675e47aac0f921afd29f2a8b78eeba12c",
+  "syncCommit": "e52118449dbd3f32b00ab27d7ade4a4062971c03",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",

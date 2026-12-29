@@ -1,4 +1,4 @@
-// Paths below start at crates/postbox-server/src unless noted. Line numbers: 38a1620.
+// Paths below start at crates/postbox-server/src unless noted. Line numbers: e521184.
 module peerWaitGraph {
   // Disjoint fixtures share one engine. Graph includes two independent A -> B IDs.
   type Fixture = Graph | Self | Timers | OfflineGap | StaleGap | Local | Remote | Missing | Clash | Inbound | ReturnGap
@@ -11,7 +11,7 @@ module peerWaitGraph {
   pure val PRUNE = 300
   pure val DEFAULT_MS = 30000 // liveness.rs:21-24,332-343
   pure val MAX_MS = 300000
-  // Live protocol defaults at syncCommit (38a1620). Mutants toggle these flags.
+  // Live protocol defaults at syncCommit (e521184). Mutants toggle these flags.
   pure val RETURN_OK = false // Success uses the same lock boundary as refusal.
   pure val RESERVE_RETURN = true // F5: federation/relay.rs:1131-1146,1160-1174
   pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:701-782
@@ -264,7 +264,7 @@ module peerWaitGraph {
   }
   // federation/state.rs:656-706, peers.rs:77-148, liveness.rs:954-1019.
   // Only Local has a SQLite handle under test. Traffic protects both endpoints
-  // (crates/postbox-store/src/forum.rs:429-446,1125-1199), even after resolution.
+  // (crates/postbox-store/src/forum.rs:429-480,1130-1204), even after resolution.
   pure def sweep(w: State, t: int, p: Presence): State = {
     val status = if (p == Pruned and w.peer != Pruned) Offline else p
     val activePeer = p == Online or p == Stale

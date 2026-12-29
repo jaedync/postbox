@@ -331,23 +331,11 @@ impl Lab {
         }
     }
 
-    // The visible delivery can differ from the only durable row after a form switch.
-    fn compare_row(&self, r: &Value) {
-        let row: Option<String> = self
-            .db
-            .query_row(
-                "SELECT json_array(artifact_id, server_rev, stage, delivered_to, delivered_to_handle,
-                 picked_up_by, picked_up_by_handle, answered_at IS NOT NULL, delivered_at IS NOT NULL,
-                 picked_up_at IS NOT NULL) FROM form_deliveries WHERE thread_id=?1",
-                [&self.thread],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap();
+    fn receipt(&self, r: &Value) -> Option<Value> {
         let id = index(&r["id"]);
         let d = index(&r["delivered"]);
         let p = index(&r["picked"]);
-        let want = (id != 0).then(|| {
+        (id != 0).then(|| {
             json!([
                 self.ids[id],
                 number(&r["server"]),
@@ -360,8 +348,24 @@ impl Lab {
                 i32::from(d != 0),
                 i32::from(p != 0)
             ])
-        });
-        assert_eq!(row.map(|s| serde_json::from_str::<Value>(&s).unwrap()), want, "MISMATCH {} durable row", self.at);
+        })
+    }
+
+    fn compare_rows(&self, s: &Value) {
+        let rows = |table: &str| {
+            let sql = format!("SELECT json_array(artifact_id, server_rev, stage, delivered_to, delivered_to_handle,
+                picked_up_by, picked_up_by_handle, answered_at IS NOT NULL, delivered_at IS NOT NULL,
+                picked_up_at IS NOT NULL) FROM {table} WHERE thread_id=?1 ORDER BY artifact_id");
+            self.db.prepare_cached(&sql).unwrap()
+                .query_map([&self.thread], |r| r.get::<_, String>(0)).unwrap()
+                .map(|row| serde_json::from_str::<Value>(&row.unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut expected: Vec<_> = self.receipt(&s["row"]).into_iter().collect();
+        assert_eq!(rows("form_deliveries"), expected, "MISMATCH {} rollback row", self.at);
+        expected.extend(self.receipt(&s["reserve"]));
+        expected.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+        assert_eq!(rows("form_delivery_receipts"), expected, "MISMATCH {} per-form receipts", self.at);
     }
 
     fn compare_forms(&self, s: &Value) {
@@ -417,7 +421,7 @@ impl Lab {
         let store = self.state.store.lock().unwrap();
         self.compare_forms(s);
         self.compare_gate(s, &store);
-        self.compare_row(&s["row"]);
+        self.compare_rows(s);
         let id = index(&st["view"]["id"]);
         let live = (id != 0).then(|| self.ids[id].clone());
         assert_eq!(store.latest_live_form_id(&self.thread).unwrap(), live, "MISMATCH {} order", self.at);
@@ -474,8 +478,13 @@ fn witness(name: &str, prev: &Value, st: &Value) -> bool {
         "witnessOlderWithdrawal" => result == "Withdrawn" && id != form(),
         "witnessStamp" => result == "Approved" && index(&g["rev"]) == 2,
         "witnessSwitchBack" => result == "RestoredForm" && index(&prev["view"]["id"]) == 1 && id == 2,
-        "witnessPickupLoss" => index(&slot(&st["peak"], id)["picked"]) != 0 && index(&v["picked"]) == 0,
-        "witnessHiddenEdit" => result == "RestoredThread" && approved && st["owesRevoke"] == true,
+        "witnessPickupReturn" => {
+            result == "HiddenForm" && index(&prev["view"]["id"]) == 2 && id == 1 && index(&v["picked"]) != 0
+        }
+        "witnessHiddenEdit" => {
+            result == "RestoredThread" && tag(&prev["result"]) == "Withdrawn"
+                && tag(&prev["s"]["thread"]) == "Trashed" && !approved
+        }
         "witnessHiddenAck" => result == "Missing",
         "witnessStale" => result == "Stale" && target() == "OldAnswer",
         "witnessOtherAnswer" => result == "Stale" && target() == "OtherAnswer",
@@ -494,14 +503,17 @@ fn witness(name: &str, prev: &Value, st: &Value) -> bool {
         "witnessBackfill" => result == "Skipped",
         "witnessLegacyDecline" => migrated && tag(&s["data"]) == "Rejected",
         "witnessLegacyLater" => migrated && tag(&s["request"]) == "Later" && tag(&s["data"]) == "Accepted",
-        "witnessOldWrite" => matches!(result, "Revised" | "Unchanged") && id == 2 && index(&s["row"]["id"]) == 1,
-        "witnessRestoredLoss" => {
-            result == "RestoredForm"
-                && id == 2
-                && index(&slot(&st["peak"], id)["picked"]) != 0
-                && index(&v["picked"]) == 0
+        "witnessOldWrite" => result == "Revised" && id == 2 && index(pick(st, "pubId")) == 1,
+        "witnessRestoredPickup" => {
+            result == "RestoredForm" && index(&prev["view"]["id"]) == 1 && id == 2 && index(&v["picked"]) != 0
         }
-        "witnessLegacyTie" => migrated && tag(&s["request"]) == "SameSecond" && g["pending"] == false,
+        "witnessEqualVersions" => {
+            id == 2 && tag(&v["stage"]) == "Sent" && index(&s["reserve"]["id"]) == 1
+                && s["reserve"]["server"] == v["server"] && index(&s["reserve"]["picked"]) != 0
+        }
+        "witnessLegacyTie" => {
+            migrated && tag(&s["request"]) == "SameSecond" && tag(&s["data"]) == "Accepted" && g["pending"] == true
+        }
         "witnessLegacyMalformed" => migrated && tag(&s["data"]) == "Malformed" && tag(&s["request"]) == "Earlier",
         _ => panic!("unknown witness {name}"),
     }
@@ -563,7 +575,7 @@ async fn replay_quint() {
     println!("{walks} random walks, {} witnesses, {steps} steps, {} actions", witnesses.len(), actions.len());
 }
 
-// Exact at-sync counterexamples. Review these observations when the covered code changes.
+// Replay the original counterexamples on disk, independently of the generated corpus.
 #[tokio::test]
 async fn pickup_after_switch_at_sync() {
     let mut lab = Lab::on_disk();
@@ -577,8 +589,7 @@ async fn pickup_after_switch_at_sync() {
     lab.trash(2, true).await;
     let restored = lab.state.store.lock().unwrap().get_delivery(&lab.thread).unwrap().unwrap();
     assert_eq!((&first.artifact_id, first.server_rev), (&restored.artifact_id, restored.server_rev));
-    assert_eq!(restored.stage.as_str(), "sent");
-    assert!(restored.picked_up_by_handle.is_none());
+    assert_eq!(restored, first);
 }
 
 #[tokio::test]
@@ -589,10 +600,17 @@ async fn withdrawal_during_thread_trash_at_sync() {
     lab.command("ask_human").await;
     assert_eq!(lab.submit(1, 1, 0, "Yes", 200).await["gate_decision"], "approved");
     lab.trash(0, true).await;
-    assert_eq!(lab.submit(1, 1, 1, "No", 200).await["gate_decision"], "unchanged");
+    let saved = lab.submit(1, 1, 1, "No", 200).await;
+    assert_eq!(saved["gate_decision"], "withdrawn");
+    assert!(saved.get("thread").is_none());
+    let decision: String = lab.db.query_row(
+        "SELECT decision_json FROM form_answer_events WHERE answer_id=?1 AND seq=?2",
+        params![saved["id"].as_i64().unwrap(), saved["event_seq"].as_i64().unwrap()], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&decision).unwrap(), "withdrawn");
     lab.trash(0, false).await;
     let thread = lab.state.store.lock().unwrap().get_thread(&lab.thread).unwrap();
-    assert_eq!(thread.record.approval.approved_by.as_deref(), Some("human"));
+    assert!(thread.record.approval.approved_by.is_none());
     assert_eq!(thread.delivery.unwrap().server_rev, 2);
 }
 
@@ -603,7 +621,8 @@ async fn same_second_legacy_reask_at_sync() {
     let approval = || lab.state.store.lock().unwrap().get_thread(&lab.thread).unwrap().record.approval;
     assert!(approval().pending);
     assert_eq!(backfill_answered_forms(&lab.db).unwrap(), 1);
-    assert!(!approval().pending);
+    assert!(approval().pending);
+    assert_eq!(lab.state.store.lock().unwrap().get_thread_phase(&lab.thread).unwrap(), "inbox");
     assert!(approval().approved_by.is_none());
     assert_eq!(backfill_answered_forms(&lab.db).unwrap(), 0);
 }
