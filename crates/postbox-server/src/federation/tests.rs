@@ -608,6 +608,8 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
         inner.device_by_code.insert(
             "dev-old".into(),
             DeviceAuthRecord {
+                user_code: "OLD-1".into(),
+                client_key: "default".into(),
                 requested_scope: TokenScope::Agent,
                 label: "old".into(),
                 created_at: 10,
@@ -620,6 +622,8 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
         inner.device_by_code.insert(
             "dev-fresh".into(),
             DeviceAuthRecord {
+                user_code: "NEW-1".into(),
+                client_key: "default".into(),
                 requested_scope: TokenScope::Agent,
                 label: "fresh".into(),
                 created_at: 50,
@@ -655,6 +659,8 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
         inner.device_by_code.insert(
             "dev-approved".into(),
             DeviceAuthRecord {
+                user_code: "APP-1".into(),
+                client_key: "default".into(),
                 requested_scope: TokenScope::Agent,
                 label: "pickup".into(),
                 created_at: 100,
@@ -1155,4 +1161,359 @@ fn precheck_liveness_peers_rejects_foreign_and_full_cap_before_sqlite() {
             .unwrap_err();
     assert_eq!(err_foreign_at_cap.0, StatusCode::FORBIDDEN);
     assert!(peers::precheck_liveness_peers(&inner, "victim@host-a", true, "agent-a", false).unwrap());
+}
+
+#[tokio::test]
+async fn pb_m4_device_poll_rejects_expired_approved_session_without_prior_sweep() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use postbox_store::Store;
+    use tower::ServiceExt;
+
+    let mut store = Store::open_in_memory(Default::default()).unwrap();
+    let (_, human_tok) = store
+        .issue_scoped_token("human", "owner", "owner", 1)
+        .unwrap();
+    let state = AppState::new(store);
+    let app = crate::router(Arc::clone(&state));
+
+    // 1. Start device login.
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/device/start")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"scope":"agent","label":"pb-m4"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let start_bytes = to_bytes(start_resp.into_body(), 1024 * 1024).await.unwrap();
+    let started: serde_json::Value = serde_json::from_slice(&start_bytes).unwrap();
+    let device_code = started["device_code"].as_str().unwrap().to_string();
+    let user_code = started["user_code"].as_str().unwrap().to_string();
+
+    // 2. Approve the device session as human.
+    let approve_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/device/approve")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {human_tok}"))
+                .body(Body::from(
+                    serde_json::json!({ "user_code": user_code }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    // 3. Advance `rec.expires_at` into the past without calling `device_start` or `list_devices`.
+    {
+        let mut inner = state.federation.inner.lock().unwrap();
+        let rec = inner.device_by_code.get_mut(&device_code).unwrap();
+        assert!(matches!(rec.state, DeviceAuthState::Approved { .. }));
+        assert!(rec.plaintext_token.is_some());
+        rec.expires_at = crate::now_secs().saturating_sub(1);
+    }
+
+    // 4. Polling must NOT return the plaintext bearer token; it must expire and scrub the session.
+    let poll_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/device/poll")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "device_code": device_code }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_resp.status(), StatusCode::OK);
+    let poll_bytes = to_bytes(poll_resp.into_body(), 1024 * 1024).await.unwrap();
+    let polled: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap();
+    assert_eq!(
+        polled["status"], "expired",
+        "expired Approved session must report expired, got: {polled}"
+    );
+    assert!(
+        polled.get("token").is_none(),
+        "expired Approved session must never return plaintext bearer token: {polled}"
+    );
+    {
+        let inner = state.federation.inner.lock().unwrap();
+        assert!(
+            !inner.device_by_code.contains_key(&device_code),
+            "expired Approved session must be scrubbed from device_by_code"
+        );
+        assert!(
+            !inner.device_code_by_user.contains_key(&user_code),
+            "expired Approved session must be scrubbed from device_code_by_user"
+        );
+    }
+}
+
+#[test]
+fn pb_m2_validate_endpoint_dns_lookup_times_out() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.await.unwrap();
+
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let release_guard = ReleaseOnDrop(Some(release_tx));
+
+        // While the sole blocking thread is parked, DNS lookup cannot finish and must time out
+        // inside `validate_endpoint_with` rather than hanging indefinitely.
+        let res = tokio::time::timeout(
+            Duration::from_secs(6),
+            validation::validate_endpoint_with("https://hanging-dns.invalid:7740", false),
+        )
+        .await;
+
+        drop(release_guard);
+        busy.await.unwrap();
+
+        let inner_res = res.expect("validate_endpoint_with must enforce its own DNS lookup timeout");
+        let Err((status, msg)) = inner_res else {
+            panic!("hanging DNS lookup must fail closed");
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            msg.contains("timed out"),
+            "expected DNS timeout message, got: {msg}"
+        );
+    });
+}
+
+#[test]
+fn pb_m2_outbound_dns_lookup_timeout_fails_with_502() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.await.unwrap();
+
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let err = validation::ensure_outbound_host_allowed_with_timeout(
+            "https://hanging-dns.invalid:7740",
+            false,
+            Duration::from_millis(30),
+        )
+        .await
+        .expect_err("hanging outbound DNS lookup must time out");
+
+        drop(release_guard);
+        busy.await.unwrap();
+
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert!(err.1.contains("timed out"), "unexpected error: {}", err.1);
+    });
+}
+
+#[test]
+fn pb1_property_device_start_limiter_and_poll_expiry_invariants() {
+    use super::auth::{
+        admit_device_start, poll_device_session, sweep_expired_devices,
+        APPROVED_TOKEN_PICKUP_WINDOW_SECS, DEVICE_START_WINDOW_SECS,
+        MAX_ACTIVE_DEVICE_SESSIONS_PER_IP, MAX_DEVICE_STARTS_PER_IP_WINDOW,
+        MAX_PENDING_DEVICE_SESSIONS, MAX_TRACKED_DEVICE_START_KEYS,
+    };
+    use super::types::DeviceAuthRecord;
+    use std::collections::{HashMap, HashSet};
+
+    // Deterministic LCG fuzzing across multiple IPs, short/long TTLs, approvals, polls, and sweeps.
+    let mut seed: u64 = 0x5042_0001_cafe_babe;
+    let mut next_u64 = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    let fed = FederationState::new();
+    let mut inner = fed.inner.lock().unwrap();
+    let mut now = 1_000u64;
+    let mut seq = 0u64;
+    let mut tracked_codes: Vec<String> = Vec::new();
+    let mut delivered_tokens: HashSet<String> = HashSet::new();
+    let mut window_starts: HashMap<String, Vec<u64>> = HashMap::new();
+
+    for _ in 0..800 {
+        now += next_u64() % 15;
+        let op = next_u64() % 5;
+        match op {
+            0 | 1 => {
+                // Device start from one of 8 simulated client IPs.
+                let ip = format!("198.51.100.{}", (next_u64() % 8) + 1);
+                let ttl = match next_u64() % 3 {
+                    0 => 5,
+                    1 => 120,
+                    _ => 900,
+                };
+                match admit_device_start(&mut inner, &ip, now) {
+                    Ok(()) => {
+                        seq += 1;
+                        let dev_code = format!("dev-{seq}");
+                        let user_code = format!("USR-{seq}");
+                        let expires_at = now + ttl;
+                        inner.device_code_by_user.insert(user_code.clone(), dev_code.clone());
+                        inner.device_by_code.insert(
+                            dev_code.clone(),
+                            DeviceAuthRecord {
+                                user_code,
+                                client_key: ip.clone(),
+                                requested_scope: TokenScope::Agent,
+                                label: format!("cli-{seq}"),
+                                created_at: now,
+                                expires_at,
+                                state: DeviceAuthState::Pending { expires_at },
+                                plaintext_token: None,
+                            },
+                        );
+                        tracked_codes.push(dev_code);
+                        let history = window_starts.entry(ip.clone()).or_default();
+                        let cutoff = now.saturating_sub(DEVICE_START_WINDOW_SECS);
+                        history.retain(|&ts| ts > cutoff);
+                        history.push(now);
+                        assert!(
+                            history.len() <= MAX_DEVICE_STARTS_PER_IP_WINDOW,
+                            "sliding window exceeded for {ip}"
+                        );
+                    }
+                    Err((retry_after, _)) => {
+                        assert!(retry_after >= 1, "retry_after must always be positive");
+                    }
+                }
+            }
+            2 => {
+                // Approve a random existing pending session.
+                if !tracked_codes.is_empty() {
+                    let idx = (next_u64() as usize) % tracked_codes.len();
+                    let code = &tracked_codes[idx];
+                    if let Some(rec) = inner.device_by_code.get_mut(code)
+                        && let Ok(approved) = transition_device_auth(
+                            &rec.state,
+                            DeviceAuthCommand::Approve {
+                                token_id: format!("tok-{code}"),
+                                scope: TokenScope::Agent,
+                            },
+                            now,
+                        )
+                    {
+                        rec.state = approved;
+                        rec.plaintext_token = Some(format!("pbx_secret_{code}"));
+                        rec.expires_at = rec
+                            .expires_at
+                            .max(now.saturating_add(APPROVED_TOKEN_PICKUP_WINDOW_SECS));
+                    }
+                }
+            }
+            3 => {
+                // Poll a random tracked device code.
+                if !tracked_codes.is_empty() {
+                    let idx = (next_u64() as usize) % tracked_codes.len();
+                    let code = tracked_codes[idx].clone();
+                    let was_expired_before = inner
+                        .device_by_code
+                        .get(&code)
+                        .is_some_and(|r| now >= r.expires_at);
+                    match poll_device_session(&mut inner, &code, now) {
+                        Ok(val) => {
+                            if was_expired_before {
+                                assert_eq!(val["status"], "expired");
+                                assert!(
+                                    val.get("token").is_none(),
+                                    "expired session must never return token: {val}"
+                                );
+                                assert!(!inner.device_by_code.contains_key(&code));
+                            }
+                            if let Some(tok) = val.get("token").and_then(|v| v.as_str()) {
+                                assert!(
+                                    delivered_tokens.insert(tok.to_string()),
+                                    "plaintext token must never be returned twice: {tok}"
+                                );
+                            }
+                        }
+                        Err((status, _)) => {
+                            assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+                        }
+                    }
+                }
+            }
+            _ => {
+                sweep_expired_devices(&mut inner, now);
+            }
+        }
+
+        // Core safety invariants after every single step:
+        assert!(inner.device_by_code.len() <= MAX_PENDING_DEVICE_SESSIONS);
+        assert!(inner.device_start_attempts.len() <= MAX_TRACKED_DEVICE_START_KEYS);
+        let mut counts_by_ip: HashMap<&str, usize> = HashMap::new();
+        for rec in inner.device_by_code.values() {
+            *counts_by_ip.entry(rec.client_key.as_str()).or_default() += 1;
+        }
+        for (ip, count) in counts_by_ip {
+            assert!(
+                count <= MAX_ACTIVE_DEVICE_SESSIONS_PER_IP,
+                "client {ip} exceeded per-IP active session cap: {count}"
+            );
+        }
+        for dev_code in inner.device_code_by_user.values() {
+            assert!(
+                inner.device_by_code.contains_key(dev_code),
+                "device_code_by_user contains dangling code {dev_code}"
+            );
+        }
+    }
 }

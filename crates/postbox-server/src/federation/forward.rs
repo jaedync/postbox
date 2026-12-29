@@ -19,7 +19,7 @@ use super::types::{
 };
 use super::validation::{
     lock_inner, require_federation_forward_caller, resolve_peer_effective_key,
-    validate_endpoint_with, validate_identifier, validate_text_body, ForwardCaller,
+    validate_identifier, validate_reply_endpoint, validate_text_body, ForwardCaller,
 };
 
 const MAX_FORWARD_CLOCK_SKEW_SECS: u64 = 300;
@@ -528,7 +528,7 @@ async fn forward_peer_ask(
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let validated_reply_endpoint = match reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
-            Some(validate_endpoint_with(ep, state.federation.allows_local_federation()).await?)
+            Some(validate_reply_endpoint(state, ep, relay_machine).await?)
         }
         _ => None,
     };

@@ -336,6 +336,8 @@ pub(crate) struct EventTicketRecord {
 
 #[derive(Debug, Clone)]
 pub(super) struct DeviceAuthRecord {
+    pub(super) user_code: String,
+    pub(super) client_key: String,
     pub(super) requested_scope: TokenScope,
     pub(super) label: String,
     pub(super) created_at: u64,

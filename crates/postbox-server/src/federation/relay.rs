@@ -32,7 +32,7 @@ use super::validation::{
     ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
     normalize_peer_ref, principal_matches_peer, principal_matches_recorded_owner,
     principal_owns_peer, require_relay_principal_with, resolve_effective_principal_key,
-    resolve_peer_effective_key, validate_endpoint_with, validate_text_body,
+    resolve_peer_effective_key, validate_reply_endpoint, validate_text_body,
 };
 
 pub(crate) struct PeerSendInput {
@@ -653,7 +653,7 @@ pub(crate) async fn execute_peer_ask(
     let reply_endpoint = match input.reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
             let allow_local = state.federation.allows_local_federation();
-            let valid = validate_endpoint_with(ep, allow_local).await.map_err(map_text_err)?;
+            let valid = validate_reply_endpoint(state, ep, None).await.map_err(map_text_err)?;
             let registered_match = {
                 let inner = lock_inner(state).map_err(map_text_err)?;
                 inner
@@ -1351,6 +1351,15 @@ pub(super) async fn peer_inbox(
     };
     let messages = drain_peer_inbox(&state, &peer, caller).await?;
     Ok(Json(messages))
+}
+
+/// Reject `HEAD /api/peers/inbox/{peer}` without draining queued messages.
+pub(super) async fn peer_inbox_head_not_allowed(
+) -> (StatusCode, [(axum::http::header::HeaderName, &'static str); 1]) {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "GET, POST")],
+    )
 }
 
 #[cfg(test)]

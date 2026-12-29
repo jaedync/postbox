@@ -366,7 +366,7 @@ fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     last_valid
 }
 
-fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
+pub(crate) fn client_rate_limit_key(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
     if should_trust_proxy_headers(peer_ip) {
         if headers.contains_key("x-forwarded-for") {
             if let Some(ip) = forwarded_client_ip(headers) {
