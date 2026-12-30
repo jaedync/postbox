@@ -201,7 +201,8 @@ export function lastWordOf(thread) {
 
 export function titleFrom(text) {
   const line = String(text).trim().split('\n')[0].trim();
-  const chars = [...line]; // An emoji is one of them, and half of one is not text.
+  // An emoji can be many code points, and a part of one is not text.
+  const chars = Intl.Segmenter ? [...new Intl.Segmenter().segment(line)].map(({ segment }) => segment) : [...line];
   if (chars.length <= TITLE_CHARS) return line;
   const cut = chars.slice(0, TITLE_CHARS - 1).join('');
   const space = cut.lastIndexOf(' ');
@@ -434,10 +435,14 @@ export function recipientsFor({ text = '', agents, known = new Map(), thread = n
   if (named) return named;
   if (chosen === 'nobody') return { tag: 'Nobody', why: 'chosen' };
   if (chosen) return pick([chosen], 'chosen') ?? { tag: 'Away', handles: [chosen], why: 'chosen' };
+  // A post that starts with a name is for that agent, also when the hub does not know it any more.
+  // A slash comes after the name of a package, not of an agent.
+  const first = /^[\s([{<>"'“‘*_~`¡¿-]*@([a-z0-9](?:[\w.-]*\w)?)(?![\w/])/i.exec(String(text).trim())?.[1];
+  if (first) return { tag: 'Away', handles: [first], why: 'named' };
   const wrote = thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
   const near = thread
     ? wrote.length ? wrote : agents.filter((agent) => notified.includes(agent.address)).map((agent) => agent.handle)
-    : agents.filter((agent) => home && agent.listening && agent.channel === home).map((agent) => agent.handle);
+    : agents.filter((agent) => home && agent.listening && agent.channel === home).map((agent) => agent.handle).sort((a, b) => a.localeCompare(b));
   return pick(near, thread ? 'thread' : 'channel') ?? { tag: 'Nobody', why: 'none' };
 }
 

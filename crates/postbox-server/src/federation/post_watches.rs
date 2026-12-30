@@ -42,7 +42,7 @@ impl PostWatches {
     }
 
     /// Return whether the agent starts to listen with this request.
-    fn open(&mut self, address: &str, owner: &str, now: u64) -> bool {
+    pub(super) fn open(&mut self, address: &str, owner: &str, now: u64) -> bool {
         let starts = !self.listens(address, owner, now);
         let watch = self
             .0
@@ -56,7 +56,7 @@ impl PostWatches {
     }
 
     /// Return whether the agent stops listening now.
-    fn close(&mut self, address: &str, owner: &str, end: End, now: u64) -> bool {
+    pub(super) fn close(&mut self, address: &str, owner: &str, end: End, now: u64) -> bool {
         let key = (address.to_string(), owner.to_string());
         let next = match (self.0.get(&key), end) {
             (Some(Watch::Open(count)), _) if *count > 1 => Watch::Open(count - 1),

@@ -19,6 +19,8 @@ mod types;
 mod validation;
 
 #[cfg(test)]
+mod agent_wakes_model;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;

@@ -368,6 +368,197 @@ test('a reply waits through a sign-in, and a consent does not', async () => {
   assert.equal(mount().value, '');
 });
 
+// One tab with Mail and the channels, and a hub that can lose a request or its answer.
+async function mailTab() {
+  const { bindReply, settleReplies } = await import('../src/decisions.js');
+  const kept = new Map();
+  const storage = { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: key => kept.delete(key) };
+  const ana = { handle: 'ana' };
+  const posts = [];
+  let answer = null;
+  let box = null;
+  let fail = null;
+  const told = [];
+  const mount = () => {
+    const handlers = {};
+    const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
+    const send = text => {
+      if (answer !== 'request lost' && answer !== 'refused') posts.push({ id: 'm-' + posts.length, via: 'human', author_handle: 'ana', body: text, created_at: Date.now() / 1000 });
+      return { fine: async () => {}, 'fails late': () => new Promise((_done, reject) => { fail = () => reject(new TypeError('Load failed')); }), refused: async () => { throw Object.assign(new Error('Gone'), { status: 409 }); }, 'never answers': () => new Promise(() => {}) }[answer]?.() ?? Promise.reject(new TypeError('Load failed'));
+    };
+    bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-1', send, onError: () => told.push('error'), onSaved: () => told.push('saved') });
+    box = { input, handlers };
+  };
+  const settled = () => new Promise(done => setImmediate(done));
+  dropDrafts();
+  settleReplies([], 'ana'); // The page of the test before is gone.
+  mount();
+  return {
+    kept, storage, posts, told,
+    text: () => box.input.value,
+    type(text) { box.input.value = text; box.handlers.input(); },
+    async send(how) { answer = how; void box.handlers.submit({ preventDefault() {} }); await settled(); },
+    /** The request that waits fails now. */
+    async fail() { fail?.(); fail = null; await settled(); },
+    /** The reader opens the channels, and then Mail again. */
+    around() {
+      for (let page = 0; page < 2; page += 1) {
+        stashDrafts(ana, storage);
+        dropDrafts();
+        unstashDrafts(storage);
+        returnDrafts(writer => writer.handle === 'ana');
+        assert.equal(kept.size, 0);
+      }
+      settleReplies([], 'ana'); // The new page has no topics yet.
+      mount();
+    },
+    hears(messages = [...posts]) { settleReplies([{ id: 't-1', messages }], 'ana'); },
+  };
+}
+
+test('a reply without an answer stays in its box until its topic shows it', async () => {
+  const cases = [
+    ['never answers', 'the page left before the answer'],
+    ['answer lost', 'the browser stopped the request before the page left'],
+  ];
+  for (const [how, why] of cases) {
+    const tab = await mailTab();
+    tab.type('Delete the old one');
+    await tab.send(how);
+    tab.around();
+    assert.equal(tab.text(), 'Delete the old one', why);
+    assert.equal(hasDrafts(), true, 'a new release waits for this text');
+    tab.around();
+    const [mine] = tab.posts;
+    tab.hears([{ ...mine, created_at: mine.created_at - 3600 }, { ...mine, author_handle: 'ben' }, { ...mine, via: 'agent' }]);
+    assert.equal(tab.text(), 'Delete the old one', 'old words, or the words of another one');
+    tab.hears();
+    assert.deepEqual([tab.text(), hasDrafts()], ['', false], why);
+  }
+  const tab = await mailTab();
+  tab.type('Yes');
+  await tab.send('answer lost');
+  tab.type('Yes, and the new one');
+  tab.around();
+  tab.hears();
+  assert.equal(tab.text(), 'Yes, and the new one', 'an edit makes it a new text');
+  dropDrafts();
+});
+
+test('the same words a second time are a new reply', async () => {
+  for (const how of ['request lost', 'refused']) {
+    const tab = await mailTab();
+    tab.type('Continue');
+    await tab.send('fine');
+    tab.hears();
+    tab.type('Continue');
+    await tab.send(how);
+    tab.hears();
+    assert.equal(tab.text(), 'Continue', how);
+    tab.around();
+    tab.hears();
+    assert.equal(tab.text(), 'Continue', how + ', and the reader went to the channels');
+    await tab.send('answer lost');
+    tab.hears();
+    assert.equal(tab.text(), '', 'the second one came');
+  }
+});
+
+test('a reply that its topic shows before the request fails leaves the box without an error', async () => {
+  const tab = await mailTab();
+  tab.type('Yes');
+  await tab.send('fails late');
+  tab.hears();
+  assert.equal(tab.text(), 'Yes', 'the request is still open');
+  await tab.fail();
+  assert.deepEqual([tab.text(), tab.told, hasDrafts()], ['', ['saved'], false]);
+  tab.type('No');
+  await tab.send('answer lost');
+  assert.deepEqual(tab.told, ['saved', 'error']);
+  tab.hears();
+  assert.deepEqual([tab.text(), tab.told], ['', ['saved', 'error', 'saved']], 'the editor can take its error away');
+});
+
+test('a second try keeps the time of the first one', async (t) => {
+  const tab = await mailTab();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  tab.type('Yes');
+  await tab.send('answer lost');
+  t.mock.method(Date, 'now', () => start + 3_600_000);
+  await tab.send('refused');
+  assert.equal(tab.text(), 'Yes');
+  tab.hears();
+  assert.equal(tab.text(), '', 'the first one came an hour ago');
+});
+
+test('no order of sends, page changes and lost answers loses a reply or shows a sent one as unsent', async () => {
+  let seed = 7;
+  const pick = list => list[(seed = (seed * 1103515245 + 12345) % 2147483648) % list.length];
+  const ends = new Set();
+  for (let run = 0; run < 600; run += 1) {
+    const tab = await mailTab();
+    const steps = [];
+    let wrote = '';
+    let shown = [];
+    let before = null; // The posts that the reader saw before the first try of these words.
+    let waits = false;
+    const came = () => before != null && tab.posts.some(post => post.body === wrote && !before.includes(post));
+    const check = () => {
+      const where = 'run ' + run + ': ' + steps.join(', ');
+      if (!came()) assert.equal(tab.text(), wrote, where);
+      else if (!waits && tab.posts.every(post => shown.includes(post))) assert.equal(tab.text(), '', where);
+    };
+    for (let step = 0; step < 12; step += 1) {
+      const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'around', 'fail', 'hears']);
+      if (move === 'type') {
+        const words = pick(['Yes', 'No', 'Text ' + step]);
+        // The same words again, while nobody knows whether they came, are the same reply.
+        if (waits || words === wrote && tab.text()) continue;
+        [wrote, before] = [words, null];
+        tab.type(wrote);
+        steps.push(wrote);
+      } else if (move === 'send') {
+        if (waits || !tab.text()) continue;
+        before ??= shown;
+        const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers', 'fails late', 'fails late']);
+        await tab.send(how);
+        waits = how === 'never answers' || how === 'fails late';
+        steps.push(how);
+        if (how === 'fine') { tab.hears(); shown = [...tab.posts]; }
+      } else {
+        await tab[move]();
+        if (move === 'around') tab.hears(); // A composer comes with the messages of its topic.
+        if (move !== 'fail') shown = [...tab.posts];
+        if (move === 'around' || (move === 'fail' && steps.findLast(name => name.startsWith('never') || name.startsWith('fails')) === 'fails late')) waits = false;
+        steps.push(move);
+      }
+      check();
+    }
+    tab.around();
+    tab.hears();
+    shown = [...tab.posts];
+    waits = false;
+    steps.push('end');
+    check();
+    ends.add(tab.text() === '');
+  }
+  assert.equal(ends.size, 2, 'some replies came, and some did not');
+  dropDrafts();
+});
+
+test('a sign-out leaves no text of Mail or the channels in the tab', async () => {
+  const { forgetStash } = await import('../src/decisions.js');
+  const tab = await mailTab();
+  tab.kept.set('postbox.channel_boxes.v1', '{}');
+  tab.type('A secret half post');
+  stashDrafts({ handle: 'ana' }, tab.storage);
+  assert.equal(tab.kept.size, 2);
+  forgetStash(tab.storage);
+  assert.equal(tab.kept.size, 0);
+  dropDrafts();
+});
+
 // What the page knows: the live list, the Trash and the open view.
 const workspace = (row, options = {}) => ({ threads: row ? [row] : [], trashedThreads: [], view: { tag: 'Mail' }, listLoaded: true, ...options });
 const asked = (row = {}) => ({

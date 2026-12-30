@@ -27,9 +27,12 @@ function withoutConsent(draft) {
   return { ...draft, values: Object.fromEntries(Object.entries(draft.values).filter(([id]) => !isConsent(id))) };
 }
 
-/** The form answers and replies of `owner`, or else the ones that wait already. */
+/** No answer came, or a server on the way was in trouble. The hub can still have the text. */
+export const noAnswer = error => error?.status === undefined || error.status >= 500;
+
+/** The form answers and replies of `owner`, or else the ones that wait already. A reply without an answer has its first try. */
 function waitingFor(owner) {
-  const texts = [...replies].map(([id, reply]) => [id, reply.state.text]).filter(([, text]) => text.trim());
+  const texts = [...replies].map(([id, { state }]) => [id, state.text, state.edited ? null : state.tried ?? null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
@@ -42,6 +45,12 @@ export function holdDrafts(owner) {
 }
 
 const STASH_KEY = 'postbox.drafts.v1';
+export const BOXES_KEY = 'postbox.channel_boxes.v1';
+
+/** The reader signed out. The next one at this tab must not find any text. */
+export function forgetStash(storage) {
+  for (const key of [STASH_KEY, BOXES_KEY]) storage.removeItem(key);
+}
 
 /** Mail and the channels are two pages. The page that the reader leaves gives the texts to the next page of this tab. */
 export function stashDrafts(owner, storage) {
@@ -58,15 +67,41 @@ export function unstashDrafts(storage) {
   if (forms) held = { owner, drafts: new Map(forms.map(([id, draft]) => [id, { ...draft, fields: new Map(draft.fields) }])), texts };
 }
 
-/** Someone signed in. Returns true when that is the writer, and the form answers are back. */
+/** Someone signed in. Returns true when that is the writer, and the form answers and replies are back. */
 export function returnDrafts(isWriter) {
   if (!held) return false;
   const waiting = held;
   held = null;
   if (!isWriter(waiting.owner)) return false;
   for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
-  for (const [id, text] of waiting.texts) if (!replies.has(id)) replies.set(id, { state: { tag: 'Editing', text } });
+  for (const [id, text, tried] of waiting.texts) {
+    if (!replies.has(id)) replies.set(id, { state: { tag: 'Editing', text, ...(tried && { tried }) } });
+  }
   return true;
+}
+
+/** The clocks of the device and the hub can differ. */
+const CLOCK_SLACK_MS = 120_000;
+
+/** The topics that the page showed last, and the handle of its reader. */
+let page = { threads: [], me: undefined };
+
+const sameWords = (id, text) => (page.threads.find(thread => thread.id === id)?.messages ?? []).filter(message =>
+  message.via === 'human' && message.author_handle === page.me && message.body.trim() === text.trim());
+
+/**
+ * A reply without an answer stays in its box, because nobody knows whether the hub has it. The messages of its topic
+ * can show that it came. One that the topic had before the first try is another reply with the same words.
+ */
+export function settleReplies(threads = page.threads, me = page.me) {
+  page = { threads, me };
+  for (const [id, { state: { tag, tried, text }, sync, onSaved }] of [...replies]) {
+    if (tag !== 'Editing' || !tried) continue;
+    if (!sameWords(id, text).some(message => !tried.known.includes(message.id) && message.created_at * 1000 > tried.at - CLOCK_SLACK_MS)) continue;
+    if (!sync) { replies.delete(id); continue; }
+    sync({ type: 'came' });
+    onSaved?.();
+  }
 }
 
 /**
@@ -151,12 +186,15 @@ export function transitionReply(state, event) {
       return sending ? { ...state, text: event.value, edited: true } : { tag: 'Editing', text: event.value };
     case 'submit':
       if (sending || !state.text.trim()) return state;
-      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor };
+      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor, tried: state.tried ?? event.tried, again: state.tried !== undefined };
     case 'saved':
     case 'failed':
       if (!sending) return state;
-      if (event.type === 'failed') return {tag:'Editing',text:state.text,error:event.error};
-      return { tag: 'Editing', text: state.edited ? state.text : '' };
+      if (event.type === 'saved') return { tag: 'Editing', text: state.edited ? state.text : '' };
+      // A second try can get a refusal while the hub has the text of the first one.
+      return { tag: 'Editing', text: state.text, error: event.error, ...(!state.edited && (state.again || noAnswer(event.error)) && { tried: state.tried }) };
+    case 'came':
+      return sending || !state.tried ? state : { tag: 'Editing', text: '' };
     default:
       return state;
   }
@@ -179,7 +217,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     event.preventDefault();
     if (session !== replies || draft.state.tag !== 'Editing' || !input.value?.trim()) return;
     if (input.value !== draft.state.text) sync({ type: 'input', value: input.value });
-    sync({ type: 'submit', editor });
+    sync({ type: 'submit', editor, tried: { at: Date.now(), known: sameWords(threadId, draft.state.text).map(message => message.id) } });
     try {
       await send(draft.state.text.trim());
     } catch (error) {
@@ -187,7 +225,8 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
       const current = draft.state.editor;
       const failure = error ?? new Error('Could not send the reply.');
       current.sync({ type: 'failed', error:failure });
-      current.onError(failure);
+      settleReplies(); // The topic can show the reply before its request fails.
+      if (draft.state.error) current.onError(failure);
       return;
     }
     if (session !== replies) return;
@@ -202,6 +241,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     if (!event.repeat) void submit(event);
   });
   form.addEventListener('submit', submit);
+  Object.assign(draft, { sync, onSaved });
   sync({ type: 'mount', editor });
   if (draft.state.error) onRestoreError?.(draft.state.error);
 }

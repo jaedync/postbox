@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
+import { gunzipSync } from "node:zlib";
 
 import registerPostboxExtension, {
   PostboxClient, formatReplySummary, matchesSubscriptionTarget, restoreSubscriptionLedger,
@@ -373,6 +375,64 @@ test("a post that this agent had before a restart does not come again through a 
   after.receive(several(1, "other@desk"));
   await drain();
   assert.equal(after.queue.length, 0);
+});
+
+// formal/agent-wakes has every order of the inbox, the watch and one restart. federation/agent_wakes_model.rs replays the
+// traces of its hub, and this test those of its session.
+test("the inbox and the watch of a thread agree with the model of agent wakes", async t => {
+  const num = (value) => Number(value?.["#bigint"] ?? value);
+  const file = gunzipSync(readFileSync(new URL("../../formal/agent-wakes/traces.itf.jsonl.gz", import.meta.url)), "utf8").toString();
+  const traces = file.trim().split("\n").map((line) => JSON.parse(line).states).filter(([first]) => first.fixture.tag === "Session");
+  const tick = clock(t);
+  const seen = { restarts: 0, shown: 0, left: 0 };
+  for (const [number, states] of traces.entries()) {
+    const store = [];
+    const calls = [];
+    const read = [];
+    let a = await open(t, store);
+    a.ext.subscribeReply({ target: topic, once: false, since: 0 });
+    const sub = (kind) => [...a.subscriptions.values()].find(({ target }) => target.kind === kind).id;
+    const events = (state) => state.events.map((event) => {
+      const post = num(event.post);
+      const { person, woken } = state.posts[post];
+      const address = (name) => (name === "otto" ? peer : `${name}@desk`);
+      return reply(num(event.seq), {
+        via: person ? "human" : "agent", actor: person ? "owner" : "nora", message_id: `post-${post}`, body: `<post-${post}>`, notified: woken.map(address),
+        notify_peer: event.to ? address(event.to) : undefined, ...(event.again && { rerouted: true }),
+        ...(event.to && { delivery_id: `00000000-0000-4000-8000-${String(num(event.seq)).padStart(12, "0")}` }),
+      });
+    });
+    for (const [step, state] of states.entries()) {
+      if (step === 0) continue;
+      const before = states[step - 1];
+      const at = `trace ${number} step ${step}`;
+      const event = (seq) => events(state)[num(seq) - 1];
+      const again = num(state.restarts) > num(before.restarts);
+      if (again) {
+        await a.stop();
+        a = await open(t, store, peer, num(state.started));
+        seen.restarts += 1;
+      }
+      const [from, asked] = [a.queue.length, a.calls.length];
+      if (again) assert.equal(from, 0, at);
+      else if (num(state.inbox) > num(before.inbox)) a.receive(event(state.inbox), false, sub("peer"));
+      else if (num(state.thread) > num(before.thread)) a.receive(event(state.thread), false, sub("thread"));
+      tick(30_000);
+      await drain();
+      a.request(...a.queue);
+      a.end();
+      await drain();
+      for (const message of a.queue.slice(from)) read.push(...[...message.content.matchAll(/<post-(\d+)>/g)].map((match) => Number(match[1])));
+      for (const { ids } of a.calls.slice(asked)) calls.push(...ids.map((id) => Number(id.slice(-12))));
+      assert.deepEqual(read, state.shown.map(num), `${at}: the posts that the agent read`);
+      assert.deepEqual(calls.toSorted(), state.confirmed["#set"].map(num).toSorted(), `${at}: the deliveries that it confirmed`);
+    }
+    seen.shown += read.length;
+    seen.left += states.at(-1).left["#set"].length;
+    await a.stop();
+  }
+  t.diagnostic(`${traces.length} traces, ${JSON.stringify(seen)}`);
+  assert.ok(traces.length >= 100 && seen.restarts >= 30 && seen.shown >= 100 && seen.left >= 20, JSON.stringify([traces.length, seen]));
 });
 
 test("an agent reads who else has the post, and only the names", () => {

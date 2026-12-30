@@ -234,6 +234,15 @@ fn channel_of(row: &Row<'_>) -> rusqlite::Result<Channel> {
 
 const COLUMNS: &str = "name, purpose, state, created_at, updated_at";
 
+/// The name and the purpose of a new channel, as the store saves them.
+pub fn clean_new_channel(name: &str, purpose: &str) -> Result<(String, String), StoreError> {
+    let name = clean_channel_name(name)?;
+    if name == GENERAL {
+        return Err(StoreError::InvalidInput(format!("#{GENERAL} is there already: it holds the threads without a channel")));
+    }
+    Ok((name, clean_line(purpose, MAX_CHANNEL_PURPOSE, "a channel purpose")?))
+}
+
 impl Store {
     pub fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
         let mut stmt = self.conn.prepare_cached(&format!("SELECT {COLUMNS} FROM channels ORDER BY name"))?;
@@ -250,11 +259,7 @@ impl Store {
     }
 
     pub fn create_channel(&mut self, name: &str, purpose: &str, now: u64) -> Result<Channel, StoreError> {
-        let name = clean_channel_name(name)?;
-        if name == GENERAL {
-            return Err(StoreError::InvalidInput(format!("#{GENERAL} is there already: it holds the threads without a channel")));
-        }
-        let purpose = clean_line(purpose, MAX_CHANNEL_PURPOSE, "a channel purpose")?;
+        let (name, purpose) = clean_new_channel(name, purpose)?;
         let added = self.conn.execute(
             "INSERT INTO channels(name, purpose, state, created_at, updated_at) VALUES(?1, ?2, 'open', ?3, ?3)
              ON CONFLICT(name) DO NOTHING",

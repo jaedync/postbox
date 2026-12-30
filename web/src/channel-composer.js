@@ -2,6 +2,7 @@
 
 import { onlyNames, recipientsFor } from './channel-model.js';
 import { ART, button, face } from './channel-parts.js';
+import { BOXES_KEY } from './decisions.js';
 import { openMenu } from './overlay.js';
 import { el, icon } from './viewers.js';
 
@@ -34,8 +35,6 @@ export function recipientText(to) {
     default: return { lead: to.why === 'none' ? 'No agent gets this' : 'To nobody', name: null };
   }
 }
-
-const BOXES_KEY = 'postbox.channel_boxes.v1';
 
 /** The page goes away. This tab keeps what the reader wrote in each box, and what a send without an answer needs. */
 export function stashBoxes(drafts, owner, storage) {

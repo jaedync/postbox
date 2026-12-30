@@ -79,12 +79,27 @@ test('an unfinished post keeps its thread until that thread is in the trash, and
   assert.equal(await send('three'), 't' + made, 'a thread that is in the trash is no obstacle');
 });
 
-test('a post to a channel that is gone leaves no empty thread behind', async () => {
-  const trashed = [];
-  const api = { getThreadTimeline: async () => ({ messages: [] }), createThread: async () => ({ id: 't1' }), placeThread: async () => { throw refused(404); }, trashThread: async (id) => { trashed.push(id); } };
+test('a post to a channel that is gone or closed leaves no empty thread behind', async () => {
+  for (const status of [404, 409]) {
+    const trashed = [];
+    const api = { getThreadTimeline: async () => ({ messages: [] }), createThread: async () => ({ id: 't1' }), placeThread: async () => { throw refused(status); }, trashThread: async (id) => { trashed.push(id); } };
+    const draft = {};
+    await assert.rejects(sendPost(api, draft, { title: 'one', text: 'one', channel: 'old', deliver: async () => {} }), (error) => error.shown && /#old takes no new posts/.test(error.message));
+    assert.deepEqual([trashed, draft.thread], [['t1'], null]);
+  }
+});
+
+test('older words of the reader never count as a reply that got lost', async () => {
+  const messages = [{ id: 'm1', via: 'human', author_handle: 'ana', body: 'Yes' }, { id: 'm2', via: 'agent', author_handle: 'mira', body: 'May I deploy build 2?' }];
+  const api = { getThreadTimeline: async () => ({ viewer_handle: 'ana', messages: [...messages] }) };
   const draft = {};
-  await assert.rejects(sendPost(api, draft, { title: 'one', text: 'one', channel: 'gone', deliver: async () => {} }));
-  assert.deepEqual([trashed, draft.thread], [['t1'], null]);
+  const lost = async () => { throw new TypeError('Load failed'); };
+  await assert.rejects(sendText(api, draft, { id: 't', text: 'Yes', known: null, deliver: lost }), 'the page did not have the messages yet');
+  await assert.rejects(sendText(api, draft, { id: 't', text: 'Yes', known: null, deliver: lost }), 'the second try does not take the old words either');
+  await sendText(api, draft, { id: 't', text: 'Yes', known: null, deliver: async () => { messages.push({ id: 'm3', via: 'human', author_handle: 'ana', body: 'Yes' }); throw new TypeError('Load failed'); } });
+  assert.deepEqual([messages.length, draft.open], [3, null]);
+  const down = { getThreadTimeline: lost };
+  await assert.rejects(sendText(down, draft, { id: 't', text: 'Yes', known: null, deliver: async () => assert.fail('nothing goes out before the page knows the thread') }));
 });
 
 /** A hub that can lose its answer, its next request or both. All that the reader sent must be there one time. */
@@ -122,7 +137,7 @@ test('each text goes out one time, whatever request or answer gets lost, also wh
     const wanted = [];
     for (const [at, text] of ['yes', 'Restart the job', 'Restart the job'].entries()) {
       const reply = random(2) === 0;
-      const known = hub.threads.get('old').messages.map((message) => message.id);
+      const known = random(3) === 0 ? null : hub.threads.get('old').messages.map((message) => message.id);
       for (let tries = 0, done = false; !done; tries += 1) {
         assert.ok(tries < 40);
         hub.fail(tries < 30 ? Array.from({ length: 8 }, () => kinds[random(kinds.length)]) : []);
