@@ -17,6 +17,7 @@ export type ReturnView = "BucketList" | "ThreadDetail";
 export type InboxViewState =
   | { readonly view: "BucketList" }
   | { readonly view: "ThreadDetail"; readonly threadId: string; readonly scrollOffset: number }
+  | { readonly view: "AttachmentNumber"; readonly threadId: string; readonly scrollOffset: number; readonly digits: string; readonly choices: readonly InboxAttachment[] }
   | { readonly view: "ComposeReply"; readonly threadId: string; readonly draft: string; readonly returnTo: ReturnView }
   | { readonly view: "SnoozePicker"; readonly threadId: string; readonly selectedPresetIndex: number; readonly returnTo: ReturnView }
   | { readonly view: "AttachmentDetail"; readonly threadId: string; readonly artifactId: string; readonly scrollOffset: number };
@@ -132,8 +133,6 @@ export type InboxTuiEffect =
   | { readonly type: "LoadArtifact"; readonly artifactId: string; readonly token: number }
   | { readonly type: "MarkSeen"; readonly threadId: string; readonly updatedAt: number };
 
-export const MAX_ATTACHMENTS: 9;
-export const MAX_MESSAGES: 200;
 
 export interface InboxFeed {
   readonly seen: Map<string, number>;

@@ -1565,6 +1565,27 @@ export class PostboxWatcher extends EventEmitter {
   }
 }
 
+const WAIT_SLICE_MS = 25_000;
+
+// Carry loss and resets across slice boundaries, including an explicit reset to zero.
+function advanceWait(state, page, expired) {
+  if (state.phase !== "Waiting") return state;
+  const missed = (state.missed ?? 0) + (Number.isSafeInteger(page.missed) && page.missed > 0 ? page.missed : 0);
+  const info = {
+    ...(missed ? { missed } : {}),
+    ...(state.cursor_reset || page.cursor_reset === true ? { cursor_reset: true } : {}),
+  };
+  if (page.matched) {
+    if (!expired) return { phase: "Matched", result: { ...page, ...info } };
+    // Leave a late event available for the next wait, even after a reset.
+    const last = page.cursor_reset || state.since == null ? page.event.seq - 1 : state.since;
+    return { phase: "TimedOut", result: { matched: false, timeout: true, last_seq: last, ...info } };
+  }
+  const since = page.cursor_reset === true ? page.last_seq : Math.max(state.since ?? 0, page.last_seq);
+  if (expired) return { phase: "TimedOut", result: { ...page, matched: false, last_seq: since, ...info } };
+  return { phase: "Waiting", since, ...info };
+}
+
 /**
  * Dual-transport Postbox client:
  * - Local Unix domain socket (`local.sock`) for sub-10ms local peer RPC.
@@ -1708,7 +1729,8 @@ export class PostboxClient extends EventEmitter {
       let buffer = "";
       let settled = false;
 
-      const timer = setTimeout(() => {
+      // The hub owns deadlines beyond the range of Node timers.
+      const timer = timeoutMs > MAX_TIMER_MS ? null : setTimeout(() => {
         cleanup(false);
         reject(new PostboxRpcError("client_timeout", `unix RPC timed out after ${timeoutMs} ms`));
       }, timeoutMs);
@@ -2083,6 +2105,7 @@ export class PostboxClient extends EventEmitter {
    * @param {{ from?: string, to: string, text: string, timeoutMs?: number, correlationId?: string, wait?: boolean }} params
    */
   async ask({ from = this.activePeer(), to, text, timeoutMs = 30_000, correlationId, wait = true }) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RangeError("Invalid ask timeoutMs");
     if (this.usesHttpTransport()) {
       const body = { from, to, text, timeout_ms: timeoutMs, wait };
       if (correlationId) body.correlation_id = correlationId;
@@ -2169,11 +2192,24 @@ export class PostboxClient extends EventEmitter {
    * @param {{ limit?: number }} [opts]
    */
   async listThreadArtifacts(threadId, opts = {}) {
-    const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? Math.min(opts.limit, 200) : 200;
-    const params = new URLSearchParams({ thread_id: threadId, limit: String(limit) });
-    const res = await this.httpJson("GET", `/api/artifacts?${params.toString()}`);
-    const list = Array.isArray(res?.artifacts) ? res.artifacts : [];
-    return list.filter((a) => a && typeof a === "object" && a.thread_id === threadId);
+    const limit = opts.limit ?? Infinity;
+    if (opts.limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new RangeError("Invalid limit");
+    const items = new Map();
+    let offset = 0;
+    for (;;) {
+      const params = new URLSearchParams({ thread_id: threadId, limit: String(Math.min(limit - items.size, 200)) });
+      if (offset) params.set("offset", String(offset));
+      const page = await this.httpJson("GET", "/api/artifacts?" + params);
+      const rows = Array.isArray(page) ? page : page?.artifacts;
+      if (!Array.isArray(rows)) throw new Error("Invalid attachment list");
+      for (const row of rows) {
+        if (row?.thread_id === threadId && typeof row.id === "string" && !items.has(row.id)) items.set(row.id, row);
+        if (items.size === limit) break;
+      }
+      if (items.size === limit || !page.has_more) return [...items.values()];
+      if (!rows.length || page.next_offset !== offset + rows.length) throw new Error("Invalid attachment page offset");
+      offset = page.next_offset;
+    }
   }
 
   /**
@@ -2384,54 +2420,36 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
-   * Block via `GET /api/wait` until the next matching event arrives (or replay immediately when `since` is set).
-   * Returns `{ matched: true, event }` on 200 or `{ matched: false, timeout: true, last_seq }` on 408.
-   *
-   * @param {{ threadId?: string, artifactId?: string, askId?: string, peer?: string, since?: number | null, timeoutMs?: number }} [opts]
+   * Wait in proxy-safe slices. Only an explicit timeout ends the whole wait.
+   * @param {import("./client.mjs").WaitForReplyOptions} [opts]
    */
-  waitForReply(opts = {}) {
-    const waitMs =
-      typeof opts.timeoutMs === "number" && opts.timeoutMs > 0
-        ? Math.min(Math.floor(opts.timeoutMs), 300_000)
-        : 30_000;
-    const params = buildFilterSearchParams(
-      {
-        threadId: opts.threadId,
-        artifactId: opts.artifactId,
-        askId: opts.askId,
-        peer: opts.peer,
-      },
-      opts.since ?? null,
-      waitMs,
-    );
-    const routePath = `/api/wait?${params.toString()}`;
-    const url = new URL(routePath, `${this.baseUrl}/`);
+  async waitForReply(opts = {}) {
+    const { timeoutMs, signal } = opts;
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)) {
+      throw new RangeError("Invalid wait timeoutMs");
+    }
+    const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
+    let state = { phase: "Waiting", since: opts.since ?? null };
+    while (state.phase === "Waiting") {
+      signal?.throwIfAborted();
+      const ms = Math.min(WAIT_SLICE_MS, Math.max(1, deadline - Date.now()));
+      const params = buildFilterSearchParams(opts, state.since, ms);
+      const page = await this.#waitSlice("/api/wait?" + params, ms, signal);
+      const now = Date.now();
+      state = advanceWait(state, page, page.matched ? now > deadline : now >= deadline);
+    }
+    return state.result;
+  }
+
+  #waitSlice(routePath, waitMs, signal) {
+    const url = new URL(routePath, this.baseUrl);
     const mod = url.protocol === "https:" ? https : http;
-    /** @type {Record<string, string>} */
-    const headers = { Accept: "application/json" };
-    if (this.token) {
-      headers.Authorization = `Bearer ${this.token}`;
-    }
-    if (this.peer) {
-      headers["X-Postbox-Peer"] = this.peer;
-    }
-    const cleanDisplayName = sanitizeDisplayName(this.displayName);
-    if (cleanDisplayName) {
-      headers["X-Postbox-Name"] = cleanDisplayName;
-    }
-    const cleanModel = sanitizeModelName(this.model);
-    if (cleanModel) {
-      headers["X-Postbox-Model"] = cleanModel;
-    }
-    const cleanHarness = sanitizeHarnessName(this.harness);
-    if (cleanHarness) {
-      headers["X-Postbox-Harness"] = cleanHarness;
-    }
+    const headers = { ...this.identityHeaders(), Accept: "application/json" };
     const clientTimeout = Math.max(waitMs + 5_000, this.requestTimeoutMs);
     headers["Accept-Encoding"] = "gzip";
 
     return new Promise((resolve, reject) => {
-      const req = mod.request(url, { method: "GET", headers, timeout: clientTimeout }, (res) => {
+      const req = mod.request(url, { method: "GET", headers, timeout: clientTimeout, signal }, (res) => {
         readHttpResponseText(res, {
           method: "GET",
           routePath,
@@ -2443,7 +2461,12 @@ export class PostboxClient extends EventEmitter {
               return;
             }
             try {
-              resolve(JSON.parse(raw));
+              const page = JSON.parse(raw);
+              const valid = status === 200
+                ? page?.matched === true && Number.isSafeInteger(page.event?.seq) && page.event.seq > 0
+                : page?.timeout === true && !page.matched && Number.isSafeInteger(page.last_seq) && page.last_seq >= 0;
+              if (!valid) throw new Error("invalid wait page");
+              resolve(page);
             } catch (err) {
               reject(new PostboxHttpError(status, `invalid JSON response: ${err.message}`));
             }
@@ -2548,7 +2571,8 @@ export class PostboxClient extends EventEmitter {
           }
         };
 
-        const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
+        const timeout = timeoutMs > MAX_TIMER_MS ? 0 : timeoutMs;
+        const req = mod.request(url, { method, headers, timeout, agent }, (res) => {
           responseStarted = true;
           readHttpResponseText(res, {
             method,

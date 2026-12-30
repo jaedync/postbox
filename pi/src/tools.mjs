@@ -1,4 +1,4 @@
-import { formatArtifactRead, formatThreadRead, readArtifact, readThread } from "./attachments.mjs";
+import { formatArtifactRead, formatThreadPage, readArtifact, readThread } from "./attachments.mjs";
 import { encodeTarget } from "./client.mjs";
 import { toolRenderers } from "./tool_rows.mjs";
 
@@ -14,7 +14,6 @@ const VALID_ARTIFACT_KINDS = new Set([
   "card",
   "files",
 ]);
-const MAX_ASK_TIMEOUT_MS = 600_000;
 const MAX_SEARCH_LIMIT = 100;
 /** Hub id pattern: 1 to 64 ASCII letters, digits, dashes or underscores (no dots, slashes or whitespace). */
 const VALID_HUB_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -176,10 +175,10 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
     case "postbox_ask": {
       let timeoutMs = 30_000;
       if (p.timeout_ms !== undefined) {
-        if (!Number.isInteger(p.timeout_ms) || p.timeout_ms < 1 || p.timeout_ms > MAX_ASK_TIMEOUT_MS) {
+        if (!Number.isSafeInteger(p.timeout_ms) || p.timeout_ms < 1) {
           throw new ToolValidationError(
             toolName,
-            `field "timeout_ms" must be an integer between 1 and ${MAX_ASK_TIMEOUT_MS}`,
+            'field "timeout_ms" must be a positive safe integer',
           );
         }
         timeoutMs = p.timeout_ms;
@@ -458,7 +457,10 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         if (!artifactId) throw new ToolValidationError(toolName, 'field "rev" needs "artifact_id"');
         rev = p.rev;
       }
-      return { thread_id: threadId, artifact_id: artifactId, limit, rev };
+      if (p.offset !== undefined && (!threadId || !Number.isSafeInteger(p.offset) || p.offset < 0)) {
+        throw new ToolValidationError(toolName, 'field "offset" needs a thread and a nonnegative integer');
+      }
+      return { thread_id: threadId, artifact_id: artifactId, limit, offset: p.offset ?? 0, rev };
     }
 
     default:
@@ -582,7 +584,7 @@ export function createPostboxTools(client, options = {}) {
             to: { type: "string", description: "Target peer name." },
             text: { type: "string", description: "Question text." },
             from: { type: "string", description: "Omit by default: the server enforces the authenticated session identity and rejects mismatched sender names with HTTP 403." },
-            timeout_ms: { type: "integer", description: "Timeout in milliseconds (1 to 600000)." },
+            timeout_ms: { type: "integer", minimum: 1, description: "Timeout in milliseconds (default: 30000)." },
           },
           required: ["to", "text"],
         },
@@ -1138,24 +1140,28 @@ export function createPostboxTools(client, options = {}) {
             thread_id: { type: "string", description: "Thread to read: its latest messages and its attachments." },
             artifact_id: { type: "string", description: "Attachment (artifact) to read and save." },
             rev: { type: "integer", description: "Attachment revision (default: current)." },
-            limit: { type: "integer", description: "Latest messages to return (1 to 100, default 20)." },
+            limit: { type: "integer", description: "Messages per page (1 to 100, default 20)." },
+            offset: { type: "integer", minimum: 0, description: "Skip this many newest messages. Use next_offset for older messages." },
           },
         },
       },
       client,
       async (p) => {
         if (p.thread_id) {
-          const read = await readThread(client, p.thread_id, { limit: p.limit });
+          const read = await readThread(client, p.thread_id, { limit: p.limit, offset: p.offset });
           directory?.seedThread?.(read.thread);
-          return okResult(formatThreadRead(read, directory?.peers?.() ?? null), {
+          const page = formatThreadPage(read, directory?.peers?.() ?? null);
+          return okResult(page.text, {
             kind: "thread",
+            offset: read.offset,
+            next_offset: page.nextOffset,
             thread: {
               id: read.thread.id ?? p.thread_id,
               title: typeof read.thread.title === "string" ? read.thread.title : "",
               phase: read.thread.record?.state?.phase ?? null,
               message_count: read.total,
             },
-            messages: read.messages.map((m) => ({
+            messages: page.messages.map((m) => ({
               id: m.id ?? null,
               author: m.author ?? null,
               author_handle: m.author_handle ?? null,

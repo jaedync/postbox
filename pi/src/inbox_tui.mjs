@@ -6,6 +6,7 @@
  * - ThreadDetail { threadId, scrollOffset }
  * - ComposeReply { threadId, draft }
  * - SnoozePicker { threadId, selectedPresetIndex }
+ * - AttachmentNumber { threadId, scrollOffset, digits, choices }
  * - AttachmentDetail { threadId, artifactId, scrollOffset }
  *
  * Closed load union for a thread's messages and attachments: Loading |
@@ -142,9 +143,8 @@ function startLoad(state, extra = {}) {
   return { token, entry: Object.freeze({ phase: "Loading", token, ...extra }) };
 }
 
-/** The thread view lists at most 9 attachments (keys 1-9) and the last 200 messages. */
-export const MAX_ATTACHMENTS = 9;
-export const MAX_MESSAGES = 200;
+// Keep direct digit shortcuts. Larger lists also accept a full attachment number.
+const DIRECT_KEYS = 9;
 
 /** A thread is new when it sent an unviewed event, or it changed after this session last opened it. */
 export function isNewThread(state, thread) {
@@ -204,7 +204,7 @@ function reloadThread(state, threadId) {
  * shows only the slug, so it does not count. Null otherwise.
  */
 function shownThreadId(view) {
-  if (view.view === "ThreadDetail" || view.view === "AttachmentDetail") return view.threadId;
+  if (["ThreadDetail", "AttachmentDetail", "AttachmentNumber"].includes(view.view)) return view.threadId;
   if ((view.view === "ComposeReply" || view.view === "SnoozePicker") && view.returnTo === "ThreadDetail") return view.threadId;
   return null;
 }
@@ -314,22 +314,42 @@ function reduceBucketListKey(state, key) {
   return { state, effects: [] };
 }
 
+function openAttachment(state, choices, key) {
+  const { threadId } = state.viewState;
+  const att = choices[Number(key) - 1];
+  if (!att) return { state: Object.freeze({ ...state, statusMessage: `No attachment ${key}.` }), effects: [] };
+  const { token, entry } = startLoad(state);
+  return {
+    state: Object.freeze({
+      ...state,
+      viewState: Object.freeze({ view: "AttachmentDetail", threadId, artifactId: att.id, scrollOffset: 0 }),
+      statusMessage: null,
+      artifactData: Object.freeze({ ...state.artifactData, [att.id]: entry }),
+      loads: token,
+    }),
+    effects: [{ type: "LoadArtifact", artifactId: att.id, token }],
+  };
+}
+
+function reduceAttachmentNumberKey(state, key) {
+  const { threadId, scrollOffset, digits, choices } = state.viewState;
+  if (key === "Escape" || key === "q") {
+    return { state: Object.freeze({ ...state, viewState: Object.freeze({ view: "ThreadDetail", threadId, scrollOffset }), statusMessage: null }), effects: [] };
+  }
+  if (key === "Enter" && digits) return openAttachment(state, choices, digits);
+  const next = key === "Backspace" ? digits.slice(0, -1) : /^\d+$/.test(key) ? digits + key : digits;
+  if (next.length > String(choices.length).length) return { state, effects: [] };
+  return { state: Object.freeze({ ...state, viewState: Object.freeze({ ...state.viewState, digits: next }), statusMessage: null }), effects: [] };
+}
+
 function reduceThreadDetailKey(state, key) {
   const { threadId, scrollOffset } = state.viewState;
-  if (/^[1-9]$/.test(key)) {
-    const att = threadAttachments(state, threadId)[Number(key) - 1];
-    if (!att) return { state: Object.freeze({ ...state, statusMessage: `No attachment ${key}.` }), effects: [] };
-    const { token, entry } = startLoad(state);
-    return {
-      state: Object.freeze({
-        ...state,
-        viewState: Object.freeze({ view: "AttachmentDetail", threadId, artifactId: att.id, scrollOffset: 0 }),
-        statusMessage: null,
-        artifactData: Object.freeze({ ...state.artifactData, [att.id]: entry }),
-        loads: token,
-      }),
-      effects: [{ type: "LoadArtifact", artifactId: att.id, token }],
-    };
+  const choices = threadAttachments(state, threadId);
+  if (/^[1-9]$/.test(key)) return openAttachment(state, choices, key);
+  if (key === "#" && choices.length > DIRECT_KEYS) {
+    // Bind numbers to the visible list even if a refresh reorders the attachments.
+    const viewState = Object.freeze({ view: "AttachmentNumber", threadId, scrollOffset, choices, digits: "" });
+    return { state: Object.freeze({ ...state, viewState, statusMessage: null }), effects: [] };
   }
   if (key === "R") {
     const next = reloadThread(state, threadId);
@@ -745,6 +765,8 @@ export function reduceInboxTui(state, action) {
           return reduceComposeReplyKey(state, key);
         case "SnoozePicker":
           return reduceSnoozePickerKey(state, key);
+        case "AttachmentNumber":
+          return reduceAttachmentNumberKey(state, key);
         case "AttachmentDetail":
           return reduceAttachmentDetailKey(state, key);
         default:
@@ -785,6 +807,7 @@ const FOOTER_KEYS = Object.freeze({
   ThreadDetail: [["j/k", "scroll"], ["c", "claim"], ["s", "snooze"], ["e", "done"], ["r", "reply"], ["R", "refresh"], ["Esc", "back"]],
   ComposeReply: [["Enter", "send"], ["Backspace", "delete"], ["Esc", "cancel"]],
   SnoozePicker: [["j/k", "select"], ["1-4", "pick"], ["Enter", "confirm"], ["Esc", "cancel"]],
+  AttachmentNumber: [["Enter", "open"], ["Backspace", "delete"], ["Esc", "cancel"]],
   AttachmentDetail: [["j/k", "scroll"], ["g/G", "top/end"], ["Esc", "back"]],
 });
 
@@ -793,7 +816,8 @@ const FOOTER_KEYS = Object.freeze({
  * or null when the loaded thread has none (or is not loaded yet).
  */
 function attachmentKeyHint(state, threadId) {
-  const count = Math.min(threadAttachments(state, threadId).length, MAX_ATTACHMENTS);
+  const count = threadAttachments(state, threadId).length;
+  if (count > DIRECT_KEYS) return ["#", "attachment"];
   if (count === 0) return null;
   return count === 1 ? ["1", "attachment"] : [`1-${count}`, "attachments"];
 }
@@ -896,12 +920,14 @@ function detailBody(state, thread, room, opts) {
   if (entry?.phase === "Failed") lines.push([s(`Could not load messages: ${flatText(entry.error)}`, "warning")]);
   if (!loaded) return lines;
   // Attachments first: they stay in view above a long conversation.
-  const atts = loaded.attachments.slice(0, MAX_ATTACHMENTS);
+  const atts = loaded.attachments;
   if (loaded.warning) lines.push([s(flatText(loaded.warning), "warning")]);
   if (atts.length) {
-    lines.push([s(atts.length === 1 ? "1 attachment, press 1 to read" : `${atts.length} attachments, press 1-${atts.length} to read`, "muted")]);
+    const hint = atts.length > DIRECT_KEYS ? `${atts.length} attachments. Press #, the number, then Enter.`
+      : atts.length === 1 ? "1 attachment, press 1 to read" : `${atts.length} attachments, press 1-${atts.length} to read`;
+    lines.push([s(hint, "muted")]);
     // One row per attachment when folded; the number replaces the "attached" label.
-    attachmentRows(atts, room - 5 + "attached  ".length, opts.lookup, false).forEach((row, i) => {
+    attachmentRows(atts, room - 4 - String(atts.length).length + "attached  ".length, opts.lookup, false).forEach((row, i) => {
       lines.push([s(` [${i + 1}] `, "accent"), ...row.slice(1)]);
     });
     lines.push([]);
@@ -1099,6 +1125,8 @@ export function renderInboxTui(state, width, height, opts = {}) {
     const { rows } = scrollRows(state, safeWidth, { timeZone: opts.timeZone, lookup, markdown: opts.markdown ?? null, paint });
     const offset = Math.min(Math.max(0, view.scrollOffset), Math.max(0, rows.length - bodyHeight));
     body = rows.slice(offset, offset + bodyHeight);
+  } else if (view.view === "AttachmentNumber") {
+    body.push([s(`Attachment (1-${view.choices.length}): `, "muted"), s(`${view.digits}_`, "accent")]);
   } else if (view.view === "ComposeReply") {
     const thread = findThreadById(state.threads, view.threadId);
     body.push([s(`Reply to ${thread ? flatText(thread.slug) : shortId(view.threadId)}:`, "muted")]);
@@ -1324,17 +1352,16 @@ export async function openInboxOverlay(ui, client, options = {}) {
                 typeof client.listThreadArtifacts === "function" ? client.listThreadArtifacts(effect.threadId) : Promise.resolve([]),
               ]);
               if (closed) return;
-              // Details (size, items) are optional: a failed fetch keeps the list record and says so.
-              const listed = artifacts.slice(0, MAX_ATTACHMENTS);
-              const detailed = await Promise.allSettled(listed.map((a) =>
-                typeof client.getArtifact === "function" ? client.getArtifact(a.id) : Promise.resolve(a)));
+              // Large threads use list metadata until the reader opens an attachment.
+              const detailed = artifacts.length <= DIRECT_KEYS && typeof client.getArtifact === "function"
+                ? await Promise.allSettled(artifacts.map(a => client.getArtifact(a.id))) : [];
               if (closed) return;
               const failures = detailed.filter((d) => d.status === "rejected");
-              const attachments = listed.map((a, i) => attachmentSummary(detailed[i].status === "fulfilled" ? detailed[i].value : a)).filter(Boolean);
+              const attachments = artifacts.map((a, i) => attachmentSummary(detailed[i]?.status === "fulfilled" ? detailed[i].value : a)).filter(Boolean);
               const warning = failures.length
                 ? `Could not read the details of ${failures.length} attachment${failures.length === 1 ? "" : "s"}: ${errorText(failures[0].reason)}`
                 : null;
-              dispatch({ type: "ThreadLoaded", threadId: effect.threadId, token: effect.token, messages: messages.slice(-MAX_MESSAGES), attachments, warning });
+              dispatch({ type: "ThreadLoaded", threadId: effect.threadId, token: effect.token, messages, attachments, warning });
             } catch (err) {
               if (closed) return;
               dispatch({ type: "ThreadLoadFailed", threadId: effect.threadId, token: effect.token, error: errorText(err) });

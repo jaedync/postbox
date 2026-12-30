@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  MAX_ATTACHMENTS,
   ageText,
   createInboxFeed,
   createInboxTuiState,
@@ -338,7 +337,32 @@ test("property check: random keys with loaded data keep the closed view set and 
     }
   }
   assert.ok(seenViews.has("AttachmentDetail"), "the walk reached an attachment");
-  assert.ok(MAX_ATTACHMENTS === 9);
+});
+
+test("the overlay shows the first of 240 messages and opens attachment 12 by number", async () => {
+  const client = fakeClient([]);
+  client.listMessages = async () => Array.from({ length: 240 }, (_, i) => ({ ...messages[0], body: "Entry " + (i + 1) + "." }));
+  client.listThreadArtifacts = async () => Array.from({ length: 12 }, (_, i) => ({ id: "a" + i, title: "File " + i, kind: "markdown" }));
+  client.getArtifact = async id => ({ artifact: { id, title: "File " + id.slice(1), kind: "markdown" }, revision: { rev: 1, body_text: "Contents of " + id } });
+  await openInboxOverlay({
+    async custom(factory) {
+      const comp = factory({ requestRender() {} }, undefined, {}, () => {});
+      comp.handleInput("\r");
+      await settle();
+      comp.render(100);
+      comp.handleInput("g");
+      const text = plain(comp.render(100));
+      assert.match(text, /\[12\] File 11/);
+      assert.match(text, /Entry 1\./);
+      comp.handleInput("G");
+      assert.match(plain(comp.render(100)), /Entry 240\./);
+      for (const k of ["#", "1", "1", "Backspace", "2", "Enter"]) comp.handleInput(k);
+      await settle();
+      assert.match(plain(comp.render(100)), /Contents of a11/);
+      for (const k of ["q", "q", "q"]) comp.handleInput(k);
+      comp.dispose();
+    },
+  }, client, { height: 40, attachmentsDir: process.cwd() + "/target/test-tmp/inbox-attachments" });
 });
 
 test("opening a long thread on a short screen shows its first new message; the offset never passes the end", async () => {

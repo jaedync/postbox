@@ -4,7 +4,7 @@ import { computeBackoffDelay } from "./connection.mjs";
 // Retain only a small live suffix. The journal covers a longer overlap.
 const MAX_PENDING = 128;
 const OUTAGE_ATTEMPT = 3;
-const TIMEOUT_MS = 3000;
+const TIMEOUT_MS = 15_000;
 const live = Object.freeze({ phase: "Live" });
 
 function mergeOrderedUnique(first, second) {
