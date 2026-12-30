@@ -3,7 +3,7 @@
 // thread, and a post goes to all agents of its channel or to the named one. POSTBOX_WEB_DIR tests the scripts of a folder on that hub.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertSoon, hub, open } from './live_hub.mjs';
+import { assertSoon, hub, layoutOk, open } from './live_hub.mjs';
 
 for (const profile of ['iPhone 15', 'iPad Pro 11']) {
   test(profile + ': a person and two agents talk in a channel', async (t) => {
@@ -26,6 +26,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await post.getByText('Yes', { exact: true }).tap();
     await post.getByRole('button', { name: 'Submit' }).tap();
     await post.getByText('You answered').waitFor();
+    await layoutOk(page, 'an answered form in its channel');
     const { answers } = await builder.run('GET', `/api/artifacts/${asked.artifact}/answers`);
     assert.deepEqual([answers.at(-1).via, answers.at(-1).answers.go], ['human', 'Yes']);
 
@@ -48,6 +49,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await checker.say(asked.id, 'The first copy is complete.');
     await page.locator('.pane').getByText('The first copy is complete.').waitFor();
     assert.equal(await page.locator('.pane .live').count(), 0, 'a post ends the progress line');
+    await layoutOk(page, 'a thread with replies');
 
     // A new post in the channel goes to all its agents, and it becomes a thread. Each agent has its own receipt.
     await checker.work('Check the copies', 1, 3, 'infra');
@@ -56,6 +58,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await goesTo.getByText('builder, checker').waitFor();
     await goesTo.tap();
     assert.deepEqual((await page.getByRole('menuitemradio').or(page.getByRole('menuitem')).allInnerTexts()).map((text) => text.split('\n')[0]), ['All 2 agents', 'builder', 'checker', 'Nobody']);
+    await layoutOk(page, 'the menu of the agents that get the post');
     await page.keyboard.press('Escape');
     await page.locator('.dock .composer-input').first().fill('What is next?');
     await page.locator('#dock').getByRole('button', { name: 'Send' }).tap();
@@ -75,6 +78,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     const later = await checker.ask('Delete the old copy', 'infra', undefined, held);
     await checker.run('POST', '/api/artifacts', { title: 'Copies', kind: 'markdown', thread_id: held, body: '# Copies' });
     await page.locator(`.post[data-thread="${held}"]`).getByText('Waits for you').waitFor();
+    await layoutOk(page, 'a question below a report');
     await page.locator(`.post[data-thread="${held}"]`).getByText('No', { exact: true }).tap();
     await page.locator(`.post[data-thread="${held}"]`).getByRole('button', { name: 'Submit' }).tap();
     await assertSoon(async () => (await checker.run('GET', `/api/artifacts/${later.artifact}/answers`)).answers.at(-1)?.answers.go === 'No', 'the answer went to the question');
@@ -377,20 +381,20 @@ test('iPhone 15: text that I did not send stays, in Mail and in the channels, wh
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const mira = await h.agent('mira');
   const { artifact } = await mira.ask('Which index?', 'atlas', [{ id: 'why', type: 'text', label: 'Which one?', required: true }]);
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/artifact/' + artifact);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/artifact/' + artifact);
   const answer = page.locator('textarea').first();
   await answer.fill('An answer that I did not send yet');
   await page.goto(h.origin + '/#/c/atlas');
   await page.locator('#dock .composer-input').fill('Half a post');
   await assertSoon(async () => (await page.locator('.form-card textarea').first().inputValue()) === 'An answer that I did not send yet', 'the answer comes along');
-  await page.goto(h.origin + '/#/artifact/' + artifact);
+  await page.goto(h.origin + '/mail#/artifact/' + artifact);
   await assertSoon(async () => (await answer.inputValue()) === 'An answer that I did not send yet', 'the answer is back in Mail');
   await page.goto(h.origin + '/#/c/atlas');
   await assertSoon(async () => (await page.locator('#dock .composer-input').inputValue()) === 'Half a post', 'the post is back in its box');
   assert.deepEqual(faults, []);
 
   // A sign-out in Mail leaves no text in the tab.
-  await page.goto(h.origin + '/#/settings');
+  await page.goto(h.origin + '/mail#/settings');
   assert.ok(await page.evaluate(() => sessionStorage.getItem('postbox.channel_boxes.v1')?.includes('Half a post')));
   await page.getByRole('button', { name: 'Sign out' }).tap();
   await assertSoon(() => page.evaluate(() => !Object.keys(sessionStorage).some((key) => /drafts|boxes/.test(key))), 'the texts are gone');
@@ -401,7 +405,7 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   const box = page.locator('.forum-composer textarea');
   let hold = 'answer';
   await page.route('**/api/threads/*/messages', async (route) => {
@@ -420,7 +424,7 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
     if (hold === 'answer') await assertSoon(async () => (await bodies()).includes(text), 'the hub has the reply');
     await page.goto(h.origin + '/');
     await page.locator('.tab-bar').waitFor();
-    await page.goto(h.origin + '/#/thread/' + thread);
+    await page.goto(h.origin + '/mail#/thread/' + thread);
     await box.waitFor();
   };
   await leave('Delete it');
@@ -439,14 +443,14 @@ test('iPhone 15: a text that comes back to Mail goes to the agent that listens, 
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   const box = page.locator('.forum-composer textarea');
   await box.fill('Delete it');
   await page.goto(h.origin + '/');
   await page.locator('.tab-bar').waitFor();
   const roster = Promise.withResolvers();
   await page.route('**/api/peers', async (route) => { await roster.promise; await route.continue(); });
-  await page.goto(h.origin + '/#/thread/' + thread);
+  await page.goto(h.origin + '/mail#/thread/' + thread);
   await assertSoon(async () => (await box.inputValue()) === 'Delete it', 'the text is back');
   roster.resolve();
   const recipient = page.locator('.forum-composer .forum-recipient');
@@ -463,7 +467,7 @@ test('iPhone 15: a text that comes back to Mail goes to the agent that listens, 
   await recipient.selectOption('post');
   await page.goto(h.origin + '/');
   await page.locator('.tab-bar').waitFor();
-  await page.goto(h.origin + '/#/thread/' + thread);
+  await page.goto(h.origin + '/mail#/thread/' + thread);
   await assertSoon(async () => (await box.inputValue()) === 'No hurry', 'the second text is back');
   await assertSoon(async () => (await recipient.locator('option', { hasText: 'Notify mira' }).count()) === 1, 'the list of agents is there');
   assert.equal(await recipient.inputValue(), 'post');
@@ -475,7 +479,7 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'Shall I go on?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   let fault = null; // 'request' stops it before the hub, 'answer' lets the hub take it and stops the answer when the test says so.
   const answer = Promise.withResolvers();
   await page.route('**/api/threads/*/messages', async (route) => {
@@ -594,7 +598,7 @@ test('iPhone 15: a channel has its own push choice, and one switch in Settings e
     await assertSoon(async () => (await view()) === result, name + ' gives ' + result);
   };
   await choose('menuitemradio', 'Push all posts', 'all');
-  await page.getByText('This device gets no push. Turn it on in the Settings of Mail.').waitFor();
+  await page.getByText('Push notifications are off on this device').waitFor();
   await menu();
   assert.equal(await page.getByRole('menuitemradio', { checked: true }).innerText(), 'Push all posts');
   await page.waitForTimeout(800);
@@ -619,7 +623,7 @@ test('iPhone 15: a page that the browser kept takes only the texts of now, and a
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   /** The reader leaves the page and comes back to it. `meanwhile` changes the texts that the tab keeps. */
   const back = (meanwhile) => page.evaluate((key) => {
     dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
@@ -715,7 +719,7 @@ test('iPhone 15: the work reports of agents load no list again in Mail and no th
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const mira = await h.agent('mira');
   await mira.ask('Which index?', 'atlas');
-  for (const [path, reads] of [['/', []], ['/channels', ['/api/channels']]]) {
+  for (const [path, reads] of [['/mail', []], ['/', ['/api/channels']]]) {
     const { page, faults } = await open(t, h, 'iPhone 15', path);
     await page.getByText('Which index?').first().waitFor();
     await page.waitForTimeout(1500);

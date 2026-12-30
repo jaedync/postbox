@@ -107,14 +107,20 @@ export function layoutFaults(doc = document) {
     }
     if (!flat && !isControl && (rect.bottom < here.seen.top || rect.top > here.seen.bottom) && inside.free.y) return rect; // Not in view.
 
-    const lines = hidden ? [] : linesOf(node, style);
-    for (const line of lines) {
-      const clip = inside.clips.find(({ box, x, y }) => {
-        const part = meet(line, box);
-        if (wide(part) <= 0 || high(part) <= 0) return false; // Folded or moved away on purpose.
-        return (x && (line.left < box.left - SLACK || line.right > box.right + SLACK)) || (y && (line.top < box.top - SLACK || line.bottom > box.bottom + SLACK));
-      });
-      if (clip) add('cut', node, line, clip.box, clip.node);
+    const lines = [];
+    for (const line of hidden ? [] : linesOf(node, style)) {
+      let rest = line; // What the boxes from the inside to the outside leave of the text.
+      for (const clip of inside.clips.toReversed()) {
+        const part = meet(rest, clip.box);
+        const isGone = wide(part) <= 0 || high(part) <= 0; // Folded or moved away on purpose.
+        const { box, x, y } = clip;
+        if (!isGone && ((x && (rest.left < box.left - SLACK || rest.right > box.right + SLACK)) || (y && (rest.top < box.top - SLACK || rest.bottom > box.bottom + SLACK)))) add('cut', node, line, box, clip.node);
+        else if (!isGone) { rest = part; continue; }
+        rest = null;
+        break;
+      }
+      // The full height, because a row is level also when it is half out of view.
+      if (rest) lines.push({ ...line, left: rest.left, right: rest.right });
     }
     let ink = lines.reduce((all, line) => (all ? join(all, line) : line), null);
     const parts = [];

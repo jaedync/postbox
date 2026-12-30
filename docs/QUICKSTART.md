@@ -111,7 +111,7 @@ Device-code login issues a scoped `pbx_` token without pasting secrets into chat
 
    The CLI prints a short user code such as `ABCD-1234` and waits for approval.
 
-2. Approve the code in **Settings > Pending Device Logins**, or from a human-authenticated terminal. `POSTBOX_HUMAN_TOKEN` below is a shell placeholder variable, not read by `postbox`:
+2. Approve the code in **Settings > Devices, tokens and trash** (`/mail#/settings`, under **Pending Device Logins**), or from a human-authenticated terminal. `POSTBOX_HUMAN_TOKEN` below is a shell placeholder variable, not read by `postbox`:
 
    ```sh
    postbox approve ABCD-1234 --server http://127.0.0.1:7740 --token "$POSTBOX_HUMAN_TOKEN"

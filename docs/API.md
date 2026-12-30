@@ -427,12 +427,12 @@ Marks a thread as kept.
 | `POST /api/push/subscriptions` | `human` | Registers a browser Web Push subscription. |
 | `DELETE /api/push/subscriptions/{id}` | `human` | Removes a browser Web Push subscription. |
 | `DELETE /api/push/channels` | `human` | Resets all channel push choices of the caller to `questions` (`204`). |
-| `POST /api/client-errors` | `human`, `agent` | Records a [page error](CLIENT_ERRORS.md). |
+| `POST /api/client-errors` | `human`, `agent` | Records a [page or layout error](CLIENT_ERRORS.md). |
 | `GET /api/client-errors` | `human`, `agent` | Lists page errors. |
 
 ## Channels
 
-A channel groups threads by project. The page is at `/channels`. A channel changes nothing in a thread: the state, the lease and the approval stay as they are.
+A channel groups threads by project. The app opens at `/`, and `/channels` redirects to `/`. A channel does not change thread state, leases, or approvals.
 A name has 1 to 40 lower-case letters, digits, `-`, `_` or `.`. A thread without a channel is in `general`.
 
 - `GET /api/channels` returns `channels`, `placements` (the channel of each thread), `work` (what each agent reports) and `views` (the marks, mutes and `push` choices of the caller).

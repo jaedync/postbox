@@ -26,6 +26,7 @@ const PLANTED = {
 const GOOD = {
   'a text that ends with dots': '<div style="width:90px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">A long name of a file</div>',
   'a text that ends after two lines with dots': '<p style="width:90px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2">A long text that goes over more than the two lines of this box</p>',
+  'dots in a button that is as wide as the page': '<main style="overflow:hidden"><button style="display:flex;align-items:center;gap:8px;width:100%"><b>3 replies</b><span style="flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">' + 'A long answer. '.repeat(20) + '</span></button></main>',
   'a table and a code block that scroll to the side': '<div style="overflow-x:auto;width:200px"><table><tr><td style="min-width:400px">A wide cell</td></tr></table></div><pre style="overflow:auto;width:200px;height:60px">one very long line of code that goes on and on and on\n\n\n\n\nend</pre>',
   'a long list with a bar on it': '<div class="flow">' + '<p>A line of the list</p>'.repeat(40) + '</div><nav style="position:fixed;top:120px;left:0;right:0"><button>Send</button></nav>',
   'a closed drawer and a folded part': '<aside inert style="position:fixed;left:-300px;top:0;width:280px"><button>Hidden</button></aside><div style="height:0;overflow:hidden"><p>Folded</p></div>',
