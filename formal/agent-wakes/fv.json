@@ -1,7 +1,7 @@
 {
   "spec": "agentWakes.qnt",
   "quint": "0.33.1",
-  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
+  "syncCommit": "d749e69a72ce1167df0ef85fb1b608d38cde096b",
   "covers": [
     {
       "path": "crates/postbox-store/src/agent_wakes.rs",

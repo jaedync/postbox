@@ -1,7 +1,7 @@
 {
   "spec": "mcpSessionFsm.qnt",
   "quint": "0.33.1",
-  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
+  "syncCommit": "d749e69a72ce1167df0ef85fb1b608d38cde096b",
   "covers": [
     {
       "path": "plugins/antigravity/mcp/server.mjs",
@@ -80,7 +80,7 @@
     {
       "name": "mutant-wrong-owner",
       "base": "at-sync",
-      "mirrors": "server.mjs:2475 changes { registrationGen, promise } to { registrationGen: registrationGen + 1, promise }",
+      "mirrors": "server.mjs:2484 changes { registrationGen, promise } to { registrationGen: registrationGen + 1, promise }",
       "replace": [
         {
           "from": "task: y.gen }",
@@ -94,7 +94,7 @@
     {
       "name": "mutant-no-join",
       "base": "at-sync",
-      "mirrors": "server.mjs:2413 changes session.registerTask?.registrationGen === registrationGen to false",
+      "mirrors": "server.mjs:2422 changes session.registerTask?.registrationGen === registrationGen to false",
       "replace": [
         {
           "from": "if (y.task == y.gen) y",
@@ -108,7 +108,7 @@
     {
       "name": "mutant-sync-finally",
       "base": "at-sync",
-      "mirrors": "server.mjs:2416 invokes the async closure immediately (ends at 2474), before storing the task at 2475.",
+      "mirrors": "server.mjs:2425 invokes the async closure immediately (ends at 2483), before storing the task at 2484.",
       "replace": [
         {
           "from": "{ ...failed, task: 0, tools: 0 }",
@@ -122,7 +122,7 @@
     {
       "name": "mutant-retain-task",
       "base": "at-sync",
-      "mirrors": "server.mjs:2472 changes session.registerTask = null to return",
+      "mirrors": "server.mjs:2481 changes session.registerTask = null to return",
       "replace": [
         {
           "from": "...p, task: 0, requests: p.requests",
@@ -136,7 +136,7 @@
     {
       "name": "mutant-probe-owner",
       "base": "at-sync",
-      "mirrors": "server.mjs:2218 changes if (ownsProbe()) to if (true)",
+      "mirrors": "server.mjs:2227 changes if (ownsProbe()) to if (true)",
       "replace": [
         {
           "from": "else if (ownsProbe) failure(done, true, false)",
@@ -150,7 +150,7 @@
     {
       "name": "mutant-probe-success",
       "base": "at-sync",
-      "mirrors": "server.mjs:2221 changes if (!ownsProbe()) return; to if (false) return;",
+      "mirrors": "server.mjs:2230 changes if (!ownsProbe()) return; to if (false) return;",
       "replace": [
         {
           "from": "if (ownsProbe) connect(done, true, Rechecking)",
@@ -164,7 +164,7 @@
     {
       "name": "mutant-skip-local-check",
       "base": "at-sync",
-      "mirrors": "server.mjs:2209 changes lastConn?.mode === \"local\" to false",
+      "mirrors": "server.mjs:2218 changes lastConn?.mode === \"local\" to false",
       "replace": [
         {
           "from": "not(x.conn) and x.last",
@@ -178,7 +178,7 @@
     {
       "name": "mutant-ignore-health",
       "base": "at-sync",
-      "mirrors": "server.mjs:2214 changes if (!health.ok) to if (false)",
+      "mirrors": "server.mjs:2223 changes if (!health.ok) to if (false)",
       "replace": [
         {
           "from": "if (event == Healthy) {",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-leak-retry",
       "base": "at-sync",
-      "mirrors": "server.mjs:2172 changes clearTimeout(reconnectTimer); to if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);",
+      "mirrors": "server.mjs:2181 changes clearTimeout(reconnectTimer); to if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);",
       "replace": [
         {
           "from": "val kept = 0",
@@ -206,7 +206,7 @@
     {
       "name": "mutant-duplicate-retry",
       "base": "at-sync",
-      "mirrors": "server.mjs:2175 changes reconnectTimer = setTimeout to setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout",
+      "mirrors": "server.mjs:2184 changes reconnectTimer = setTimeout to setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout",
       "replace": [
         {
           "from": "kept + (if (phase == Backoff) 1",
@@ -220,7 +220,7 @@
     {
       "name": "mutant-omit-retry",
       "base": "at-sync",
-      "mirrors": "server.mjs:2174 changes next.phase === \"Backoff\" to false",
+      "mirrors": "server.mjs:2183 changes next.phase === \"Backoff\" to false",
       "replace": [
         {
           "from": "kept + (if (phase == Backoff) 1",
@@ -262,7 +262,7 @@
     {
       "name": "mutant-no-heartbeat",
       "base": "at-sync",
-      "mirrors": "server.mjs:2463 changes startHeartbeat(registrationGen); to void registrationGen;",
+      "mirrors": "server.mjs:2472 changes startHeartbeat(registrationGen); to void registrationGen;",
       "replace": [
         {
           "from": "...online, interval: p.gen",
@@ -276,7 +276,7 @@
     {
       "name": "mutant-keep-heartbeat",
       "base": "at-sync",
-      "mirrors": "server.mjs:2168 changes clearInterval(session.heartbeatTimer); to void session.heartbeatTimer;",
+      "mirrors": "server.mjs:2177 changes clearInterval(session.heartbeatTimer); to void session.heartbeatTimer;",
       "replace": [
         {
           "from": "else 0), interval: 0 }",
@@ -290,7 +290,7 @@
     {
       "name": "mutant-wrong-handle",
       "base": "at-sync",
-      "mirrors": "server.mjs:2460 changes resp.data.handle to null",
+      "mirrors": "server.mjs:2469 changes resp.data.handle to null",
       "replace": [
         {
           "from": "handle: p.gen }",
@@ -304,7 +304,7 @@
     {
       "name": "mutant-stale-heartbeat",
       "base": "at-sync",
-      "mirrors": "server.mjs:2357 changes isOnline() && session.registration.registrationGen === registrationGen to isOnline()",
+      "mirrors": "server.mjs:2366 changes isOnline() && session.registration.registrationGen === registrationGen to isOnline()",
       "replace": [
         {
           "from": "val current = p.phase == Online and p.beat == p.gen",
@@ -322,7 +322,7 @@
     {
       "name": "mutant-ignore-forgotten",
       "base": "at-sync",
-      "mirrors": "server.mjs:2392 changes err?.status === 403 to false",
+      "mirrors": "server.mjs:2401 changes err?.status === 403 to false",
       "replace": [
         {
           "from": "else if (event == Beat403) forgotten(done)",
@@ -336,7 +336,7 @@
     {
       "name": "mutant-lose-on-503",
       "base": "at-sync",
-      "mirrors": "server.mjs:2386 changes shouldInvalidateConn(err) to shouldInvalidateConn(err) || err?.status === 503",
+      "mirrors": "server.mjs:2395 changes shouldInvalidateConn(err) to shouldInvalidateConn(err) || err?.status === 503",
       "replace": [
         {
           "from": "event == Beat401 or event == BeatReset",
@@ -350,7 +350,7 @@
     {
       "name": "mutant-keep-dead-connection",
       "base": "at-sync",
-      "mirrors": "server.mjs:2387 changes session.conn = null to void activeConn",
+      "mirrors": "server.mjs:2396 changes session.conn = null to void activeConn",
       "replace": [
         {
           "from": "failure(done, event == BeatReset, true)",
@@ -364,7 +364,7 @@
     {
       "name": "mutant-revive-closed",
       "base": "at-sync",
-      "mirrors": "server.mjs:2438 changes if (isClosed()) { to if (isClosed()) { startHeartbeat(registrationGen);",
+      "mirrors": "server.mjs:2447 changes if (isClosed()) { to if (isClosed()) { startHeartbeat(registrationGen);",
       "replace": [
         {
           "from": "...done, disconnects: p.disconnects",
@@ -378,7 +378,7 @@
     {
       "name": "mutant-no-compensation",
       "base": "at-sync",
-      "mirrors": "server.mjs:2438 changes if (isClosed()) to if (false)",
+      "mirrors": "server.mjs:2447 changes if (isClosed()) to if (false)",
       "replace": [
         {
           "from": "p.disconnects + (if (event == Accepted) 1 else 0)",
@@ -392,7 +392,7 @@
     {
       "name": "mutant-reset-cache",
       "base": "at-sync",
-      "mirrors": "server.mjs:2466 changes shouldInvalidateConn(err) to false",
+      "mirrors": "server.mjs:2475 changes shouldInvalidateConn(err) to false",
       "replace": [
         {
           "from": "event == Reset or event == Unauthorized)",
@@ -406,7 +406,7 @@
     {
       "name": "mutant-all-transient",
       "base": "at-sync",
-      "mirrors": "server.mjs:2186 changes isTransientWaitError(err) to true",
+      "mirrors": "server.mjs:2195 changes isTransientWaitError(err) to true",
       "replace": [
         {
           "from": "event == Reset or event == Unavailable,",
@@ -420,7 +420,7 @@
     {
       "name": "mutant-no-transient",
       "base": "at-sync",
-      "mirrors": "server.mjs:2186 changes isTransientWaitError(err) to false",
+      "mirrors": "server.mjs:2195 changes isTransientWaitError(err) to false",
       "replace": [
         {
           "from": "event == Reset or event == Unavailable,",
@@ -434,7 +434,7 @@
     {
       "name": "mutant-drop-on-503",
       "base": "at-sync",
-      "mirrors": "server.mjs:2466 changes shouldInvalidateConn(err) to true",
+      "mirrors": "server.mjs:2475 changes shouldInvalidateConn(err) to true",
       "replace": [
         {
           "from": "event == Reset or event == Unauthorized)",
@@ -588,7 +588,7 @@
     {
       "name": "mutant-late-cache",
       "base": "at-sync",
-      "mirrors": "server.mjs:2117 removes the closed-handler cache guard",
+      "mirrors": "server.mjs:2126 removes the closed-handler cache guard",
       "replace": [
         {
           "from": "pure val CACHE_AFTER_CLOSE = false",

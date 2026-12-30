@@ -32,7 +32,7 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
+  "syncCommit": "d749e69a72ce1167df0ef85fb1b608d38cde096b",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",
@@ -48,7 +48,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
-      "what": "149-164,251-275: legacy principal and address matching"
+      "what": "151-166,253-277: legacy principal and address matching"
     }
   ],
   "checks": [

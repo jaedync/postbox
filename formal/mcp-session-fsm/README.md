@@ -47,12 +47,12 @@ The live probe at `fd63efb` observed both references after shutdown, and `sessio
 The handler retained a connection, while `preparing()` prevented registration (`server.mjs:2040-2041,2058`). The phase stayed `Closed` with no task.
 That result applied to a retained handler, because the stdio process exits after shutdown (`server.mjs:2560-2586`).
 
-**Shipped fix and verification:** `ensureConn` now guards both cache writes with `if (!isClosed())` (`server.mjs:2117-2120`).
+**Shipped fix and verification:** `ensureConn` now guards both cache writes with `if (!isClosed())` (`server.mjs:2126-2129`).
 In [mcpSessionFsm.qnt](mcpSessionFsm.qnt), `at-sync` sets `CACHE_AFTER_CLOSE = false` and passes `ShutdownQuiescesPeer`.
 The `mutant-late-cache` check removes this guard and violates `ShutdownQuiescesPeer`.
 In [live.mjs](live.mjs), after `handle.shutdown()` and late `/healthz` resolution, both `session.conn` and `lastConn` stay empty.
 The phase stays `Closed` with `registerTask` absent.
-[replay.mjs](replay.mjs) checks the same sequence (`Initialize Shutdown Ready`), and [code_mutants.py](code_mutants.py) catches the `late-cache` mutation (`server.mjs:2117`).
+[replay.mjs](replay.mjs) checks the same sequence (`Initialize Shutdown Ready`), and [code_mutants.py](code_mutants.py) catches the `late-cache` mutation (`server.mjs:2126`).
 
 ### F2: An idle reconnect can request local startup after a stop
 
@@ -71,11 +71,11 @@ The timer paths required only one `initialize`.
 Each case made two resolver calls and zero tool calls. A real child process recorded `serve --local` and exited instead of starting a service.
 The failed start left the handler in `Failed` with no automatic retry.
 
-**Shipped fix and verification:** `registerInBackground` passes `lastConn === null` to `ensureConn` (`server.mjs:2224`), which forwards `allowSpawn` to `ensurePostboxConnection` (`server.mjs:2091,2113`).
+**Shipped fix and verification:** `registerInBackground` passes `lastConn === null` to `ensureConn` (`server.mjs:2233`), which forwards `allowSpawn` to `ensurePostboxConnection` (`server.mjs:2100,2122`).
 Idle retries after a known connection run with `allowSpawn: false`.
 In `ensurePostboxConnection`, a failed local `/healthz` check with `options.allowSpawn === false` throws `ECONNREFUSED` before credential bootstrap or child spawn (`daemon.mjs:1567-1569`).
-Tool calls keep `allowSpawn: true` (`server.mjs:2101`).
-If an active tool joins a failed idle lookup, `ensureConn` retries with `allowSpawn: true` while the handler is open (`server.mjs:2103-2112`).
+Tool calls keep `allowSpawn: true` (`server.mjs:2110`).
+If an active tool joins a failed idle lookup, `ensureConn` retries with `allowSpawn: true` while the handler is open (`server.mjs:2112-2121`).
 In [mcpSessionFsm.qnt](mcpSessionFsm.qnt), `at-sync` sets `ALLOW_IDLE_SPAWN = false`, models joined tool retries in `afterLookup`, and passes `NoIdleDaemonRestart`.
 The `mutant-idle-spawn` check removes the `allowSpawn` guard and violates `NoIdleDaemonRestart`.
 In [live.mjs](live.mjs), all three real scenarios (`initialize`, `register`, and `heartbeat`) end in `Backoff` with zero daemon spawn and zero tool calls.

@@ -41,7 +41,7 @@ module mcpSessionFsm {
   var d: Daemon
   var op: Op
 
-  // server.mjs:288-290,2090-2161; daemon.mjs:57-59. Separate fresh handlers.
+  // server.mjs:288-290,2099-2170; daemon.mjs:57-59. Separate fresh handlers.
   action init = {
     nondet isSession = Set(true, false).oneOf()
     nondet fixture = Set(Remote, Warm, Fresh, BadBind, BadDir, FileLink,
@@ -57,7 +57,7 @@ module mcpSessionFsm {
     }
   }
 
-  // server.mjs:293-322,2163-2179. All changed phases cancel the old handles.
+  // server.mjs:293-322,2172-2188. All changed phases cancel the old handles.
   pure def move(x: Peer, phase: Phase): Peer = {
     val n = if (phase == Backoff) x.failures + 1 else if (phase == Registering) x.failures else 0
     val ms = if (n == 1) BASE_MS else if (n == 2) 2 * BASE_MS else CAP_MS
@@ -65,18 +65,18 @@ module mcpSessionFsm {
     { ...x, phase: phase, failures: n, delay: if (phase == Backoff) ms else 0,
       timers: kept + (if (phase == Backoff) 1 else 0), interval: 0 }
   }
-  // server.mjs:303-305,2204,2410. Generation belongs to an attempt, not the socket.
+  // server.mjs:303-305,2213,2419. Generation belongs to an attempt, not the socket.
   pure def attempt(x: Peer): Peer = {
     val nextPhase = move(x, Registering)
     { ...nextPhase, gen: x.gen + 1, attempts: x.attempts + 1 }
   }
-  // server.mjs:148-198,310-317,2181-2201,2464-2473. A reset invalidates the
+  // server.mjs:148-198,310-317,2190-2210,2473-2482. A reset invalidates the
   // connection; 503 retains it. Failed does not arm the timer.
   pure def failure(x: Peer, transient: bool, invalidate: bool): Peer = {
     val y = move(x, if (transient) Backoff else Failed)
     { ...y, conn: x.conn and not(invalidate) }
   }
-  // server.mjs:2402-2437,2464-2476; daemon.mjs:1055. Promise installation
+  // server.mjs:2411-2446,2473-2485; daemon.mjs:1055. Promise installation
   // precedes construction. SyncThrow completes catch and finally in that job.
   pure def ensureRegistered(x: Peer, throws: bool): Peer = {
     val y = if (x.phase == Registering) x else attempt(x)
@@ -88,24 +88,24 @@ module mcpSessionFsm {
       { ...failed, task: 0, tools: 0 }
     } else { ...owner, requests: y.requests + 1 }
   }
-  // server.mjs:2101-2124,2223-2228. A tool and a background caller can await
+  // server.mjs:2110-2133,2232-2237. A tool and a background caller can await
   // the same raw promise. Only a fresh call after preflight is a Rechecking dial.
   pure def connect(x: Peer, bg: bool, kind: Dial): Peer = {
     if (x.conn) ensureRegistered(x, false)
     else { ...x, dial: if (x.dial == Quiet) kind else x.dial, background: bg or x.background }
   }
-  // server.mjs:2164-2179,2203-2229,2544-2570. Callback identity, not time,
+  // server.mjs:2173-2188,2212-2238,2553-2579. Callback identity, not time,
   // selects the next firing (Node internal/timers.js:653-691).
   pure def registerInBackground(x: Peer): Peer = {
     val y = attempt(x)
     if (not(x.conn) and x.last) { ...y, probe: y.gen, older: x.probe }
     else connect(y, true, Connecting)
   }
-  // server.mjs:2164-2179,2705-2718. One commit per callback and its jobs.
+  // server.mjs:2173-2188,2714-2727. One commit per callback and its jobs.
   action peer(y: Peer, event: Op): bool = all {
     p' = y, op' = event, d' = d, scenario' = scenario
   }
-  // server.mjs:2203-2213,2569. A tool can reset registration before an
+  // server.mjs:2212-2222,2578. A tool can reset registration before an
   // older preflight returns. Bound the number still on the wire, not the phase.
   val probeCount = if (p.older > 0) 2 else if (p.probe > 0) 1 else 0
   action start = all {
@@ -113,13 +113,13 @@ module mcpSessionFsm {
     probeCount < MAX_PROBES or p.conn,
     peer(registerInBackground(p), if (p.phase == Backoff) Retry else Initialize)
   }
-  // server.mjs:2619-2627,1646-1654. postbox_open_ui needs no further I/O.
+  // server.mjs:2628-2636,1653-1661. postbox_open_ui needs no further I/O.
   action call = all {
     p.phase != Closed, p.phase != Online, p.tools < MAX_TOOLS,
     p.attempts < MAX_ATTEMPTS or p.task > 0,
     peer(connect({ ...p, tools: p.tools + 1 }, false, Connecting), Call)
   }
-  // server.mjs:2104-2123,2224-2227,2402-2413,2619-2627. Closing the handler
+  // server.mjs:2113-2132,2233-2236,2411-2422,2628-2636. Closing the handler
   // guards both the cache writes and ensureRegistered.
   action connected(event: Op): bool = {
     val done = { ...p, dial: Quiet, background: false }
@@ -131,11 +131,11 @@ module mcpSessionFsm {
       peer(if (p.closed) { ...resolved, tools: 0 } else ensureRegistered(resolved, event == SyncThrow), event)
     }
   }
-  // server.mjs:2104-2124,2226-2228,2692-2696. Tool-only resolution errors
+  // server.mjs:2113-2133,2235-2237,2701-2705. Tool-only resolution errors
   // do not fail a concurrent attempt still awaiting its preflight.
   // daemon.mjs:603-608,1368-1385. Missing binaries and early exit throw
   // plain errors. The no-start refusal is modeled separately by stopped.
-  // server.mjs:2103-2112. Only tools that joined a failed idle lookup
+  // server.mjs:2112-2121. Only tools that joined a failed idle lookup
   // retry with startup enabled. They share a new foreground lookup.
   pure def afterLookup(x: Peer, failed: Peer): Peer = {
     if (x.dial == Rechecking and x.tools > 0 and not(x.closed))
@@ -150,7 +150,7 @@ module mcpSessionFsm {
     all { p.dial != Quiet, p.dial != Spawning or event == DialError,
       peer(afterLookup(p, { ...y, badDial: p.badDial or (active and y.phase != expected) }), event) }
   }
-  // server.mjs:2212-2225; daemon.mjs:1529-1531,1566-1622. The local daemon
+  // server.mjs:2221-2234; daemon.mjs:1529-1531,1566-1622. The local daemon
   // can stop after preflight and before the resolver's second health check.
   action stopped = {
     val done = { ...p, dial: Quiet, background: false, tools: 0 }
@@ -159,7 +159,7 @@ module mcpSessionFsm {
       peer(if (ALLOW_IDLE_SPAWN) { ...p, dial: Spawning, idleSpawn: true }
            else afterLookup(p, failed), Stopped) }
   }
-  // server.mjs:2207-2222; daemon.mjs:1200-1202,1228-1240. All four failed
+  // server.mjs:2216-2231; daemon.mjs:1200-1202,1228-1240. All four failed
   // health results become ECONNREFUSED, including HTTP 401 and 403.
   action probeReply(event: Op, prior: bool): bool = {
     val captured = if (prior) p.older else p.probe
@@ -174,7 +174,7 @@ module mcpSessionFsm {
       peer({ ...y, badHealth: p.badHealth or invalid,
         stale: p.stale or (not(sameAttempt and p.task == 0 and not(p.conn)) and y != done) }, event) }
   }
-  // server.mjs:2438-2473. An accepted post-close response needs exactly one
+  // server.mjs:2447-2482. An accepted post-close response needs exactly one
   // compensating disconnect, even though shutdown saw no Online peer.
   action registerReply(event: Op): bool = {
     val done = { ...p, task: 0, requests: p.requests - 1, tools: 0 }
@@ -185,13 +185,13 @@ module mcpSessionFsm {
     else failure(done, event == Reset or event == Unavailable, event == Reset or event == Unauthorized)
     all { p.requests > 0, peer(y, event) }
   }
-  // server.mjs:2356-2384. At most one interval request remains in flight.
+  // server.mjs:2365-2393. At most one interval request remains in flight.
   action heartbeat = all {
     p.phase == Online, p.beat == 0, peer({ ...p, beat: p.gen }, Pulse)
   }
-  // server.mjs:308-309,2391-2394,2671-2688. The retry reuses the connection.
+  // server.mjs:308-309,2400-2403,2680-2697. The retry reuses the connection.
   pure def forgotten(x: Peer): Peer = ensureRegistered(move(x, Idle), false)
-  // server.mjs:2384-2395. A late 401 must not clear the reused connection.
+  // server.mjs:2393-2404. A late 401 must not clear the reused connection.
   action beatReply(event: Op): bool = {
     val done = { ...p, beat: 0 }
     val current = p.phase == Online and p.beat == p.gen
@@ -206,17 +206,17 @@ module mcpSessionFsm {
     all { p.beat > 0, event != Beat403 or not(current) or p.attempts < MAX_ATTEMPTS,
       peer({ ...y, badBeat: p.badBeat or not(correct) }, event) }
   }
-  // server.mjs:1893-1905,2671-2688. A 403 on a peer operation can overtake a pulse.
+  // server.mjs:1902-1914,2680-2697. A 403 on a peer operation can overtake a pulse.
   action peerForgotten = all {
     p.phase == Online, p.attempts < MAX_ATTEMPTS,
     peer(forgotten({ ...p, tools: 1 }), Peer403)
   }
-  // server.mjs:2660-2672. Unlike a forgotten peer, an invalid connection
+  // server.mjs:2669-2681. Unlike a forgotten peer, an invalid connection
   // cannot serve a retry. An older heartbeat may still have a pending reply.
   action peerLost(event: Op): bool = all {
     p.phase == Online, peer(failure(p, event == PeerReset, true), event)
   }
-  // server.mjs:301-302,2479-2509. The await drains separately at registerReply.
+  // server.mjs:301-302,2488-2518. The await drains separately at registerReply.
   action shutdown = {
     val stoppedPeer = move(p, Closed)
     all { not(p.closed), peer({ ...stoppedPeer, closed: true,
@@ -260,16 +260,16 @@ module mcpSessionFsm {
     daemon(if (scenario == StartFailed) { ...d, stage: Rejected }
       else { ...d, stage: LocalReady, ownsPid: scenario == StartLocal, hasToken: true }, Listening)
   }
-  // server.mjs:2101-2124,2213-2228,2384-2395,2438-2473. Only in-flight
+  // server.mjs:2110-2133,2222-2237,2393-2404,2447-2482. Only in-flight
   // I/O enables its response. Different outcomes can reach the same phase.
   action dialReply = all { p.dial != Quiet, any {
     connected(Ready), connected(SyncThrow), dialError(DialError), dialError(DialRefused), stopped
   } }
-  // server.mjs:2213-2228,2384-2395,2438-2473. Either probe can finish first.
+  // server.mjs:2222-2237,2393-2404,2447-2482. Either probe can finish first.
   action replies = any { dialReply, regReply, preflightReply, pulseReply }
-  // server.mjs:2705-2718; daemon.mjs:1451-1460,1554-1563. A terminal snapshot.
+  // server.mjs:2714-2727; daemon.mjs:1451-1460,1554-1563. A terminal snapshot.
   action inspect = peer(p, Inspect)
-  // server.mjs:2203-2229,2356-2398,2479-2570,2596-2697; daemon.mjs:1399-1663.
+  // server.mjs:2212-2238,2365-2407,2488-2579,2605-2706; daemon.mjs:1399-1663.
   action ordinary = any {
     all { scenario == Session, any { start, call, replies, heartbeat, peerForgotten, peerLost(Peer401), peerLost(PeerReset), shutdown,
       all { p.closed, p.dial == Quiet, p.requests == 0, p.beat == 0, p.probe == 0, inspect } } },
@@ -279,7 +279,7 @@ module mcpSessionFsm {
 
   // The sampling variant gives these existing callbacks a second chance in
   // random walks. It adds no transition. TLC still checks the full relation.
-  // server.mjs:2203-2229,2356-2397,2426-2473,2619-2627,2671-2688.
+  // server.mjs:2212-2238,2365-2406,2435-2482,2628-2636,2680-2697.
   action prefer = all { scenario == Session, any {
     start,
     all { p.dial != Quiet, connected(Ready) },
@@ -288,7 +288,7 @@ module mcpSessionFsm {
     heartbeat,
     all { p.beat > 0, peerForgotten }
   } }
-  // server.mjs:2164-2179; daemon.mjs:1399-1663. Default exhaustive relation.
+  // server.mjs:2173-2188; daemon.mjs:1399-1663. Default exhaustive relation.
   action step = ordinary
 
   val RegistrationPromisePhaseConsistency = and {
@@ -350,17 +350,17 @@ module mcpSessionFsm {
     d.stage == LocalReady implies d.hasToken,
   }
 
-  // server.mjs:2213-2228,2384-2395,2438-2473. Fairness belongs to each
+  // server.mjs:2222-2237,2393-2404,2447-2482. Fairness belongs to each
   // response class. A shutdown or tool call cannot satisfy a reply obligation.
   action regReply = all { p.requests > 0,
     nondet r = Set(Accepted, Unavailable, Unauthorized, Forbidden, Reset).oneOf()
     registerReply(r) }
-  // server.mjs:2213-2222. At most two preflights and bounded new attempts.
+  // server.mjs:2222-2231. At most two preflights and bounded new attempts.
   action preflightReply = all { p.probe > 0,
     nondet code = Set(Healthy, Probe401, Probe403, Probe503, Timeout).oneOf()
     nondet previous = Set(false, true).oneOf()
     probeReply(code, previous) }
-  // server.mjs:2384-2395. A pending heartbeat reply also drains after closure.
+  // server.mjs:2393-2404. A pending heartbeat reply also drains after closure.
   action pulseReply = all { p.beat > 0,
     nondet b = Set(BeatOK, Beat401, Beat403, Beat503, BeatReset).oneOf()
     beatReply(b) }

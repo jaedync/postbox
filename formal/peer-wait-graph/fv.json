@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
+  "syncCommit": "d749e69a72ce1167df0ef85fb1b608d38cde096b",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -27,19 +27,19 @@
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "28-33,112-183,292-327,436-477,527-737,1022-1097,1317-1495,1564-1772,1777-1840: registration, heartbeat, disconnect, prune and route removal"
+      "what": "28-33,109-180,289-324,433-474,524-734,1019-1094,1314-1492,1561-1769,1774-1837: registration, heartbeat, disconnect, prune and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "285-354,707-757: peer resolution, clock snapshots, active keys"
+      "what": "285-354,707-762: peer resolution, clock snapshots, active keys"
     },
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
-      "what": "140-184,305-416,438-474,612-1041,1092-1250,1285-1364: caller, atomic presence and admission, dispatch, reply, reserved remote completion, and terminal handling"
+      "what": "142-186,307-418,440-476,620-1049,1100-1258,1293-1372: caller, atomic presence and admission, dispatch, reply, reserved remote completion, and terminal handling"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
-      "what": "149-164,516-531: address comparison and handle key"
+      "what": "151-166,518-533: address comparison and handle key"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
@@ -55,7 +55,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
-      "what": "521-710: inbound return routes and receipt of remote replies"
+      "what": "506-695: inbound return routes and receipt of remote replies"
     }
   ],
   "checks": [
@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1808-1816 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1805-1813 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",
@@ -303,7 +303,7 @@
     {
       "name": "mutant-foreign-reply",
       "base": "at-sync",
-      "mirrors": "federation/relay.rs:1099 skips the recorded owner check",
+      "mirrors": "federation/relay.rs:1107 skips the recorded owner check",
       "replace": [
         {
           "from": "if (not(allowed)) commit",
@@ -331,7 +331,7 @@
     {
       "name": "mutant-prune-early",
       "base": "at-sync",
-      "mirrors": "federation/peers.rs:127 uses the offline TTL for prune",
+      "mirrors": "federation/peers.rs:124 uses the offline TTL for prune",
       "replace": [
         {
           "from": "age >= PRUNE",
@@ -401,7 +401,7 @@
     {
       "name": "mutant-stuck-forward",
       "base": "strict-unknown-policy",
-      "mirrors": "federation/relay.rs:1177 leaves an HTTP 503 in flight",
+      "mirrors": "federation/relay.rs:1185 leaves an HTTP 503 in flight",
       "replace": [
         {
           "from": "inbound: Waiting }, Retriable",
@@ -415,7 +415,7 @@
     {
       "name": "mutant-late-presence",
       "base": "at-sync",
-      "mirrors": "F4: federation/relay.rs:701-782 checks target presence after registration",
+      "mirrors": "F4: federation/relay.rs:709-790 checks target presence after registration",
       "replace": [
         {
           "from": "pure val CHECK_BEFORE_WAIT = true",
@@ -429,7 +429,7 @@
     {
       "name": "mutant-release-before-cancel",
       "base": "at-sync",
-      "mirrors": "F5: federation/relay.rs:1156-1171 releases pending_remote_replies before recording refusal",
+      "mirrors": "F5: federation/relay.rs:1164-1179 releases pending_remote_replies before recording refusal",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
@@ -443,7 +443,7 @@
     {
       "name": "mutant-release-before-cancel-wake",
       "base": "at-sync",
-      "mirrors": "F5: federation/relay.rs:1156-1171 drops a pending local waiter when releasing before refusal",
+      "mirrors": "F5: federation/relay.rs:1164-1179 drops a pending local waiter when releasing before refusal",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
@@ -457,7 +457,7 @@
     {
       "name": "mutant-release-before-replied",
       "base": "at-sync-return-success",
-      "mirrors": "F5: federation/relay.rs:1185-1199 releases pending_remote_replies before record_remote_replied",
+      "mirrors": "F5: federation/relay.rs:1193-1207 releases pending_remote_replies before record_remote_replied",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
