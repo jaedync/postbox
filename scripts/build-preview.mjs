@@ -156,7 +156,7 @@ async function buildPreview(out) {
   // Offline previews start with the in-memory palette and one CSP-approved bundle.
   html = replace(html, '<script src="./first-paint.js"></script>', '');
   html = replace(html, ' data-startup="loading"', '');
-  html = replace(html, '<link rel="preload" as="style" href="./agents.css">', "");
+  html = replace(html, '<link rel="preload" as="style" href="./agents.css" data-mark="--postbox-agents">', "");
   html = html.replace(/<a [^>]*href="\/channels"[^>]*>[\s\S]*?<\/a>/g, "");
   if (html.includes("/channels")) throw new Error("The preview still links to the channels.");
   html = replace(html, "__POSTBOX_UI_VERSION__", "demo");
