@@ -557,12 +557,33 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   await page.waitForTimeout(1500);
   assert.equal(await box.inputValue(), 'Continue', 'the same words a second time are a new reply');
 
+  // Mail opens again. The box shows before the posts of the thread and before the name of the reader.
+  let late = true;
+  const slow = async (route) => { if (late) await new Promise((resolve) => setTimeout(resolve, 2500)); await route.continue(); };
+  await page.route('**/api/threads/*/timeline', slow);
+  await page.route('**/api/me', slow);
+  await box.fill('');
+  await page.reload();
+  await assertSoon(async () => (await page.locator('.forum-composer select').inputValue()) === mira.peer, 'Mail knows who listens');
+  assert.equal(await mine.count(), 0, 'the posts are not here yet');
+  await send('request');
+  await assertSoon(async () => (await mine.count()) === 1, 'the posts are here');
+  await page.waitForTimeout(500);
+  assert.equal(await box.inputValue(), 'Continue', 'a post that loads late is not the new reply');
+  await page.locator('#notice-bar.is-error').getByRole('button', { name: 'Dismiss' }).tap();
+  late = false;
+
   await send('answer');
   await assertSoon(async () => (await mine.count()) === 2, 'the thread shows it before its request ends');
   assert.equal(await box.inputValue(), 'Continue', 'the request is still open');
   await assertSoon(async () => (await box.inputValue()) === '', 'the box is empty when the request fails');
+  await send('request');
+  await page.locator('#notice-bar.is-error').waitFor();
+  await h.person('POST', `/api/threads/${thread}/messages`, { kind: 'comment', body: 'Continue' });
+  await assertSoon(async () => (await box.inputValue()) === '', 'the reply came after all');
+  await assertSoon(async () => !(await page.locator('#notice-bar.is-error').isVisible()), 'its error goes with it');
   const { length } = (await h.person('GET', `/api/threads/${thread}/messages`)).filter((message) => message.body === 'Continue');
-  assert.equal(length, 2);
+  assert.equal(length, 3);
   assert.deepEqual(faults.filter((text) => !/network connection|Failed to load resource|Load failed/i.test(text)), []);
 });
 

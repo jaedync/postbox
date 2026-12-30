@@ -400,6 +400,11 @@ async function mailTab() {
     async send(how) { answer = how; void box.handlers.submit({ preventDefault() {} }); await settled(); },
     /** The request that waits fails now. */
     async fail() { fail?.(); fail = null; await settled(); },
+    /** Mail opens again, and it does not know its reader yet. */
+    leave() { stashDrafts(ana, storage); dropDrafts(); unstashDrafts(storage); mount(); },
+    signsIn: () => returnDrafts(writer => writer.handle === 'ana'),
+    /** The list has the count of the posts, and the posts and the name of the reader come later. */
+    rows: () => settleReplies([{ id: 't-1', message_count: posts.length }], undefined),
     /** The reader opens the channels, and then Mail again. */
     around() {
       for (let page = 0; page < 2; page += 1) {
@@ -412,7 +417,7 @@ async function mailTab() {
       settleReplies([], 'ana'); // The new page has no topics yet.
       mount();
     },
-    hears(messages = [...posts]) { settleReplies([{ id: 't-1', messages }], 'ana'); },
+    hears(messages = [...posts], message_count = messages.length) { settleReplies([{ id: 't-1', message_count, messages }], 'ana'); },
   };
 }
 
@@ -450,7 +455,7 @@ test('the same words a second time are a new reply', async () => {
     const tab = await mailTab();
     tab.type('Continue');
     await tab.send('fine');
-    tab.hears();
+    tab.hears(undefined, 0); // The posts can be newer than the count of their row.
     tab.type('Continue');
     await tab.send(how);
     tab.hears();
@@ -458,6 +463,13 @@ test('the same words a second time are a new reply', async () => {
     tab.around();
     tab.hears();
     assert.equal(tab.text(), 'Continue', how + ', and the reader went to the channels');
+    tab.type('');
+    tab.around();
+    tab.rows();
+    tab.type('Continue');
+    await tab.send(how);
+    tab.hears();
+    assert.equal(tab.text(), 'Continue', how + ', before the thread and the name of the reader loaded');
     await tab.send('answer lost');
     tab.hears();
     assert.equal(tab.text(), '', 'the second one came');
@@ -494,56 +506,95 @@ test('a second try keeps the time of the first one', async (t) => {
 
 test('no order of sends, page changes and lost answers loses a reply or shows a sent one as unsent', async () => {
   let seed = 7;
-  const pick = list => list[(seed = (seed * 1103515245 + 12345) % 2147483648) % list.length];
+  const pick = list => { // mulberry32
+    let n = (seed = (seed + 0x6D2B79F5) | 0);
+    n = Math.imul(n ^ (n >>> 15), n | 1);
+    n ^= n + Math.imul(n ^ (n >>> 7), n | 61);
+    return list[((n ^ (n >>> 14)) >>> 0) % list.length];
+  };
   const ends = new Set();
-  for (let run = 0; run < 600; run += 1) {
+  for (let run = 0; run < 1000; run += 1) {
     const tab = await mailTab();
     const steps = [];
-    let wrote = '';
+    let wrote = ''; // What the box must show.
+    let tried = null; // The last words without an answer, and the posts of the hub before their first try.
     let shown = [];
-    let before = null; // The posts that the reader saw before the first try of these words.
-    let waits = false;
-    const came = () => before != null && tab.posts.some(post => post.body === wrote && !before.includes(post));
-    const check = () => {
-      const where = 'run ' + run + ': ' + steps.join(', ');
-      if (!came()) assert.equal(tab.text(), wrote, where);
-      else if (!waits && tab.posts.every(post => shown.includes(post))) assert.equal(tab.text(), '', where);
+    let listed = 0; // The count of posts that the page knows.
+    let waits = null;
+    const settle = () => {
+      if (waits || !tried || !shown.some(post => post.body === tried.words && !tried.before.includes(post))) return;
+      if (wrote === tried.words) wrote = '';
+      tried = null;
     };
-    for (let step = 0; step < 12; step += 1) {
-      const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'around', 'fail', 'hears']);
+    const see = () => { shown = [...tab.posts]; listed = shown.length; settle(); };
+    for (let step = 0; step < 14; step += 1) {
+      const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'late page', 'fail', 'hears']);
       if (move === 'type') {
-        const words = pick(['Yes', 'No', 'Text ' + step]);
-        // The same words again, while nobody knows whether they came, are the same reply.
-        if (waits || words === wrote && tab.text()) continue;
-        [wrote, before] = [words, null];
+        wrote = pick(['Yes', 'No', 'Text ' + step]);
         tab.type(wrote);
         steps.push(wrote);
       } else if (move === 'send') {
-        if (waits || !tab.text()) continue;
-        before ??= shown;
+        if (waits || !wrote) continue;
         const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers', 'fails late', 'fails late']);
+        const again = tried?.words === wrote;
+        if (!again) tried = { words: wrote, before: tab.posts.slice(0, listed) };
         await tab.send(how);
-        waits = how === 'never answers' || how === 'fails late';
         steps.push(how);
-        if (how === 'fine') { tab.hears(); shown = [...tab.posts]; }
+        if (how === 'fine') { [wrote, tried] = ['', null]; tab.hears(); see(); } // Mail shows the post that it sent.
+        if (how === 'refused' && !again) tried = null;
+        if (how === 'never answers' || how === 'fails late') waits = how;
+        settle();
+      } else if (move === 'around' || move === 'late page') {
+        tab.around();
+        [waits, shown] = [null, []];
+        // The composer can come before the posts of its topic and the name of the reader. The row has the count.
+        if (move === 'around') { tab.hears(); see(); } else { tab.rows(); listed = tab.posts.length; }
+        steps.push(move);
       } else {
         await tab[move]();
-        if (move === 'around') tab.hears(); // A composer comes with the messages of its topic.
-        if (move !== 'fail') shown = [...tab.posts];
-        if (move === 'around' || (move === 'fail' && steps.findLast(name => name.startsWith('never') || name.startsWith('fails')) === 'fails late')) waits = false;
+        if (move === 'hears') see();
+        else if (waits === 'fails late') { waits = null; settle(); }
         steps.push(move);
       }
-      check();
+      assert.equal(tab.text(), wrote, 'run ' + run + ': ' + steps.join(', '));
     }
-    tab.around();
-    tab.hears();
-    shown = [...tab.posts];
-    waits = false;
-    steps.push('end');
-    check();
-    ends.add(tab.text() === '');
+    ends.add(wrote === '');
   }
   assert.equal(ends.size, 2, 'some replies came, and some did not');
+  dropDrafts();
+});
+
+test('an edit and its undo are the same reply, and the same words later are a new one', async () => {
+  const tab = await mailTab();
+  tab.type('Yes');
+  await tab.send('answer lost');
+  tab.type('Yes ');
+  tab.type('Yes');
+  tab.hears();
+  assert.equal(tab.text(), '');
+  tab.type('No');
+  await tab.send('answer lost');
+  tab.type('Wait');
+  tab.hears();
+  assert.equal(tab.text(), 'Wait');
+  tab.type('No');
+  tab.hears();
+  assert.equal(tab.text(), 'No', 'the thread showed the first one before');
+  dropDrafts();
+});
+
+test('a text that the reader wrote before the page knew the name joins the text of the page before', async () => {
+  const tab = await mailTab();
+  tab.type('From the page before');
+  tab.leave();
+  tab.type('Hi');
+  tab.signsIn();
+  assert.equal(tab.text(), 'From the page before\n\nHi');
+  tab.leave();
+  tab.type('Hi');
+  void tab.send('never answers');
+  tab.signsIn();
+  assert.equal(tab.text(), 'From the page before\n\nHi', 'and stays after a send');
   dropDrafts();
 });
 

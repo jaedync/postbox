@@ -282,7 +282,7 @@ test('a post goes to the agents that it names, to the agents of its thread, or t
   assert.deepEqual(to({ known, text: '@mira and @reviewer' }), ['Agents', 'reviewer']);
   assert.deepEqual(to({ known, text: 'Hi @nobody-here' }), ['Agents', 'builder,reviewer'], 'this name is no agent');
   assert.deepEqual(to({ known, text: '@kira, delete the old backups' }), ['Away', 'kira'], 'a post that starts with a name goes to no other agent, also when the hub forgot the name');
-  for (const text of ['@kira! stop', '@kira. Stop', '@kira? Stop', '@kira) stop', "@kira's job must stop", '@kira- stop', '(@kira) stop', '"@kira" stop', '**@kira** stop', '@kira@box stop', '@kira', '- @kira stop', '> @kira stop', '<@kira> stop', '`@kira` stop', '~@kira stop', '¡@kira stop']) {
+  for (const text of ['@kira! stop', '@kira. Stop', '@kira? Stop', '@kira) stop', "@kira's job must stop", '@kira- stop', '(@kira) stop', '"@kira" stop', '**@kira** stop', '@kira@box stop', '@kira', '- @kira stop', '> @kira stop', '<@kira> stop', '`@kira` stop', '~@kira stop', '¡@kira stop', '# @kira stop', '1. @kira stop', '• @kira stop', '+ @kira stop']) {
     assert.deepEqual(to({ known, text }), ['Away', 'kira'], text);
   }
   assert.equal(to({ known, text: '@scope/tool does not build' })[0], 'Agents', 'a package is not an agent');
