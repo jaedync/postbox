@@ -57,7 +57,7 @@ test("a host keeps the message tool and sends the rest through the route", async
   events.emit(ROUTE_EVENT, quiet);
   assert.match(quiet.routes[0].to, /^a "#channel"/, "a subagent has no address of its own");
   assert.match((await route.send({ to: "mira@op", text: "Hi." })).text, /^Sent to dev-2/);
-  await assert.rejects(route.send({ to: "scot", text: "x" }, { extra: ["scout"] }), /Near it: scout\./);
+  await assert.rejects(route.send({ to: "scot", text: "x" }, { extra: ["scout"] }), /Names near it: scout\./);
   assert.deepEqual(client.names().filter((name) => name === "send"), ["send"]);
 });
 

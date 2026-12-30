@@ -91,6 +91,9 @@ test("to: another channel, a thread, a session, or only a link", async () => {
   const sent = await publish({ ...page, to: "dev-2" });
   assert.match(sent.text, /^Published "Report" and sent the link to dev-2 \(mira/);
   assert.deepEqual(client.calls.at(-1), ["send", { to: "pi-infra-0002@op", text: `Report: https://hub.example/a/${sent.details.artifact.id}` }]);
+  const note = "No session has the name `bob@mac`. The message waits in case one takes it.";
+  client.send = async () => ({ status: "queued", message_id: "m1", note });
+  assert.match((await publish({ ...page, to: "bob@mac" })).text, /^Published "Report": \S+\nNo session has the name `bob@mac`\./);
 });
 
 test("an update keeps the link and the title, and one watch", async () => {

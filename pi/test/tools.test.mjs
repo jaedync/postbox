@@ -120,6 +120,9 @@ test("the prompt gets three tools, and a tool of an earlier version answers with
   const sent = await send.execute("c", { to: "peer-1", text: "x" });
   assert.notEqual(sent.isError, true, sent.content[0].text);
   assert.deepEqual(client.calls.filter(([name]) => name === "send").map(([, args]) => [args.to, args.text]), [["peer-1", "x"]]);
+  const note = "No session has the name `peer-1`. The message waits in case one takes it.";
+  client.send = async () => ({ status: "queued", message_id: "m1", note });
+  assert.equal((await send.execute("c", { to: "peer-1", text: "x" })).content[0].text, note);
 });
 
 test("the parameters: one clear reason for each refusal", async () => {

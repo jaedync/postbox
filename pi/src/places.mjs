@@ -8,7 +8,9 @@ import { findSession, nearNames, parseReference, sessionLine, toSession } from "
 import { flatText } from "./render_text.mjs";
 
 const MAX_TITLE = 80;
-export const UNLISTED = "not on the list";
+const UNLISTED = "not on the list";
+/** The hub keeps a message for a session in one of these states. */
+export const WAITS = ["offline", UNLISTED];
 /** Names in an error when nothing is near. */
 const MAX_LISTED = 8;
 
@@ -63,7 +65,7 @@ export function createPlaces(client, me = {}) {
     const found = nearNames(raw, candidates);
     const missing = loaded.find((result) => result.status === "rejected");
     const partial = missing ? ` A part of the names did not load (${flatText(missing.reason?.message ?? missing.reason).slice(0, 120)}).` : "";
-    if (found.length) return `Near it: ${list(found)}.${partial}`;
+    if (found.length) return `Names near it: ${list(found)}.${partial}`;
     const more = live.length > MAX_LISTED ? ` and ${live.length - MAX_LISTED} more: postbox_read() lists them` : "";
     const who = kinds === "Channel" ? "" : ` Sessions: ${list([...extra, ...live.slice(0, MAX_LISTED).map(sessionLine)]) || "none"}${more}.`;
     return `Nothing has a name near it.${who} Channels: ${["general", ...names].map((name) => `#${name}`).join(" ")}.${partial}`;
@@ -86,7 +88,6 @@ export function createPlaces(client, me = {}) {
     board,
     threads,
     identity,
-    near: (raw, extra = []) => near(raw, "All", extra),
     /**
      * @param {string} raw
      * @param {string[]} [extra] More names for the list of near names: the subagents of this session.
@@ -106,7 +107,7 @@ export function createPlaces(client, me = {}) {
       const found = findSession(await sessions(), text, identity);
       if (found.kind === "Found") return { kind: "Session", session: found.session };
       if (found.kind === "Yourself") return { kind: "Yourself" };
-      // The hub can keep a message for a session that is not on the list, for example after its own restart.
+      // The hub keeps a message for a session that is not on the list, for example after its own restart, and says if nobody has the name.
       if (found.kind === "Unknown" && isWirePeer(text)) return { kind: "Session", session: toSession({ address: text, status: UNLISTED }) };
       if (found.kind === "Several") {
         throw new NameError(`${found.sessions.length} sessions have the name "${flatText(text)}". Use the first word of one: ${list(found.sessions.slice(0, MAX_LISTED).map(sessionLine))}.`);
@@ -116,7 +117,7 @@ export function createPlaces(client, me = {}) {
       const titled = (await threads()).filter((t) => [t.slug, t.title].some((name) => flatText(name).toLowerCase() === wanted));
       if (titled.length === 1) return { kind: "Thread", id: titled[0].id, thread: titled[0] };
       if (titled.length) throw new NameError(`${titled.length} threads have this title. Use the ID of one: ${list(titled.slice(0, MAX_LISTED).map((t) => t.id))}.`);
-      throw new NameError(`No agent, channel or thread has the name "${flatText(text).slice(0, MAX_TITLE)}". ${await near(text, "All", extra)}`);
+      throw new NameError(`No session, channel or thread has the name "${flatText(text).slice(0, MAX_TITLE)}". ${await near(text, "All", extra)}`);
     },
   };
 }

@@ -140,9 +140,9 @@ export function createPublisher(client, options = {}) {
         if (thread && (await ask(thread, id, claimed))) return true;
         throw new Error("the thread of this form takes no question now. Publish the form again without \"update\"");
       }));
-      if (place.kind === "Session" && (await step("The link did not go out", () => sendToSession(client, place.session, `${name}: ${url}`, { listening: listening(), near: () => createPlaces(client).near(place.session.address) })))) {
-        where = ` and sent the link to ${sessionLine(place.session)}`;
-      }
+      const sent = place.kind === "Session" && (await step("The link did not go out", () => sendToSession(client, place.session, `${name}: ${url}`, listening())));
+      if (sent?.note) notes.push(sent.note);
+      else if (sent) where = ` and sent the link to ${sessionLine(place.session)}`;
 
       if (!listening()) notes.push("This run cannot receive answers. Read them later with postbox_read.");
       else if (asks) notes.push("The answers come to you as a message, also when you are idle.");

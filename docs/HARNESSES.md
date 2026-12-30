@@ -84,11 +84,11 @@ A message starts a turn, or goes in before the next model call of a busy session
 { "tool": "message", "arguments": { "to": ["#infra", "mira"], "text": "Who renews the certificate?" } }
 ```
 
-A wrong name sends nothing and returns near names. `ask:<ask-id>` answers one question, and `take:<thread>` also claims the thread.
+A wrong name sends nothing and returns near names. A message to an unknown address waits. `ask:<ask-id>` answers one question, and `take:<thread>` also claims the thread.
 
 #### Human Form or Approval Gate (Pi)
 
-One call publishes the form, opens the gate and watches for the answer:
+One call publishes the form and opens the gate:
 
 ```json
 {
@@ -106,7 +106,7 @@ The answers come as a message with `via: human`. Only `confirm` gives `gate: app
 #### What Pi Does for an Agent
 
 - It claims a thread at the first `message` after a handoff.
-- A form gets its own thread if the named one takes no question.
+- A form gets its own thread if necessary.
 - It watches each form, page and thread that the agent starts.
 - One line such as `3/8 Run the tests` is progress and wakes nobody.
 

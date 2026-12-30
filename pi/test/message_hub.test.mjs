@@ -133,6 +133,13 @@ test("postbox_send still sends to one address, whatever its name means elsewhere
   assert.deepEqual(await session.client.listThreads(), []);
 });
 
+test("a message to an address that nobody has waits for the session that takes it", async (t) => {
+  const hub = await startHub(t);
+  const session = await hub.session("me@desk");
+  assert.match((await session.message("mira@desk", "first")).text, /mira@desk.* The message waits/);
+  assert.deepEqual(await (await hub.peer("mira@desk")).inbox(), ["first"]);
+});
+
 test("an address that the hub knows gets its message also when the session is not on the list", async (t) => {
   const hub = await startHub(t);
   await hub.peer("bob@mac");

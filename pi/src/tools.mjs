@@ -223,7 +223,7 @@ const directSend = (client) => ({
       const { to, text } = params ?? {};
       if (!isText(to) || !isText(text)) throw new ToolValidationError("postbox_send", '"to" and "text" must be texts');
       const sent = await client.send({ to, text, from: optionalText("postbox_send", params, "from"), threadId: optionalText("postbox_send", params, "thread_id") });
-      return textResult({ text: `Sent message ${sent.message_id ?? ""} to ${to}.`, details: sent });
+      return textResult({ text: sent.note ?? `Sent message ${sent.message_id ?? ""} to ${to}.`, details: sent });
     } catch (err) {
       return errorResult(err);
     }

@@ -15,7 +15,7 @@ const posts = (client) => client.calls.filter(([name]) => name === "postMessage"
 
 test("a session gets a message by its plain name, with one call to the hub before it", async () => {
   const { client, say } = setup();
-  assert.equal(await say("otto"), "Sent to dev-6 (otto, offline, old, op). It reads the message when it starts again. An answer comes to you as a message.");
+  assert.equal(await say("otto"), "Sent to dev-6 (otto, offline, old, op). The message waits for it. An answer comes to you as a message.");
   assert.equal(await say("mira@op", "Build is green."), "Sent to dev-2 (mira, online, infra, op). An answer comes to you as a message.");
   assert.deepEqual(client.calls.at(-1), ["send", { to: "pi-infra-0002@op", text: "Build is green." }]);
   assert.deepEqual(client.names(), ["listPeers", "send", "listPeers", "send"]);
@@ -25,14 +25,14 @@ test("a wrong name sends nothing and gives the names that are near it", async ()
   const { client, say } = setup();
   await assert.rejects(say("miro"), (err) => {
     assert.equal(err.code, "unknown_name");
-    assert.match(err.message, /^No agent, channel or thread has the name "miro"\. Near it: dev-2 \(mira, online, infra, op\); dev-5 \(mira, /);
+    assert.match(err.message, /^No session, channel or thread has the name "miro"\. Names near it: dev-2 \(mira, online, infra, op\); dev-5 \(mira, /);
     return true;
   });
   await assert.rejects(say("zzqqxx"), /Nothing has a name near it\. Sessions: dev-2 \(mira, .*\. Channels: #general #infra #postbox\./);
-  await assert.rejects(say("pi-infra-0009"), /Near it: dev-2 \(mira, online, infra, op\), address pi-infra-0002@op/, "a name in the address, which the line does not show");
-  await assert.rejects(say("#infre"), /Postbox has no channel "#infre"\. Near it: #infra\./);
+  await assert.rejects(say("pi-infra-0009"), /Names near it: dev-2 \(mira, online, infra, op\), address pi-infra-0002@op/, "a name in the address, which the line does not show");
+  await assert.rejects(say("#infre"), /Postbox has no channel "#infre"\. Names near it: #infra\./);
   await assert.rejects(say("mira"), /2 sessions have the name "mira"\. Use the first word of one: dev-2 \(mira, .*; dev-5 \(mira, /);
-  await assert.rejects(say("scou", "x", { extra: ["scout"] }), /Near it: scout\./);
+  await assert.rejects(say("scou", "x", { extra: ["scout"] }), /Names near it: scout\./);
   assert.ok(!client.names().includes("send"));
 });
 
@@ -64,8 +64,14 @@ test("a failure says if the message can be there", async () => {
     fails(err);
     await assert.rejects(say("dev-2"), /^Error: Not sent to dev-2 /, err.message);
   }
-  fails(new PostboxHttpError(404, "Unknown peer"));
-  await assert.rejects(say("pi-infra-0003@op"), /^NameError: Not sent: the hub knows no session "pi-infra-0003@op"\. Near it: dev-2 /);
+});
+
+test("an address that is not on the list goes to the hub, and the text gives the hub's note", async () => {
+  const { client, say } = setup();
+  assert.equal(await say("bob@mac"), "Sent to bob@mac (not on the list, mac). The message waits for it. An answer comes to you as a message.");
+  const note = "No session has the name `pi-infra-0003@op`. The message waits in case one takes it. Names near it: pi-infra-0002@op.";
+  client.send = async () => ({ status: "queued", message_id: "m1", note });
+  assert.equal(await say("pi-infra-0003@op"), note);
 });
 
 test("the owner and this session are no targets", async () => {

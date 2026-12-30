@@ -127,7 +127,7 @@ const targetRef = (to, dir) => (/^ask:/i.test(to) ? [s("answer", "accent")] : na
 
 function messageRows(d, dir) {
   if (d.kind === "answer") return [[s("the agent that asked has it", "muted")]];
-  if (d.kind === "session") return [[s("sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
+  if (d.kind === "session") return [[s(d.note ? "waits for " : "sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
   if (d.kind !== "thread" && d.kind !== "channel") return [];
   const message = record(d.message);
   const thread = flatText(d.thread_id);

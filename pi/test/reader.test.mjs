@@ -54,7 +54,7 @@ test("a channel lists its threads, and a wrong name gives the near ones", async 
   client.placements[thread.id] = "infra";
   assert.match(await read({ what: "#infra" }), /^#infra: 1 threads, newest first\n- "Renew the certificate" .*: 01a28000/);
   assert.match(await read({ what: "#general" }), /Elsewhere/);
-  await assert.rejects(read({ what: "Renew the certificat" }), /Near it: "Renew the certificate" \(thread 01a28000/);
+  await assert.rejects(read({ what: "Renew the certificat" }), /Names near it: "Renew the certificate" \(thread 01a28000/);
   assert.match(await read({ what: "dev-2" }), /dev-2 \(mira.* is a session/);
 });
 

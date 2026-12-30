@@ -11,7 +11,7 @@ import { randomBytes } from "node:crypto";
 import { putInChannel } from "./channels.mjs";
 import { PostboxRpcError } from "./client.mjs";
 import { sessionLine, sessionName, toSession } from "./names.mjs";
-import { createPlaces, NameError, threadTitle, UNLISTED } from "./places.mjs";
+import { createPlaces, NameError, threadTitle, WAITS } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
 import { sendOneTime } from "./retry.mjs";
 
@@ -45,13 +45,12 @@ export function titleOf(text) {
 
 const slugOf = (title) => `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "") || "thread"}-${randomBytes(3).toString("hex")}`;
 
-/** One message to one session. The `message` and `publish` tools send with it. */
-export async function sendToSession(client, session, text, { listening = true, near } = {}) {
+/** One message to one session. The `message` and `publish` tools send with it. A `note` in the result says that no session has the name. */
+export async function sendToSession(client, session, text, listening = true) {
   const line = sessionLine(session);
   try {
     return await client.send({ to: session.address, text });
   } catch (err) {
-    if (err?.status === 404) throw new NameError(`Not sent: the hub knows no session "${session.address}". ${await near()}`);
     if (err?.status === 403 && !listening) throw new Error("Not sent: this run has no address on Postbox, so it cannot message a session. Name the session with a channel or a thread, and it gets the post: message({ to: [\"#channel\", \"mira\"], text })", { cause: err });
     if (isLost(err)) throw new Error(`No receipt for the message to ${line}, so it can be there already: ${why(err)}`, { cause: err });
     throw new Error(`Not sent to ${line}: ${why(err)}`, { cause: err });
@@ -96,11 +95,12 @@ export function createMailbox(client, options = {}) {
     return { kind: "Thread", id, title: flatText(title), thread: await client.getThread(id), take };
   }
 
-  async function toSessionPeer(places, session, text) {
-    const sent = await sendToSession(client, session, text, { listening: listening(), near: () => places.near(session.address) });
-    const later = session.status === UNLISTED ? ` No session with this address is on the list now. ${await places.near(session.address)}`
-      : session.status === "offline" ? " It reads the message when it starts again." : "";
-    return { text: `Sent to ${sessionLine(session)}.${later} ${answers()}`, details: { kind: "session", to: session.address, name: sessionName(session), message_id: sent?.message_id ?? null } };
+  async function toSessionPeer(session, text) {
+    const { message_id = null, note } = await sendToSession(client, session, text, listening());
+    return {
+      text: note ?? `Sent to ${sessionLine(session)}.${WAITS.includes(session.status) ? " The message waits for it." : ""} ${answers()}`,
+      details: { kind: "session", to: session.address, name: sessionName(session), message_id, ...(note ? { note } : {}) },
+    };
   }
 
   /** A handoff to this session waits for its claim, and the first post makes it. Only one agent can have a thread. */
@@ -180,13 +180,13 @@ export function createMailbox(client, options = {}) {
       if (second) throw new NameError("One message goes to one thread or channel. Send a message for each.");
       const sessions = [...new Map(targets.filter(({ kind }) => kind === "Session").map(({ session }) => [session.address, session])).values()];
       if (board) return board.kind === "Channel" ? toChannel(board.name, text, sessions) : toThread(board, text, sessions);
-      if (sessions.length === 1) return toSessionPeer(places, sessions[0], text);
+      if (sessions.length === 1) return toSessionPeer(sessions[0], text);
 
       const sent = [];
       const failed = [];
       for (const session of sessions) {
         try {
-          sent.push(await toSessionPeer(places, session, text));
+          sent.push(await toSessionPeer(session, text));
         } catch (err) {
           failed.push(why(err));
         }

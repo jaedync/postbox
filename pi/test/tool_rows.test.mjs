@@ -15,6 +15,8 @@ const dir = { ...lookup, timeZone: "UTC" };
 export const CASES = {
   message_session: { name: "message", args: { to: "reviewer-bot", text: "Please review the parser thread." },
     result: { content: text("Sent to ..."), details: { kind: "session", to: "reviewer-bot@lab", name: "reviewer-bot", message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" } } },
+  message_waits: { name: "message", args: { to: "reviewer-bto@lab", text: "Please review the parser thread." },
+    result: { content: text("No session ..."), details: { kind: "session", to: "reviewer-bto@lab", name: "reviewer-bto@lab", message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7", note: "No session has the name `reviewer-bto@lab`. The message waits in case one takes it." } } },
   message_answer: { name: "message", args: { to: "ask:01a281ea-9f88-73b0-a106-89c5fd659bb7", text: "Yes, ship it." },
     result: { content: text("The agent ..."), details: { kind: "answer", ask_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7", message_id: null } } },
   message_thread: { name: "message", args: { to: [`take:${THREAD}`, "reviewer-bot"], text: "Depth cap landed in 3f2a1c." },
@@ -57,7 +59,7 @@ export const CASES = {
       ],
       attachments: [{ id: REPORT, title: "Test report", kind: "markdown", rev: 1 }] } } },
   error: { name: "message", args: { to: "ghost", text: "Hello." }, isError: true,
-    result: { isError: true, content: text('No agent, channel or thread has the name "ghost". Near it: host-2.'), details: { ok: false, code: "unknown_name", message: 'No agent, channel or thread has the name "ghost". Near it: host-2.' } } },
+    result: { isError: true, content: text('No session, channel or thread has the name "ghost". Names near it: host-2.'), details: { ok: false, code: "unknown_name", message: 'No session, channel or thread has the name "ghost". Names near it: host-2.' } } },
 };
 
 function rows(name, c, expanded) {
