@@ -1,7 +1,7 @@
 # Private Web Push
 
-Postbox sends a notification when a request needs your attention in the Inbox.
-The notification opens the thread. It cannot approve a request.
+Postbox sends a notification when a request waits in the Inbox, or when an agent posts in a channel set to all posts.
+The notification opens the thread in Mail or in its channel. It cannot approve a request.
 
 ## Turn on notifications
 
@@ -10,8 +10,12 @@ On an iPhone or iPad, use iOS or iPadOS 16.4 or later.
 Add Postbox to the Home Screen. Open the app from that icon, not a browser tab.
 
 Sign in with the configured human account.
-In **Settings**, select **Turn on** under **Decision alerts**. Allow notifications when the browser asks.
+In Mail **Settings**, select **Turn on** under **Decision alerts**. Allow notifications when the browser asks.
 Repeat these steps on each device that needs alerts.
+
+Each channel sends alerts only for waiting questions and forms by default.
+To change one channel, open **Channel options** in that channel. Select **Push all posts**, **Push only questions** or **Push nothing**.
+In Mail **Settings**, **Decision alerts** lists each channel with its own choice. Select **Questions only** to reset all channels.
 
 ## Configure the server
 
@@ -46,12 +50,14 @@ Use human authentication. Cookie requests also require the normal CSRF checks.
 - `GET /api/push/vapid-public-key` returns `{ "enabled": false, "public_key": null }` unless the caller can subscribe.
 - `POST /api/push/subscriptions` accepts `endpoint`, `p256dh`, `auth_key` and an optional `user_agent`. Use base64url without padding for both keys. The server returns `201` and the subscription `id` only.
 - `DELETE /api/push/subscriptions/{id}` removes the subscription. Remove the browser subscription too.
+- `PUT /api/channels/{name}/view` accepts `{"push": "all" | "questions" | "none"}` to set the push choice for one channel (including `general`). The response and `GET /api/channels` (`views`) include `push`.
+- `DELETE /api/push/channels` resets all channels of the caller to `questions` and returns `204`.
 
 Status codes:
 
 - `401`: no login. `403`: not a human login, push is off, or the caller is not the push principal.
-- `400`: the endpoint or a key is not valid. The error text never repeats the input.
-- `404` on `DELETE`: the subscription is unknown, or the server removed it after the provider reported it gone.
+- `400`: the endpoint or a key is not valid, or a channel view request sets both `muted: true` and `push: "all"`. The error text never repeats subscription input.
+- `404` on `DELETE /api/push/subscriptions/{id}`: the subscription is unknown, or the server removed it after the provider reported it gone.
 
 The server accepts only these push services, with HTTPS, the default port and a plain path:
 
@@ -67,21 +73,43 @@ Revocation stops future delivery. Old subscriptions without a token need a new o
 
 ## Delivery
 
-Two events can start delivery:
+A person chooses one push level for each channel:
+
+- `questions` (default): sends alerts only for pending human requests.
+- `all`: sends alerts for pending human requests and for new agent posts in the channel.
+- `none`: sends no alerts for threads in the channel, including questions and forms.
+
+A muted channel does not send all posts. Muting a channel changes `all` to `questions`, and choosing `all` ends a mute.
+
+Two events start a request alert:
 
 - An agent runs `ask_human` successfully.
 - A new form or a new revision of the current form enters `waiting_human` on a thread that needs human attention.
 
 A standalone form has no thread to open. For a new Inbox thread, set `create_thread: true` and `initial_phase: "inbox"`.
 A form on a thread that waits for an agent needs a pending approval to qualify.
-Messages, reports, claims and form answers do not trigger notifications.
 The server skips requests in Trash and threads that are snoozed or settled.
 
-The encrypted payload has three fields:
+In a channel set to `all`, a new agent message or a newly linked file starts a post alert:
+
+- The server waits 20 seconds after a post. If the human reads the post before then, the server sends nothing.
+- A thread sends one post alert, and sends the next one only after the human reads the last one.
+- Progress updates (`kind: "progress"`), new revisions of an existing file, human posts, claims and form answers send no alerts.
+- A thread with a waiting question sends only the request alert.
+- The server skips post alerts for threads in Trash and snoozed threads.
+
+The encrypted payload for a request has three fields:
 
 - `thread_id`: the thread ID.
 - `url`: the relative link `/#thread/<uuid>`. The app builds its own link from the validated ID.
 - `count`: the number of threads with requests in the Inbox when the server sends the alert. The value is an integer from 0 to 999.
+
+The encrypted payload for a channel post has four fields:
+
+- `thread_id`: the thread ID.
+- `channel`: the channel name.
+- `url`: the relative link `/channels#/c/<channel>/t/<uuid>`. The app builds its own link from the validated channel and ID.
+- `count`: the Inbox request count (0 to 999) when the server sends the alert.
 
 A pending approval and an unanswered current form on the same thread count once.
 On supported devices, the app sets the icon badge to `count`. Zero clears the badge.
@@ -89,18 +117,21 @@ A missing or invalid count leaves the badge unchanged.
 Each push shows a notification, even if the device cannot update the badge.
 A badge alone does not meet the iOS requirement for a visible notification.
 The lock screen shows no thread title, agent name or message text.
+A request alert displays `Open Postbox to check your inbox.` and opens the thread in Mail.
+A channel post alert displays `Open Postbox to read a new post.` and opens the thread in its channel.
 A new alert for the same thread replaces the previous alert where the browser supports notification tags.
 The provider can see the delivery time and the size of the encrypted message.
 
-Delivery is best effort. Postbox records at most one attempt per subscription and request before it sends the message.
-It does not retry a failed attempt or replay old requests at startup.
+Delivery is best effort. Postbox records at most one attempt per subscription and request or post before it sends the message.
+Failed form and post deliveries retry up to twice (after 2 seconds and 8 seconds) on temporary provider errors. Standalone approval requests do not retry, and the server does not replay old alerts at startup.
 A provider status of `404` or `410` removes the subscription. Other failures keep it.
-Each delivery has a 10-second request timeout and sets a 7-day push service TTL (604,800 seconds) so sleeping mobile devices receive pending alerts when they reconnect. The server accepts up to 128 active and queued requests combined.
-It processes 4 requests at a time. Each request reaches up to 10 subscriptions.
-At capacity, the server skips additional alerts and logs a warning. The inbox retains the requests.
+Each delivery has a 10-second request timeout and sets a 7-day push service TTL (604,800 seconds) so sleeping mobile devices receive pending alerts when they reconnect.
+The server accepts up to 128 active and queued request deliveries combined, and queues up to 256 threads waiting for post alerts separately.
+It processes 4 batches at a time. Each delivery reaches up to 10 subscriptions.
+At capacity, the server skips additional alerts and logs a warning. The inbox and channels retain all requests and posts.
 The HTTP client follows no redirects, ignores proxy variables and reads no response body.
 Logs contain no endpoint, key, thread title or message text.
-The server checks the pending request again before delivery.
+The server checks the pending request or unread post again before delivery.
 A request can still change while the message is in transit. Check the thread before you act.
 
 ## See Also

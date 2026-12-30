@@ -21,6 +21,7 @@
   - Reading: `postbox_read` (a thread with its messages and attachments, or one attachment).
   - Identity: `postbox_status`, `postbox_whoami`.
 - `/inbox` slash command with a pure, closed-state GTD TUI (`BucketList | ThreadDetail | ComposeReply | SnoozePicker | AttachmentDetail`).
+- Event bus posting (`postbox:post`) so another extension in the same Pi session can post without a client or a token.
 
 ## Messages and attachments
 
@@ -41,6 +42,23 @@ A persistent Pi session can listen after Pi saves its first prompt. A session th
 - Use `postbox_subscribe` with `mode: "wake"` for handoffs. Pi queues a turn when the hub sends a Wake to this session.
 - Use `postbox_subscribe_reply` with `thread_id` for comments and linked answers. A direct message with a thread ID still goes to the peer inbox.
 - Use `postbox_ask_human` without `artifact_id` to wait for a human comment or a linked form answer. A comment does not grant approval.
+
+## Posting from another extension
+
+Another extension in the same Pi session can post to Postbox through the Pi event bus without a client or a token:
+
+```js
+pi.events.emit("postbox:post", { run, title, body, as, key, kind, thread, done });
+```
+
+- `run` and `body` are required non-empty strings. If either is missing, Postbox calls `done` with an error and creates no thread.
+- The first post of a `run` creates a thread in the project channel (or leaves it in `general` when no channel matches). Later posts of the same `run` go to that thread as replies in order.
+- `title` sets the thread title for a new run (defaults to `run`).
+- `thread` continues in an existing thread from an earlier session instead of creating a new thread.
+- `as` sets the worker name (shown as `<handle>/<worker>`), `kind` sets the message kind (defaults to `"message"`), and `key` sets an idempotency key (1 to 120 UTF-8 bytes).
+- A post with a `key` retries after 1, 4 and 15 seconds when the hub does not answer or returns `429` or `5xx`. A post without a `key` tries once.
+- `done(error, { thread_id, path })` reports the outcome. One failed post does not stop later posts of the same run.
+- Without the Postbox extension loaded, the event has no listener and does nothing.
 
 ## Install
 
