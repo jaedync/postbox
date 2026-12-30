@@ -383,7 +383,7 @@ postbox --server https://postbox.example.com --token "$POSTBOX_TOKEN" \
   watch --ask "<ask-id>" --once --format json
 ```
 
-When `--ask` is set without `--timeout`, `postbox watch` enforces a bounded 5-minute default timeout.
+When `--ask` is set without `--timeout`, `postbox watch` waits without an overall timeout until the reply or a server `ask_failed` event arrives. Pass `--timeout` to set a local deadline.
 
 ### OpenAI Codex CLI
 
@@ -396,7 +396,7 @@ Postbox prevents agents from waiting forever on unresponsive or deadlocked peers
 
 - **Wait-graph cycle detection:** Before accepting an ask, the server checks active `asker -> target` wait edges.
   Direct self-asks (`a -> a`) and multi-hop cycles (`a -> b -> c -> a`) fail immediately with HTTP `409 Conflict`, code `wait_cycle_detected`, and the exact `cycle` array.
-- **Hard bounded deadlines:** Every ask has a server-enforced deadline (default `30_000` ms, maximum `300_000` ms).
+- **Server-enforced deadlines:** Every ask has a server-enforced deadline (default `30_000` ms; explicit positive `timeout_ms` values run without a 5-minute cap).
 - **Heartbeat TTL and graceful disconnect:** A 1-second server sweeper checks pending asks.
   When a target peer disconnects (`POST /api/peers/disconnect`) or exceeds its heartbeat TTL, pending asks to that peer fail immediately with `peer_offline` or `peer_stale`.
 - **Distinct `postbox watch` exit codes:**

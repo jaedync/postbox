@@ -25,8 +25,6 @@ const CLIENT_TIMEOUT_MARGIN_MS: u64 = 5_000;
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 500;
 /// Maximum delay cap (milliseconds) for exponential backoff on transient `/api/wait` errors.
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000;
-/// Safe default bounded timeout (5 minutes) when `--ask <id>` is given without `--timeout`.
-pub const DEFAULT_ASK_WATCH_TIMEOUT_MS: u64 = 300_000;
 /// Exit code matching GNU `timeout` when `--timeout` expires without a matching reply.
 pub const WATCH_TIMEOUT_EXIT_CODE: i32 = 124;
 /// Distinct exit code when a watched ask terminates with `ask_failed` (`peer_offline`, `peer_stale`, `timeout`, `cycle_detected`).
@@ -291,11 +289,11 @@ pub enum WatchExit {
     TimedOut,
 }
 
-/// Resolve the overall watch timeout in milliseconds, enforcing a safe bounded default for `--ask`.
+/// Resolve the overall watch timeout in milliseconds (`None` = wait indefinitely until
+/// a matching event or server `ask_failed` arrives).
 pub fn resolve_watch_timeout_ms(opts: &WatchOptions) -> Result<Option<u64>, String> {
     match opts.timeout.as_deref() {
         Some(raw) => Ok(Some(parse_duration_ms(raw)?)),
-        None if opts.ask.is_some() => Ok(Some(DEFAULT_ASK_WATCH_TIMEOUT_MS)),
         None => Ok(None),
     }
 }
@@ -1204,6 +1202,10 @@ async fn anchor_head_cursor(
     }
 }
 
+fn compute_watch_deadline_for_duration(now: Instant, duration: Duration) -> Option<Instant> {
+    now.checked_add(duration)
+}
+
 /// Execute `postbox watch` with explicit backoff settings and output writers (used by tests).
 pub async fn run_watch_with_config(
     server: &str,
@@ -1219,8 +1221,8 @@ pub async fn run_watch_with_config(
         None => None,
     };
     let (peer_header, name_header) = resolve_identity(&opts);
-    let deadline =
-        resolve_watch_timeout_ms(&opts)?.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = resolve_watch_timeout_ms(&opts)?
+        .and_then(|ms| compute_watch_deadline_for_duration(Instant::now(), Duration::from_millis(ms)));
 
     let initial_cursor = if let Some(since) = opts.since {
         Some(since)
@@ -1978,8 +1980,8 @@ mod tests {
     }
 
     #[test]
-    fn ask_watch_enforces_bounded_default_timeout_and_formats_ask_failed() {
-        let ask_opts = WatchOptions {
+    fn ask_watch_is_endless_by_default_honors_explicit_timeout_and_formats_ask_failed() {
+        let mut ask_opts = WatchOptions {
             thread: None,
             artifact: None,
             ask: Some("ask-9".into()),
@@ -1995,9 +1997,11 @@ mod tests {
             no_ack: false,
             nudge_herdr: None,
         };
+        assert_eq!(resolve_watch_timeout_ms(&ask_opts).unwrap(), None);
+        ask_opts.timeout = Some("10m".into());
         assert_eq!(
             resolve_watch_timeout_ms(&ask_opts).unwrap(),
-            Some(DEFAULT_ASK_WATCH_TIMEOUT_MS)
+            Some(600_000)
         );
 
         let ev = serde_json::json!({
@@ -2672,5 +2676,71 @@ mod tests {
         assert!(seen[0].contains("/api/events/replay?"), "expected replay head probe: {}", seen[0]);
         assert!(seen[1].contains("/api/wait?") && seen[1].contains("since=10&"), "first wait must pass anchored since=10: {}", seen[1]);
         assert!(seen[2].contains("/api/wait?") && seen[2].contains("since=10&"), "retry wait must keep anchored since=10: {}", seen[2]);
+    }
+
+    #[tokio::test]
+    async fn r1_l1_watch_overflowing_timeout_does_not_panic() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        assert_eq!(
+            compute_watch_deadline_for_duration(Instant::now(), Duration::MAX),
+            None,
+            "overflowing duration must fall back to endless None instead of panicking"
+        );
+        assert!(
+            compute_watch_deadline_for_duration(Instant::now(), Duration::from_millis(100))
+                .is_some()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            let body = r#"{"error":"bad target"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let opts = WatchOptions {
+            thread: Some("thr-l1".into()),
+            artifact: None,
+            ask: None,
+            peer: None,
+            as_peer: None,
+            name: None,
+            since: Some(0),
+            once: true,
+            timeout: Some(format!("{}ms", u64::MAX)),
+            exec: None,
+            format: WatchFormat::Json,
+            ack: false,
+            no_ack: true,
+            nudge_herdr: None,
+        };
+        let res = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            opts,
+            WatchBackoffConfig {
+                base_delay_ms: 5,
+                max_delay_ms: 20,
+            },
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        srv.await.unwrap();
+        assert!(res.is_err(), "expected HTTP 400 error without panicking on Instant overflow");
     }
 }

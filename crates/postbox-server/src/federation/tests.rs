@@ -559,7 +559,7 @@ async fn http_client_caps_response_reads_at_1_mib() {
 #[test]
 fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
     use super::auth::sweep_expired_devices;
-    use super::state::{MAX_INBOX_MESSAGES_PER_PEER, MAX_TOTAL_PEERS};
+    use super::state::{MAX_INBOX_MESSAGES_PER_PEER, MAX_TOTAL_PEERS, REMOTE_REPLY_TTL_SECS};
     use super::types::{DeviceAuthRecord, RemoteReplyRoute};
 
     let fed = FederationState::new();
@@ -684,7 +684,7 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
         );
     }
 
-    // 3. Stale pending_remote_replies older than 300s are swept during liveness ticks.
+    // 3. Stale pending_remote_replies older than their TTL (default 7 days) are swept during liveness ticks.
     {
         let mut inner = fed.inner.lock().unwrap();
         inner.pending_remote_replies.insert(
@@ -695,6 +695,7 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
                 reply_endpoint: None,
                 reply_token: None,
                 created_at: 100,
+                ttl_secs: REMOTE_REPLY_TTL_SECS,
                 phase: RemoteReplyPhase::Pending,
             },
         );
@@ -706,55 +707,91 @@ fn m5_sweeps_expired_device_codes_and_stale_remote_replies_and_caps_tickets() {
                 reply_endpoint: None,
                 reply_token: None,
                 created_at: 350,
+                ttl_secs: REMOTE_REPLY_TTL_SECS,
+                phase: RemoteReplyPhase::Pending,
+            },
+        );
+        inner.pending_remote_replies.insert(
+            "long-ask".into(),
+            RemoteReplyRoute {
+                reply_to_peer: "c@m1".into(),
+                asked_peer: "worker@m2".into(),
+                reply_endpoint: None,
+                reply_token: None,
+                created_at: 100,
+                ttl_secs: REMOTE_REPLY_TTL_SECS + 3600,
                 phase: RemoteReplyPhase::Pending,
             },
         );
     }
-    fed.tick_and_snapshot_peers(401, 60, 180);
+    fed.tick_and_snapshot_peers(100 + REMOTE_REPLY_TTL_SECS, 60, 180);
     {
         let inner = fed.inner.lock().unwrap();
         assert!(!inner.pending_remote_replies.contains_key("stale-ask"));
         assert!(inner.pending_remote_replies.contains_key("fresh-ask"));
+        assert!(inner.pending_remote_replies.contains_key("long-ask"));
     }
 
-    // 4. Federation inbox caps both per-peer (256) and total distinct peers (1,024).
+    // 4. Federation inbox caps both per-peer (4,096 with 429 backpressure) and total distinct peers (1,024).
     {
         let mut inner = fed.inner.lock().unwrap();
         for p in 0..(MAX_TOTAL_PEERS + 10) {
-            inner.push_inbox(
-                format!("peer-{p}@m1"),
-                RelayMessage {
-                    id: format!("id-{p}"),
-                    correlation_id: format!("c-{p}"),
-                    from: "sender@m1".into(),
-                    to: format!("peer-{p}@m1"),
-                    text: "hi".into(),
-                    thread_id: None,
-                    kind: "send".into(),
-                    at: p as u64,
-                },
-            );
+            inner
+                .push_inbox(
+                    format!("peer-{p}@m1"),
+                    RelayMessage {
+                        id: format!("id-{p}"),
+                        correlation_id: format!("c-{p}"),
+                        from: "sender@m1".into(),
+                        to: format!("peer-{p}@m1"),
+                        text: "hi".into(),
+                        thread_id: None,
+                        kind: "send".into(),
+                        at: p as u64,
+                    },
+                )
+                .unwrap();
         }
         assert_eq!(inner.inboxes.len(), MAX_TOTAL_PEERS);
 
-        for m in 0..(MAX_INBOX_MESSAGES_PER_PEER + 20) {
-            inner.push_inbox(
-                "hot@m1".into(),
-                RelayMessage {
-                    id: format!("m-{m}"),
-                    correlation_id: format!("mc-{m}"),
-                    from: "sender@m1".into(),
-                    to: "hot@m1".into(),
-                    text: format!("body-{m}"),
-                    thread_id: None,
-                    kind: "send".into(),
-                    at: 10_000 + m as u64,
-                },
-            );
+        for m in 0..MAX_INBOX_MESSAGES_PER_PEER {
+            inner
+                .push_inbox(
+                    "hot@m1".into(),
+                    RelayMessage {
+                        id: format!("m-{m}"),
+                        correlation_id: format!("mc-{m}"),
+                        from: "sender@m1".into(),
+                        to: "hot@m1".into(),
+                        text: format!("body-{m}"),
+                        thread_id: None,
+                        kind: "send".into(),
+                        at: 10_000 + m as u64,
+                    },
+                )
+                .unwrap();
+        }
+        for m in MAX_INBOX_MESSAGES_PER_PEER..(MAX_INBOX_MESSAGES_PER_PEER + 20) {
+            let err = inner
+                .push_inbox(
+                    "hot@m1".into(),
+                    RelayMessage {
+                        id: format!("m-{m}"),
+                        correlation_id: format!("mc-{m}"),
+                        from: "sender@m1".into(),
+                        to: "hot@m1".into(),
+                        text: format!("body-{m}"),
+                        thread_id: None,
+                        kind: "send".into(),
+                        at: 10_000 + m as u64,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.0, axum::http::StatusCode::TOO_MANY_REQUESTS);
         }
         let q = inner.inboxes.get("hot@m1").unwrap();
         assert_eq!(q.len(), MAX_INBOX_MESSAGES_PER_PEER);
-        assert_eq!(q.front().unwrap().text, "body-20");
+        assert_eq!(q.front().unwrap().text, "body-0");
     }
 }
 
@@ -1546,19 +1583,21 @@ async fn r1_h1_release_and_transfer_hold_inbox_gate_when_purging_inboxes() {
     .unwrap();
     {
         let mut inner = state.federation.inner.lock().unwrap();
-        inner.push_inbox(
-            "gated@host-a".into(),
-            RelayMessage {
-                id: "m-xfer".into(),
-                correlation_id: "c-xfer".into(),
-                from: "owner@host-a".into(),
-                to: "gated@host-a".into(),
-                text: "for agent-1".into(),
-                thread_id: None,
-                kind: "send".into(),
-                at: 10,
-            },
-        );
+        inner
+            .push_inbox(
+                "gated@host-a".into(),
+                RelayMessage {
+                    id: "m-xfer".into(),
+                    correlation_id: "c-xfer".into(),
+                    from: "owner@host-a".into(),
+                    to: "gated@host-a".into(),
+                    text: "for agent-1".into(),
+                    thread_id: None,
+                    kind: "send".into(),
+                    at: 10,
+                },
+            )
+            .unwrap();
     }
 
     // Hold state.inbox_gate -> transfer_peer must reach the DB write, then wait on inbox_gate
@@ -1641,19 +1680,21 @@ async fn r1_h1_release_and_transfer_hold_inbox_gate_when_purging_inboxes() {
     .unwrap();
     {
         let mut inner = state.federation.inner.lock().unwrap();
-        inner.push_inbox(
-            "gated@host-a".into(),
-            RelayMessage {
-                id: "m-rel".into(),
-                correlation_id: "c-rel".into(),
-                from: "owner@host-a".into(),
-                to: "gated@host-a".into(),
-                text: "for agent-2".into(),
-                thread_id: None,
-                kind: "send".into(),
-                at: 11,
-            },
-        );
+        inner
+            .push_inbox(
+                "gated@host-a".into(),
+                RelayMessage {
+                    id: "m-rel".into(),
+                    correlation_id: "c-rel".into(),
+                    from: "owner@host-a".into(),
+                    to: "gated@host-a".into(),
+                    text: "for agent-2".into(),
+                    thread_id: None,
+                    kind: "send".into(),
+                    at: 11,
+                },
+            )
+            .unwrap();
     }
 
     let gate = state.inbox_gate.lock().await;

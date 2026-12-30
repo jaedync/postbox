@@ -76,7 +76,7 @@ In [federationRelay.qnt](federationRelay.qnt), `fixed` sets `ACCEPT_REDIRECT = f
 
 1. Create three isolated routers (`repeat`, `answer`, and `sweep`) without background sweeps or an endpoint for `b@east`.
 2. Post the same inbound `peer_ask` (`correlation_id: "q"`) to `/api/federation/forward` on each hub.
-3. Wait 301 seconds to pass the 300-second return route TTL (`state.rs:179`).
+3. Wait 604,801 seconds to pass the 7-day (`604,800`-second) return route TTL (`state.rs:179`).
 4. On `repeat`, post the same inbound `peer_ask` (`correlation_id: "q"`) to `/api/federation/forward`.
 5. On `answer`, post a reply for `correlation_id: "q"` to `/api/peers/reply`.
 6. On `sweep`, run `snapshot_peer_presence(now_secs())` (`../liveness.rs:891-902`).
@@ -115,10 +115,10 @@ TLC checks every enabled action order inside each fixture, not combinations acro
 - `Return` and `Pinned` start after an inbound `peer_ask` (`forward.rs:519-664`). `Pinned` fixes `reply_endpoint` to `First`, while `Return` resolves `First` or `Second` from the directory.
 - `OutAsk` sends a non-blocking remote ask (`wait: false`) with a `3000` ms deadline. `Blocking` sends a blocking remote ask (`wait: true`, collecting `WaitingRx`) with a `3000` ms deadline.
 - `OutSend` forwards a `peer_send` to a second hub (`remote`) and allows one quiescent sender `Restart`.
-- `Local` sends a local ask to a Unix peer with `timeout_ms: 300001` (clamped to `300000` ms) and tests `disconnect_peer` (`peers.rs:1397-1580`).
-- `Wall` starts with `link: Down` and a `Pending` inbound route to test serialized `reuseAtExpiry` at age `300`.
+- `Local` sends a local ask to a Unix peer with `timeout_ms: 300001` (uncapped, `301` s deadline) and tests `disconnect_peer` (`peers.rs:1397-1580`).
+- `Wall` starts with `link: Down` and a `Pending` inbound route to test serialized `reuseAtExpiry` at age `604800`.
 - `WALL_CLOCK = true` includes `Wall` in `CASES`. `at-sync-replay` sets `WALL_CLOCK = false` to restrict `CASES` to the six `FAST` fixtures for CI traces.
-- Bounds: `MAX_ATTEMPTS = 2` forward attempts (`relay.rs:441-476`) and `TTL = 300` s (`state.rs:179,224-238`). `ASK_MS = 3000` ms lets an outbound sweep beat the 5 s HTTP timeout (`relay.rs:460`).
+- Bounds: `MAX_ATTEMPTS = 2` forward attempts (`relay.rs:441-476`) and `TTL = 604800` s (7 days; `state.rs:179,224-238`). `ASK_MS = 3000` ms lets an outbound sweep beat the 5 s HTTP timeout (`relay.rs:460`).
 - `RESPONSES` tests ten HTTP codes (`200`, `302`, `400`, `401`, `403`, `408`, `409`, `429`, `500`, `503`). Sends test `200`, `302`, `409`, and `503`. Asks test `200`, `302`, and `503`.
 - Each fixture tracks one ID (`q`). A reverse ask (`r`) tests a two-edge cycle. An unrelated send primes the outbound and local cursors.
 - `First` and `Second` name concrete loopback HTTP endpoints, not protocol generation numbers.
@@ -143,8 +143,8 @@ TLC checks every enabled action order inside each fixture, not combinations acro
   Tokio drops a cancelled future before it reports cancellation (`runtime/task/harness.rs:502-509`). The test awaits cancellation and checks the guard rollback (`relay.rs:1258-1278`).
 - A blocking ask uses a Tokio receiver (`sync/oneshot.rs:622-658,1271-1297`; `relay.rs:1017-1032`).
   `WaitingRx` represents an outstanding request after response release. Replay checks the observable result at collection, not the scheduler's internal poll order.
-- Fast sweeps supply the deadline to `sweep_liveness` or the creation time plus 300 seconds to `snapshot_peer_presence` (`../liveness.rs:891-902,1003-1018`).
-  A reply can start just before expiry. The direct duplicate path uses `SystemTime` (`../lib.rs:53-58`), so its separate probe waits 301 seconds.
+- Fast sweeps supply the deadline to `sweep_liveness` or the creation time plus `604,800` seconds to `snapshot_peer_presence` (`../liveness.rs:891-902,1003-1018`).
+  A reply can start just before expiry. The direct duplicate path uses `SystemTime` (`../lib.rs:53-58`), so its separate probe waits `604,801` seconds.
 - Restart drops the sender after requests finish. The new hub loads routes and the journal head from the same SQLite store (`../lib.rs:207-213,222-226,247-276`).
   See `crates/postbox-store/src/remote_routes.rs:80-152` and `crates/postbox-store/src/lib.rs:890-900,923-1045`.
 
@@ -162,14 +162,14 @@ The [manifest](fv.json) defines 37 TLC checks for Quint 0.33.1. The two failure 
 |---|---|---:|---:|
 | `at-sync` | F1 breaks `positiveAck` on HTTP 302 | `63` | `3` |
 | `at-sync-expiry` | F2 breaks `expiredIdFenced` at route TTL | `43` | `2` |
-| `at-sync-other` | Remaining 25 invariants hold on production transitions | `4064` | `10` |
+| `at-sync-other` | Remaining 25 invariants hold on production transitions | `4064` | `11` |
 | `at-sync-replay` | 26 invariants hold on the six fast fixtures | `4053` | `10` |
 | `fixed` | All 27 invariants hold with both fixes active | `3809` | `10` |
 
 All 32 model mutants break their target property. Each of the 27 properties has at least one mutant.
 
 Quint generated 200 random traces of up to 18 steps and 37 named witnesses from `at-sync-replay` with seed `0x5eedf3`.
-Rust replay passed all 237 traces in the [trace archive](traces.itf.jsonl.gz). The 3,879 transitions include 1,025 read-only inspections.
+Rust replay passed all 237 traces (3,879 transitions, 37 witnesses) in the [trace archive](traces.itf.jsonl.gz).
 It checks the selected action, input choices, pre-state, observable result and next state.
 The [witness checks](witness.rs) verify each final condition, including the three HTTP 302 cases and an accepted HTTP 200 send.
 
@@ -185,7 +185,7 @@ Compiler errors, timeouts and unrelated panics fail this check.
 | Inbound return routes and completion (15) | `server-stuck`, `skip-reservation`, `busy-as-missing`, `missing-as-gone`, `discard-pin`, `abort-stuck`, `retry-refusal`, `skip-success`, `stale-finish`, `wrong-reply-id`, `retry-stuck`, `lost-refusal`, `clear-other`, `return-unavailable`, `leave-refused-route` |
 | Correlation IDs and expiry (5) | `forget-expiry`, `expire-flight`, `reuse-id`, `forget-route`, `wrong-duplicate` |
 | Send replay and receipts (5) | `forget-send`, `omit-receipt`, `wrong-send-id`, `false-forward`, `wrong-send-endpoint` |
-| Outbound asks, waits, and deadlines (15) | `overwrite-terminal`, `late-status`, `late-deadline`, `leave-wait`, `timeout-status`, `cycle-status`, `offline-status`, `orphan-wait`, `wrong-ask-id`, `no-clamp`, `wrong-pending`, `wrong-ask-timeout`, `wrong-local`, `wrong-reply`, `wrong-target` |
+| Outbound asks, waits, and deadlines (15) | `overwrite-terminal`, `late-status`, `late-deadline`, `leave-wait`, `timeout-status`, `cycle-status`, `offline-status`, `orphan-wait`, `wrong-ask-id`, `recap-timeout`, `wrong-pending`, `wrong-ask-timeout`, `wrong-local`, `wrong-reply`, `wrong-target` |
 | Inbox, cursors, and restart (4) | `drain-ended`, `late-cursor`, `head-reset`, `early-cursor` |
 
 ## Run the checks
@@ -197,7 +197,7 @@ Set `FV_MJS` to the path of `fv.mjs` from the `formal-verification` skill.
 Set `CARGO_TARGET_DIR` to an absolute path outside the checkout.
 Build the CLI before the complete server suite. The integration tests run the binary from that directory.
 The `--ignored` test command runs `compare_redirects` and `compare_expiry_paths`.
-`compare_expiry_paths` waits 301 seconds for the 300-second TTL.
+`compare_expiry_paths` waits 604,801 seconds for the 7-day (`604,800`-second) TTL.
 
 ```sh
 export JAVA_TOOL_OPTIONS=-Xmx2g _JAVA_OPTIONS=-Xmx2g

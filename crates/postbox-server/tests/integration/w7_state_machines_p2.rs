@@ -17,13 +17,12 @@ use postbox_core::{Config, Principal};
 use postbox_server::blobs::gc::{collect_blobs, BLOB_GRACE_SECS};
 use postbox_server::federation::{
     PeerStatus, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS, PEER_STALE_AFTER_SECS,
+    REMOTE_REPLY_TTL_SECS,
 };
 use postbox_server::liveness::AskFailureReason;
 use postbox_server::{now_secs, router, AppState};
 use postbox_store::artifacts::BlobRecord;
 use postbox_store::{ActivityKind, ActivityStatus, NewActivity, Store};
-
-const REMOTE_REPLY_TTL_SECS: u64 = 300;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -551,6 +550,7 @@ async fn p01_evicted_terminal_ask_cannot_reopen_or_contradict_peer_traffic() {
                 kind: None,
                 since: None,
                 limit: Some(50),
+                offset: None,
             })
             .unwrap();
         let reply_count = rows
@@ -600,6 +600,7 @@ async fn p01_evicted_terminal_ask_cannot_reopen_or_contradict_peer_traffic() {
                 kind: None,
                 since: None,
                 limit: Some(50),
+                offset: None,
             })
             .unwrap();
         let reply_count = rows
@@ -1215,6 +1216,7 @@ async fn property_p01_randomized_ask_and_activity_invariants() {
             kind: None,
             since: None,
             limit: Some(1000),
+            offset: None,
         })
         .unwrap();
     for id in &ask_ids {

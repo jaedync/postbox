@@ -14,7 +14,7 @@ use postbox_store::artifacts::ArtifactRecord;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::client::{parse_duration_secs, url_encode};
+use crate::client::url_encode;
 use draft::{Content, Draft};
 use upload::{hash_file, Hub, HubError};
 
@@ -66,7 +66,6 @@ pub struct PublishArgs {
     pub check: bool,
     pub create_thread: bool,
     pub private: bool,
-    pub expires: String,
     pub output: PublishOutput,
 }
 
@@ -123,7 +122,6 @@ fn request_body(args: &PublishArgs, draft: &Draft) -> Result<Value, Failure> {
         "title": non_empty(args.title.as_ref()).unwrap_or(&draft.title),
         "kind": draft.kind.as_str(),
         "private": args.private,
-        "expires_secs": parse_duration_secs(&args.expires)?,
     });
     if let Some(update) = &args.update {
         body["artifact_id"] = json!(artifact_id(update)?);

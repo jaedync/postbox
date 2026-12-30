@@ -28,8 +28,9 @@ use crate::{now_secs, AppState};
 // Bound queued work separately so a burst of 100 decisions does not require 100 connections.
 const MAX_OUTSTANDING: u32 = 128;
 const MAX_BATCHES: u32 = 4;
-/// Push service time to live. A stale request is not useful after a short time.
-const TTL: Duration = Duration::from_secs(60);
+/// Push service time to live (7 days). Keeps pending requests deliverable when a mobile device sleeps.
+pub const PUSH_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const TTL: Duration = Duration::from_secs(PUSH_TTL_SECS);
 /// Upper bound for one HTTP delivery, connection included.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 // Three sends plus both delays take at most 40 seconds, apart from waiting for a worker.

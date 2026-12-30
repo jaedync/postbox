@@ -241,9 +241,6 @@ enum Cmd {
         /// Mark the artifact as public (opt out of private-by-default).
         #[arg(long, conflicts_with = "private")]
         public: bool,
-        /// Retention duration such as 24h or 7d.
-        #[arg(long, default_value = "7d")]
-        expires: String,
         /// Print the full JSON response, including the artifact content.
         #[arg(long)]
         json: bool,
@@ -625,7 +622,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_thread,
             private: _,
             public,
-            expires,
             json,
             summary,
         } => {
@@ -646,7 +642,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread,
                     create_thread,
                     private: !public,
-                    expires,
                     output: if summary {
                         PublishOutput::Summary
                     } else if json {

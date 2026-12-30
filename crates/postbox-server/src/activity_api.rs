@@ -31,6 +31,7 @@ pub struct ActivityQuery {
     pub kind: Option<String>,
     pub since: Option<u64>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 fn peer_status_label(status: PeerStatus) -> &'static str {
@@ -243,6 +244,7 @@ async fn get_activity(
         kind,
         since: q.since,
         limit: q.limit,
+        offset: q.offset,
     };
 
     let now = now_secs();

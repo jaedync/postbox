@@ -22,6 +22,7 @@ mod tests;
 
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
 use axum::Router;
 
@@ -45,7 +46,8 @@ pub(crate) use relay::{
 };
 pub(crate) use state::{extract_credential_token, RpcRegisterInput};
 pub use state::{
-    extract_raw_auth_token, extract_session_cookie, FederationState, SESSION_COOKIE_NAME,
+    extract_raw_auth_token, extract_session_cookie, FederationState, MAX_INBOX_MESSAGES_PER_PEER,
+    REMOTE_REPLY_TTL_SECS, SESSION_COOKIE_NAME,
 };
 pub use types::{
     transition_device_auth, transition_peer_status, transition_remote_reply, transition_token,
@@ -86,15 +88,28 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/peers/disconnect", post(peers::disconnect_peer))
         .route("/api/peers", get(peers::list_peers))
         .route("/api/peers/history", get(history::lookup))
-        .route("/api/peers/send", post(relay::peer_send))
-        .route("/api/peers/ask", post(relay::peer_ask))
-        .route("/api/peers/reply", post(relay::peer_reply))
+        .route(
+            "/api/peers/send",
+            post(relay::peer_send).layer(DefaultBodyLimit::max(crate::RELAY_JSON_BODY_LIMIT)),
+        )
+        .route(
+            "/api/peers/ask",
+            post(relay::peer_ask).layer(DefaultBodyLimit::max(crate::RELAY_JSON_BODY_LIMIT)),
+        )
+        .route(
+            "/api/peers/reply",
+            post(relay::peer_reply).layer(DefaultBodyLimit::max(crate::RELAY_JSON_BODY_LIMIT)),
+        )
         .route(
             "/api/peers/inbox/{peer}",
             get(relay::peer_inbox)
                 .head(relay::peer_inbox_head_not_allowed)
                 .post(relay::peer_inbox),
         )
-        .route("/api/federation/forward", post(forward::federation_forward))
+        .route(
+            "/api/federation/forward",
+            post(forward::federation_forward)
+                .layer(DefaultBodyLimit::max(crate::RELAY_JSON_BODY_LIMIT)),
+        )
         .with_state(state)
 }

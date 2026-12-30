@@ -116,8 +116,9 @@ Marks replayed form answers as delivered for `agent` callers only on explicit `t
 Send `expected_rev` (the server version), `artifact_rev` (the form revision on screen) and `answers` to `POST /api/artifacts/{id}/answers`.
 On a conflict, load the current form and review it before you submit again.
 
-Use the optional `feedback` string for a note about the whole answer (up to 4,000 characters).
+Use the optional `feedback` string for a note about the whole answer (up to 64,000 characters).
 Send it with the answers, not as a thread reply. A field named `feedback` in `answers` is a separate value.
+Maximum JSON request body size on `POST /api/artifacts/{id}/answers` and `POST /api/artifacts/{id}/comments` is 16 MiB.
 
 To submit with missing required answers, confirm the omissions first. Then send `allow_partial: true` and the form revision.
 The server validates supplied answers. It records the IDs of missing required fields in `unanswered`, in form order.
@@ -140,7 +141,7 @@ See [Private Web Push](WEB_PUSH.md) for device configuration and delivery limits
 ### `POST /api/artifacts`
 
 Publishes an artifact, or a new revision of the artifact `artifact_id`.
-Send text in `body`, structured content in `payload`, or files in `files`.
+Send text in `body`, structured content in `payload`, or files in `files`. Maximum JSON request body size is 32 MiB.
 The kinds are `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motion`, `card` and `files`.
 
 ```json
@@ -212,7 +213,7 @@ The answers of `POST /api/artifacts`, `GET /api/artifacts/{id}` and each item of
 
 | Request | Scope | Purpose |
 | --- | --- | --- |
-| `GET /api/artifacts` | Public or auth | Lists visible artifacts. Private items require authentication. |
+| `GET /api/artifacts` | Public or auth | Lists or searches visible artifacts (`kind`, `thread_id`, `q`, `limit`, `offset`). Returns `has_more` and `next_offset` (`number` or `null`). Private items require authentication. |
 | `GET /api/artifacts/{id}` | Public or auth | Returns one artifact and its active or requested `?rev=N` revision. |
 | `DELETE /api/artifacts/{id}` | `human` | Permanently purges a trashed artifact (add `?now=1` for an active artifact). |
 | `GET /api/artifacts/{id}/revisions` | Public or auth | Lists saved revisions for the artifact. |
@@ -294,7 +295,7 @@ Following does not change the activity time or wake an agent.
 ### `POST /api/threads`
 
 Requires `human` or `agent` scope.
-Creates a thread in `waiting_agent` state and indexes it in FTS5.
+Creates a thread in `waiting_agent` state and indexes it in FTS5. Maximum JSON request body size is 16 MiB.
 
 Request body:
 
@@ -326,7 +327,7 @@ Supported actions:
 ### `POST /api/threads/{id}/messages`
 
 Requires `human` or `agent` scope.
-Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5.
+Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5. Maximum JSON request body size is 16 MiB.
 
 A human can add `"notify_peer":"reviewer@desk"`. Use the exact address from `GET /api/peers`.
 The hub checks for an online listener before it saves the post. It returns 409 if the listener is unavailable.
@@ -372,7 +373,7 @@ Marks a thread as kept.
 | Request | Scope | Purpose |
 | --- | --- | --- |
 | `GET /api/me` | Auth | Returns `principal_id`, `via`, `scope`, `handle`, and optional `peer`. |
-| `GET /api/activity` | `human`, `agent`, `read`, `keep` | Returns the chronological workspace activity feed. Rejects `relay` with `403`. |
+| `GET /api/activity` | `human`, `agent`, `read`, `keep` | Returns the chronological activity feed (`peer`, `pair`, `kind`, `since`, `limit` 1 to 500, `offset`) with `has_more` and `next_offset` (`number` or `null`). Rejects `relay` with `403`. |
 | `GET /api/calm/current` | Auth | Returns server-time Inbox Zero painting metadata (`POSTBOX_TIMEZONE`). |
 | `GET /api/threads/{id}` | Auth | Returns one live thread summary. See [Post links](POST_LINKS.md). |
 | `DELETE /api/threads/{id}` | `human` | Permanently purges a trashed thread (add `?now=1` for an active thread). |
@@ -504,12 +505,16 @@ Never exposes stored remote bearer tokens.
 ### `POST /api/peers/send`
 
 Requires `human` or `agent` scope.
-Delivers a message to a local peer or forwards it to a remote daemon.
+Delivers a message (up to 1 MiB text body) to a local peer or forwards it to a remote daemon.
+Local peer inboxes hold up to 4,096 unread messages and return HTTP `429 Too Many Requests` when full without dropping unread messages.
 
 ### `POST /api/peers/ask`
 
 Requires `human` or `agent` scope.
-Sends a correlated ask (`correlation_id`, `timeout_ms`) and blocks until a matching reply arrives or returns `504 Gateway Timeout`.
+Sends a correlated ask (`correlation_id`, `timeout_ms`, up to 1 MiB text body) and blocks until a matching reply arrives or returns `504 Gateway Timeout`.
+`timeout_ms` defaults to `30000` ms and accepts explicit positive durations above 5 minutes without an upper cap.
+Remote reply routes stay active for 7 days (`604800` s) by default, or for the ask deadline when longer.
+Returns HTTP `429 Too Many Requests` (`code: "inbox_full"`) if the local target inbox already holds 4,096 unread messages.
 A `correlation_id` belongs to its first asker (`409` for another agent). An open ask from another hub also keeps its id.
 
 ### `POST /api/peers/reply`
@@ -575,6 +580,11 @@ User shell examples such as `$POSTBOX_HUMAN_TOKEN` are shell placeholders and ar
 | `POSTBOX_PASSWORDLESS_LAN_HOSTS` | Server (`serve`) | Additional lowercase hostnames allowed for passwordless LAN sessions. |
 | `POSTBOX_ALLOW_LOCAL_FEDERATION` | Server | Permits loopback remote federation endpoints for local testing. |
 | `POSTBOX_MAX_FILE_BYTES` | Server | Maximum blob upload size in bytes (default 2 GiB). |
+| `POSTBOX_MAX_EVENT_SUBSCRIPTIONS` | Server | Maximum concurrent `/api/events` and `/api/wait` subscriptions across the hub (default `2048`). |
+| `POSTBOX_MAX_EVENT_SUBSCRIPTIONS_PER_PRINCIPAL` | Server | Maximum concurrent event subscriptions per principal (default `1024`). |
+| `POSTBOX_EVENT_REPLAY_MAX_EVENTS` | Server | Maximum retained rows in SQLite `event_replay` (default `50000`). |
+| `POSTBOX_EVENT_REPLAY_MAX_BYTES` | Server | Maximum retained bytes in SQLite `event_replay` (default 256 MiB). |
+| `POSTBOX_ACTIVITY_RETENTION_CAP` | Server | Optional cap on retained non-pending rows in `peer_traffic` (default unlimited; pending asks are never pruned). |
 | `POSTBOX_TIMEZONE` | Server | IANA timezone for `GET /api/calm/current` (default `America/Chicago`). |
 | `POSTBOX_PAINTINGS_DIR` | Server (`serve`) | Custom directory for Inbox Zero watercolor assets. |
 | `POSTBOX_PUSH_PRINCIPAL` | Server | Human principal ID authorized for Web Push subscriptions. |

@@ -6,8 +6,8 @@ A portable agent skill at [skill/postbox/SKILL.md](../skill/postbox/SKILL.md) gi
 
 ## How Zero-Race Subscriptions Work
 
-The daemon assigns a sequence number to each journal event. It keeps up to 2,048 events or 16 MiB of serialized events, whichever limit comes first.
-SQLite commits the replay window and the last sequence number together. The daemon restores this window on startup.
+The daemon assigns a sequence number to each journal event. The in-memory ring holds up to 2,048 events or 16 MiB of serialized events, whichever limit comes first.
+SQLite `event_replay` commits the durable replay window and the last sequence number together, retaining up to 50,000 events or 256 MiB by default (`POSTBOX_EVENT_REPLAY_MAX_EVENTS` and `POSTBOX_EVENT_REPLAY_MAX_BYTES`). The daemon restores the memory ring on startup and serves older retained events from SQLite.
 
 1. When you create a form artifact (`POST /api/artifacts`), create a thread (`POST /api/threads`), or run a thread command (`POST /api/threads/{id}/command`), Postbox returns `event_seq`.
 2. Pass `event_seq` as `since` (or `--since`) when subscribing via `GET /api/wait` or `GET /api/events`.
@@ -28,7 +28,7 @@ Query parameters:
 - Target filter (at most one): `thread_id`, `artifact_id`, `ask_id`, or `peer`.
 - `since`: Replay events after this cursor. The `Last-Event-ID` header takes precedence on reconnect.
 - `replies_only=true`: Select thread replies, form answers, reviews, peer messages, ask replies and ask failures.
-- `timeout_ms`: wait duration in milliseconds (default `30000`, maximum `300000`).
+- `timeout_ms`: per-request `/api/wait` slice duration in milliseconds (default `30000`, maximum `300000`). CLI watches loop across 25-second slices without an overall deadline unless `--timeout` is set.
 
 Responses:
 

@@ -50,7 +50,7 @@ Postbox unifies these steps into durable threads and scoped tokens.
 3. Replace standalone static page uploads with `postbox publish` (artifacts are private by default):
 
    ```sh
-   postbox publish ./report.html --expires 7d
+   postbox publish ./report.html
    ```
 
 4. Issue a `keep`-scoped token when an automation only needs to pin items without general write access:

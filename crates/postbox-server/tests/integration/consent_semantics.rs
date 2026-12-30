@@ -240,7 +240,7 @@ async fn feedback_limit_counts_characters_and_omits_absent_data() {
     let g = gate().await;
     let (id, rev) = publish(&g, "decision", confirm(true)).await;
     let url = format!("/api/artifacts/{id}/answers");
-    let max = "ą".repeat(4000);
+    let max = "ą".repeat(postbox_store::artifacts::MAX_FORM_FEEDBACK_CHARS);
     let mut body = json!({"server_rev":0, "artifact_rev":rev, "answers":{"go":true}, "feedback":format!("{max} ")});
     let (status, _) = req(&g.app, "POST", &url, &g.human, Some(body.clone())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -281,7 +281,7 @@ async fn artifact_wait_receives_an_answer_after_thread_purge() {
 
 #[tokio::test]
 async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction() {
-    use postbox_server::events::{DEFAULT_RING_CAPACITY, ResponseEventKind};
+    use postbox_server::events::{DEFAULT_RING_CAPACITY, MAX_REPLAY_BYTES, ResponseEventKind};
     let temp = tempfile::tempdir().unwrap();
     let db = temp.path().join("hub.sqlite");
     let mut store = Store::open(&db, Config::default()).unwrap();
@@ -289,6 +289,11 @@ async fn targeted_wait_replays_exact_answers_after_hub_restart_and_ring_eviction
     let (_, agent) = store.issue_scoped_token("agent", "worker", "test", 2).unwrap();
     let tid = store.create_thread("issue", "Question", Store::target_any(), [], 3).unwrap().id;
     let state = AppState::new(store);
+    // Bound SQLite replay to the RAM ring size so this test exercises `form_answer_events`
+    // recovery after full ring and SQLite `event_replay` eviction across hub restart.
+    state
+        .event_journal
+        .set_sqlite_replay_limits(DEFAULT_RING_CAPACITY, MAX_REPLAY_BYTES);
     let g = Gate { app: router(state.clone()), human, agent: agent.clone(), tid: tid.clone() };
     ask(&g).await;
     let (id, rev) = publish(&g, "decision", mixed_form()).await;

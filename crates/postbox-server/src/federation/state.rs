@@ -174,9 +174,9 @@ use crate::liveness::PeerPresenceSnapshot;
 
 pub(super) const EVENT_TICKET_TTL_SECS: u64 = 60;
 pub const MAX_ACTIVE_EVENT_TICKETS: usize = 2048;
-pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 256;
+pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 4096;
 pub const MAX_TOTAL_PEERS: usize = 1024;
-pub const REMOTE_REPLY_TTL_SECS: u64 = 300;
+pub const REMOTE_REPLY_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 pub const MAX_PENDING_REMOTE_REPLIES: usize = 2048;
 
 pub(super) struct FederationInner {
@@ -204,8 +204,25 @@ impl FederationInner {
         }
     }
 
-    pub(super) fn push_inbox(&mut self, peer: String, msg: RelayMessage) {
-        if !self.inboxes.contains_key(&peer) && self.inboxes.len() >= MAX_TOTAL_PEERS
+    pub(super) fn push_inbox(
+        &mut self,
+        peer: String,
+        msg: RelayMessage,
+    ) -> Result<(), (StatusCode, String)> {
+        if self
+            .inboxes
+            .get(&peer)
+            .is_some_and(|q| q.len() >= MAX_INBOX_MESSAGES_PER_PEER)
+        {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "inbox for `{peer}` is full (max {MAX_INBOX_MESSAGES_PER_PEER} unread messages)"
+                ),
+            ));
+        }
+        if !self.inboxes.contains_key(&peer)
+            && self.inboxes.len() >= MAX_TOTAL_PEERS
             && let Some(oldest_peer) = self
                 .inboxes
                 .iter()
@@ -216,9 +233,7 @@ impl FederationInner {
         }
         let queue = self.inboxes.entry(peer).or_default();
         queue.push_back(msg);
-        while queue.len() > MAX_INBOX_MESSAGES_PER_PEER {
-            queue.pop_front();
-        }
+        Ok(())
     }
 
     pub(super) fn sweep_stale_remote_replies(&mut self, now: u64) -> Vec<String> {
@@ -227,7 +242,7 @@ impl FederationInner {
             .iter()
             .filter(|(_, route)| {
                 route.phase == RemoteReplyPhase::Pending
-                    && now.saturating_sub(route.created_at) >= REMOTE_REPLY_TTL_SECS
+                    && now.saturating_sub(route.created_at) >= route.ttl_secs
             })
             .map(|(id, _)| id.clone())
             .collect();
