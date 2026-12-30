@@ -1,0 +1,2 @@
+postbox_read
+work  3 sessions  1 thread for an agent

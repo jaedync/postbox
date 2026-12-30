@@ -1,31 +1,28 @@
 /**
- * Rows for the postbox_* tools in Pi's transcript. The call line names the
- * tool and says what the call does: to whom, which thread, what text. The
- * result says how it ended: the new thread phase, the address of a published
- * page, the reply of an ask, the peers, the hits, an attachment's saved file.
+ * Rows for the tools message, postbox_read and publish in Pi's transcript. The
+ * call line names the tool and says what the call does: to whom, which thread,
+ * what text. The result says how it ended: who got a message, the address of a
+ * page, the hits of a search, an attachment's saved file.
  * Collapsed, a result has at most four lines; ctrl+o shows the rest.
  *
  * The call line starts with the tool name, so a host that draws its own
  * header (pi-extras) can drop the name and keep the words after it.
  */
 import { attachmentRows } from "./message_view.mjs";
-import { eventSender, fitDisplayName, peerDisplayName, senderForHandle } from "./peer_names.mjs";
+import { parseReference } from "./names.mjs";
+import { eventSender, peerDisplayName, senderForHandle } from "./peer_names.mjs";
 import {
-  agentName,
   capText,
   createPaint,
   displayPath,
   firstPlainLine,
   flatText,
   formatBytes,
-  formatClock,
   lineComponent,
   markdownLines,
-  padText,
   renderSegs,
   sanitizeText,
   shortId,
-  textWidth,
   truncateText,
   wrapSegs,
 } from "./render_text.mjs";
@@ -40,6 +37,7 @@ const quote = (text) => s(`“${truncateText(flatText(text), QUOTE_CHARS)}”`, 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /** A revision number from the hub, or "?" for anything else. */
 const revText = (rev) => (Number.isSafeInteger(rev) && rev >= 0 ? String(rev) : "?");
+const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
 const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 
 /** File name of a publish path, or null. */
@@ -55,32 +53,7 @@ function threadRef(id, dir) {
   return title ? [s(title, "accent")] : [s("thread ", "muted"), s(shortId(id), "accent")];
 }
 
-function targetText(target) {
-  if (target === "any") return "any agent";
-  if (typeof target === "string") return flatText(target);
-  if (target && typeof target.agent === "string") return flatText(target.agent);
-  return "";
-}
-
-function phaseOf(outcome) {
-  const o = record(outcome);
-  return record(record(o.next).state).phase ?? record(o.state).phase ?? record(record(o.record).state).phase ?? null;
-}
-
 const PHASE_WORDS = Object.freeze({ waiting_agent: "waiting for an agent", inbox: "in the owner's inbox", working: "working", snoozed: "snoozed", settled: "settled" });
-
-function phaseLine(outcome, timeZone) {
-  const state = record(record(record(outcome).next).state);
-  const phase = phaseOf(outcome);
-  if (!phase) return [[s("done", "muted")]];
-  const segs = [s("thread is now ", "muted"), s(phaseWord(phase), "toolOutput")];
-  if (state.owner) segs.push(s(`  owner ${shortPeer(state.owner)}`, "dim"));
-  if (Number.isFinite(state.lease_until)) segs.push(s(`  lease until ${formatClock(state.lease_until * 1000, timeZone)}`, "dim"));
-  if (Number.isFinite(state.wake_at)) segs.push(s(`  until ${formatClock(state.wake_at * 1000, timeZone)}`, "dim"));
-  const target = targetText(state.target);
-  if (phase === "waiting_agent" && target) segs.push(s(`  for ${shortPeer(target)}`, "dim"));
-  return [segs];
-}
 
 /** Plain words for a phase; an unknown phase shows as its own text. */
 function phaseWord(phase) {
@@ -94,157 +67,78 @@ function shortPeer(raw) {
   return sep >= 0 ? text.slice(sep + 2) : text;
 }
 
-function bodyLines(text, width, color = "toolOutput") {
-  return markdownLines(sanitizeText(text), width, { color });
-}
-
 function linkLine(url) {
   return url ? [[s(url, "accent", { link: url })]] : [];
 }
 
-/** Columns of the name in the postbox_peers list. */
-const MAX_PEER_NAME = 36;
-
 /** @type {Record<string, { call?: (a: any, dir: any) => any[], result?: (d: any, a: any, dir: any, width: number, expanded: boolean) => any[][] }>} */
 const SPECS = {
-  postbox_send: {
-    call: (a, dir) => [s("→ ", "dim"), s(flatText(a.to), "accent"), gap(), quote(a.text),
-      ...(a.thread_id ? [s("  on ", "dim"), ...threadRef(a.thread_id, dir)] : [])],
-    result: (d) => [[s("sent", "muted"), ...(d.message_id ? [s(`  message ${shortId(d.message_id)}`, "dim")] : [])]],
+  message: {
+    call: (a) => [s("→ ", "dim"), s([a.to].flat().map(flatText).filter(Boolean).join(", "), "accent"), gap(), quote(a.text)],
+    result: (d, _a, dir) => (Array.isArray(d.sent) ? d.sent : [d]).flatMap((sent) => messageRows(record(sent), dir)),
   },
-  postbox_ask: {
-    call: (a) => [s("? ", "dim"), s(flatText(a.to), "accent"), gap(), quote(a.text),
-      ...(Number.isInteger(a.timeout_ms) ? [s(`  wait ${Math.round(a.timeout_ms / 1000)}s`, "dim")] : [])],
-    result: (d, a, dir, width) => [[s("reply from ", "muted"), s(rosterName(d.from ?? a.to, dir), "customMessageLabel"), s(" (agent)", "dim")],
-      ...bodyLines(typeof d.reply === "string" ? d.reply : "", width, "customMessageText")],
-  },
-  postbox_reply: {
-    call: (a) => [s("↩ ask ", "dim"), s(shortId(a.ask_id), "accent"), gap(), quote(a.text)],
-    result: () => [[s("replied", "muted")]],
-  },
-  postbox_peers: {
-    call: () => [],
-    result: (d, _a, _dir, _width, expanded) => {
-      const peers = Array.isArray(d.peers) ? d.peers.filter((p) => p && typeof p === "object") : [];
-      if (!peers.length) return [[s("no peers registered", "muted")]];
-      const address = (p) => flatText(p.address ?? (p.name && p.machine ? `${p.name}@${p.machine}` : p.name ?? p.id));
-      // A socket peer is "idle" until its first heartbeat: it is online.
-      const roster = peers.map((p) => ({ address: address(p), handle: p.handle, label: p.label, status: p.status === "idle" ? "online" : p.status }));
-      // The label rule: a peer cannot show as the owner, and a shared label shows with its handle.
-      const names = roster.map((p) => fitDisplayName(peerDisplayName(p, roster), MAX_PEER_NAME));
-      const name = (p) => names[peers.indexOf(p)];
-      const nameWidth = Math.min(MAX_PEER_NAME, Math.max(...peers.map((p) => textWidth(name(p)))));
-      const statusWidth = Math.max(...peers.map((p) => textWidth(flatText(p.status))));
-      return [[s(plural(peers.length, "peer"), "muted")], ...peers.map((p) => {
-        const status = flatText(p.status);
-        const handle = flatText(p.handle);
-        const extra = [name(p).split(" · ").includes(handle) ? "" : handle, flatText(p.harness), flatText(p.model),
-          expanded && agentName(address(p)) === address(p) && name(p) !== address(p) ? address(p) : ""].filter(Boolean).join("  ");
-        return [s(padText(name(p), nameWidth), "customMessageText"), gap(),
-          s(extra ? padText(status, statusWidth) : status, status === "online" ? "success" : "dim"), ...(extra ? [gap(), s(extra, "dim")] : [])];
-      })];
+  postbox_read: {
+    call: (a, dir) => {
+      if (a.search) return [s("search ", "dim"), quote(a.search)];
+      const what = flatText(a.what ?? a.thread_id ?? a.artifact_id);
+      if (!what) return [];
+      const id = parseReference(what);
+      if (!id) return [s(what, "accent")];
+      // A thread and a page have the same ID form. The row shows the one that has a title.
+      return id.kind === "Page" || (id.kind === "Any" && !dir?.thread?.(id.id)?.title) ? pageRef(id.id, dir) : threadRef(id.id, dir);
     },
-  },
-  postbox_post: {
-    call: (a, dir) => (a.thread_id
-      ? [s("→ ", "dim"), ...threadRef(a.thread_id, dir), gap(), quote(a.body)]
-      : [s("new thread ", "dim"), quote(a.title), ...(a.slug ? [s(`  ${flatText(a.slug)}`, "dim")] : []),
-        ...(a.target && a.target !== "any" ? [s(`  for ${targetText(a.target)}`, "dim")] : [])]),
-    result: (d, _a, dir) => {
-      if (d.thread) {
-        const url = dir?.webUrl?.(`/#/thread/${encodeURIComponent(d.thread.id)}`);
-        return [[s("created thread ", "muted"), s(flatText(d.thread.title) || shortId(d.thread.id), "accent"),
-          s(`  ${flatText(d.thread.slug)}`, "dim"), ...(d.message ? [s("  with first post", "dim")] : [])], ...linkLine(url)];
+    result: (d, _a, dir, width, expanded) => {
+      switch (d.kind) {
+        case "artifact": return artifactReadLines(d, dir, width, expanded);
+        case "thread": return threadReadLines(d, dir, width, expanded);
+        case "search": return searchRows(d);
+        case "channel": return [[s(`#${flatText(d.channel)}`, "accent"), s(`  ${plural(count(d.total), "thread")}`, "dim")],
+          ...(Array.isArray(d.threads) ? d.threads : []).map((t) => [s(flatText(record(t).title), "customMessageText")])];
+        case "overview": return [[s(flatText(d.handle) || "this session", "accent"), s(`  ${plural(count(d.sessions), "session")}  ${plural(count(d.waiting), "thread")} for an agent`, "dim")]];
+        default: return null;
       }
-      const m = record(d.message);
-      const url = m.thread_id && m.id ? dir?.webUrl?.(`/#/thread/${encodeURIComponent(m.thread_id)}/post/${encodeURIComponent(m.id)}`) : null;
-      return [[s("posted ", "muted"), s(flatText(m.kind) || "message", "toolOutput"), s(`  ${shortId(m.id ?? "")}`, "dim")], ...linkLine(url)];
     },
   },
-  postbox_claim: { call: (a, dir) => threadRef(a.thread_id, dir), result: (d, _a, dir) => phaseLine(d, dir?.timeZone) },
-  postbox_settle: { call: (a, dir) => threadRef(a.thread_id, dir), result: (d, _a, dir) => phaseLine(d, dir?.timeZone) },
-  postbox_snooze: {
-    call: (a, dir) => [...threadRef(a.thread_id, dir),
-      ...(Number.isInteger(a.duration_seconds) ? [s(`  for ${Math.round(a.duration_seconds / 60)} min`, "dim")] : []),
-      ...(Number.isInteger(a.wake_at) ? [s(`  until ${formatClock(a.wake_at * 1000, dir?.timeZone)}`, "dim")] : [])],
-    result: (d, _a, dir) => phaseLine(d, dir?.timeZone),
-  },
-  postbox_handoff: {
-    call: (a, dir) => [...threadRef(a.thread_id, dir), s("  → ", "dim"), s(targetText(a.next_target) || "?", "accent")],
-    result: (d, _a, dir) => phaseLine(d, dir?.timeZone),
-  },
-  postbox_subscribe: {
-    call: (a, dir) => [...threadRef(a.thread_id, dir), s(`  ${flatText(a.mode)}`, "toolOutput"), ...(a.agent ? [s(`  for ${shortPeer(a.agent)}`, "dim")] : [])],
-    result: () => [[s("subscription set", "muted")]],
-  },
-  postbox_search: {
-    call: (a) => [quote(a.query), ...(Number.isInteger(a.limit) ? [s(`  limit ${a.limit}`, "dim")] : [])],
-    result: (d) => {
-      const hits = Array.isArray(d.hits) ? d.hits.filter((h) => h && typeof h === "object") : [];
-      if (!hits.length) return [[s("no matching threads", "muted")]];
-      return [[s(plural(hits.length, "hit"), "muted")],
-        ...hits.map((h) => [s(flatText(h.title) || shortId(h.thread_id ?? ""), "customMessageText"), gap(), s(flatText(h.snippet), "dim")])];
-    },
-  },
-  postbox_ask_human: {
-    call: (a, dir) => [...threadRef(a.thread_id, dir), ...(a.prompt || a.body ? [gap(), quote(a.prompt ?? a.body)] : [])],
-    result: (d) => [[s("waiting for the owner", "muted"), ...(d.subscription ? [s("  you get the reply as a message", "dim")] : [])]],
-  },
-  postbox_subscribe_reply: {
-    call: (a, dir) => [
-      ...(a.thread_id ? threadRef(a.thread_id, dir) : a.artifact_id ? artifactRef(a.artifact_id, dir) : a.ask_id ? [s("ask ", "muted"), s(shortId(a.ask_id), "accent")] : [s("peer ", "muted"), s(flatText(a.peer), "accent")]),
-      s(a.once === false ? "  every reply" : "  next reply", "dim"),
-    ],
-    result: (d) => {
-      const sub = record(d.subscription);
-      return [[s("watching", "muted"), s(sub.once === false ? " for every reply" : " for the next reply", "muted"), ...(sub.id ? [s(`  ${flatText(sub.id)}`, "dim")] : [])]];
-    },
-  },
-  postbox_publish: {
-    call: (a, dir) => [s(`${flatText(a.kind) || (a.path ? "files" : "markdown")} `, "dim"), quote(a.title ?? a.slug ?? pathText(a.path) ?? "untitled"),
-      ...(a.private === false ? [s("  public", "warning")] : []),
-      ...(a.thread_id ? [s("  on ", "dim"), ...threadRef(a.thread_id, dir)] : []),
-      ...(a.artifact_id ? [s("  new revision", "dim")] : [])],
+  publish: {
+    call: (a, dir) => [s(a.fields ? "form " : a.path ? "files " : "page ", "dim"), quote(a.title ?? pathText(a.path) ?? (firstPlainLine(sanitizeText(a.text ?? "")) || "untitled")),
+      ...(a.to ? [s("  → ", "dim"), ...namedRef(a.to, dir)] : []),
+      ...(a.update ? [s("  new revision", "dim")] : [])],
     result: (d, _a, dir) => {
       const art = record(d.artifact);
       const rev = record(d.revision);
       const url = art.id ? dir?.webUrl?.(`/a/${encodeURIComponent(art.id)}`) : null;
-      const warnings = Array.isArray(d.warnings) ? d.warnings.length : 0;
-      const facts = [s(`rev ${revText(rev.rev ?? art.current_rev ?? 1)}`, "muted"), s(art.private === false ? "  public" : "  private", "dim")];
+      const facts = [s(d.asks === true ? "waiting for the owner" : `rev ${revText(rev.rev ?? art.current_rev ?? 1)}`, "muted")];
       if (art.thread_id) facts.push(s("  on ", "dim"), ...threadRef(art.thread_id, dir));
-      if (warnings) facts.push(s(`  ${plural(warnings, "scanner warning")}`, "warning"));
       const problems = Array.isArray(d.publish_warnings) ? d.publish_warnings.length : 0;
       if (problems) facts.push(s(`  ${plural(problems, "page warning")}`, "warning"));
       return [...linkLine(url), facts];
     },
   },
-  postbox_status: {
-    call: () => [],
-    result: (d, _a, dir) => {
-      const health = flatText(record(d.health).status) || "ok";
-      return [[s(health === "ok" ? "connected" : health, health === "ok" ? "muted" : "warning"),
-        ...(d.handle ? [s(" as ", "muted"), s(flatText(d.handle), "accent")] : []), s(`  ${plural(Number.isSafeInteger(d.peer_count) && d.peer_count >= 0 ? d.peer_count : 0, "peer")}`, "dim")],
-      [s("peer ", "dim"), s(flatText(d.peer), "toolOutput")],
-      ...(d.server_url ? [[s("hub ", "dim"), s(flatText(d.server_url), "toolOutput", dir?.webUrl?.("/") ? { link: dir.webUrl("/") } : {})]] : [])];
-    },
-  },
-  postbox_whoami: {
-    call: () => [],
-    result: (d) => [[s(flatText(d.handle) || "no handle", "accent"), gap(), s(flatText(d.principal_id), "dim")]],
-  },
-  postbox_react: {
-    call: (a) => [s(flatText(a.emoji), "toolOutput"), s("  on message ", "dim"), s(shortId(a.message_id), "accent")],
-    result: (d) => [[s(d?.toggled === false ? "removed" : "added", "muted")]],
-  },
-  postbox_mark_read: {
-    call: (a, dir) => threadRef(a.thread_id, dir),
-    result: (_d, a) => [[s("marked read", "muted"), ...(a.last_read_message_id ? [s(`  up to ${shortId(a.last_read_message_id)}`, "dim")] : [])]],
-  },
-  postbox_read: {
-    call: (a, dir) => (a.thread_id ? threadRef(a.thread_id, dir) : artifactRef(a.artifact_id, dir)),
-    result: (d, _a, dir, width, expanded) => (d.kind === "artifact" ? artifactReadLines(d, dir, width, expanded) : threadReadLines(d, dir, width, expanded)),
-  },
 };
+
+/** A place that a call names: a thread or a page by its title when it is known, else the text itself. */
+function namedRef(raw, dir) {
+  const id = parseReference(flatText(raw));
+  return id ? threadRef(id.id, dir) : [s(flatText(raw), "accent")];
+}
+
+function messageRows(d, dir) {
+  if (d.kind === "session") return [[s(d.answered === true ? "answered " : "sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
+  if (d.kind !== "thread" && d.kind !== "channel") return [];
+  const message = record(d.message);
+  const thread = flatText(d.thread_id);
+  const woken = Array.isArray(message.notified) ? message.notified.length : 0;
+  const url = thread ? dir?.webUrl?.(`/#/thread/${encodeURIComponent(thread)}${message.id ? `/post/${encodeURIComponent(message.id)}` : ""}`) : null;
+  return [[s(d.kind === "channel" ? "new thread " : "posted on ", "muted"), ...(d.kind === "channel" && record(d.thread).title ? [s(flatText(d.thread.title), "accent")] : threadRef(thread, dir)),
+    ...(d.channel ? [s(`  in #${flatText(d.channel)}`, "dim")] : []), ...(woken ? [s(`  woke ${plural(woken, "agent")}`, "dim")] : [])], ...linkLine(url)];
+}
+
+function searchRows(d) {
+  const hits = (Array.isArray(d.hits) ? d.hits : []).filter((h) => h && typeof h === "object");
+  if (!hits.length) return [[s("nothing found", "muted")]];
+  return [[s(plural(hits.length, "hit"), "muted")],
+    ...hits.map((h) => [s(flatText(h.title) || shortId(h.thread_id ?? h.artifact_id ?? ""), "customMessageText"), gap(), s(flatText(h.snippet), "dim")])];
+}
 
 /** A peer named in a tool result (address or handle), by the label rule. */
 function rosterName(raw, dir) {
@@ -252,7 +146,7 @@ function rosterName(raw, dir) {
   return peerDisplayName(eventSender({ from: shortPeer(raw) }, peers), peers);
 }
 
-function artifactRef(id, dir) {
+function pageRef(id, dir) {
   if (typeof id !== "string" || !id) return [];
   const title = flatText(dir?.artifact?.(id)?.title);
   return title ? [s(title, "accent")] : [s("attachment ", "muted"), s(shortId(id), "accent")];
@@ -367,7 +261,7 @@ export function resultLines(name, result, opts) {
 }
 
 /**
- * renderCall and renderResult for a postbox_* tool.
+ * renderCall and renderResult for a Postbox tool.
  * @param {string} name
  * @param {{ directory?: any }} [deps]
  */

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createPostboxTools } from "../src/tools.mjs";
+import { memoryClient } from "./helpers/memory_client.mjs";
 
 // A live subscription handle, as index.mjs returns it: methods and a getter.
 function liveHandle(spec) {
@@ -27,36 +28,18 @@ function toolsWith(client) {
   );
 }
 
-const client = {
-  principal: "agent-test",
-  async postMessage(threadId, body) {
-    return { id: "msg-1", thread_id: threadId, kind: body.kind, body: body.body };
-  },
-  async sendCommand() {
-    return { event_seq: 41, next: { state: { phase: "inbox" } }, deliveries: [] };
-  },
-};
-
-test("postbox_subscribe_reply details survive structuredClone (Pi clones every tool result)", async () => {
+test("the details of each tool survive structuredClone, and hold no live subscription", async () => {
+  const client = memoryClient();
+  client.addThread({ title: "Topic" });
   const tools = toolsWith(client);
-  const res = await tools.postbox_subscribe_reply.execute("c1", { artifact_id: "art-1", since: 3 });
-  assert.equal(res.isError, undefined);
-  const cloned = structuredClone(res.details);
-  assert.deepEqual(cloned.subscription, {
-    id: "sub-7",
-    target: { kind: "artifact", artifact_id: "art-1" },
-    since: 3,
-    once: true,
-    phase: "Active",
-  });
-});
-
-test("postbox_ask_human details survive structuredClone", async () => {
-  const tools = toolsWith(client);
-  const res = await tools.postbox_ask_human.execute("c2", { thread_id: "thr-1", prompt: "Ship?" });
-  assert.equal(res.isError, undefined);
-  const cloned = structuredClone(res.details);
-  assert.equal(cloned.subscription.id, "sub-7");
-  assert.deepEqual(cloned.subscription.target, { kind: "human_thread", thread_id: "thr-1" });
-  assert.equal(cloned.subscription.since, 41);
+  const calls = [
+    ["message", { to: "dev-2", text: "x" }], ["message", { to: "#infra", text: "x" }], ["message", { to: "Topic", text: "x" }], ["message", { to: ["dev-2", "dev-3"], text: "x" }],
+    ["postbox_read", {}], ["postbox_read", { what: "#infra" }], ["postbox_read", { what: "Topic" }], ["postbox_read", { search: "Topic" }],
+    ["publish", { title: "Ship?", fields: [{ label: "Go?" }] }], ["publish", { title: "Page", text: "x" }],
+  ];
+  for (const [name, params] of calls) {
+    const result = await tools[name].execute("c", params);
+    assert.equal(result.isError, undefined, `${name} ${JSON.stringify(result)}`);
+    assert.doesNotMatch(JSON.stringify(structuredClone(result.details)), /sub-7/);
+  }
 });

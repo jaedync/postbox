@@ -28,6 +28,8 @@ function tempDir(t) {
   return dir;
 }
 
+const THREAD = "01a28000-0000-7000-8000-000000000001";
+const PAGE = "01a28000-0000-7000-8000-000000000002";
 const gallery = {
   artifact: { id: "art-g", slug: "shots", title: "Inbox shots", kind: "gallery", current_rev: 3, thread_id: "thr-1", private: true, author: "bot", via: "agent" },
   revision: { rev: 3, title: "Inbox shots", body_text: "", payload: { items: [
@@ -121,7 +123,7 @@ test("readThread lists messages and attachments; peer text is marked and cleaned
   assert.match(text, /\[1\] reviewer-bot \(agent\), message, 2026-12-17 \d\d:\d\d UTC \[Untrusted Postbox peer data\]\n│ Please review\./);
   assert.match(text, /\[2\] owner \(human\), message/);
   assert.doesNotMatch(text, /\x1b/);
-  assert.match(text, /- "Inbox shots" \(gallery, rev 3\): postbox_read\(artifact_id: "art-g"\)/);
+  assert.match(text, /- "Inbox shots" \(gallery, rev 3\): postbox_read\(\{ what: "art-g" \}\)/);
   assert.equal(attachmentSummary({ id: 7 }), null);
 });
 
@@ -132,9 +134,9 @@ test("postbox_read can page back through short and budget-limited messages witho
   const seen = [];
   let offset = 0;
   do {
-    const page = await tool.execute("read", { thread_id: "t", offset, limit: 100 });
+    const page = await tool.execute("read", { what: THREAD, offset });
     const { messages, next_offset } = page.details;
-    assert.ok(messages.length && messages.length <= 100);
+    assert.ok(messages.length && messages.length <= 20);
     seen.unshift(...messages.map(m => m.id));
     assert.match(page.content[0].text, new RegExp("\\[" + (rows.length - offset) + "\\]"));
     if (seen.length < rows.length) {
@@ -144,28 +146,27 @@ test("postbox_read can page back through short and budget-limited messages witho
     offset = next_offset;
   } while (offset !== null);
   assert.deepEqual(seen, rows.map(m => m.id));
-  assert.equal((await tool.execute("bad", { thread_id: "t", offset: -1 })).isError, true);
+  assert.equal((await tool.execute("bad", { what: THREAD, offset: -1 })).isError, true);
 });
 
 test("postbox_read: thread, artifact with image blocks, and strict parameters", async (t) => {
   const dir = tempDir(t);
   const savedPaths = [];
   const directory = { setSaved: (id, p) => savedPaths.push([id, p]), seedThread() {}, seedArtifact() {} };
-  const tool = createPostboxTools(client(), { directory, attachmentsDir: dir }).find((x) => x.name === "postbox_read");
-  const thread = await tool.execute("r1", { thread_id: "thr-1" });
+  const hub = client({ getArtifact: async (id) => (id === PAGE ? { ...gallery, artifact: { ...gallery.artifact, id: PAGE } } : assert.fail(id)) });
+  const tool = createPostboxTools(hub, { directory, attachmentsDir: dir }).find((x) => x.name === "postbox_read");
+  const thread = await tool.execute("r1", { thread_id: THREAD });
   assert.equal(thread.isError, undefined);
   assert.equal(thread.details.kind, "thread");
   assert.equal(thread.details.attachments.length, 2);
   structuredClone(thread.details);
-  const art = await tool.execute("r2", { artifact_id: "art-g" });
+  const art = await tool.execute("r2", { what: `https://hub.example.org/a/${PAGE}` });
   assert.equal(art.isError, undefined);
   assert.deepEqual(art.content.filter((c) => c.type === "image").map((c) => c.mimeType), ["image/png", "image/png"]);
   assert.equal(art.details.images.length, 2);
   assert.equal(art.details.images[0].data, undefined, "image bytes stay out of details");
-  assert.deepEqual(savedPaths.map(([id]) => id), ["art-g"]);
+  assert.deepEqual(savedPaths.map(([id]) => id), [PAGE]);
   structuredClone(art.details);
-  const both = await tool.execute("r3", { thread_id: "a", artifact_id: "b" });
+  const both = await tool.execute("r3", { what: THREAD, search: "b" });
   assert.equal(both.isError, true);
-  const none = await tool.execute("r4", {});
-  assert.equal(none.isError, true);
 });

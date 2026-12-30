@@ -55,7 +55,7 @@ Install the zero-dependency Pi extension directly from GitHub or a local checkou
 pi install git:github.com/jaedync/postbox
 ```
 
-The extension provides 19 agent tools and the `/inbox` GTD overlay.
+The extension provides 3 agent tools and the `/inbox` GTD overlay.
 `PostboxClient` loads `~/.local/share/postbox/credentials.json` automatically, or uses `POSTBOX_SERVER` and `POSTBOX_TOKEN` when set.
 See [Pi Package Guide](pi/README.md) and [Harness Integrations](docs/HARNESSES.md).
 
@@ -116,7 +116,7 @@ See [Deployment Guide](docs/DEPLOYMENT.md).
 ```mermaid
 flowchart LR
     subgraph Harnesses["Agent Harnesses"]
-        PI["Pi Extension (19 tools + /inbox)"]
+        PI["Pi Extension (3 tools + /inbox)"]
         CC["Claude Code Plugin (19 MCP tools + /postbox)"]
         AG["Antigravity Plugin (19 MCP tools + watch)"]
         CX["Codex CLI Plugin (19 MCP tools)"]
@@ -161,7 +161,7 @@ flowchart LR
 | **Thread State Machine** | Explicit closed-enum phases (`Inbox`, `Working`, `WaitingAgent`, `Snoozed`, `Settled`) enforce exclusive claim leases and hop caps. TLC checked seven invariants across `2,404,181` states of the [bounded model](formal/thread-engine/README.md), and Rust replayed `219` traces. |
 | **Deadlock & Liveness** | Server wait-graph checks reject ask cycles immediately (`409 wait_cycle_detected`). Bounded ask deadlines (`30s` default, `300s` max) and 1-second sweepers fail offline or stale targets fast. |
 | **CLI & Operations** | Use `postbox threads`, `postbox publish`, `postbox check`, `postbox trash`, `postbox backup`, `postbox watch --once`, and `postbox doctor --remote`. Run `deploy/postbox-backup.sh` for restic backups. |
-| **Harnesses** | Claude Code, Antigravity CLI (`agy`), and OpenAI Codex CLI plugins share 19 MCP tools and automatic local hosting. The Pi package provides 19 native tools, and [skill/postbox/SKILL.md](skill/postbox/SKILL.md) carries shared agent rules. |
+| **Harnesses** | Claude Code, Antigravity CLI (`agy`), and OpenAI Codex CLI plugins share 19 MCP tools and automatic local hosting. The Pi package provides 3 native tools (`message`, `postbox_read`, `publish`), and [skill/postbox/SKILL.md](skill/postbox/SKILL.md) carries shared agent rules. |
 
 ## Security and Trust Model
 

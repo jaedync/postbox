@@ -9,7 +9,7 @@ import path from "node:path";
 
 import { PostboxClient } from "../src/client.mjs";
 import { draftPaths, publishPaths, references } from "../src/publish_files.mjs";
-import { createPostboxTools, validateToolParams } from "../src/tools.mjs";
+import { createPostboxTools } from "../src/tools.mjs";
 
 function folder(t, files) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "postbox-publish-")));
@@ -82,14 +82,6 @@ test("folders, lists and single files select their kind and title", async (t) =>
   await assert.rejects(draft("zero"), /is empty/);
   await assert.rejects(draft("none"), /cannot read .*none: ENOENT/);
   await assert.rejects(draft("w", { kind: "diff" }), /takes one file/);
-});
-
-test("the tool accepts a path without a title and refuses a path with content", () => {
-  const check = (params) => validateToolParams("postbox_publish", params);
-  assert.deepEqual(check({ path: "a.png" }).paths, ["a.png"]);
-  assert.equal(check({ path: ["a", "b"] }).kind, undefined);
-  assert.throws(() => check({ path: "a", content: "x" }), /not both/);
-  for (const path of ["", [], [1]]) assert.throws(() => check({ path }), /"path"/);
 });
 
 /** Hub that stores parts in memory. It cuts each third connection and loses each third answer. */
@@ -203,15 +195,15 @@ test("the tool and the CLI publish the same artifact on a real hub", async (t) =
   const env = { ...baseEnv, POSTBOX_SERVER: `http://${addr}` };
   const cli = (...args) => execFileSync(bin, ["--data-dir", data, ...args], { cwd: dir, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
-  const tool = createPostboxTools(client).find((item) => item.name === "postbox_publish");
+  const tool = createPostboxTools(client).find((item) => item.name === "publish");
   const made = await tool.execute("1", { path: "site/page.html" }, undefined, undefined, { cwd: dir });
   assert.equal(made.isError, undefined, made.content[0].text);
   const id = made.details.artifact.id;
-  assert.match(made.content[0].text, new RegExp(`^Published html artifact ${id} \\(rev 1\\): http://${addr}/a/${id}\nwarning: page.html:2: gone.png does not exist\n`));
+  assert.match(made.content[0].text, new RegExp(`^Published ".*": http://${addr}/a/${id}\nwarning: page.html:2: gone.png does not exist\n?`));
   const facts = ({ artifact, view }) => [artifact.kind, artifact.title, view.entry, view.files.map((f) => [f.path, f.sha256, f.mime])];
   env.POSTBOX_TOKEN = token;
   assert.deepEqual(facts(JSON.parse(cli("publish", "site/page.html", "--json"))), facts(made.details));
-  const both = await tool.execute("2", { path: "site", artifact_id: id }, undefined, undefined, { cwd: dir });
+  const both = await tool.execute("2", { path: "site", update: id }, undefined, undefined, { cwd: dir });
   assert.deepEqual([both.details.artifact.id, both.details.artifact.current_rev], [id, 2]);
   assert.deepEqual(facts(JSON.parse(cli("publish", "site", "--json"))), facts(both.details));
 });

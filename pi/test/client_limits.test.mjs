@@ -4,7 +4,6 @@ import http from "node:http";
 import test from "node:test";
 import { PostboxClient } from "../src/client.mjs";
 import { readReplayPage } from "../src/replay.mjs";
-import { validateToolParams } from "../src/tools.mjs";
 
 async function scriptedWait(t, page) {
   let now = 0;
@@ -80,12 +79,6 @@ test("Pi carries the highest verified sequence until a reset, under mixed slice 
 test("Pi rejects malformed timeouts instead of looping", async t => {
   const { client } = await scriptedWait(t, () => ({ timeout: true, last_seq: -1 }));
   await assert.rejects(client.waitForReply({ threadId: "t", timeoutMs: 10 }), /invalid/i);
-});
-
-test("Pi asks allow long deadlines but reject unsafe integers", () => {
-  const args = { to: "worker", text: "Ready?", timeout_ms: 900_000 };
-  assert.equal(validateToolParams("postbox_ask", args).timeout_ms, args.timeout_ms);
-  assert.throws(() => validateToolParams("postbox_ask", { ...args, timeout_ms: 2 ** 53 }));
 });
 
 test("replay gives each request 15 seconds", async t => {

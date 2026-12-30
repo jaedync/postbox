@@ -30,7 +30,9 @@ import { POST_EVENT, createEventPosts } from "./event_posts.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
-import { createPostboxTools } from "./tools.mjs";
+import { createMailbox } from "./mailbox.mjs";
+import { shareMessageTool } from "./message_route.mjs";
+import { createMessageTool, createPostboxTools, createRetiredTools } from "./tools.mjs";
 
 export {
   DEFAULT_BACKOFF,
@@ -165,12 +167,12 @@ export function formatReplySummary(ev) {
       return [header, ...lines].join("\n");
     }
     case "thread_state_changed":
-      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
+      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]. Read it: postbox_read({ what: ${jsonLine(thread)} })`;
     case "thread_reply": {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
       const names = notifiedPeers(ev).map((peer) => label(shortPeerName(peer).split("@")[0]));
       const shared = names.length > 1
-        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, call postbox_claim first: the agent that gets the thread does the work. If nobody can claim it, ${names[0]} does the work.`
+        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, first say on the thread that you take it, with message({ to: ${jsonLine(thread)}, text }): the agent that gets the thread does the work. If nobody gets it, ${names[0]} does the work.`
         : "";
       return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + shared;
     }
@@ -200,7 +202,8 @@ export function formatReplySummary(ev) {
       meta.push(`#${seq}`);
       const firstLine = `${prefix}Message from ${sender}: ${jsonLine(text)} [${meta.join(", ")}]`;
       if (ask) {
-        return `${firstLine}\nReply with postbox_reply(ask_id: ${jsonLine(ask)})`;
+        const name = label(nonEmptyString(ev.from_handle) ?? shortPeerName(ev.from));
+        return `${firstLine}\n${name} waits for the answer: message({ to: ${jsonLine(name)}, text })`;
       }
       return firstLine;
     }
@@ -1370,6 +1373,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (!persist("pending", { key, seq, id: randomUUID(), event: ev, ...(forum && { forumAt: nowMs() }) })) return;
     const wake = ledger.pending.get(seq);
     if (!wake) return;
+    mailbox.note(ev);
     if (wake.forum) {
       retainTopic(wake);
       flushForum();
@@ -1508,8 +1512,11 @@ export default function registerPostboxExtension(pi, options = {}) {
     };
   };
 
-  for (const tool of createPostboxTools(client, { subscribeReply, directory })) {
-    pi.registerTool(tool);
+  const toolOptions = { subscribeReply, directory, listening: () => sessionStarted };
+  const mailbox = createMailbox(client, toolOptions);
+  const messageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name }), mailbox);
+  for (const tool of [...createPostboxTools(client, { ...toolOptions, mailbox }), ...createRetiredTools()]) {
+    if (tool.name !== "message") pi.registerTool(tool);
   }
   if (typeof pi.registerMessageRenderer === "function") {
     pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory, markdown: options.markdown ?? null }));
@@ -1523,6 +1530,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    messageTool.register(ctx);
     const live = ctx?.mode !== "print" && ctx?.mode !== "json";
     if (!live) return;
     closed = false;
@@ -1550,6 +1558,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         reportError(err);
       }
     }
+    mailbox.restore(allLedgerWakes(ledger).map((wake) => wake.event));
     const { cursor, release } = ledger;
     // An explicit name needs no hold: the next start gets the same name.
     const automatic = client.hasExplicitPeer === false && typeof client.setPeer === "function";
@@ -1804,6 +1813,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   pi.on("session_shutdown", async () => {
     const wasStarted = sessionStarted;
     stopEventPosts?.();
+    messageTool.stop();
     closed = true;
     sessionStarted = false;
     lastCtx = null;

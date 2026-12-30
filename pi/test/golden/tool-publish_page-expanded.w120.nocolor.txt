@@ -1,0 +1,3 @@
+publish  files “report.html”  new revision
+https://postbox.example.org/a/01a281ea-6a00-7111-9000-2cacbabd0001
+rev 2  1 page warning

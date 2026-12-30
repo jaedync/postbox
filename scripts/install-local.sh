@@ -60,7 +60,7 @@ cat <<EOF
 
 Next steps to enable Postbox in your agent harness:
 
-1. Pi package (zero-config client, 19 tools, and /inbox TUI):
+1. Pi package (zero-config client, 3 tools, and /inbox TUI):
    pi install "${REPO_ROOT}/pi"
 
 2. Claude Code plugin (MCP server with automatic local hosting, /postbox command, and hooks):

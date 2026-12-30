@@ -66,11 +66,3 @@ test("the directory reads the peer list once and again after PEERS_MS", async ()
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(calls, 2);
 });
-
-test("the peers list keeps two clashing long labels apart by handle", () => {
-  const label = "export-audit-review-for-the-parser-x";
-  const peers = [{ address: "a@h", handle: "dev-1", label, status: "online" }, { address: "b@h", handle: "dev-2", label, status: "idle" }];
-  const rows = resultLines("postbox_peers", { details: { peers } }, { width: 120, paint: plainPaint, expanded: false });
-  assert.match(rows[1], /^export-audit-review-for-the… · dev-1 /);
-  assert.match(rows[2], /^export-audit-review-for-the… · dev-2 /);
-});

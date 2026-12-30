@@ -1,2 +1,0 @@
-postbox_snooze  Review the parser change  for 60 min
-thread is now snoozed  until 05:00

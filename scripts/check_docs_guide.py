@@ -524,7 +524,7 @@ def extract_pi_tools(repo: Repo) -> list[str]:
     src = "pi/src/tools.mjs"
     if src not in repo.files:
         return []
-    return re.findall(r'\bname:\s*"(postbox_[a-z0-9_]+)"', repo.read(src))
+    return re.findall(r'^const [A-Z]+_TOOL = \{\n\s*name: "([a-z0-9_]+)"', repo.read(src), re.M)
 
 
 def extract_api_routes(repo: Repo) -> set[tuple[str, str]]:

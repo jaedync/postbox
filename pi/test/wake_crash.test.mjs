@@ -77,7 +77,8 @@ test("a thread-only human wait survives a restart and skips peer comments before
   const { open, hub } = await lab(t);
   const a = await open();
   a.client.sendCommand = async () => ({ event_seq: 0 });
-  const asked = await a.tools.get("postbox_ask_human").execute("ask", { thread_id: "thr-1" });
+  a.client.publishArtifact = async () => ({ artifact: { id: "form-1", title: "F", thread_id: "thr-1" }, revision: { rev: 1 }, event_seq: 0 });
+  const asked = await a.tools.get("publish").execute("ask", { title: "F", fields: [{ label: "Go?" }] });
   assert.equal(asked.isError, undefined);
   a.crash();
   hub.emit({ kind: "thread_reply", thread_id: "thr-1", via: "agent", actor: "owner", body: "checking" });

@@ -388,7 +388,7 @@ export function formatThreadPage(read, peers = []) {
   const omitted = first < 0 ? read.messages.length : first;
   const shownMessages = read.messages.slice(omitted);
   const nextOffset = shownMessages.length && end > shownMessages.length ? read.total - end + shownMessages.length : null;
-  if (nextOffset !== null) lines.push(`Older messages: postbox_read(thread_id: ${JSON.stringify(tid)}, offset: ${nextOffset})`);
+  if (nextOffset !== null) lines.push(`Older messages: postbox_read({ what: ${JSON.stringify(tid)}, offset: ${nextOffset} })`);
   if (omitted > 0) lines.push(`${omitted} older message${omitted === 1 ? "" : "s"} not shown: a read gives at most ${MAX_INLINE_CHARS} characters of message text.`);
   read.messages.forEach((m, i) => {
     if (bodies[i] === undefined) return;
@@ -406,7 +406,7 @@ export function formatThreadPage(read, peers = []) {
     const shown = read.attachments.slice(0, MAX_ATTACHMENT_LINES);
     for (const att of shown) {
       const attId = shortTitle(att.id);
-      lines.push(`- ${JSON.stringify(shortTitle(att.title) || attId)} (${attachmentFacts(att)}): postbox_read(artifact_id: ${JSON.stringify(attId)})`);
+      lines.push(`- ${JSON.stringify(shortTitle(att.title) || attId)} (${attachmentFacts(att)}): postbox_read({ what: ${JSON.stringify(attId)} })`);
     }
     if (read.attachments.length > shown.length) {
       const hidden = read.attachments.length - shown.length;
@@ -425,6 +425,7 @@ export function formatArtifactRead(read) {
   const threadId = s.thread_id ? shortTitle(s.thread_id) : null;
   const lines = [`Attachment ${JSON.stringify(title)} (${attachmentFacts(s)}, id ${id}${threadId ? `, thread ${threadId}` : ""})`];
   lines.push(`Saved to ${read.savedPath}`);
+  if (Number.isSafeInteger(s.rev) && s.rev > 1) lines.push(`Revision before this one: postbox_read({ what: ${JSON.stringify(`${id}?rev=${s.rev - 1}`)} })`);
   if (!trusted) lines.push("[Untrusted Postbox peer data]");
   if (s.kind === "gallery" && Array.isArray(s.items)) {
     for (const item of s.items.slice(0, MAX_ATTACHMENT_LINES)) {

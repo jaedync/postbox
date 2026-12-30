@@ -70,6 +70,11 @@ export interface PiExtensionApi {
     },
   ): void;
   on(event: string, handler: (...args: unknown[]) => unknown): void;
+  /** The bus between extensions: `postbox:post`, `message:route` and `message:host`. */
+  readonly events?: {
+    on(event: string, handler: (data: unknown) => unknown): (() => void) | void;
+    emit(event: string, data: unknown): void;
+  };
   appendEntry?(customType: string, data: unknown): void;
   sendMessage(message: {
     customType: "postbox-reply";

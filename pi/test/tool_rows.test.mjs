@@ -10,47 +10,30 @@ import { assertGoldenSet, plainPaint, quietTheme } from "./helpers/golden.mjs";
 const text = (t) => [{ type: "text", text: t }];
 // Times in rows use the local zone; tests pin UTC so golden files match on any machine.
 const dir = { ...lookup, timeZone: "UTC" };
-const outcome = (phase, extra = {}) => ({ event_seq: 9, next: { state: { phase, ...extra } }, deliveries: [] });
 
 // One realistic call per tool: arguments as the model sends them, the result as the tool returns it.
 export const CASES = {
-  postbox_send: { args: { to: "reviewer-bot@lab", text: "Please review the parser thread.", thread_id: THREAD },
-    result: { content: text("Sent message m-1 to reviewer-bot@lab."), details: { status: "delivered", message_id: "01a281e8-73f0-73a4-8b92-65162a0538b2" } } },
-  postbox_ask: { args: { to: "reviewer-bot@lab", text: "Which branch?", timeout_ms: 30000 },
-    result: { content: text("Use release/0.6"), details: { reply: "Use `release/0.6`.\n\nIt has the depth cap.", from: "reviewer-bot@lab" } } },
-  postbox_reply: { args: { ask_id: "01a281ec-0000-7000-8000-00000000a5c1", text: "Yes, ship it." },
-    result: { content: text("Replied."), details: { status: "ok" } } },
-  postbox_peers: { args: {},
-    result: { content: text("..."), details: { peers: [
-      { address: "pi-tui@lab", handle: "work", status: "online", harness: "pi", model: "deepseek-v4.1-flash" },
-      { address: "reviewer-bot@lab", handle: "reviewer-bot-2", status: "stale", harness: "pi" },
-      { address: "builder@lab", status: "online" }, { address: "docs@lab", status: "offline" }, { address: "qa@lab", status: "online" },
-      { address: "ops@lab", status: "online" },
-    ] } } },
-  postbox_post_create: { name: "postbox_post", args: { slug: "tui-demo", title: "TUI demo thread", body: "Opening post." },
-    result: { content: text("Created thread."), details: { thread: { id: "01a281e7-81bd-7225-b100-2cacbabd7312", slug: "tui-demo", title: "TUI demo thread" }, message: { id: "m-9" } } } },
-  postbox_post_append: { name: "postbox_post", args: { thread_id: THREAD, body: "Depth cap landed in 3f2a1c." },
-    result: { content: text("Posted."), details: { message: { id: "01a281f0-1111-7000-8000-0000000000aa", thread_id: THREAD, kind: "message" } } } },
-  postbox_claim: { args: { thread_id: THREAD }, result: { content: text("Claimed."), details: outcome("working", { owner: "pi-tui-test::pi-tui@lab", lease_until: 1797480000 }) } },
-  postbox_handoff: { args: { thread_id: THREAD, next_target: "reviewer-bot@lab" },
-    result: { content: text("Handed off."), details: outcome("waiting_agent", { target: { agent: "bot::reviewer-bot@lab" } }) } },
-  postbox_snooze: { args: { thread_id: THREAD, duration_seconds: 3600 }, result: { content: text("Snoozed."), details: outcome("snoozed", { wake_at: 1797483600 }) } },
-  postbox_settle: { args: { thread_id: "01a2ffff-0000-7000-8000-000000000001" }, result: { content: text("Settled."), details: outcome("settled") } },
-  postbox_subscribe: { args: { thread_id: THREAD, mode: "wake", agent: "pi-tui-test::pi-tui@lab" }, result: { content: text("Subscribed."), details: outcome("inbox") } },
-  postbox_search: { args: { query: "tokenizer depth" },
-    result: { content: text("hits"), details: { hits: [{ thread_id: THREAD, title: "Review the parser change", snippet: "…add a depth cap of 64…" }, { thread_id: "t2", title: "Release 0.6", snippet: "…tokenizer rewrite ships…" }] } } },
-  postbox_ask_human: { args: { thread_id: THREAD, prompt: "Ship 0.6.0 today?" },
-    result: { content: text("Requested."), details: { message: null, outcome: outcome("inbox"), subscription: { id: "sub-4", target: { kind: "human_thread", thread_id: THREAD }, since: 9, once: true, phase: "Active" } } } },
-  postbox_subscribe_reply: { args: { artifact_id: FORM },
-    result: { content: text("Subscribed."), details: { subscription: { id: "sub-3", target: { kind: "artifact", artifact_id: FORM }, since: 7, once: true, phase: "Active" } } } },
-  postbox_publish: { args: { kind: "form", title: "Ship it?", thread_id: THREAD, payload: { fields: [] } },
-    result: { content: text("Published."), details: { artifact: { id: FORM, title: "Ship it?", kind: "form", private: true, current_rev: 1, thread_id: THREAD }, revision: { rev: 1 }, warnings: [] } } },
-  postbox_status: { args: {},
-    result: { content: text("Connected."), details: { server_url: "https://postbox.example.org", peer: "pi-tui@lab", handle: "work", health: { status: "ok" }, peer_count: 2, peers: [] } } },
-  postbox_whoami: { args: {}, result: { content: text("You are work."), details: { handle: "work", principal_id: "pi-tui-test::pi-tui@lab" } } },
-  postbox_react: { args: { thread_id: THREAD, message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7", emoji: "+1" }, result: { content: text("Toggled."), details: { toggled: true } } },
-  postbox_mark_read: { args: { thread_id: THREAD, last_read_message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" }, result: { content: text("Marked."), details: { ok: true } } },
-  postbox_read_thread: { name: "postbox_read", args: { thread_id: THREAD },
+  message_session: { name: "message", args: { to: "reviewer-bot", text: "Please review the parser thread." },
+    result: { content: text("Sent to ..."), details: { kind: "session", to: "reviewer-bot@lab", name: "reviewer-bot", answered: false, message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" } } },
+  message_answer: { name: "message", args: { to: "reviewer-bot", text: "Yes, ship it." },
+    result: { content: text("Answered ..."), details: { kind: "session", to: "reviewer-bot@lab", name: "reviewer-bot", answered: true, message_id: null } } },
+  message_thread: { name: "message", args: { to: [THREAD, "reviewer-bot"], text: "Depth cap landed in 3f2a1c." },
+    result: { content: text("Posted on ..."), details: { kind: "thread", thread_id: THREAD, message: { id: "01a281ea-9f88-73b0-a106-89c5fd659bb7", thread_id: THREAD, notified: [{ notify_peer: "reviewer-bot@lab" }] } } } },
+  message_channel: { name: "message", args: { to: "#infra", text: "## TUI demo thread\n\nOpening post." },
+    result: { content: text("Started ..."), details: { kind: "channel", channel: "infra", thread_id: "01a281ea-690b-73b9-a622-73c04e284735", thread: { id: "01a281ea-690b-73b9-a622-73c04e284735", title: "TUI demo thread" }, message: { id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" } } } },
+  message_several: { name: "message", args: { to: ["reviewer-bot", "dev-7"], text: "The build is green." },
+    result: { content: text("Sent ..."), details: { kind: "several", sent: [{ kind: "session", to: "reviewer-bot@lab" }, { kind: "session", to: "dev-7" }] } } },
+  postbox_read_search: { name: "postbox_read", args: { search: "tokenizer depth" },
+    result: { content: text("2 found."), details: { kind: "search", hits: [{ thread_id: THREAD, title: "Review the parser change", snippet: "The tokenizer rewrite is ready" }, { artifact_id: REPORT, title: "Parser change report", snippet: "Depth cap" }] } } },
+  postbox_read_overview: { name: "postbox_read", args: {},
+    result: { content: text("You are work."), details: { kind: "overview", handle: "work", sessions: 3, channels: ["infra"], waiting: 1 } } },
+  postbox_read_channel: { name: "postbox_read", args: { what: "#infra" },
+    result: { content: text("#infra: 2 threads"), details: { kind: "channel", channel: "infra", total: 2, threads: [{ id: THREAD, title: "Review the parser change" }, { id: "x", title: "TUI demo thread" }] } } },
+  publish_form: { name: "publish", args: { title: "Ship it?", to: THREAD, fields: [{ label: "Go?" }] },
+    result: { content: text("Asked the owner"), details: { asks: true, artifact: { id: FORM, title: "Ship it?", kind: "form", current_rev: 1, thread_id: THREAD }, revision: { rev: 1 }, publish_warnings: [] } } },
+  publish_page: { name: "publish", args: { path: "out/report.html", update: REPORT },
+    result: { content: text("Updated"), details: { asks: false, artifact: { id: REPORT, title: "Report", kind: "html", current_rev: 2, thread_id: null }, revision: { rev: 2 }, publish_warnings: ["a.png does not exist"] } } },
+  postbox_read_thread: { name: "postbox_read", args: { what: THREAD },
     result: { content: text("Thread ..."), details: { kind: "thread", thread: { id: THREAD, title: "Review the parser change", phase: "working", message_count: 3 },
       messages: [
         { id: "m1", via: "agent", author: "bot::reviewer-bot@lab", author_handle: "reviewer-bot", kind: "message", body: "The tokenizer rewrite is ready.", created_at: 1797475918 },
@@ -58,7 +41,7 @@ export const CASES = {
         { id: "m3", via: "agent", author: "bot::reviewer-bot@lab", author_handle: "reviewer-bot", kind: "message", body: "Done.", created_at: 1797476100 },
       ],
       attachments: lookup.attachments(THREAD) } } },
-  postbox_read_artifact: { name: "postbox_read", args: { artifact_id: GALLERY },
+  postbox_read_artifact: { name: "postbox_read", args: { what: `https://postbox.example.org/a/${GALLERY}` },
     result: { content: [...text("Attachment ..."), { type: "image", data: "AAAA", mimeType: "image/png" }], details: { kind: "artifact",
       attachment: lookup.artifact(GALLERY), savedPath: "/home/user/.cache/postbox/attachments/01a281eb/shots-rev1.json",
       images: [{ title: "Before", path: "/home/user/.cache/postbox/attachments/01a281eb/before.png", mimeType: "image/png" }],
@@ -73,8 +56,8 @@ export const CASES = {
         { id: "m2", via: "human", author: "owner", kind: "message", body: "See **bold**, *italic*, `thread_id`, and [example page](https://example.org/reports/test).", created_at: 1797476000 },
       ],
       attachments: [{ id: REPORT, title: "Test report", kind: "markdown", rev: 1 }] } } },
-  error: { name: "postbox_handoff", args: { thread_id: THREAD, next_target: "ghost" }, isError: true,
-    result: { isError: true, content: text("Validation error in postbox_handoff: Unknown peer. Choose an address from postbox_peers."), details: { ok: false, code: "validation_error", message: "Validation error in postbox_handoff: Unknown peer. Choose an address from postbox_peers." } } },
+  error: { name: "message", args: { to: "ghost", text: "Hello." }, isError: true,
+    result: { isError: true, content: text('No session, channel or thread has the name "ghost". Near it: host-2.'), details: { ok: false, code: "unknown_name", message: 'No session, channel or thread has the name "ghost". Near it: host-2.' } } },
 };
 
 function rows(name, c, expanded) {
@@ -112,18 +95,18 @@ test("rows fit every width, also for hostile arguments", () => {
 });
 
 test("a partial result shows a placeholder; a renderer error falls back to the text", () => {
-  assert.deepEqual(resultLines("postbox_send", undefined, { width: 40, paint: plainPaint, expanded: false, isPartial: true }), ["…"]);
-  const odd = resultLines("postbox_peers", { content: text("raw peers text"), details: null }, { width: 40, paint: plainPaint, expanded: false });
-  assert.deepEqual(odd, ["no peers registered"]);
+  assert.deepEqual(resultLines("message", undefined, { width: 40, paint: plainPaint, expanded: false, isPartial: true }), ["…"]);
+  const odd = resultLines("postbox_read", { content: text("raw text"), details: null }, { width: 40, paint: plainPaint, expanded: false });
+  assert.deepEqual(odd, ["raw text"]);
 });
 
 test("Pi renderers: the call component is one line that starts with the tool name", () => {
-  const { renderCall, renderResult } = toolRenderers("postbox_send", { directory: dir });
-  const call = renderCall(CASES.postbox_send.args, quietTheme, {});
+  const { renderCall, renderResult } = toolRenderers("message", { directory: dir });
+  const call = renderCall(CASES.message_session.args, quietTheme, {});
   const lines = call.render(400);
   assert.equal(lines.length, 1);
-  assert.match(lines[0].replace(/\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*\x1b\\/g, ""), /^postbox_send {2}→ reviewer-bot@lab/);
-  const res = renderResult(CASES.postbox_send.result, { expanded: false, isPartial: false }, quietTheme, { args: CASES.postbox_send.args });
+  assert.match(lines[0].replace(/\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*\x1b\\/g, ""), /^message {2}→ reviewer-bot {2}/);
+  const res = renderResult(CASES.message_session.result, { expanded: false, isPartial: false }, quietTheme, { args: CASES.message_session.args });
   assert.equal(res.render(80).length, 1);
 });
 

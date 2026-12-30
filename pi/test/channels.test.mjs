@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { channelNameFrom, createWorkReporter, placeThread, readProjectChannel } from "../src/channels.mjs";
-import { createPostboxTools, validateToolParams } from "../src/tools.mjs";
+import { createMailbox } from "../src/mailbox.mjs";
 
 const failure = (status) => Object.assign(new Error("HTTP " + status), { status });
 
@@ -114,49 +114,19 @@ test("a report that fails goes to the error handler, and the next one goes out",
   assert.deepEqual([errors, client.calls.length], [[503], 2]);
 });
 
-test("a post wakes the agents that it names, and the agent reads who has it and who does not", async () => {
-  const sent = [];
+test("the agent reads who has its post and who does not", async () => {
+  const id = "01a28000-0000-7000-8000-000000000001";
   let answer = {};
   const client = Object.assign(fakeClient(), {
-    baseUrl: "http://hub", createThread: async () => ({ id: "t1", slug: "s" }),
-    postMessage: async (_thread, message) => { sent.push(message.wake); return { id: "m1", ...answer }; },
+    baseUrl: "http://hub", getThread: async () => ({ id, title: "Lease" }), postMessage: async () => ({ id: "m1", ...answer }),
+    listPeers: async () => ["otto", "mira"].map((name) => ({ address: `${name}@desk`, status: "online" })),
   });
-  const post = new Map(createPostboxTools(client, {}).map((tool) => [tool.name, tool])).get("postbox_post");
-  const run = async (params) => (await post.execute("c", params, undefined, undefined, { cwd: "/kiln" })).content[0].text;
-  const reply = { thread_id: "t1", body: "Please review" };
-
-  assert.equal(await run(reply), "Posted message m1 to thread t1.");
-  assert.equal(await run({ ...reply, wake: [] }), "Posted message m1 to thread t1.");
+  const post = async (...names) => (await createMailbox(client).send({ to: [id, ...names], text: "Please review" })).text;
+  assert.equal(await post(), 'Posted on "Lease".');
+  assert.match(await post("otto"), /Nobody was woken: this Postbox server is too old/);
   answer = {
     notified: [{ notify_peer: "otto@desk", delivery_id: "d1" }],
     not_woken: [{ name: "mira", reason: "away" }, { name: "max", reason: "limit" }, { name: "new", reason: "a later reason" }],
   };
-  const mixed = await run({ ...reply, wake: [" otto ", "mira", "max", "new"] });
-  assert.match(mixed, / Woke otto\. Not woken: mira \(does not listen now\), max \(this thread has used .* owner starts them again\), new \(a later reason\)\.$/);
-  answer = { notified: answer.notified };
-  assert.match(await run({ slug: "s", title: "T", body: "Please review", wake: ["otto"] }), /^Created thread t1 \(s\).* Woke otto\.$/);
-  answer = {};
-  assert.match(await run({ ...reply, wake: ["otto"] }), /Nobody was woken: this Postbox server is too old/);
-  assert.deepEqual(sent, [undefined, undefined, ["otto", "mira", "max", "new"], ["otto"], ["otto"]]);
-
-  for (const wake of ["otto", [""], [7], Array(65).fill("otto")]) {
-    assert.throws(() => validateToolParams("postbox_post", { ...reply, wake }), /wake/);
-  }
-  assert.throws(() => validateToolParams("postbox_post", { slug: "s", title: "T", wake: ["otto"] }), /body/);
-});
-
-test("the tools put a new thread or file in the channel that the agent names, or in the one of its project", async () => {
-  const client = Object.assign(fakeClient(), {
-    baseUrl: "http://hub", createThread: async () => ({ id: "t1", slug: "s" }), postMessage: async () => ({ id: "m1" }),
-    publishArtifact: async () => ({ artifact: { id: "a1", thread_id: "t2" }, revision: { rev: 1 } }),
-  });
-  const tools = new Map(createPostboxTools(client, { channelOf: async (cwd) => (cwd === "/kiln" ? "kiln" : null) }).map((tool) => [tool.name, tool]));
-  const run = (name, params, cwd) => tools.get(name).execute("c", params, undefined, undefined, { cwd });
-  const posted = await run("postbox_post", { slug: "s", title: "T", channel: "infra" }, "/kiln");
-  assert.match(posted.content[0].text, /in #infra/);
-  await run("postbox_publish", { title: "T", content: "# T" }, "/kiln");
-  await run("postbox_publish", { title: "T", content: "# T" }, "/other");
-  assert.deepEqual(client.calls.map(([, path, body]) => [path, body.channel]), [["/api/threads/t1/channel", "infra"], ["/api/threads/t2/channel", "kiln"]]);
-  assert.throws(() => validateToolParams("postbox_post", { slug: "s", title: "T", channel: "../x" }), /channel/);
-  assert.throws(() => validateToolParams("postbox_post", { thread_id: "t1", body: "b", channel: "kiln" }), /channel/, "a reply stays in the channel of its thread");
+  assert.match(await post("otto", "mira"), / Woke otto\. Not woken: mira \(it does not listen now\), max \(this thread has used .*\), new \(a later reason\)\.$/);
 });

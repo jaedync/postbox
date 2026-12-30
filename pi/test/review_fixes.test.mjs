@@ -13,7 +13,6 @@ import { createInboxFeed, createInboxTuiState, eventSeconds, frameLines, isNewTh
 import { eventView } from "../src/message_view.mjs";
 import { agentName, charWidth, createPaint, isWebUrl, markdownLines, onPaintProblem, renderSegs, sanitizeText, textWidth, visibleWidth, wrapSegs } from "../src/render_text.mjs";
 import { resultLines } from "../src/tool_rows.mjs";
-import { validateToolParams } from "../src/tools.mjs";
 import { plainPaint } from "./helpers/golden.mjs";
 
 const TMP = path.resolve(import.meta.dirname, "../../target/test-tmp/review-fixes");
@@ -324,7 +323,7 @@ test("odd hub values do not break rows: prototype names, spoofed handles, a narr
   assert.equal(eventView({ kind: "artifact_reviewed", action: "toString", summary: "x", via: "human" }).notes[0], "toString");
   assert.equal(agentName("owner (human)"), "unknown");
   assert.equal(agentName("reviewer-bot@lab"), "reviewer-bot@lab");
-  const peers = resultLines("postbox_peers", { details: { peers: [{ address: "owner", status: "online" }] } }, { width: 60, paint: plainPaint, expanded: true }).join("\n");
+  const peers = resultLines("message", { details: { kind: "session", to: "owner" } }, { width: 60, paint: plainPaint, expanded: true }).join("\n");
   assert.doesNotMatch(peers, /owner/);
   for (const w of [0, 1, 3]) assert.ok(frameLines(["abc", "de"], w, plainPaint).every((l) => visibleWidth(l) <= w));
 });
@@ -440,7 +439,7 @@ test("odd hub values, round 2: prototype kinds, URL controls, revisions, failed 
   assert.equal(isWebUrl("https://example.org/\u0085x"), false);
   assert.equal(isWebUrl("https://example.org/ok"), true);
   assert.equal(agentName("ci+bot/lab"), "ci+bot/lab");
-  const row = resultLines("postbox_publish", { details: { artifact: { id: "A", title: "t", kind: "constructor", current_rev: "\x1b[31m9" }, revision: { rev: { x: 1 } } } },
+  const row = resultLines("publish", { details: { artifact: { id: "A", title: "t", kind: "constructor", current_rev: "\x1b[31m9" }, revision: { rev: { x: 1 } } } },
     { width: 60, paint: plainPaint, expanded: true }).join("\n");
   assert.doesNotMatch(row, /\x1b|\[object/);
   const lookup = { thread: () => undefined, attachments: () => undefined, artifact: () => undefined, webUrl: () => null, version: 0,
@@ -683,18 +682,6 @@ test("directory.attachments does not download full artifact revisions solely for
   assert.equal(atts.length, 2);
   assert.equal(atts[0].size, 512);
   assert.equal(atts[1].size, undefined);
-});
-
-test("postbox_read validates thread_id and artifact_id against hub id pattern (round 4)", () => {
-  for (const ok of ["01a281ea-690b-73b9-a622-73c04e284734", "thr-1", "art_2", "A"]) {
-    assert.equal(validateToolParams("postbox_read", { thread_id: ok }).thread_id, ok);
-    assert.equal(validateToolParams("postbox_read", { artifact_id: ok }).artifact_id, ok);
-  }
-  const bad = [".", "..", "../secret", "a/b", "a\\b", "a b", " thr-1", "thr-1 ", "a\nb", "a\tb", "a?x=1", "a#frag", "-lead", "_lead", "a".repeat(65)];
-  for (const id of bad) {
-    assert.throws(() => validateToolParams("postbox_read", { thread_id: id }), /thread_id/, `should reject thread_id=${JSON.stringify(id)}`);
-    assert.throws(() => validateToolParams("postbox_read", { artifact_id: id }), /artifact_id/, `should reject artifact_id=${JSON.stringify(id)}`);
-  }
 });
 
 test("reducer caps state.newsAt to 500 entries like state.news (round 4)", () => {

@@ -1,3 +1,2 @@
-postbox_handoff  Review the parser change  → ghost
-Validation error in postbox_handoff: Unknown peer. Choose an address from
-postbox_peers.
+message  → ghost  “Hello.”
+No session, channel or thread has the name "ghost". Near it: host-2.

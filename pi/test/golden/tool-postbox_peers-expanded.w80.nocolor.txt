@@ -1,8 +1,0 @@
-postbox_peers
-6 peers
-work            online   pi  deepseek-v4.1-flash  pi-tui@lab
-reviewer-bot-2  stale    pi  reviewer-bot@lab
-builder@lab     online
-docs@lab        offline
-qa@lab          online
-ops@lab         online
