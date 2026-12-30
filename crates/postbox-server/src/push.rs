@@ -139,6 +139,16 @@ impl ConfigKeys {
     }
 }
 
+/// Apple gives devices different hosts and says to allow each name under `push.apple.com`.
+fn is_apple_push_host(host: &str) -> bool {
+    host.strip_suffix(".push.apple.com").is_some_and(|names| {
+        names.split('.').all(|name| {
+            let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            edge(name.chars().next()) && edge(name.chars().last()) && name.chars().all(|c| c == '-' || edge(Some(c)))
+        })
+    })
+}
+
 /// Accept only known push service endpoints with a plain path.
 ///
 /// This blocks server-side request forgery to private hosts, ports, user info,
@@ -153,7 +163,7 @@ pub(crate) fn endpoint(url: &str) -> Option<Uri> {
     let prefixes: &[&str] = match host {
         "fcm.googleapis.com" => &["/fcm/send/", "/wp/"],
         "updates.push.services.mozilla.com" => &["/wpush/v1/", "/wpush/v2/"],
-        "web.push.apple.com" => &["/"],
+        host if is_apple_push_host(host) => &["/"],
         _ => return None,
     };
     let token = prefixes.iter().find_map(|p| path.strip_prefix(p))?;

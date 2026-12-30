@@ -81,10 +81,10 @@ fn https_contact_is_a_valid_vapid_subject() {
 
 #[test]
 fn endpoint_allowlist_rejects_authority_and_path_confusion() {
-    for url in [ENDPOINT, "https://updates.push.services.mozilla.com/wpush/v2/token-1_", "https://web.push.apple.com/Qwerty123"] {
-        assert!(endpoint(url).is_some());
+    for url in [ENDPOINT, "https://updates.push.services.mozilla.com/wpush/v2/token-1_", "https://web.push.apple.com/Qwerty123", "https://us-west-2.push.apple.com/Qwerty123", "https://api.web.push.apple.com/3/device/Qwerty-1_"] {
+        assert!(endpoint(url).is_some(), "{url}");
     }
-    for url in ["http://fcm.googleapis.com/fcm/send/token", "https://localhost/path", "https://[::1]/", "https://fcm.googleapis.com.evil.example/fcm/send/token", "https://fcm.googleapis.com@evil.example/fcm/send/token", "https://fcm.googleapis.com:8443/fcm/send/token", "https://fcm.googleapis.com/fcm/send/../path", "https://fcm.googleapis.com/fcm/send/", "https://fcm.googleapis.com/other", "https://web.push.apple.com/%2e%2e", "https://web.push.apple.com/id?x", "https://web.push.apple.com/id#x", "https://web.push.apple.com/id\\more"] {
+    for url in ["http://fcm.googleapis.com/fcm/send/token", "https://localhost/path", "https://[::1]/", "https://fcm.googleapis.com.evil.example/fcm/send/token", "https://fcm.googleapis.com@evil.example/fcm/send/token", "https://fcm.googleapis.com:8443/fcm/send/token", "https://fcm.googleapis.com/fcm/send/../path", "https://fcm.googleapis.com/fcm/send/", "https://fcm.googleapis.com/other", "https://push.apple.com/id", "https://evilpush.apple.com/id", "https://.push.apple.com/id", "https://a..push.apple.com/id", "https://-a.push.apple.com/id", "https://web.push.apple.com.evil.example/id", "https://evil.example%2f.push.apple.com/id", "https://evil.example\\.push.apple.com/id", "https://user@web.push.apple.com/id", "https://web.push.apple.com:8443/id", "https://WEB.push.apple.com/id", "https://web.push.apple.com/%2e%2e", "https://web.push.apple.com/id?x", "https://web.push.apple.com/id#x", "https://web.push.apple.com/id\\more"] {
         assert!(endpoint(url).is_none(), "{url}");
     }
     assert!(endpoint(&format!("{ENDPOINT}{}", "a".repeat(2048))).is_none());
