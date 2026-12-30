@@ -141,7 +141,7 @@ export function createPublisher(client, options = {}) {
         throw new Error("the thread of this form takes no question now. Publish the form again without \"update\"");
       }));
       const sent = place.kind === "Session" && (await step("The link did not go out", () => sendToSession(client, place.session, `${name}: ${url}`, listening())));
-      if (sent?.note) notes.push(sent.note);
+      if (sent?.note) notes.push(`${place.session.address}: ${sent.note}`);
       else if (sent) where = ` and sent the link to ${sessionLine(place.session)}`;
 
       if (!listening()) notes.push("This run cannot receive answers. Read them later with postbox_read.");

@@ -98,7 +98,7 @@ export function createMailbox(client, options = {}) {
   async function toSessionPeer(session, text) {
     const { message_id = null, note } = await sendToSession(client, session, text, listening());
     return {
-      text: note ?? `Sent to ${sessionLine(session)}.${WAITS.includes(session.status) ? " The message waits for it." : ""} ${answers()}`,
+      text: note ? `${session.address}: ${note}` : `Sent to ${sessionLine(session)}.${WAITS.includes(session.status) ? " The message waits for it." : ""} ${answers()}`,
       details: { kind: "session", to: session.address, name: sessionName(session), message_id, ...(note ? { note } : {}) },
     };
   }

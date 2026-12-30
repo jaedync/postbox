@@ -69,9 +69,9 @@ test("a failure says if the message can be there", async () => {
 test("an address that is not on the list goes to the hub, and the text gives the hub's note", async () => {
   const { client, say } = setup();
   assert.equal(await say("bob@mac"), "Sent to bob@mac (not on the list, mac). The message waits for it. An answer comes to you as a message.");
-  const note = "No session has the name `pi-infra-0003@op`. The message waits in case one takes it. Names near it: pi-infra-0002@op.";
+  const note = "No session is registered with this name now. The message waits until one reads it under this name. Names near it: pi-infra-0002@op.";
   client.send = async () => ({ status: "queued", message_id: "m1", note });
-  assert.equal(await say("pi-infra-0003@op"), note);
+  assert.equal(await say(["pi-infra-0003@op", "bob@mac"]), `pi-infra-0003@op: ${note}\nbob@mac: ${note}`);
 });
 
 test("the owner and this session are no targets", async () => {
