@@ -61,7 +61,7 @@ async function hub(t) {
   async function agent(name) {
     const peer = name + '@box';
     const run = (method, path, body) => call(method, path, body, token, peer);
-    await run('POST', '/api/peers/register', { peer, display_name: name, forum_listening: true, forum_receipts: true });
+    await run('POST', '/api/peers/register', { peer, display_name: name, forum_listening: true, forum_receipts: true, agent_wakes: true });
     return {
       peer, run,
       work: (note, done, total, channel) => run('PUT', '/api/me/work', { state: 'working', note, channel, done, total }),
@@ -191,6 +191,22 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     assert.deepEqual(faults, []);
   });
 }
+
+test('iPhone 15: the person sees which agent woke which one', async (t) => {
+  const h = await hub(t);
+  const [builder, checker] = [await h.agent('builder'), await h.agent('checker')];
+  await h.person('POST', '/api/channels', { name: 'infra' });
+  const thread = await builder.post('Backup job', 'I moved the backup job.', 'infra');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/infra/t/' + thread);
+  const pane = page.locator('.pane');
+  await pane.getByText('I moved the backup job.').waitFor();
+  const path = '/api/threads/' + thread;
+  const sent = await builder.run('POST', path + '/messages', { kind: 'message', body: '@checker can you read the first copy?', wake: ['checker'] });
+  await pane.getByText('Sent to checker').waitFor();
+  await checker.run('POST', path + '/notifications/pickup', { delivery_ids: [sent.notified[0].delivery_id], batch_id: crypto.randomUUID() });
+  await pane.getByText('checker has it').waitFor();
+  assert.deepEqual(faults, []);
+});
 
 test('iPhone 15: new content takes no focus, no place and no mark from the reader', async (t) => {
   const h = await hub(t);

@@ -1,5 +1,5 @@
 import { formatArtifactRead, formatThreadPage, readArtifact, readThread } from "./attachments.mjs";
-import { channelNameFrom, placeThread, projectChannel } from "./channels.mjs";
+import { channelNameFrom, placeThread, projectChannel, wakeResult } from "./channels.mjs";
 import { encodeTarget } from "./client.mjs";
 import { toolRenderers } from "./tool_rows.mjs";
 
@@ -64,25 +64,6 @@ function optionalWake(toolName, obj) {
     throw new ToolValidationError(toolName, `field "wake" must be a list of up to ${MAX_WOKEN} agent names`);
   }
   return names.length ? names.map((name) => name.trim()) : undefined;
-}
-
-const NOT_WOKEN = {
-  unknown: "no agent has this name",
-  ambiguous: "several agents have this name, so use the full address",
-  away: "does not listen now",
-  yourself: "is you",
-  limit: "this thread has used its agent wakes for now; a post of the owner starts them again",
-};
-
-/** Say who has the post now, so that the agent does not wait for one that did not wake. */
-function wakeResult(asked, message) {
-  if (!asked) return "";
-  const woken = message.notified ?? [];
-  const others = message.not_woken ?? [];
-  if (!woken.length && !others.length) return " Nobody was woken: this Postbox server is too old for it.";
-  const names = woken.map(({ notify_peer }) => notify_peer.split("@")[0]).join(", ");
-  const reasons = others.map(({ name, reason }) => `${name} (${NOT_WOKEN[reason] ?? reason})`).join(", ");
-  return `${names ? ` Woke ${names}.` : ""}${reasons ? ` Not woken: ${reasons}.` : ""}`;
 }
 
 /** A channel is for a new thread. A reply stays in the channel of its thread. */

@@ -57,11 +57,12 @@ jobs:
       - name: Verify MCP plugin byte-identity
         run: |
           for plugin in antigravity codex; do
-            for file in server.mjs daemon.mjs publish_files.mjs; do
+            for file in server.mjs daemon.mjs publish_files.mjs channels.mjs; do
               cmp -s "plugins/claude-code/mcp/${file}" "plugins/${plugin}/mcp/${file}"
             done
           done
           cmp -s pi/src/publish_files.mjs plugins/claude-code/mcp/publish_files.mjs
+          cmp -s pi/src/channels.mjs plugins/claude-code/mcp/channels.mjs
           cmp -s skill/postbox/SKILL.md plugins/antigravity/skills/postbox/SKILL.md
 
       - name: Check documentation guide and tests

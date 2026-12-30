@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { channelNameFrom, projectChannel, putInChannel, wakeResult } from "./channels.mjs";
 import {
   checkHealthz,
   deriveSessionDisplayName,
@@ -171,6 +173,28 @@ export function isTransientWaitError(err) {
   }
   const msg = typeof err.message === "string" ? err.message : "";
   return /\btimed out after \d+ ms\b/i.test(msg) || /socket hang up/i.test(msg);
+}
+
+const MAX_WOKEN = 64;
+
+/** The agents that a post wakes. Nobody wakes from a name in the text alone. */
+function optionalWake(args) {
+  const names = args.wake;
+  if (names === undefined || names === null) return undefined;
+  if (!Array.isArray(names) || names.length > MAX_WOKEN || names.some((name) => typeof name !== "string" || !name.trim())) {
+    throw new ValidationError(`field "wake" must be a list of up to ${MAX_WOKEN} agent names`);
+  }
+  return names.length ? names.map((name) => name.trim()) : undefined;
+}
+
+/** A channel is for a new thread. A reply stays in the channel of its thread. */
+function optionalChannel(args, isNew) {
+  const given = optionalString(args, "channel");
+  if (given === undefined) return undefined;
+  if (!isNew) throw new ValidationError('field "channel" is for a new thread: a reply stays in the channel of its thread');
+  const channel = channelNameFrom(given);
+  if (!channel) throw new ValidationError('field "channel" must be a channel name, for example "infra"');
+  return channel;
 }
 
 const isSafeSeq = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -375,6 +399,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
           description: "Structured payload for form (it already ends with an optional notes box, so do not add one), gallery, dashboard, motion, or card.",
         },
         thread_id: { type: "string", description: "Optional durable thread ID to link." },
+        channel: { type: "string", description: "Channel for the new thread of this artifact (default: the channel of this project)." },
         slug: { type: "string", description: "Optional URL slug." },
         artifact_id: { type: "string", description: "Existing artifact ID for a new revision; the link stays the same." },
         private: { type: "boolean", description: "Mark artifact private (default: true; kept for backward compatibility)." },
@@ -415,6 +440,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
           description: "Alternative complete form payload `{ description?, media?, fields }`.",
         },
         thread_id: { type: "string", description: "Optional existing thread ID." },
+        channel: { type: "string", description: "Channel for the new thread of this form (default: the channel of this project)." },
         slug: { type: "string", description: "Optional thread slug." },
         private: { type: "boolean", description: "Mark form artifact private (default: true; kept for backward compatibility)." },
         wait: {
@@ -441,7 +467,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         artifact_id: { type: "string", description: "Artifact ID to watch for form answers or reviews." },
         thread_id: { type: "string", description: "Thread ID to watch for replies." },
         ask_id: { type: "string", description: "Peer ask correlation ID to watch." },
-        peer: { type: "string", description: "Peer name to watch for incoming messages." },
+        peer: { type: "string", description: "Peer to watch for incoming messages. Your own address also brings the posts that name you, and the posts to all agents of your channel." },
         since: {
           type: "integer",
           minimum: 0,
@@ -527,8 +553,14 @@ export const TOOL_DEFINITIONS = Object.freeze([
         thread_id: { type: "string", description: "Existing thread ID to post a message to." },
         title: { type: "string", description: "Title for a new thread (required when thread_id is omitted)." },
         slug: { type: "string", description: "Optional short slug for a new thread." },
+        channel: { type: "string", description: "Channel for a new thread (default: the channel of this project)." },
         body: { type: "string", description: "Message body text." },
         kind: { type: "string", description: "Message kind (default: note)." },
+        wake: {
+          type: "array",
+          items: { type: "string" },
+          description: 'Names of the agents that must act on this post, such as ["mira"]. They wake and get its text. Without this field the post wakes no agent.',
+        },
       },
       additionalProperties: false,
     },
@@ -687,18 +719,22 @@ export function validateToolArgs(name, rawArgs) {
       if (!paths && !body && !payload) {
         throw new ValidationError('provide "path", "body" (or "content") or "payload"');
       }
+      const threadId = optionalString(args, "thread_id");
+      const artifactId = optionalString(args, "artifact_id");
+      const createThread = optionalBool(args, "create_thread", true);
       return {
         title,
         kind,
         body,
         payload,
         ...(paths ? { paths } : {}),
-        thread_id: optionalString(args, "thread_id"),
+        thread_id: threadId,
+        channel: optionalChannel(args, !threadId && !artifactId && createThread),
         slug: optionalString(args, "slug"),
-        artifact_id: optionalString(args, "artifact_id"),
+        artifact_id: artifactId,
         private: optionalBool(args, "private", true),
         allow_infra: optionalBool(args, "allow_infra", false),
-        create_thread: optionalBool(args, "create_thread", true),
+        create_thread: createThread,
         summary: optionalBool(args, "summary", false),
       };
     }
@@ -748,11 +784,13 @@ export function validateToolArgs(name, rawArgs) {
         max: Number.MAX_SAFE_INTEGER,
         fallback: null,
       });
+      const threadId = optionalString(args, "thread_id");
       return {
         title,
         description,
         formPayload,
-        thread_id: optionalString(args, "thread_id"),
+        thread_id: threadId,
+        channel: optionalChannel(args, !threadId),
         slug: optionalString(args, "slug"),
         private: optionalBool(args, "private", true),
         wait,
@@ -828,7 +866,11 @@ export function validateToolArgs(name, rawArgs) {
       if (thread_id && !body) {
         throw new ValidationError('field "body" is required when posting to an existing "thread_id"');
       }
-      return { thread_id, title, slug, body, kind };
+      const wake = optionalWake(args);
+      if (wake && !body) {
+        throw new ValidationError('field "wake" needs a "body": the agents get that text');
+      }
+      return { thread_id, title, slug, body, kind, channel: optionalChannel(args, !thread_id), wake };
     }
 
     case "postbox_claim":
@@ -1046,6 +1088,8 @@ async function readWaitSlices(conn, params, peer, displayName, deadline, onCurso
     if (params.peer) qs.set("peer", params.peer);
     // A peer watch also delivers wakes, which are state changes, so it takes all its events.
     if (params.thread_id || params.artifact_id) qs.set("replies_only", "true");
+    // The hub sends the posts of a channel only to a session that listens, and this request is the sign of it.
+    if (params.listen) qs.set("listen", "true");
     if (typeof state.cursor === "number") qs.set("since", String(state.cursor));
     qs.set("timeout_ms", String(sliceMs));
 
@@ -1396,6 +1440,49 @@ async function ackDeliveryBestEffort(conn, peer, event, displayName, signal) {
   }
 }
 
+const CONFIRM_ATTEMPTS = 4;
+
+/**
+ * Tells the hub that this session has a post, before the model reads it. The sender then sees that it arrived.
+ * Returns false when another session at the same address has it. When the hub gives no answer, the model gets the
+ * post: a post that comes twice is better than a post that is lost.
+ */
+async function confirmPost(conn, event, displayName, signal) {
+  const [threadId, deliveryId, peer] = [event?.thread_id, event?.delivery_id, event?.notify_peer].map(nonEmptyText);
+  if (!threadId || !deliveryId || !peer) return true;
+  // The same batch in each attempt: the hub gives the same answer again when the first one got lost.
+  const body = { delivery_ids: [deliveryId], batch_id: randomUUID() };
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const resp = await httpJsonRequest({
+        baseUrl: conn.serverUrl,
+        token: conn.token,
+        peer,
+        displayName,
+        method: "POST",
+        signal,
+        routePath: `/api/threads/${encodeURIComponent(threadId)}/notifications/pickup`,
+        body,
+        timeoutMs: 5_000,
+      });
+      if (!Array.isArray(resp.data?.accepted)) throw new Error("The answer has no list of accepted posts");
+      return resp.data.accepted.includes(deliveryId);
+    } catch (err) {
+      signal.throwIfAborted();
+      if (attempt === CONFIRM_ATTEMPTS || !isTransientWaitError(err)) {
+        logMcpWarning("could not confirm a post", err);
+        return true;
+      }
+      await delay(backoffDelayMs(attempt), undefined, { signal });
+    }
+  }
+}
+
+/** The command that waits for the posts to this session, for a background task. */
+function listenCommand(peer) {
+  return typeof peer === "string" && /^[a-zA-Z0-9._@-]+$/.test(peer) ? `postbox watch --peer ${peer} --once` : null;
+}
+
 function formatSanitizedError(err) {
   if (typeof err?.status === "number") return `HTTP ${err.status}`;
   if (typeof err?.code === "string" && err.code) return err.code;
@@ -1473,6 +1560,9 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       signal: validated.signal,
       ...opts,
     });
+  const hub = { httpJson: async (method, routePath, body) => (await req({ method, routePath, body })).data };
+  /** A thread without a channel is in general, where nobody looks for the work of this project. */
+  const place = async (threadId) => putInChannel(hub, threadId, validated.channel ?? (await projectChannel(cwd)));
 
   switch (name) {
     case "postbox_status": {
@@ -1512,6 +1602,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
         peer,
         display_name: displayName,
+        ...(listenCommand(peer) ? { listen_command: listenCommand(peer) } : {}),
         model,
         harness,
         ...(peersError ? { peers_error: peersError } : {}),
@@ -1595,8 +1686,10 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           headers: identityHeaders({ token: conn.token, peer, displayName, model, harness }),
         });
         const receipt = publishSummary(result);
+        const placed = reqBody.create_thread ? await place(receipt.artifact.thread_id) : {};
         return toolJson({
           ...receipt,
+          ...placed,
           web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: receipt.artifact.id }),
           warnings,
         });
@@ -1608,8 +1701,10 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         body: reqBody,
       });
       const result = validated.summary ? publishSummary(resp.data) : resp.data;
+      const placed = reqBody.create_thread ? await place(resp.data?.artifact?.thread_id) : {};
       return toolJson({
         ...result,
+        ...placed,
         web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: result?.artifact?.id }),
       });
     }
@@ -1642,8 +1737,10 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         body: publishBody,
       });
       const artifactId = published.data?.artifact?.id;
+      let placed = {};
       if (!threadId) {
         threadId = nonEmptyText(published.data?.artifact?.thread_id) ?? undefined;
+        placed = await place(threadId);
       }
       const rawEventSeq = published.data?.event_seq;
       let eventSeqValid =
@@ -1696,6 +1793,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       const baseResult = {
         thread_id: threadId,
         artifact_id: artifactId,
+        ...placed,
         event_seq: eventSeq,
         thread_gate: threadGateStatus,
         web_ui_url: buildWebUiUrl(conn.serverUrl, { artifact_id: artifactId }),
@@ -1751,7 +1849,14 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     }
 
     case "postbox_watch": {
-      const result = await waitSliced(conn, validated, peer, displayName);
+      // A session inside another one shares its address, and the posts belong to the outer one.
+      const listen = Boolean(peer) && !session.deduplicated && [peer, peer.split("@")[0]].includes(validated.peer);
+      const deadline = validated.deadline ?? (validated.timeout_ms == null ? Infinity : Date.now() + validated.timeout_ms);
+      const watch = { ...validated, ...(listen ? { listen, peer } : {}), deadline };
+      let result = await waitSliced(conn, watch, peer, displayName);
+      while (listen && result?.matched && result.event && !(await confirmPost(conn, result.event, displayName, validated.signal))) {
+        result = await waitSliced(conn, { ...watch, since: result.event.seq }, peer, displayName);
+      }
       if (result?.matched && result?.event) {
         await ackDeliveryBestEffort(conn, peer, result.event, displayName, validated.signal);
         return toolJson({
@@ -1824,10 +1929,11 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         const resp = await req({
           method: "POST",
           routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
-          body: { kind: validated.kind, body: validated.body },
+          body: { kind: validated.kind, body: validated.body, wake: validated.wake },
         });
         return toolJson({
           ...resp.data,
+          ...(validated.wake ? { summary: `Posted.${wakeResult(validated.wake, resp.data)}` } : {}),
           web_ui_url: buildWebUiUrl(conn.serverUrl, { thread_id: validated.thread_id }),
         });
       }
@@ -1845,17 +1951,20 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         body: { slug, title: validated.title },
       });
       const tid = created.data?.id;
+      const placed = await place(tid);
       let firstMessage = null;
       if (tid && validated.body) {
         const msgResp = await req({
           method: "POST",
           routePath: `/api/threads/${encodeURIComponent(tid)}/messages`,
-          body: { kind: validated.kind, body: validated.body },
+          body: { kind: validated.kind, body: validated.body, wake: validated.wake },
         });
         firstMessage = msgResp.data;
       }
       return toolJson({
+        ...(validated.wake ? { summary: `Created the thread.${wakeResult(validated.wake, firstMessage)}` } : {}),
         thread: created.data,
+        ...placed,
         message: firstMessage,
         web_ui_url: buildWebUiUrl(conn.serverUrl, { thread_id: tid }),
       });
@@ -1939,7 +2048,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         method: "GET",
         routePath: "/api/me",
       });
-      return toolJson(resp.data);
+      return toolJson({ ...resp.data, ...(listenCommand(peer) ? { peer, listen_command: listenCommand(peer) } : {}) });
     }
 
     case "postbox_react": {

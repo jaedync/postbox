@@ -2060,8 +2060,9 @@ export function createApiClient({
     async listThreads() {
       return requestJson("/api/threads", {}, { decides: true });
     },
-    async listNotifications(threadId) {
-      return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/notifications');
+    /** Who got the posts of the reader, and with `agents` also the posts of agents. */
+    async listNotifications(threadId, { agents = false } = {}) {
+      return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/notifications' + (agents ? '?agents=true' : ''));
     },
     async rerouteNotifications(threadId,ids,peer) {
       return requestJson('/api/threads/' + encodeURIComponent(threadId) + '/notifications/reroute', {

@@ -63,8 +63,12 @@ async fn an_agent_wakes_another_agent_with_a_post() {
     assert_eq!(event["delivery_id"], posted["notified"][0]["delivery_id"]);
     let ids = json!([event["delivery_id"]]);
     assert_eq!(hub.pickup(FIRST, ids.clone()).await, ids);
-    // The list is for the person who posts, so the wakes of agents are not in it.
+    // Mail reads the list of the person who posts. The channels ask for the wakes of agents too.
     assert_eq!(hub.list().await, json!([]));
+    let all = format!("/api/threads/{}/notifications?agents=true", hub.thread);
+    let all = hub.call(&hub.human, None, &all, None, 200).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    assert_eq!(json!([all[0]["message_id"], all[0]["notify_peer"], all[0]["status"]]), json!([posted["id"], FIRST, "picked_up"]));
 }
 
 /// A program of an earlier version drops a reply that names an agent and does not come from a person. So the reply
@@ -209,11 +213,13 @@ async fn a_session_listens_while_it_waits_for_its_posts() {
     assert_eq!(hub.pickup("claude@one", ids.clone()).await, ids);
 
     // Between two requests it still listens. The next request brings the post of that moment.
-    let (status, body) = wait(&hub, "listen=true&timeout_ms=1").await.unwrap();
-    assert_eq!((status, listening(&hub).await), (408, json!(true)));
+    let next = format!("listen=true&timeout_ms=1&since={}", body["event"]["seq"]);
+    assert_eq!(wait(&hub, &next).await.unwrap().0, 408);
+    assert_eq!(listening(&hub).await, true);
     let posted = wake(&hub, json!(["claude"])).await;
-    let (_, body) = wait(&hub, &format!("listen=true&timeout_ms=1&since={}", body["last_seq"])).await.unwrap();
-    assert_eq!(body["event"]["message_id"], posted["id"]);
+    assert_eq!(woken(&posted), ["claude@one"]);
+    let (status, body) = wait(&hub, &next).await.unwrap();
+    assert_eq!((status, &body["event"]["message_id"]), (200, &posted["id"]));
 
     // A client that closes its connection does not listen any more.
     let gone = wait(&hub, "listen=true&timeout_ms=60000");

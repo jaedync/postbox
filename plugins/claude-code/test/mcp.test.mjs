@@ -748,6 +748,7 @@ test("Antigravity plugin bundles exact synced MCP server, daemon, skill, and bra
   const pairs = [
     ["plugins/claude-code/mcp/server.mjs", "plugins/antigravity/mcp/server.mjs"],
     ["plugins/claude-code/mcp/daemon.mjs", "plugins/antigravity/mcp/daemon.mjs"],
+    ["pi/src/channels.mjs", "plugins/antigravity/mcp/channels.mjs"],
     ["skill/postbox/SKILL.md", "plugins/antigravity/skills/postbox/SKILL.md"],
     ["web/icon.svg", "plugins/antigravity/assets/logo.svg"],
   ];
@@ -2234,10 +2235,17 @@ test("postbox_publish creates an inbox thread by default and supports create_thr
   );
 
   const requests = [];
+  const placed = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
+    if (req.url.endsWith("/channel")) {
+      placed.push([req.url, Object.keys(body)]);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ thread_id: "thr-1", channel: "atlas" }));
+      return;
+    }
     requests.push(body);
     res.writeHead(201, { "Content-Type": "application/json" });
     res.end(
@@ -2320,6 +2328,8 @@ test("postbox_publish creates an inbox thread by default and supports create_thr
   assert.equal(requests[3].artifact_id, "art-1");
   assert.equal(requests[3].create_thread, undefined);
   assert.equal(requests[3].initial_phase, undefined);
+  assert.deepEqual(placed, [["/api/threads/thr-1/channel", ["channel"]]], "only a new thread gets the channel of the project");
+  assert.equal(JSON.parse(r1.result.content[0].text).channel, "atlas");
 });
 
 test("formatEventSummary names a peer by handle and quotes its live label", () => {

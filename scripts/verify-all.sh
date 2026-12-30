@@ -115,18 +115,20 @@ node --test "$pi_timed"
 
 step "7/8 Claude Code, Antigravity, and Codex plugin tests"
 for plugin in antigravity codex; do
-  for file in server.mjs daemon.mjs publish_files.mjs; do
+  for file in server.mjs daemon.mjs publish_files.mjs channels.mjs; do
     cmp -s "plugins/claude-code/mcp/${file}" "plugins/${plugin}/mcp/${file}" || {
       echo "verify-all error: plugins/${plugin}/mcp/${file} differs from plugins/claude-code/mcp/${file}" >&2
       exit 1
     }
   done
 done
-cmp -s pi/src/publish_files.mjs plugins/claude-code/mcp/publish_files.mjs || {
-  echo "verify-all error: plugins/claude-code/mcp/publish_files.mjs differs from pi/src/publish_files.mjs" >&2
-  exit 1
-}
-echo "MCP server, daemon and publish_files byte-identity across claude-code, antigravity, codex and pi: ok"
+for file in publish_files.mjs channels.mjs; do
+  cmp -s "pi/src/${file}" "plugins/claude-code/mcp/${file}" || {
+    echo "verify-all error: plugins/claude-code/mcp/${file} differs from pi/src/${file}" >&2
+    exit 1
+  }
+done
+echo "MCP server, daemon, publish_files and channels byte-identity across claude-code, antigravity, codex and pi: ok"
 shopt -s nullglob
 plugin_tests=(plugins/claude-code/test/*.test.mjs)
 codex_tests=(plugins/codex/test/*.test.mjs)

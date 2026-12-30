@@ -206,10 +206,12 @@ pub struct PickupResult {
 }
 
 impl Store {
+    /// The deliveries of the posts of one person, and with `agents` also those of the posts of agents.
     pub fn forum_notifications(
         &self,
         thread: &str,
         sender: &str,
+        agents: bool,
     ) -> Result<Vec<ForumNotification>, StoreError> {
         if !self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND trashed_at IS NULL)",
@@ -221,10 +223,10 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT n.message_id, n.delivery_id, n.notify_peer, n.requested_at, n.picked_up_at
              FROM messages m JOIN forum_notifications n ON n.message_id=m.id
-             WHERE m.thread_id=?1 AND m.via='human' AND m.author=?2
+             WHERE m.thread_id=?1 AND ((m.via='human' AND m.author=?2) OR (?3 AND m.via='agent'))
              ORDER BY n.requested_at DESC, n.rowid DESC",
         )?;
-        let rows = stmt.query_map(params![thread, sender], |row| {
+        let rows = stmt.query_map(params![thread, sender, agents], |row| {
             Ok(ForumNotification {
                 thread_id: thread.into(),
                 message_id: row.get(0)?,

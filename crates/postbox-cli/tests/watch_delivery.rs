@@ -138,6 +138,78 @@ async fn nudge_spawn_and_exit_failures_warn_without_failing_delivery() {
     }
 }
 
+/// A hub with two posts for one agent, 5 and 6. `answer` gives the answer to each confirmation.
+fn hub_with_posts(
+    asked: &Arc<Mutex<Vec<HashMap<String, String>>>>,
+    confirmed: &Arc<Mutex<Vec<Value>>>,
+    answer: fn(usize, &Value) -> (StatusCode, Json<Value>),
+) -> Router {
+    let (asked, confirmed) = (Arc::clone(asked), Arc::clone(confirmed));
+    Router::new()
+        .route(
+            "/api/wait",
+            get(async move |Query(query): Query<HashMap<String, String>>| {
+                let seq = if query["since"] == "4" { 5 } else { 6 };
+                asked.lock().unwrap().push(query);
+                Json(json!({"matched":true,"event":{
+                    "kind":"thread_reply", "seq":seq, "thread_id":"t", "via":"human", "body":"hi",
+                    "notify_peer":"me@one", "delivery_id":format!("delivery-{seq}")
+                }}))
+            }),
+        )
+        .route(
+            "/api/threads/t/notifications/pickup",
+            post(async move |Json(body): Json<Value>| {
+                let mut all = confirmed.lock().unwrap();
+                all.push(body.clone());
+                answer(all.len(), &body)
+            }),
+        )
+}
+
+#[tokio::test]
+async fn a_watch_of_its_own_address_listens_and_confirms_each_post_before_it_shows_it() {
+    let (asked, confirmed) = (Arc::default(), Arc::default());
+    // Another session has post 5. The first answer for post 6 gets lost on the way.
+    let app = hub_with_posts(&asked, &confirmed, |count, body| match count {
+        1 => (StatusCode::OK, Json(json!({"accepted":[]}))),
+        2 => (StatusCode::BAD_GATEWAY, Json(json!({}))),
+        _ => (StatusCode::OK, Json(json!({"accepted":body["delivery_ids"]}))),
+    });
+    let out = watch(app, &["--peer", "me@one", "--since", "4"], None).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["seq"], 6);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().map(|q| q["since"].as_str()).collect::<Vec<_>>(), ["4", "5"]);
+    assert!(asked.iter().all(|q| q["listen"] == "true"));
+    let confirmed = confirmed.lock().unwrap();
+    let ids: Vec<_> = confirmed.iter().map(|body| body["delivery_ids"][0].as_str().unwrap()).collect();
+    assert_eq!(ids, ["delivery-5", "delivery-6", "delivery-6"]);
+    assert_ne!(confirmed[0]["batch_id"], confirmed[1]["batch_id"]);
+    assert_eq!(confirmed[1]["batch_id"], confirmed[2]["batch_id"], "a second try is the same confirmation");
+}
+
+#[tokio::test]
+async fn a_post_that_the_hub_does_not_confirm_still_shows() {
+    let (asked, confirmed) = (Arc::default(), Arc::default());
+    let app = hub_with_posts(&asked, &confirmed, |_, _| (StatusCode::NOT_FOUND, Json(json!({}))));
+    let out = watch(app, &["--peer", "me@one", "--since", "4"], None).await;
+    assert!(out.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["seq"], 5);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not confirm this post"));
+    assert_eq!(confirmed.lock().unwrap().len(), 1, "an older hub says no at once");
+}
+
+#[tokio::test]
+async fn a_watch_of_a_thread_listens_for_nobody() {
+    let (asked, confirmed) = (Arc::default(), Arc::default());
+    let app = hub_with_posts(&asked, &confirmed, |_, _| (StatusCode::OK, Json(json!({"accepted":[]}))));
+    let out = watch(app, &["--thread", "t", "--since", "4"], None).await;
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["seq"], 5);
+    assert!(!asked.lock().unwrap()[0].contains_key("listen"));
+    assert!(confirmed.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn proxy_408_retries_replay_but_wait_408_rebases_without_backoff() {
     let probes = Arc::new(AtomicUsize::new(0));

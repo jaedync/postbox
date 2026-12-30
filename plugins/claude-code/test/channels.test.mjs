@@ -1,0 +1,139 @@
+// Agents of Claude Code, Codex and Antigravity in channels: they post in the channel of their project, wake other
+// agents by name, and take posts while they wait at their own address.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+
+import { createMcpRequestHandler, validateToolArgs } from "../mcp/server.mjs";
+
+const read = (result) => JSON.parse(result.content[0].text);
+async function call(handler, name, args = {}) {
+  const { result } = await handler({ jsonrpc: "2.0", id: Math.random(), method: "tools/call", params: { name, arguments: args } });
+  return result;
+}
+
+/** A hub that writes down each request. `answer` gives [status, body] for one, or nothing for a default. */
+async function scripted(t, answer) {
+  const seen = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const url = new URL(req.url, "http://hub");
+    const request = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body: raw ? JSON.parse(raw) : undefined };
+    seen.push(request);
+    const [status, body] = answer(request) ?? [200, {}];
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const handler = createMcpRequestHandler({ autoRegister: false, env: {}, peer: "claude@box", ensureConnection: () => ({ serverUrl: `http://127.0.0.1:${server.address().port}` }) });
+  t.after(() => handler.shutdown());
+  return { seen, handler };
+}
+
+test("a channel is for a new thread, and a wake needs words", () => {
+  const valid = (name, args) => validateToolArgs(name, args);
+  assert.deepEqual([valid("postbox_post", { title: "T", channel: "#Atlas" }).channel, valid("postbox_publish", { title: "T", body: "b", channel: "atlas" }).channel, valid("postbox_ask_human", { title: "T", channel: "atlas" }).channel], ["atlas", "atlas", "atlas"]);
+  assert.throws(() => valid("postbox_post", { thread_id: "t", body: "b", channel: "atlas" }), /new thread/);
+  assert.throws(() => valid("postbox_publish", { title: "T", body: "b", create_thread: false, channel: "atlas" }), /new thread/);
+  assert.throws(() => valid("postbox_ask_human", { title: "T", thread_id: "t", channel: "atlas" }), /new thread/);
+  assert.throws(() => valid("postbox_post", { title: "T", channel: "no / name" }), /channel name/);
+  assert.deepEqual(valid("postbox_post", { thread_id: "t", body: "b", wake: [" mira "] }).wake, ["mira"]);
+  assert.throws(() => valid("postbox_post", { title: "T", wake: ["mira"] }), /needs a "body"/);
+  for (const wake of ["mira", [1], [""], Array(65).fill("mira")]) assert.throws(() => valid("postbox_post", { thread_id: "t", body: "b", wake }), /"wake"/);
+});
+
+test("a post says who has it, and a refused channel does not make the thread again", async (t) => {
+  const { seen, handler } = await scripted(t, ({ method, path }) => {
+    if (method === "POST" && path === "/api/threads") return [201, { id: "new" }];
+    if (path.endsWith("/channel")) return [404, { error: "no channel" }];
+    if (path.endsWith("/messages")) return [201, { id: "m", notified: [{ notify_peer: "mira@box", delivery_id: "d" }], not_woken: [{ name: "otto", reason: "away" }] }];
+    return undefined;
+  });
+  const made = read(await call(handler, "postbox_post", { title: "Search", body: "Please look", channel: "atlas", wake: ["mira", "otto"] }));
+  assert.equal(made.summary, "Created the thread. Woke mira. Not woken: otto (does not listen now).");
+  assert.equal(made.channel_note, "The hub has no channel #atlas, so the thread is in general");
+  assert.deepEqual(seen.map(({ method, path }) => method + " " + path), ["POST /api/threads", "PUT /api/threads/new/channel", "POST /api/threads/new/messages"]);
+  assert.deepEqual(seen[2].body.wake, ["mira", "otto"]);
+  const plain = read(await call(handler, "postbox_post", { thread_id: "new", body: "No hurry" }));
+  assert.equal(plain.summary, undefined);
+  assert.equal(seen.at(-1).body.wake, undefined);
+});
+
+test("a watch of its own address listens, confirms each post, and goes on after a post that another session has", async (t) => {
+  let confirmations = 0;
+  const { seen, handler } = await scripted(t, ({ path, query, body }) => {
+    if (path === "/api/wait") {
+      const seq = query.since === "4" ? 5 : 6;
+      return [200, { matched: true, event: { kind: "thread_reply", seq, thread_id: "t", via: "human", body: "post " + seq, notify_peer: "claude@box", delivery_id: "d" + seq } }];
+    }
+    if (!path.endsWith("/pickup")) return undefined;
+    confirmations += 1;
+    return [[200, { accepted: [] }], [502, {}], [200, { accepted: body.delivery_ids }]][confirmations - 1];
+  });
+  for (const peer of ["claude", "claude@box"]) {
+    confirmations = 0;
+    seen.length = 0;
+    const got = read(await call(handler, "postbox_watch", { peer, since: 4, timeout_ms: 8_000 }));
+    assert.match(got.summary, /post 6/);
+    const waits = seen.filter(({ path }) => path === "/api/wait");
+    assert.deepEqual(waits.map(({ query }) => [query.peer, query.since, query.listen]), [["claude@box", "4", "true"], ["claude@box", "5", "true"]]);
+    const sent = seen.filter(({ path }) => path.endsWith("/pickup")).map(({ body }) => body);
+    assert.deepEqual(sent.map(({ delivery_ids }) => delivery_ids), [["d5"], ["d6"], ["d6"]]);
+    assert.equal(sent[1].batch_id, sent[2].batch_id, "a second try is the same confirmation");
+    assert.notEqual(sent[0].batch_id, sent[1].batch_id);
+  }
+  seen.length = 0;
+  await call(handler, "postbox_watch", { peer: "mira@box", since: 4, timeout_ms: 8_000 });
+  assert.deepEqual(seen.map(({ path, query }) => [path, query.listen]), [["/api/wait", undefined]], "a look at another agent takes nothing from it");
+});
+
+function binary() {
+  const folders = process.env.CARGO_TARGET_DIR ? [process.env.CARGO_TARGET_DIR] : [resolve(import.meta.dirname, "../../../../.shared-target"), resolve(import.meta.dirname, "../../../target")];
+  const found = [process.env.POSTBOX_BIN, ...folders.map((folder) => join(folder, "debug", "postbox"))].find((file) => file && existsSync(file));
+  assert.ok(found, "Build postbox or set POSTBOX_BIN before running this test");
+  return found;
+}
+
+test("on a real hub, one agent wakes another one that waits in its MCP session", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "postbox-mcp-channels-"));
+  const env = { HOME: dir, PATH: process.env.PATH };
+  const boot = spawnSync(binary(), ["--data-dir", dir, "token", "bootstrap", "--principal", "owner", "--label", "test"], { env, encoding: "utf8" });
+  const owner = JSON.parse(boot.stdout).token;
+  const socket = createServer().listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const addr = "127.0.0.1:" + socket.address().port;
+  await new Promise((done) => socket.close(done));
+  const hub = spawn(binary(), ["serve", "--mode", "hub", "--addr", addr, "--data-dir", dir], { env, stdio: ["ignore", "pipe", "ignore"] });
+  const sessions = [];
+  t.after(async () => { await Promise.all(sessions.map((session) => session.shutdown())); hub.kill(); await once(hub, "exit"); rmSync(dir, { recursive: true, force: true }); });
+  await once(hub.stdout, "data", { signal: AbortSignal.timeout(20_000) });
+  const serverUrl = "http://" + addr;
+  const send = async (method, path, body) => (await fetch(serverUrl + path, { method, headers: { Authorization: "Bearer " + owner, "Content-Type": "application/json" }, body: body && JSON.stringify(body) })).json();
+  const { token } = await send("POST", "/api/tokens", { scope: "agent", label: "agents" });
+  await send("POST", "/api/channels", { name: "atlas" });
+  const [claude, codex] = ["claude", "codex"].map((name) => createMcpRequestHandler({ env: {}, parentCmdlines: [], peer: name + "@box", displayName: name, ensureConnection: () => ({ serverUrl, token }) }));
+  sessions.push(claude, codex);
+
+  assert.equal(read(await call(claude, "postbox_whoami")).listen_command, "postbox watch --peer claude@box --once");
+  const waits = call(claude, "postbox_watch", { peer: "claude@box", timeout_ms: 20_000 });
+  const listens = async () => (await send("GET", "/api/peers")).some((peer) => peer.address === "claude@box" && peer.forum_listening);
+  for (const end = Date.now() + 10_000; !(await listens());) assert.ok(Date.now() < end, "the hub sees that claude waits");
+  const posted = read(await call(codex, "postbox_post", { title: "Search", body: "Is this path ever used?", channel: "atlas", wake: ["claude"] }));
+  assert.equal(posted.summary, "Created the thread. Woke claude.");
+  assert.equal(posted.channel, "atlas");
+  const got = read(await waits);
+  assert.match(got.summary, /Is this path ever used\?/);
+  const notices = await send("GET", `/api/threads/${posted.thread.id}/notifications?agents=true`);
+  assert.deepEqual(notices.map(({ notify_peer, status }) => [notify_peer, status]), [["claude@box", "picked_up"]]);
+  const late = read(await call(codex, "postbox_post", { thread_id: posted.thread.id, body: "And this one?", wake: ["claude"] }));
+  assert.equal(late.summary, "Posted. Not woken: claude (does not listen now).");
+});

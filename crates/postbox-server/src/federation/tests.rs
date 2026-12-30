@@ -343,8 +343,10 @@ async fn forum_notification_checks_the_heartbeat_age_before_the_next_sweep() {
         .0;
     let expires = reply["last_seen_at"].as_u64().unwrap() + PEER_STALE_AFTER_SECS;
     let mut updates = state.subscribe_events();
-    assert!(require_forum_listener(&state, "worker@one", expires - 1).is_ok());
-    assert!(require_forum_listener(&state, "worker@one", expires).is_err());
+    let listens = |sender, now| require_forum_listener(&state, "worker@one", sender, now).is_ok();
+    assert!(listens(ForumSender::Person, expires - 1));
+    assert!(!listens(ForumSender::Agent, expires - 1), "an older client does not show the post of an agent");
+    assert!(!listens(ForumSender::Person, expires));
     // Reading the expired status must not consume the event for other browsers.
     state.sweep_liveness(expires).await;
     assert_eq!(updates.try_recv().unwrap().kind, "peer_updated");

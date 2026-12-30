@@ -50,7 +50,7 @@ fn a_post_to_two_agents_is_one_message_and_each_agent_picks_up_its_own_delivery(
         .pickup_notifications(&id, B, &ids, PickupMode::Claim(batch), 20)
         .unwrap();
     assert_eq!(won.accepted, [ids[1].clone()]);
-    let list = serde_json::to_value(store.forum_notifications(&id, "owner").unwrap()).unwrap();
+    let list = serde_json::to_value(store.forum_notifications(&id, "owner", false).unwrap()).unwrap();
     let state = |peer: &str| {
         list.as_array()
             .unwrap()
@@ -76,7 +76,7 @@ fn a_delivery_does_not_move_to_an_agent_that_has_the_post() {
     };
     let moved = store.prepare_notifications(&id, "owner", request, 11, 64 * 1024);
     assert!(matches!(moved.err(), Some(StoreError::StaleNotification)));
-    assert_eq!(store.forum_notifications(&id, "owner").unwrap().len(), 2);
+    assert_eq!(store.forum_notifications(&id, "owner", false).unwrap().len(), 2);
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn the_deliveries_of_an_older_hub_stay_with_their_results() {
             20,
         )
         .unwrap();
-    let before = serde_json::to_value(store.forum_notifications(&id, "owner").unwrap()).unwrap();
+    let before = serde_json::to_value(store.forum_notifications(&id, "owner", false).unwrap()).unwrap();
     drop(store);
     // The table as the hub made it before a post could go to several agents.
     let db = Connection::open(&path).unwrap();
@@ -114,7 +114,7 @@ fn the_deliveries_of_an_older_hub_stay_with_their_results() {
     for _ in 0..2 {
         let store = Store::open(&path, Config::default()).unwrap();
         assert_eq!(
-            serde_json::to_value(store.forum_notifications(&id, "owner").unwrap()).unwrap(),
+            serde_json::to_value(store.forum_notifications(&id, "owner", false).unwrap()).unwrap(),
             before
         );
     }

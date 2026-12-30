@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Idempotent user-scope installer for the Postbox Codex CLI MCP integration.
-# Copies mcp/{server,daemon,publish_files}.mjs and AGENTS.md into ${INSTALL_DIR} and updates
+# Copies mcp/{server,daemon,publish_files,channels}.mjs and AGENTS.md into ${INSTALL_DIR} and updates
 # only [mcp_servers.postbox] in ${CODEX_HOME}/config.toml without touching secrets.
 
 set -euo pipefail
@@ -59,16 +59,19 @@ command -v node >/dev/null 2>&1 || { echo "install.sh error: node (>=20) is requ
 SERVER_SRC="${SCRIPT_DIR}/mcp/server.mjs"
 DAEMON_SRC="${SCRIPT_DIR}/mcp/daemon.mjs"
 PUBLISH_SRC="${SCRIPT_DIR}/mcp/publish_files.mjs"
+CHANNELS_SRC="${SCRIPT_DIR}/mcp/channels.mjs"
 AGENTS_SRC="${SCRIPT_DIR}/AGENTS.md"
 CONFIG_PATH="${CODEX_HOME_DIR}/config.toml"
 SERVER_DST="${INSTALL_DIR}/mcp/server.mjs"
 DAEMON_DST="${INSTALL_DIR}/mcp/daemon.mjs"
 PUBLISH_DST="${INSTALL_DIR}/mcp/publish_files.mjs"
+CHANNELS_DST="${INSTALL_DIR}/mcp/channels.mjs"
 AGENTS_DST="${INSTALL_DIR}/AGENTS.md"
 
 [[ -f "$SERVER_SRC" ]] || { echo "install.sh error: missing ${SERVER_SRC}" >&2; exit 1; }
 [[ -f "$DAEMON_SRC" ]] || { echo "install.sh error: missing ${DAEMON_SRC}" >&2; exit 1; }
 [[ -f "$PUBLISH_SRC" ]] || { echo "install.sh error: missing ${PUBLISH_SRC}" >&2; exit 1; }
+[[ -f "$CHANNELS_SRC" ]] || { echo "install.sh error: missing ${CHANNELS_SRC}" >&2; exit 1; }
 
 if [[ "$DRY_RUN" == "1" ]]; then
   printf '[dry-run] install MCP scripts to %s/mcp/\n' "$INSTALL_DIR"
@@ -80,8 +83,9 @@ mkdir -p "${CODEX_HOME_DIR}" "${INSTALL_DIR}/mcp"
 cp "$SERVER_SRC" "$SERVER_DST"
 cp "$DAEMON_SRC" "$DAEMON_DST"
 cp "$PUBLISH_SRC" "$PUBLISH_DST"
+cp "$CHANNELS_SRC" "$CHANNELS_DST"
 chmod 755 "$SERVER_DST"
-chmod 644 "$DAEMON_DST" "$PUBLISH_DST"
+chmod 644 "$DAEMON_DST" "$PUBLISH_DST" "$CHANNELS_DST"
 if [[ -f "$AGENTS_SRC" ]]; then
   cp "$AGENTS_SRC" "$AGENTS_DST"
   chmod 644 "$AGENTS_DST"

@@ -1,4 +1,5 @@
-// The channel of a session, and the report of its work. The hub shows both on its channel page.
+// The channel of a session, the agents that a post wakes, and the report of the work of a session. The hub shows them
+// on its channel page. The MCP server has the same file.
 import { execFile } from "node:child_process";
 import { basename, dirname } from "node:path";
 import { promisify } from "node:util";
@@ -51,18 +52,43 @@ export function projectChannel(cwd) {
 /**
  * Puts a new thread in a channel. The thread exists at this point, so a refusal is a note for the agent and not a
  * failed tool call: a second call would make the thread again.
- * @returns {Promise<string>} words for the end of the tool result
+ * @returns {Promise<{ channel?: string, channel_note?: string }>}
  */
-export async function placeThread(client, threadId, channel) {
-  if (!channel || !threadId) return "";
+export async function putInChannel(client, threadId, channel) {
+  if (!channel || !threadId) return {};
   try {
     // A folder without a channel of its own goes to the nearest one, so the hub names the channel.
     const placed = await client.httpJson("PUT", `/api/threads/${encodeURIComponent(threadId)}/channel`, { channel });
-    return ` in #${placed?.channel ?? channel}`;
+    return { channel: placed?.channel ?? channel };
   } catch (err) {
     const why = err?.status === 404 ? `The hub has no channel #${channel}` : `The hub did not take the channel (${err?.status ?? err?.code ?? "no answer"})`;
-    return `. ${why}, so the thread is in general`;
+    return { channel_note: `${why}, so the thread is in general` };
   }
+}
+
+/** @returns {Promise<string>} words for the end of the tool result */
+export async function placeThread(client, threadId, channel) {
+  const placed = await putInChannel(client, threadId, channel);
+  return placed.channel ? ` in #${placed.channel}` : placed.channel_note ? `. ${placed.channel_note}` : "";
+}
+
+const NOT_WOKEN = {
+  unknown: "no agent has this name",
+  ambiguous: "several agents have this name, so use the full address",
+  away: "does not listen now",
+  yourself: "is you",
+  limit: "this thread has used its agent wakes for now; a post of the owner starts them again",
+};
+
+/** Says who has the post now, so that the agent does not wait for one that did not wake. */
+export function wakeResult(asked, message) {
+  if (!asked) return "";
+  const woken = message?.notified ?? [];
+  const others = message?.not_woken ?? [];
+  if (!woken.length && !others.length) return " Nobody was woken: this Postbox server is too old for it.";
+  const names = woken.map(({ notify_peer }) => notify_peer.split("@")[0]).join(", ");
+  const reasons = others.map(({ name, reason }) => `${name} (${NOT_WOKEN[reason] ?? reason})`).join(", ");
+  return `${names ? ` Woke ${names}.` : ""}${reasons ? ` Not woken: ${reasons}.` : ""}`;
 }
 
 /** A hub without channels has no such address. A session without the token of an agent may not report. */

@@ -201,9 +201,7 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
 
   async function loadMessages(id) {
     const messages = (await api.getThreadTimeline(id)).messages ?? [];
-    // Only a post of a person has a delivery, so a thread between agents needs no second request.
-    if (!messages.some((message) => message.via === 'human')) return { messages, notices: [] };
-    const notices = await api.listNotifications(id);
+    const notices = await api.listNotifications(id, { agents: true });
     return { messages, notices: Array.isArray(notices) ? notices : notices?.notifications ?? [] };
   }
 

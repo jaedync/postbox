@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -283,10 +283,18 @@ fn changed(state: &AppState, thread: String, at: u64) {
     });
 }
 
+#[derive(Deserialize)]
+struct ListQuery {
+    /// Also the posts of agents that wake other agents.
+    #[serde(default)]
+    agents: bool,
+}
+
 async fn list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<ForumNotification>>, ApiError> {
     let sender = federation::require_human(&state, &headers)?;
     state
@@ -298,7 +306,7 @@ async fn list(
                 "store mutex poisoned".into(),
             )
         })?
-        .forum_notifications(&id, &sender)
+        .forum_notifications(&id, &sender, query.agents)
         .map(Json)
         .map_err(map_store_err)
 }
