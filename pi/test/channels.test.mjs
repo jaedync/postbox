@@ -47,6 +47,8 @@ test("a new thread goes to its channel, and an unknown channel leaves it in gene
   assert.deepEqual(client.calls[0], ["PUT", "/api/threads/t1/channel", { channel: "kiln" }]);
   assert.equal(await placeThread(client, "t2", "kiln"), ". The hub has no channel #kiln, so the thread is in general");
   assert.equal(await placeThread(client, "t3", null), "");
+  const nearest = { httpJson: async () => ({ thread_id: "t5", channel: "engine" }) };
+  assert.equal(await placeThread(nearest, "t5", "engine-core"), " in #engine", "the hub names the channel that it took");
   // The thread exists already, so a failure must not look like a failed call.
   assert.match(await placeThread(fakeClient(() => { throw failure(500); }), "t4", "kiln"), /did not take the channel \(500\)/);
 });

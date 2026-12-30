@@ -493,6 +493,10 @@ impl JournalFilter {
     }
 }
 
+fn is_empty_slice(list: &[Box<str>]) -> bool {
+    list.is_empty()
+}
+
 /// Closed response event payload emitted into [`EventJournal`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -516,12 +520,12 @@ pub enum ResponseEventKind {
     },
     ThreadReply {
         thread_id: String,
-        message_id: String,
+        message_id: Box<str>,
         actor: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor_handle: Option<String>,
         via: Box<str>,
-        body: String,
+        body: Box<str>,
         message_kind: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notify_peer: Option<Box<str>>,
@@ -530,8 +534,8 @@ pub enum ResponseEventKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rerouted: bool,
         /// All agents that get the post, when it goes to several.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        notified: Vec<Box<str>>,
+        #[serde(default, skip_serializing_if = "is_empty_slice")]
+        notified: Box<[Box<str>]>,
     },
     ThreadStateChanged {
         thread_id: String,
@@ -3205,7 +3209,7 @@ mod tests {
         let old_reply = state.event_journal.publish(ResponseEventKind::ThreadReply {
             thread_id: tid.clone(), message_id: "m".into(), actor: "writer".into(),
             actor_handle: None, via: "agent".into(), body: "old".into(), message_kind: "note".into(),
-            notify_peer: None, delivery_id: None, rerouted: false, notified: Vec::new(),
+            notify_peer: None, delivery_id: None, rerouted: false, notified: Box::default(),
         }, 2);
         let old_review = state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
             artifact_id: aid.clone(), thread_id: None, actor: "owner".into(), via: "human".into(),
@@ -3933,7 +3937,7 @@ mod tests {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
-                notified: Vec::new(),
+                notified: Box::default(),
             },
             13,
         );
@@ -4046,7 +4050,7 @@ mod tests {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
-                notified: Vec::new(),
+                notified: Box::default(),
             },
             now,
         );
@@ -4217,7 +4221,7 @@ mod tests {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
-                notified: Vec::new(),
+                notified: Box::default(),
             },
             now,
         );

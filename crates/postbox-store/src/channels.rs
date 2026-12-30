@@ -137,6 +137,13 @@ pub fn clean_channel_name(raw: &str) -> Result<String, StoreError> {
     )))
 }
 
+/// The channel for the folder of a project. A folder without a channel of its own belongs to the channel with the
+/// longest name that starts the name of the folder: `engine-core` belongs to `engine`.
+pub fn nearest_channel<'a>(folder: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let starts = |name: &str| folder.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', '.']));
+    names.into_iter().filter(|name| starts(name)).max_by_key(|name| name.len())
+}
+
 fn clean_line(raw: &str, max: usize, what: &str) -> Result<String, StoreError> {
     let text = raw.trim();
     if text.chars().count() > max || text.chars().any(char::is_control) {
@@ -211,10 +218,18 @@ impl Store {
         self.get_channel(&name)
     }
 
-    /// Put a thread in a channel, or move it there. A thread is in one channel at a time.
+    /// Put a thread in a channel, or move it there. A thread is in one channel at a time. An agent names the folder of
+    /// its project, so its thread goes to the nearest channel. A person names the channel itself.
     pub fn place_thread(&mut self, thread_id: &str, channel: &str, mover: Mover, now: u64) -> Result<Placement, StoreError> {
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let name = clean_channel_name(channel)?;
+        let mut name = clean_channel_name(channel)?;
+        if mover == Mover::Agent {
+            let mut stmt = tx.prepare_cached("SELECT name FROM channels")?;
+            let names = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            if let Some(nearest) = nearest_channel(&name, names.iter().map(String::as_str)) {
+                name = nearest.to_string();
+            }
+        }
         let state: Option<String> = tx
             .query_row("SELECT state FROM channels WHERE name = ?1", params![name], |row| row.get(0))
             .optional()?;
@@ -376,6 +391,25 @@ mod tests {
         assert!(store.list_channel_views("other").unwrap().is_empty());
         assert!(matches!(store.change_channel_view("owner", "none", &seen(63), 65), Err(StoreError::ChannelNotFound(_))));
         assert_eq!(store.change_channel_view("owner", GENERAL, &seen(63), 65).unwrap().channel, GENERAL);
+    }
+
+    #[test]
+    fn a_folder_without_a_channel_of_its_own_belongs_to_the_channel_that_starts_its_name() {
+        let names = ["engine", "engine-web", "eng"];
+        let find = |folder| nearest_channel(folder, names.iter().copied());
+        assert_eq!(find("engine"), Some("engine"));
+        assert_eq!(find("engine-core"), Some("engine"));
+        assert_eq!(find("engine.core"), Some("engine"));
+        assert_eq!(find("engine-web-api"), Some("engine-web"), "the longest name wins");
+        assert_eq!(find("engines"), None, "a name ends at '-', '_' or '.'");
+        assert_eq!(find("web"), None);
+
+        let mut store = store_with(&["engine"]);
+        let (ours, exact) = (thread(&mut store, "ours"), thread(&mut store, "exact"));
+        assert_eq!(store.place_thread(&ours, "engine-core", Mover::Agent, 11).unwrap().channel, "engine");
+        assert_eq!(store.place_thread(&ours, "engine-tools", Mover::Agent, 12).unwrap().channel, "engine");
+        assert!(matches!(store.place_thread(&exact, "engine-core", Mover::Person, 13), Err(StoreError::ChannelNotFound(_))));
+        assert!(matches!(store.place_thread(&exact, "other", Mover::Agent, 14), Err(StoreError::ChannelNotFound(_))));
     }
 
     #[test]

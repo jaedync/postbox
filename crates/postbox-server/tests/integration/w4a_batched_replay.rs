@@ -49,16 +49,16 @@ async fn b21_batched_replay_pages_without_peer_activity_sse_chatter() {
         state.event_journal.publish(
             ResponseEventKind::ThreadReply {
                 thread_id: tid.clone(),
-                message_id: format!("m-{i}"),
+                message_id: format!("m-{i}").into(),
                 actor: "owner".into(),
                 actor_handle: Some("you".into()),
                 via: Box::from("human"),
-                body: format!("reply #{i}"),
+                body: format!("reply #{i}").into(),
                 message_kind: Box::from("comment"),
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
-                notified: Vec::new(),
+                notified: Box::default(),
             },
             1000 + i,
         );

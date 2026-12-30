@@ -102,6 +102,11 @@ async fn an_agent_reports_its_work_and_a_person_cannot() {
     let listed = &hub.directory().await["work"][0];
     assert_eq!((&listed["handle"], &listed["state"]), (&me["handle"], &json!("working")));
     assert_eq!((&listed["note"], &listed["steps"]), (&json!("Run the checks"), &json!({"done": 2, "total": 5})));
+    assert_eq!(listed["channel"], Value::Null, "the hub has no such channel yet");
+    hub.call("POST", "/api/channels", &hub.human, json!({"name": "post"})).await;
+    assert_eq!(hub.directory().await["work"][0]["channel"], Value::Null, "a part of a word is not a project");
+    hub.call("PUT", "/api/me/work", &hub.agent, json!({"state": "working", "channel": "post-office"})).await;
+    assert_eq!(hub.directory().await["work"][0]["channel"], json!("post"));
     let (status, _) = hub.call("PUT", "/api/me/work", &hub.agent, json!({"state": "asleep"})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

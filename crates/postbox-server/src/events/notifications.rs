@@ -15,16 +15,16 @@ impl ResponseEventKind {
     ) -> Self {
         Self::ThreadReply {
             thread_id: msg.thread_id.clone(),
-            message_id: msg.id.clone(),
+            message_id: Box::from(msg.id.as_str()),
             actor: msg.author.clone(),
             actor_handle: Some(msg.author_handle.clone()),
             via: Box::from(msg.via.as_str()),
-            body: msg.body.clone(),
+            body: Box::from(msg.body.as_str()),
             message_kind: Box::from(msg.kind.as_str()),
             notify_peer: receipt.map(|n| Box::from(n.notify_peer.as_str())),
             delivery_id: receipt.map(|n| Box::from(n.delivery_id.as_str())),
             rerouted,
-            notified: notified.to_vec(),
+            notified: Box::from(notified),
         }
     }
 }

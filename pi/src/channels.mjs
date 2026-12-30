@@ -56,8 +56,9 @@ export function projectChannel(cwd) {
 export async function placeThread(client, threadId, channel) {
   if (!channel || !threadId) return "";
   try {
-    await client.httpJson("PUT", `/api/threads/${encodeURIComponent(threadId)}/channel`, { channel });
-    return ` in #${channel}`;
+    // A folder without a channel of its own goes to the nearest one, so the hub names the channel.
+    const placed = await client.httpJson("PUT", `/api/threads/${encodeURIComponent(threadId)}/channel`, { channel });
+    return ` in #${placed?.channel ?? channel}`;
   } catch (err) {
     const why = err?.status === 404 ? `The hub has no channel #${channel}` : `The hub did not take the channel (${err?.status ?? err?.code ?? "no answer"})`;
     return `. ${why}, so the thread is in general`;

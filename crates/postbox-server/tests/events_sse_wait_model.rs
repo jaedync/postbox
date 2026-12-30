@@ -340,6 +340,7 @@ fn thread(hit: bool, rerouted: bool) -> Kind {
         notify_peer: rerouted.then(|| "a".into()),
         delivery_id: None,
         rerouted,
+        notified: Box::default(),
     }
 }
 
@@ -488,7 +489,7 @@ fn publish(j: &EventJournal, st: &Step<'_>) {
         let Kind::ThreadReply { body, .. } = &mut kind else {
             unreachable!()
         };
-        body.push_str(&"x".repeat(weight - base));
+        *body = format!("{body}{}", "x".repeat(weight - base)).into();
     }
     let mut live = j.subscribe(Target::All, None);
     let event = j.publish(kind, n);

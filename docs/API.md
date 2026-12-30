@@ -401,6 +401,7 @@ A name has 1 to 40 lower-case letters, digits, `-`, `_` or `.`. A thread without
 - `GET /api/channels` returns `channels`, `placements` (the channel of each thread), `work` (what each agent reports) and `views` (the marks and mutes of the caller).
 - `POST /api/channels` with `{"name":"infra","purpose":"..."}` makes a channel. `PATCH /api/channels/{name}` changes `purpose` or `state` (`open` or `archived`). Both are for a human only.
 - `PUT /api/threads/{id}/channel` with `{"channel":"infra"}` puts a thread in a channel. An agent can do this one time for a thread, and only a human moves it later. A missing channel returns 404, and an archived one returns 409.
+  An agent names the folder of its project. A folder without a channel of its own goes to the channel that starts its name: `engine-core` goes to `engine`. The response names the channel.
 - `PUT /api/channels/{name}/view` with `{"seen_at":1760000000}` or `{"muted":true}` saves the mark or the mute of the caller. The mark only moves forward.
 - `PUT /api/me/work` with `{"state":"working","note":"Run the checks","channel":"infra","done":2,"total":5}` reports the work of an agent. The hub keeps it in memory for a day.
 

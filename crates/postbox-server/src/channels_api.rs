@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, put};
 use axum::{Extension, Json, Router};
 use postbox_core::Principal;
-use postbox_store::channels::{clean_channel_name, Channel, ChannelChange, ChannelView, ChannelViewChange, Mover, Placement};
+use postbox_store::channels::{clean_channel_name, nearest_channel, Channel, ChannelChange, ChannelView, ChannelViewChange, Mover, Placement};
 use serde::{Deserialize, Serialize};
 
 use crate::federation::CachedAuth;
@@ -184,7 +184,13 @@ async fn directory(
         )
     };
     let placements = placements.into_iter().map(|p| (p.thread_id, p.channel)).collect();
-    Ok(Json(Directory { channels, placements, work: board.list(now_secs())?, views }))
+    // An agent reports the folder of its project. The channel follows the channels of now, also one made after the report.
+    let mut work = board.list(now_secs())?;
+    for entry in &mut work {
+        let nearest = |folder: String| nearest_channel(&folder, channels.iter().map(|channel| channel.name.as_str())).map(String::from);
+        entry.channel = entry.channel.take().and_then(nearest);
+    }
+    Ok(Json(Directory { channels, placements, work, views }))
 }
 
 #[derive(Deserialize)]

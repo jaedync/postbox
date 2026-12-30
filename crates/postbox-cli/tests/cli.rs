@@ -1361,7 +1361,7 @@ async fn cli_watch_thread_skips_reissued_deliveries_between_posts() {
                 notify_peer: Some(peer.into()),
                 delivery_id: Some(format!("{message}-{peer}").into()),
                 rerouted,
-                notified: Vec::new(),
+                notified: Box::default(),
             },
             1,
         );

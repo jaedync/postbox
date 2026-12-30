@@ -174,7 +174,7 @@ async fn one_reply_wait_skips_a_full_window_of_read_receipts() {
             notify_peer: None,
             delivery_id: None,
             rerouted: false,
-            notified: Vec::new(),
+            notified: Box::default(),
             body: "Ready".into(),
         },
         2,
