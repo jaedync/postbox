@@ -181,6 +181,9 @@ impl Store {
 
     pub fn create_channel(&mut self, name: &str, purpose: &str, now: u64) -> Result<Channel, StoreError> {
         let name = clean_channel_name(name)?;
+        if name == GENERAL {
+            return Err(StoreError::InvalidInput(format!("#{GENERAL} is there already: it holds the threads without a channel")));
+        }
         let purpose = clean_line(purpose, MAX_CHANNEL_PURPOSE, "a channel purpose")?;
         let added = self.conn.execute(
             "INSERT INTO channels(name, purpose, state, created_at, updated_at) VALUES(?1, ?2, 'open', ?3, ?3)
@@ -324,6 +327,13 @@ mod tests {
         for bad in ["", "#", "-x", "a b", "a/b", "é", &"x".repeat(41)] {
             assert!(matches!(clean_channel_name(bad), Err(StoreError::InvalidInput(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn nobody_makes_the_channel_of_the_threads_without_a_channel() {
+        let mut store = store_with(&[]);
+        assert!(matches!(store.create_channel(" #General", "", 10), Err(StoreError::InvalidInput(_))));
+        assert!(store.list_channels().unwrap().is_empty());
     }
 
     #[test]

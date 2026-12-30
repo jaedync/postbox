@@ -529,7 +529,23 @@ fn cli_channels_import_gives_old_threads_a_channel_and_a_second_run_changes_noth
     let (ok, text) = run(tmp.path(), &["--local-db"], serde_json::json!({"threads": {"gone": "none"}}));
     assert!(!ok && text.contains("none"), "{text}");
 
+    // One wrong name stops the plan before the first write.
+    let mut store = Store::open(&db, Config::default()).unwrap();
+    let late = store.create_thread("late", "Late", Store::target_any(), [], 20).unwrap().id;
+    let last = store.create_thread("last", "Last", Store::target_any(), [], 21).unwrap().id;
+    store.create_channel("old", "", 22).unwrap();
+    let archive = postbox_store::channels::ChannelChange { purpose: None, state: Some(postbox_store::channels::ChannelState::Archived) };
+    store.change_channel("old", &archive, 23).unwrap();
+    drop(store);
+    let closed = serde_json::json!({"channels": [{"name": "old"}], "threads": {&last: "old"}});
+    let (ok, text) = run(tmp.path(), &["--local-db"], closed);
+    assert!(!ok && text.contains("#old"), "{text}");
+    let wrong = serde_json::json!({"channels": [{"name": "new"}], "threads": {&late: "new", &last: "postbox-web"}});
+    let (ok, text) = run(tmp.path(), &["--local-db"], wrong);
+    assert!(!ok && text.contains("#postbox-web") && text.contains(&last), "{text}");
+
     let store = Store::open(&db, Config::default()).unwrap();
+    assert!(store.get_channel("new").is_err() && store.list_placements().unwrap().iter().all(|place| place.thread_id != late && place.thread_id != last));
     let places: std::collections::BTreeMap<_, _> = store.list_placements().unwrap().into_iter().map(|place| (place.thread_id, place.channel)).collect();
     assert_eq!((places[&ids[0]].as_str(), places[&ids[1]].as_str()), ("postbox", "infra"));
     assert_eq!(store.get_channel("infra").unwrap().purpose, "Made by hand");
