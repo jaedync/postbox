@@ -43,18 +43,40 @@ export function mergeActivityPage(previous, page, offset = 0) {
   return { items, next: previous.next == null ? null : items.length };
 }
 
-// Older hubs serve artifact metadata but not the thumbnail grid. Filter each
-// page locally so that the grid keeps the same title, author and type filters.
-function artifactGrid(page, { type, q, before }) {
-  const rows = Array.isArray(page) ? page : page?.artifacts;
-  if (!Array.isArray(rows)) throw new Error('Invalid artifact page');
-  const offset = nextOffset(page, before?.offset ?? 0, rows.length);
+// A position is valid only for the list that supplied it. On refresh, read the
+// prefix through the last loaded (updated_at, id) before filtering or counting.
+async function artifactGrid(load, { type, q, before, through }) {
+  const rows = [];
+  let offset = before?.offset ?? 0;
+  const older = (a, b) => a.updated_at < b.updated_at ||
+    (a.updated_at === b.updated_at && a.id < b.id);
+  for (;;) {
+    const page = await load(offset);
+    const batch = Array.isArray(page) ? page : page?.artifacts;
+    if (!Array.isArray(batch) || !batch.every(row => row?.id)) throw new Error('Invalid artifact page');
+    const next = nextOffset(page, offset, batch.length);
+    if (rows.length && batch.length && !older(batch[0], rows.at(-1))) {
+      throw new Error('The artifact order changed during refresh.');
+    }
+    // A deletion can move the boundary inside a page. Leave the surplus for More.
+    const cut = through && offset > 0 ? batch.findIndex(row => older(row, through)) : -1;
+    if (cut >= 0) {
+      rows.push(...batch.slice(0, cut));
+      offset += cut;
+      break;
+    }
+    rows.push(...batch);
+    offset = next;
+    if (!through || next == null || !older(through, rows.at(-1))) break;
+  }
   // A thread may have newer attachments. Open the specific artifact from this row.
   const cards = rows.map(({ id, title, kind, current_rev, author, author_handle, updated_at }) =>
     ({ id, title, kind, current_rev, author, author_handle, updated_at, type: typeOf(kind) }));
   const { items, counts } = demoLibrary(cards, { type, q, limit: cards.length || 1 });
   for (const [key, n] of Object.entries(before?.counts ?? {})) counts[key] = (counts[key] || 0) + n;
-  return { items, counts, next: offset == null ? null : { offset, counts } };
+  const last = rows.at(-1);
+  const boundary = last ? { id: last.id, updated_at: last.updated_at } : null;
+  return { items, counts, boundary, next: offset == null ? null : { offset, counts } };
 }
 
 const SSE_EVENT_NAMES = [
@@ -2020,9 +2042,8 @@ export function createApiClient({
     return data.ticket;
   }
 
-  const listArtifacts = (params = {}) => requestJson('/api/artifacts' + pageQuery(params), {
-    signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS),
-  });
+  const listArtifacts = (params = {}, signal = AbortSignal.timeout(COMMAND_TIMEOUT_MS)) =>
+    requestJson('/api/artifacts' + pageQuery(params), { signal });
 
   return {
     isDemo: false,
@@ -2138,17 +2159,21 @@ export function createApiClient({
       }
     },
     listArtifacts,
-    async listLibrary({ type, q, before } = {}) {
+    async listLibrary({ type, q, before, through, isCurrent } = {}) {
+      const signedIn = trackSession();
+      const signal = AbortSignal.timeout(COMMAND_TIMEOUT_MS);
       if (before?.offset == null) {
         const query = new URLSearchParams(Object.entries({ type, q, before }).filter(([, value]) => value));
         try {
-          return await requestJson('/api/library' + (query.size ? '?' + query : ''), { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) });
+          return await requestJson('/api/library' + (query.size ? '?' + query : ''), { signal });
         } catch (err) {
           if (before || ![404, 405].includes(err?.status)) throw err;
         }
       }
-      const page = await listArtifacts({ limit: 200, offset: before?.offset });
-      return artifactGrid(page, { type, q, before });
+      return artifactGrid(offset => {
+        if (!signedIn() || isCurrent?.() === false) throw new Error('The library request ended.');
+        return listArtifacts({ limit: 200, offset: offset || undefined }, signal);
+      }, { type, q, before, through });
     },
     async getArtifact(artifactId, rev) {
       return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}${rev ? `?rev=${Number(rev)}` : ''}`);

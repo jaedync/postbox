@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createLibrary, groupItems, groupName, itemHref, mergeFirstPage } from '../src/library.js';
 import { addressOf, viewOfAddress } from '../src/addresses.js';
 import { createInitialState, reduce } from '../src/state.js';
+import { createApiClient } from '../src/api.js';
 
 const now = new Date(2026, 11, 22, 0, 30).getTime();
 const at = (...parts) => new Date(...parts).getTime() / 1000;
@@ -54,7 +55,7 @@ test('the library is a view with an address for each type', () => {
 });
 
 /** The view on nodes that hold only what it needs. The test gives each answer of the hub. */
-function openLibrary(t) {
+function openLibrary(t, fetchPage) {
   class Node {
     constructor() { Object.assign(this, { children: [], dataset: {}, style: { setProperty() {} }, classList: { add() {} }, attributes: {}, listeners: {}, textContent: '', value: '', hidden: false }); }
     get firstChild() { return this.children[0] ?? null; }
@@ -90,11 +91,12 @@ function openLibrary(t) {
   t.after(() => Object.assign(globalThis, before));
   const requests = [];
   const load = (query) => new Promise((answer, fail) => requests.push({ query, answer, fail }));
-  const library = createLibrary({ load, onType() {}, age: () => '1 h', pane: null });
-  const [, , status, end] = library.node.children, [text, again] = status.children;
+  const library = createLibrary({ load: fetchPage ?? load, onType() {}, age: () => '1 h', pane: null });
+  const [bar, results, status, end] = library.node.children, [text, again, more] = status.children;
   const last = observers.find(({ watched }) => watched.has(end));
   return {
-    library, requests, text, again,
+    library, requests, text, again, more, results,
+    count: () => bar.firstChild.firstChild.lastChild.textContent,
     settle: () => new Promise((done) => setImmediate(done)),
     /** The reader scrolls to the end of the list, when the view waits for that. */
     scrollToEnd: () => { if (last.watched.has(end)) last.run([{ isIntersecting: true }]); },
@@ -104,6 +106,139 @@ function openLibrary(t) {
 }
 const page = (ids, next = null) => ({ items: ids.map((id) => ({ id, title: id, type: 'data', current_rev: 1, updated_at: Number(id) })), counts: { all: ids.length }, next });
 const quiet = (t) => t.mock.method(console, 'warn', () => {});
+
+// Use the real fallback adapter: offsets count all hub rows, even on a filtered screen.
+async function offsetLibrary(t, ids = ['a5', 'a4', 'a3', 'a2', 'a1'], type = null) {
+  const rows = ids.map((id, i) => ({ id, title: id, updated_at: ids.length - i,
+    current_rev: 1, kind: id.startsWith('f') ? 'form' : 'markdown' }));
+  const offsets = [];
+  const api = createApiClient({ getToken: () => 'test', fetchImpl: async path => {
+    const url = new URL(path, 'https://example.org');
+    if (url.pathname === '/api/library') return Response.json({}, { status: 404 });
+    assert.equal(url.pathname, '/api/artifacts');
+    const offset = Number(url.searchParams.get('offset'));
+    offsets.push(offset);
+    const artifacts = rows.slice(offset, offset + 2);
+    const end = offset + artifacts.length;
+    return Response.json({ artifacts, has_more: end < rows.length, next_offset: end < rows.length ? end : null });
+  } });
+  const view = openLibrary(t, query => api.listLibrary(query));
+  const revisit = async () => { view.library.show(type, new Set(), true); await view.settle(); };
+  const loadMore = async () => {
+    assert.equal(view.more.hidden, false);
+    view.more.listeners.click();
+    await view.settle();
+  };
+  await revisit();
+  return { ...view, rows, offsets, revisit, loadMore };
+}
+
+test('offset refresh after a head deletion resumes at the first unseen artifact', async t => {
+  const view = await offsetLibrary(t);
+  await view.loadMore();
+  assert.deepEqual(view.cards(), ['a5', 'a4', 'a3', 'a2']);
+  view.rows.shift();
+  await view.library.refresh();
+  assert.deepEqual(view.cards(), ['a4', 'a3', 'a2']);
+  await view.loadMore();
+  assert.deepEqual(view.cards(), ['a4', 'a3', 'a2', 'a1']);
+  assert.equal(view.offsets.at(-1), 3);
+  assert.equal(view.more.hidden, true);
+});
+
+test('offset revisit keeps filtered matches beyond an empty first page', async t => {
+  const view = await offsetLibrary(t, ['d1', 'd2', 'f1', 'f2'], 'form');
+  assert.deepEqual(view.cards(), []);
+  await view.loadMore();
+  assert.deepEqual(view.cards(), ['f1', 'f2']);
+  await view.revisit();
+  assert.deepEqual(view.cards(), ['f1', 'f2']);
+  assert.equal(view.more.hidden, true);
+});
+
+test('offset revisit recomputes search counts from raw rows, including an empty first match set', async t => {
+  const view = await offsetLibrary(t);
+  const find = view.library.node.firstChild.lastChild;
+  find.value = 'draft';
+  view.rows[3].title = 'My Draft';
+  await view.library.refresh();
+  assert.deepEqual(view.cards(), []);
+  await view.loadMore();
+  await view.revisit();
+  assert.deepEqual(view.cards(), ['a2']);
+  assert.equal(view.count(), '1');
+  view.rows[1].title = 'Draft copy';
+  await view.library.refresh();
+  assert.deepEqual(view.cards(), ['a4', 'a2']);
+  assert.equal(view.count(), '2');
+});
+
+test('offset refresh stops after a query change and rejects a repeated page', async () => {
+  for (const current of [false, true]) {
+    let calls = 0;
+    const api = createApiClient({ getToken: () => 'test', fetchImpl: async path => {
+      if (path.startsWith('/api/library')) return Response.json({}, { status: 404 });
+      calls++;
+      if (calls > 2) throw new Error('Unexpected read');
+      return Response.json({ artifacts: [{ id: 'a', updated_at: 5 }], has_more: true, next_offset: calls });
+    } });
+    const result = api.listLibrary({ through: { id: 'older', updated_at: 1 }, isCurrent: () => !calls || current });
+    await assert.rejects(result, current ? /order changed/ : /request ended/);
+    assert.equal(calls, current ? 2 : 1);
+  }
+});
+
+test('offset revisit counts all loaded rows rather than just the first page', async t => {
+  const view = await offsetLibrary(t);
+  await view.loadMore();
+  assert.equal(view.count(), '4');
+  await view.revisit();
+  assert.equal(view.cards().length, 4);
+  assert.equal(view.count(), '4');
+});
+
+test('offset load moves focus to the results when the button hides', async t => {
+  const view = await offsetLibrary(t);
+  view.more.focus();
+  view.more.listeners.click();
+  const moved = view.more.hidden && document.activeElement === view.results;
+  await view.settle();
+  assert.ok(moved, 'focus moves as soon as the button hides');
+  assert.ok(document.activeElement === view.results);
+});
+
+test('offset refresh uses the old sort key if the last loaded artifact moves up', async t => {
+  const view = await offsetLibrary(t);
+  await view.loadMore();
+  const [changed] = view.rows.splice(3, 1);
+  view.rows.splice(1, 0, { ...changed, updated_at: 5 });
+  await view.library.refresh();
+  assert.deepEqual(view.cards(), ['a5', 'a2', 'a4', 'a3']);
+  await view.loadMore();
+  assert.deepEqual(view.cards(), ['a5', 'a2', 'a4', 'a3', 'a1']);
+});
+
+test('offset refresh after edits keeps a contiguous unfiltered range and the correct counts', async t => {
+  const view = await offsetLibrary(t, ['a6', 'a5', 'a4', 'f3', 'a2', 'f1'], 'form');
+  await view.loadMore();
+  let seed = 41;
+  for (let i = 0; i < 24; i++) {
+    seed = seed * 48271 % 2147483647;
+    if (seed % 3 === 0) {
+      view.rows.splice(seed % (view.rows.length - 3), 1);
+    } else {
+      view.rows.unshift({ id: 'new' + i, kind: seed % 2 ? 'form' : 'markdown', updated_at: i + 10 });
+    }
+    await view.library.refresh();
+    const prefix = view.rows.slice(0, -2);
+    assert.equal(Number(view.count()), prefix.length);
+    assert.deepEqual(view.cards(), prefix.filter(row => row.kind === 'form').map(row => row.id));
+  }
+  await view.loadMore();
+  assert.equal(view.offsets.at(-1), view.rows.length - 2);
+  assert.equal(view.count(), String(view.rows.length));
+  assert.equal(view.more.hidden, true);
+});
 
 test('Try again with items on screen says that it loads, and a second press sends nothing', async (t) => {
   quiet(t);

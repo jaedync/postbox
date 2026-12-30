@@ -188,7 +188,8 @@ function arrange(parent, nodes) {
 }
 
 /**
- * `load({type, q, before})` asks the hub. `onType` is a choice of the reader. `age` gives a short time.
+ * `before` requests another page. `through` refreshes the offset window and `isCurrent` guards each read.
+ * `onType` is a choice of the reader. `age` gives a short time.
  * `pane` scrolls the view.
  */
 export function createLibrary({ load, onType, age, pane }) {
@@ -212,6 +213,7 @@ export function createLibrary({ load, onType, age, pane }) {
   node.append(bar, results, status, end);
 
   let list = { tag: 'Idle' }, requests = 0;
+  let boundary = null;
   let type = null, items = [], counts = {}, unread = new Set(), typing = null;
   // `linkedAt` is the time of the oldest links in the items.
   let linkedAt = 0, renewed = false, renewal = null;
@@ -277,7 +279,7 @@ export function createLibrary({ load, onType, age, pane }) {
     more.hidden = list.tag !== 'Ready' || !list.next?.offset;
     status.hidden = !says && more.hidden;
     // A node that moves, hides or goes away loses the focus.
-    const lost = !node.contains(focused) || focused === again && again.hidden;
+    const lost = !node.contains(focused) || (focused === again && again.hidden) || (focused === more && more.hidden);
     if (hadFocus && (lost || document.activeElement !== focused)) (lost ? results : focused).focus({ preventScroll: true });
   }
 
@@ -291,18 +293,22 @@ export function createLibrary({ load, onType, age, pane }) {
     if (!items.length || list.retry || before?.offset) render();
     let changed = false;
     try {
-      const answer = await load({ type, q: words(), before });
+      const answer = await load({ type, q: words(), before, through: before ? null : boundary, isCurrent });
       if (!isCurrent()) return;
       if (!Array.isArray(answer?.items) || !answer.items.every((item) => item?.id)) throw new TypeError('This page of the library has no valid items.');
       // When the links end, all items start again from the first page.
       renewed = !before && Date.now() - linkedAt >= LINK_MS;
-      const kept = !before && !renewed ? mergeFirstPage(items, answer.items, answer.next) : answer.items;
+      // Offset responses already cover the refreshed range. Only a keyset
+      // cursor can keep the old suffix without changing its continuation.
+      const merge = !before && !renewed && !boundary && !Object.hasOwn(answer, 'boundary');
+      const kept = merge ? mergeFirstPage(items, answer.items, answer.next) : answer.items;
       const all = before ? [...items, ...answer.items.filter((item) => !cards.has(item.id))] : kept;
       if (!before && (renewed || !items.length)) startLinks();
       changed = list.again;
       // Older items that stayed keep their own place to go on from.
       list = transitionLibrary(list, { type: 'ANSWERED', request, next: before || kept.length === answer.items.length ? answer.next : list.next });
       items = all;
+      boundary = answer.boundary ?? (before?.offset ? boundary : null);
       counts = answer.counts ?? {};
     } catch (error) {
       if (!isCurrent()) return;
@@ -325,6 +331,7 @@ export function createLibrary({ load, onType, age, pane }) {
     renewal = window.setTimeout(() => { linkedAt = 0; void refresh(); }, LINK_MS);
   }
   function restart() {
+    boundary = null;
     items = [];
     void send('OPEN');
   }

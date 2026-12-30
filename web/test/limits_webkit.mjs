@@ -62,8 +62,27 @@ for (const device of ['iPad Pro 11', 'iPhone 15']) {
     await page.getByText('Earlier item', { exact: true }).waitFor();
     assert.ok(await older.isHidden());
     await go('#/library');
-    await page.getByRole('button', { name: 'Load more artifacts' }).tap();
-    await page.locator('.card', { hasText: 'Decision' }).tap();
+    const moreArtifacts = page.getByRole('button', { name: 'Load more artifacts' });
+    if (device === 'iPad Pro 11') {
+      await moreArtifacts.focus();
+      await moreArtifacts.press('Enter');
+    } else await moreArtifacts.tap();
+    const decision = page.locator('.card', { hasText: 'Decision' });
+    await decision.waitFor();
+    if (device === 'iPad Pro 11') {
+      assert.equal(await page.evaluate(() => document.activeElement.className), 'library-results');
+    }
+    await go('#/agents');
+    await page.getByRole('tab', { name: 'Stream' }).waitFor();
+    const tail = page.waitForResponse(res => {
+      const url = new URL(res.url());
+      return url.pathname === '/api/artifacts' && url.searchParams.get('offset') === '1';
+    });
+    await go('#/library');
+    await tail;
+    await page.locator('.library[aria-busy=false]').waitFor();
+    assert.equal(await page.locator('.library-count').first().textContent(), '2');
+    await decision.tap();
     const feedback = page.locator('.form-feedback textarea');
     await feedback.fill('x'.repeat(64_001));
     await page.getByText('Remove 1 character.', { exact: true }).waitFor();
