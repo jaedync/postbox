@@ -5,6 +5,8 @@ use postbox_core::TransitionOutcome;
 use postbox_store::notifications::{ForumNotification, NotificationRequest};
 use postbox_store::{StoreError, StoredMessage};
 
+use crate::federation::resolve_effective_principal_key;
+
 use super::{EventJournal, JournalStorage, MAX_REPLAY_BYTES, ResponseEventKind, SequencedEvent};
 
 impl ResponseEventKind {
@@ -29,7 +31,8 @@ impl ResponseEventKind {
         }
     }
 
-    /// The post of a person answered the question in words of this thread.
+    /// The post of a person answered the question in words of this thread. The reply says that to each watcher of the
+    /// thread, so this event is only for the subscribers that do not get the post.
     pub(crate) fn thread_changed(thread: &str, person: &str, change: &TransitionOutcome) -> Self {
         Self::ThreadStateChanged {
             thread_id: thread.into(),
@@ -65,7 +68,15 @@ impl EventJournal {
         let mut store = store.lock().expect("store mutex poisoned");
         self.sync_sqlite_window_with_store(&store);
         let rerouted = matches!(request, NotificationRequest::Reroute { .. });
-        let batch = store.prepare_notifications(thread, sender, request, at, MAX_REPLAY_BYTES)?;
+        let named: Vec<String> = match &request {
+            NotificationRequest::Post { recipients, .. } => recipients
+                .iter()
+                .map(|to| resolve_effective_principal_key(to.principal, Some(to.address)))
+                .collect(),
+            NotificationRequest::Reroute { .. } => Vec::new(),
+        };
+        let mut batch = store.prepare_notifications(thread, sender, request, at, MAX_REPLAY_BYTES)?;
+        batch.tell_only(|subscriber| named.iter().all(|agent| agent != subscriber));
         let persisted_head = batch.persisted_event_seq()?;
         let first_seq = self
             .inner

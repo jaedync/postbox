@@ -30,6 +30,7 @@ pub mod delivery;
 pub mod forum;
 pub mod notifications;
 pub mod profile_photos;
+pub mod questions;
 pub mod read_pool;
 pub mod remote_routes;
 pub mod session_history;
@@ -304,6 +305,9 @@ pub struct ThreadSummary {
     pub last_message_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryView>,
+    /// The question that waits for words of a person. A form that waits is not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<questions::OpenQuestion>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -801,6 +805,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
+        questions::close_answered(&conn, cfg)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
@@ -859,6 +864,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
+        questions::close_answered(&conn, cfg)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
@@ -1765,6 +1771,7 @@ impl Store {
         tx.commit()?;
 
         Ok(ThreadSummary {
+            question: None,
             id,
             slug: slug.to_string(),
             title: title.to_string(),
@@ -1815,58 +1822,6 @@ impl Store {
         }
 
         Self::commit_command(tx, cfg, thread_id, current, cmd, actor, now)
-    }
-
-    /// The post of a person answers a question in words. As with the answer of a form, that is not consent, and the
-    /// thread goes back to the agents. A form that still waits keeps its question. Returns the new state, or None
-    /// when no question in words waits.
-    pub fn answer_in_words(
-        &mut self,
-        thread_id: &str,
-        person: &Principal,
-        now: u64,
-    ) -> Result<Option<TransitionOutcome>, StoreError> {
-        let cfg = self.cfg;
-        let tx = self.begin_write()?;
-        let outcome = Self::answer_in_words_on_tx(&tx, cfg, thread_id, person, now)?;
-        tx.commit()?;
-        Ok(outcome)
-    }
-
-    pub(crate) fn answer_in_words_on_tx(
-        tx: &Connection,
-        cfg: Config,
-        thread_id: &str,
-        person: &Principal,
-        now: u64,
-    ) -> Result<Option<TransitionOutcome>, StoreError> {
-        if !matches!(person, Principal::Human { .. }) {
-            return Ok(None);
-        }
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT state_json FROM threads WHERE id = ?1 AND trashed_at IS NULL",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let raw = raw.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
-        let mut current: ThreadRecord = serde_json::from_str(&raw)?;
-        if !current.approval.pending || delivery::form_waits(tx, thread_id)? {
-            return Ok(None);
-        }
-        if now > current.clock {
-            current = apply(&current, &Command::Tick { now }, cfg)?.next;
-        }
-        let answer = Command::HumanAnswer { principal: person.clone() };
-        let answered = Self::write_command(tx, cfg, thread_id, current, &answer, person, now)?;
-        let back = Command::HumanHandoff { principal: person.clone(), next_target: Target::Any };
-        match Self::write_command(tx, cfg, thread_id, answered.next.clone(), &back, person, now) {
-            Ok(outcome) => Ok(Some(outcome)),
-            // An agent works in the thread already.
-            Err(StoreError::Transition(TransitionError::InvalidState)) => Ok(Some(answered)),
-            Err(error) => Err(error),
-        }
     }
 
     /// Only a matching withdrawal can change a hidden parent. Do not tick a
@@ -2485,7 +2440,14 @@ impl Store {
             };
             let delivery = deliveries.remove(&row.id);
             let (participants, contributors) = people.remove(&row.id).unwrap_or_default().into_lists();
+            let form_waits = delivery.as_ref().is_some_and(|form| form.stage == DeliveryStage::WaitingHuman);
+            let question = if record.approval.pending && !form_waits {
+                questions::last_request(&self.conn, &row.id)?
+            } else {
+                None
+            };
             out.push(ThreadSummary {
+                question,
                 participants,
                 contributors,
                 id: row.id,

@@ -130,6 +130,14 @@ impl NotificationBatch<'_> {
         self.answered.as_ref()
     }
 
+    /// Keep the event of the new state only for the subscribers that do not get the post. The post tells the others.
+    pub fn tell_only(&mut self, needs_event: impl Fn(&str) -> bool) {
+        if let Some(change) = &mut self.answered {
+            change.deliveries.retain(|to| needs_event(&to.agent));
+        }
+        self.answered.take_if(|change| change.deliveries.is_empty());
+    }
+
     /// Return the persisted journal sequence head observed inside this `IMMEDIATE` transaction.
     pub fn persisted_event_seq(&self) -> Result<u64, StoreError> {
         let seq: Option<i64> = self
