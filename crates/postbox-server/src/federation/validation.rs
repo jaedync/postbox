@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::MutexGuard;
 
 use axum::http::{HeaderMap, StatusCode};
+use postbox_core::text::is_broken_id;
 use postbox_core::{Principal, Target};
 
 use crate::AppState;
@@ -14,6 +15,7 @@ pub(super) const MAX_RELAY_BODY_BYTES: usize = 1024 * 1024;
 pub(super) const ALLOW_LOCAL_FEDERATION_ENV: &str = "POSTBOX_ALLOW_LOCAL_FEDERATION";
 pub const MAX_MODEL_LEN: usize = 128;
 pub const MAX_HARNESS_LEN: usize = 32;
+const MAX_CORRELATION_ID_LEN: usize = 128;
 
 pub(super) fn lock_inner(
     state: &AppState,
@@ -693,6 +695,18 @@ pub(super) fn validate_identifier(raw: &str, field: &str) -> Result<String, (Sta
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Trim the id of an ask or a message. The replay guard and the reply route use it as a key, so each `kind` must name one.
+pub(super) fn validate_correlation_id(raw: &str, kind: &str) -> Result<String, (StatusCode, String)> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > MAX_CORRELATION_ID_LEN || is_broken_id(id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{kind} correlation_id must be a non-empty identifier (1-128 chars)"),
+        ));
+    }
+    Ok(id.to_string())
 }
 
 pub(super) fn parse_peer_identity(

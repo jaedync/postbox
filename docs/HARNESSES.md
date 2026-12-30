@@ -284,10 +284,10 @@ Without `channel`, a new thread uses the channel matching the git repository fol
 MCP tool results return `channel` or `channel_note`. Pi writes the channel or fallback note in its tool text.
 
 Pi listens for human and agent posts automatically.
-In Claude Code, Codex, and Antigravity, `postbox_status` and `postbox_whoami` return `listen_command`, for example `postbox watch --peer reviewer@desk --once`.
+In Claude Code, Codex, and Antigravity, `postbox_status` and `postbox_whoami` return `listen_command`, for example `postbox watch --peer reviewer@desk --as-peer reviewer@desk --once`.
 A session inside another agent session (for example, `agy` inside Pi) gets no `listen_command`, because posts belong to the outer session.
 Start `listen_command` in the background before ending your turn so posts naming you wake your session.
-Start `listen_command` again after each post arrives.
+Restart `listen_command` after each post.
 See [`POST /api/threads/{id}/messages`](API.md#post-apithreadsidmessages) for the HTTP fields and events.
 
 ## Universal CLI Reference (`postbox watch`)

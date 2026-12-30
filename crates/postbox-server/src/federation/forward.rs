@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use postbox_core::text::one_line;
 use postbox_core::{Principal, SubMode, Target, ThreadState};
 use postbox_store::Store;
 use uuid::Uuid;
@@ -18,7 +19,7 @@ use super::types::{
     ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
 };
 use super::validation::{
-    lock_inner, require_federation_forward_caller, resolve_peer_effective_key,
+    lock_inner, require_federation_forward_caller, resolve_peer_effective_key, validate_correlation_id,
     validate_identifier, validate_reply_endpoint, validate_text_body, ForwardCaller,
 };
 
@@ -27,7 +28,6 @@ const FORWARD_REPLAY_TTL_SECS: u64 = 2 * MAX_FORWARD_CLOCK_SKEW_SECS + 1;
 const MAX_FORWARD_REPLAY_ENTRIES: usize = 8192;
 const MAX_FORWARD_REPLAY_ENTRIES_PER_CALLER: usize = 1024;
 const MAX_FORWARD_NONCE_LEN: usize = 128;
-const MAX_FORWARD_CORRELATION_ID_LEN: usize = 128;
 
 /// Unexpired replay tokens of one caller, each with its expiry. The weak pointer keeps the address
 /// of the store in use, so a later store cannot take over the buckets of a dropped one.
@@ -247,22 +247,6 @@ fn record_replay_tokens(
     cache.claim(state, &caller_replay_key(caller), &refs, now)
 }
 
-/// Trim a forwarded ask or message id. The replay guard and the reply route use it as a key, so
-/// each `kind` must name one.
-fn validate_forward_correlation_id(raw: &str, kind: &str) -> Result<String, (StatusCode, String)> {
-    let id = raw.trim();
-    if id.is_empty()
-        || id.len() > MAX_FORWARD_CORRELATION_ID_LEN
-        || id.chars().any(char::is_control)
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("{kind} correlation_id must be a non-empty identifier (1-128 chars)"),
-        ));
-    }
-    Ok(id.to_string())
-}
-
 pub(super) async fn federation_forward(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -287,7 +271,8 @@ pub(super) async fn federation_forward(
         } => {
             let from = enforce_forward_sender(&state, &caller, &from)?;
             validate_text_body(&text, "text")?;
-            let correlation_id = validate_forward_correlation_id(&correlation_id, "peer_send")?;
+            let correlation_id = validate_correlation_id(&correlation_id, "peer_send")?;
+            let thread_id = thread_id.map(|id| one_line(&id));
             record_replay_tokens(&state, &caller, replay_ref, Some(&correlation_id), now)?;
             forward_peer_send(&state, correlation_id, from, to, text, thread_id).await
         }
@@ -302,7 +287,7 @@ pub(super) async fn federation_forward(
         } => {
             let from = enforce_forward_sender(&state, &caller, &from)?;
             validate_text_body(&text, "text")?;
-            let correlation_id = validate_forward_correlation_id(&correlation_id, "peer_ask")?;
+            let correlation_id = validate_correlation_id(&correlation_id, "peer_ask")?;
             let relay_machine = match &caller {
                 ForwardCaller::Relay { machine } => Some(machine.as_str()),
                 ForwardCaller::Human(_) => None,
@@ -326,7 +311,7 @@ pub(super) async fn federation_forward(
             from,
             text,
         } => {
-            let correlation_id = validate_forward_correlation_id(&correlation_id, "peer_reply")?;
+            let correlation_id = validate_correlation_id(&correlation_id, "peer_reply")?;
             let from = relayed_answer_sender(&state, &caller, &correlation_id, &from)?;
             validate_text_body(&text, "text")?;
             record_replay_tokens(&state, &caller, replay_ref, None, now)?;

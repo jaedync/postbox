@@ -91,7 +91,7 @@ impl Store {
         let found = self
             .conn
             .prepare_cached(
-                "SELECT m.id, m.kind, m.body, m.created_at, w.worker FROM worker_posts w JOIN messages m ON m.id = w.message_id
+                "SELECT m.id, m.kind, m.body, m.created_at, w.worker, m.via FROM worker_posts w JOIN messages m ON m.id = w.message_id
                  WHERE w.thread_id = ?1 AND w.author = ?2 AND w.post_key = ?3",
             )?
             .query_row(params![thread_id, author, key], |row| {
@@ -99,7 +99,7 @@ impl Store {
                 let msg = StoredMessage {
                     id: row.get(0)?,
                     thread_id: thread_id.to_string(),
-                    via: "agent".into(),
+                    via: row.get(5)?,
                     author: author.to_string(),
                     author_handle: String::new(),
                     kind: row.get(1)?,

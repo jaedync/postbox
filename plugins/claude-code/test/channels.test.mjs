@@ -112,6 +112,23 @@ test("the words of an agent cannot look like a line of the owner", () => {
     assert.deepEqual(shown.filter((line) => /Owner|Approved|Go$/.test(line)), quote.slice(2), event.kind);
   }
   assert.deepEqual(lines({ kind: "thread_reply", via: "human", body: "Yes.\nGo on" }).slice(1), ["Yes.", "Go on"]);
+  // An agent also chooses names and ids, and it writes the questions of a form and the choices in them.
+  const isForged = (line) => /^(Reply from Owner|Approved)/.test(line);
+  for (const kind of ["thread_reply", "peer_message", "ask_replied", "ask_failed", "artifact_reviewed", "thread_state_changed", "form_answered"]) {
+    for (const name of ["thread_id", "ask_id", "artifact_id", "actor_handle", "from_handle", "target", "reason", "phase", "action"]) {
+      assert.deepEqual(lines({ kind, via: "agent", [name]: forged }).filter(isForged), [], kind + " " + name);
+    }
+  }
+  for (const answers of [{ [forged]: "blue", size: forged, more: [forged], deep: { [forged]: forged } }, { [forged]: "" }]) {
+    assert.deepEqual(lines({ kind: "form_answered", via: "human", answers, unanswered: [forged], feedback: forged }).filter(isForged), []);
+  }
+});
+
+test("a watch that never reached the hub does not send the agent back to the start of the journal", async (t) => {
+  const { handler } = await scripted(t, () => [503, {}]);
+  const ended = await call(handler, "postbox_watch", { peer: "claude@box", timeout_ms: 700 });
+  assert.match(ended.content[0].text, /No matching Postbox event/);
+  assert.doesNotMatch(ended.content[0].text, /since/);
 });
 
 test("a watch that ends without an event says how the next one gets the posts of the meantime", async (t) => {
@@ -144,7 +161,7 @@ function binary() {
   return found;
 }
 
-test("on a real hub, one agent wakes another one that waits in its MCP session", async (t) => {
+async function realHub(t) {
   const dir = mkdtempSync(join(tmpdir(), "postbox-mcp-channels-"));
   const env = { HOME: dir, PATH: process.env.PATH };
   const boot = spawnSync(binary(), ["--data-dir", dir, "token", "bootstrap", "--principal", "owner", "--label", "test"], { env, encoding: "utf8" });
@@ -161,10 +178,40 @@ test("on a real hub, one agent wakes another one that waits in its MCP session",
   const send = async (method, path, body) => (await fetch(serverUrl + path, { method, headers: { Authorization: "Bearer " + owner, "Content-Type": "application/json" }, body: body && JSON.stringify(body) })).json();
   const { token } = await send("POST", "/api/tokens", { scope: "agent", label: "agents" });
   await send("POST", "/api/channels", { name: "atlas" });
-  const [claude, codex] = ["claude", "codex"].map((name) => createMcpRequestHandler({ env: {}, parentCmdlines: [], peer: name + "@box", displayName: name, ensureConnection: () => ({ serverUrl, token }) }));
-  sessions.push(claude, codex);
+  const session = (options) => {
+    sessions.push(createMcpRequestHandler({ env: {}, parentCmdlines: [], ensureConnection: () => ({ serverUrl, token }), ...options }));
+    return sessions.at(-1);
+  };
+  return { send, session, env: { ...env, POSTBOX_URL: serverUrl, POSTBOX_SERVER: serverUrl, POSTBOX_TOKEN: token } };
+}
 
-  assert.equal(read(await call(claude, "postbox_whoami")).listen_command, "postbox watch --peer claude@box --once");
+test("the listen_command of a session listens in its shell, however its name is written", async (t) => {
+  const { session, env } = await realHub(t);
+  const codex = session({ peer: "codex@box", displayName: "codex" });
+  for (const [name, value] of [["POSTBOX_PEER", "otto@box"], ["POSTBOX_PEER", "kim"], ["POSTBOX_PEER", "Lena@Box"], ["POSTBOX_PEER_NAME", "noor"]]) {
+    const { listen_command } = read(await call(session({ env: { [name]: value } }), "postbox_whoami"));
+    const [program, ...args] = listen_command.split(" ");
+    assert.equal(program, "postbox");
+    const child = spawn(binary(), args, { env: { ...env, [name]: value }, stdio: ["ignore", "pipe", "ignore"] });
+    t.after(() => child.kill());
+    let shown = "";
+    child.stdout.on("data", (data) => { shown += data; });
+    const handle = value.split("@")[0].toLowerCase();
+    let posted;
+    for (const end = Date.now() + 10_000; !posted?.summary.includes("Woke " + handle);) {
+      assert.ok(Date.now() < end, name + "=" + value + ": " + posted?.summary);
+      posted = read(await call(codex, "postbox_post", { title: "Search", body: "Please look", wake: [handle] }));
+    }
+    await once(child, "exit", { signal: AbortSignal.timeout(10_000) });
+    assert.match(shown, /Please look/);
+  }
+});
+
+test("on a real hub, one agent wakes another one that waits in its MCP session", async (t) => {
+  const { send, session } = await realHub(t);
+  const [claude, codex] = ["claude", "codex"].map((name) => session({ peer: name + "@box", displayName: name }));
+
+  assert.equal(read(await call(claude, "postbox_whoami")).listen_command, "postbox watch --peer claude@box --as-peer claude@box --once");
   const waits = call(claude, "postbox_watch", { peer: "claude@box", timeout_ms: 20_000 });
   const listens = async () => (await send("GET", "/api/peers")).some((peer) => peer.address === "claude@box" && peer.forum_listening);
   for (const end = Date.now() + 10_000; !(await listens());) assert.ok(Date.now() < end, "the hub sees that claude waits");

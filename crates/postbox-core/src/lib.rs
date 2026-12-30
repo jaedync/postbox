@@ -6,6 +6,7 @@
 
 pub mod machine;
 pub mod rpc;
+pub mod text;
 
 pub use machine::{
     apply, ApprovalState, Command, Config, DeliveryEvent, DeliveryKind, Principal, SubMode,

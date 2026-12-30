@@ -5,6 +5,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use postbox_core::Principal;
+use postbox_core::text::is_broken_id;
 use postbox_store::{ActivityKind, ActivityStatus, NewActivity};
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -32,7 +33,8 @@ use super::validation::{
     ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
     normalize_peer_ref, principal_matches_peer, principal_matches_recorded_owner,
     principal_owns_peer, require_relay_principal_with, resolve_effective_principal_key,
-    resolve_peer_effective_key, validate_reply_endpoint, validate_text_body,
+    resolve_peer_effective_key, validate_correlation_id, validate_identifier, validate_reply_endpoint,
+    validate_text_body,
 };
 
 pub(crate) struct PeerSendInput {
@@ -478,15 +480,21 @@ async fn post_forward_envelope(
 pub(crate) async fn execute_peer_send(
     state: &AppState,
     principal: &Principal,
-    input: PeerSendInput,
+    mut input: PeerSendInput,
 ) -> Result<PeerSendOutcome, (StatusCode, String)> {
     let from = normalize_peer_ref(&input.from);
     let raw_to = normalize_peer_ref(&input.to);
     enforce_agent_identity(state, principal, &from, "from")?;
     validate_text_body(&input.text, "text")?;
-    let correlation_id = input
-        .correlation_id
-        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    input.thread_id = input
+        .thread_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| validate_identifier(&id, "thread_id"))
+        .transpose()?;
+    let correlation_id = match input.correlation_id {
+        Some(id) => validate_correlation_id(&id, "send")?,
+        None => Uuid::now_v7().to_string(),
+    };
 
     let (canonical_to, remote_target) = match resolve_peer_with_routes(state, &raw_to)? {
         ResolvedPeer::Ambiguous(cands) => return Err(ambiguous_peer_err(&raw_to, &cands)),
@@ -674,10 +682,10 @@ pub(crate) async fn execute_peer_ask(
     let correlation_id = match input.correlation_id {
         Some(c) => {
             let trimmed = c.trim().to_string();
-            if trimmed.is_empty() || trimmed.len() > 128 {
+            if trimmed.is_empty() || trimmed.len() > 128 || is_broken_id(&trimmed) {
                 return Err(json_err(
                     StatusCode::BAD_REQUEST,
-                    "correlation_id must be 1..=128 characters",
+                    "correlation_id must be 1..=128 characters on one line",
                 ));
             }
             enforce_ask_id_owner(state, principal, &trimmed, &from).map_err(map_text_err)?;

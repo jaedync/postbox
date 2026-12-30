@@ -11,6 +11,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use postbox_artifacts::diff::{DiffDocument, HunkReviewAction};
 use postbox_artifacts::form::FormSchema;
+use postbox_core::text::one_line;
 use postbox_artifacts::gallery::{GalleryAction, GalleryPayload};
 use postbox_artifacts::markdown::{escape_html, export_offline_html};
 use postbox_artifacts::scanner::PublishPolicy;
@@ -809,24 +810,25 @@ fn format_form_answer_summary(
     stored: &StoredFormAnswer,
 ) -> String {
     let answers = &stored.answers;
-    let mut lines = vec![format!("Submitted answers for \"{title}\":")];
+    // The agent wrote the questions, and this message is one of the person.
+    let mut lines = vec![format!("Submitted answers for \"{}\":", one_line(title))];
     let mut emitted = std::collections::HashSet::new();
 
     if let Ok(schema) = serde_json::from_value::<FormSchema>(payload.clone()) {
         for field in &schema.fields {
             if let Some(val) = answers.get(field.id()) {
-                lines.push(format!("- {}: {}", field.label(), format_answer_value(val)));
+                lines.push(format!("- {}: {}", one_line(field.label()), format_answer_value(val)));
                 emitted.insert(field.id().to_string());
             }
         }
     }
     for (key, val) in answers {
         if !emitted.contains(key) {
-            lines.push(format!("- {key}: {}", format_answer_value(val)));
+            lines.push(format!("- {}: {}", one_line(key), format_answer_value(val)));
         }
     }
     if !stored.unanswered.is_empty() {
-        lines.push(format!("Unanswered: {}", stored.unanswered.join(", ")));
+        lines.push(format!("Unanswered: {}", one_line(&stored.unanswered.join(", "))));
     }
     if let Some(feedback) = &stored.feedback {
         lines.push(format!("Feedback: {feedback}"));

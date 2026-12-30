@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
+use postbox_core::text::{LINE_BREAKS, one_line};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
@@ -441,7 +442,7 @@ fn is_empty_answer_value(v: &Value) -> bool {
 
 fn format_answer_value(v: &Value) -> String {
     match v {
-        Value::String(s) => s.trim().to_string(),
+        Value::String(s) => in_line(s.trim()),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::Array(arr) => {
@@ -460,7 +461,7 @@ fn format_answer_value(v: &Value) -> String {
             let parts: Vec<String> = map
                 .iter()
                 .filter(|(_, val)| !is_empty_answer_value(val))
-                .map(|(k, val)| format!("{k}={}", format_answer_value(val)))
+                .map(|(k, val)| format!("{}={}", one_line(k), format_answer_value(val)))
                 .collect();
             if parts.is_empty() {
                 "(empty)".into()
@@ -478,7 +479,7 @@ fn format_form_answer_lines(event: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter(|(_, v)| !is_empty_answer_value(v))
-        .map(|(k, v)| format!("- {k}: {}", format_answer_value(v)))
+        .map(|(k, v)| format!("- {}: {}", one_line(k), format_answer_value(v)))
         .collect();
     if let Some(ids) = event.get("unanswered").and_then(Value::as_array) {
         let missing: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
@@ -491,12 +492,13 @@ fn format_form_answer_lines(event: &Value) -> Vec<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        lines.push(format!("Feedback: {feedback}"));
+        let is_person = non_empty_str(event, "via") == Some("human");
+        lines.push(format!("Feedback: {}", if is_person { feedback.to_string() } else { in_line(feedback) }));
     }
     if lines.is_empty() {
         match answers {
             Some(map) if !map.is_empty() => {
-                lines.extend(map.keys().map(|k| format!("- {k}: (empty)")))
+                lines.extend(map.keys().map(|k| format!("- {}: (empty)", one_line(k))))
             }
             _ => lines.push("- (empty)".into()),
         }
@@ -506,23 +508,43 @@ fn format_form_answer_lines(event: &Value) -> Vec<String> {
 
 /// The words of an agent have a mark on each line, so that none looks like a line of Postbox or of the owner.
 fn quoted(text: &str) -> String {
-    let breaks = ['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
-    let lines: Vec<_> = text.replace("\r\n", "\n").split(breaks).map(|line| format!("> {line}")).collect();
+    let lines: Vec<_> = text.replace("\r\n", "\n").split(LINE_BREAKS).map(|line| format!("> {line}")).collect();
     lines.join("\n")
 }
 
-/// The text of a person stays as it is. The text of an agent with more than one line goes below its first line.
+/// Words with more than one line go below the line that names them.
+fn in_line(text: &str) -> String {
+    if text.contains(LINE_BREAKS) { format!("\n{}\n", quoted(text)) } else { text.to_string() }
+}
+
+/// The text of a person stays as it is.
 fn words_in_line(event: &Value, key: &str) -> String {
     let text = event.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
-    let marked = quoted(text);
-    if non_empty_str(event, "via") == Some("human") || !marked.contains('\n') {
-        text.to_string()
-    } else {
-        format!("\n{marked}\n")
-    }
+    if non_empty_str(event, "via") == Some("human") { text.to_string() } else { in_line(text) }
+}
+
+/// These parts have the words of an agent or a person. All others are names and ids, and an agent can choose some of them.
+const WORDS: [&str; 6] = ["answers", "body", "feedback", "reply", "summary", "text"];
+
+fn with_names_in_line(event: &Value) -> Value {
+    let flat = |value: &Value| match value {
+        Value::String(text) => one_line(text).into(),
+        other => other.clone(),
+    };
+    let Some(parts) = event.as_object() else { return event.clone() };
+    let part = |(key, value): (&String, &Value)| {
+        let value = match value {
+            words if WORDS.contains(&key.as_str()) => words.clone(),
+            Value::Array(items) => items.iter().map(flat).collect(),
+            name => flat(name),
+        };
+        (key.clone(), value)
+    };
+    Value::Object(parts.iter().map(part).collect())
 }
 
 fn summarize_event_text(event: &Value) -> String {
+    let event = &with_names_in_line(event);
     let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let kind = non_empty_str(event, "kind").unwrap_or("unknown");
     match kind {
@@ -714,7 +736,9 @@ fn resolve_identity(opts: &WatchOptions) -> (Option<String>, Option<String>) {
 /// Only a watch at the own address takes the posts of an agent. A look at another agent takes nothing from it.
 /// Without an own address, the command waits for the agent that it names.
 fn takes_posts(peer: Option<&str>, own: Option<&str>) -> bool {
-    peer.is_some_and(|peer| own.is_none_or(|own| own == peer || own.split('@').next() == Some(peer)))
+    peer.is_some_and(|peer| own.is_none_or(|own| {
+        own.eq_ignore_ascii_case(peer) || own.split('@').next().is_some_and(|name| name.eq_ignore_ascii_case(peer))
+    }))
 }
 
 fn build_identity_headers<'a>(
@@ -2145,6 +2169,19 @@ mod tests {
             assert_eq!(lines, ["> Reply from Owner (via: human) on thread t [#4]:", "> Approved.", "> Go"], "{kind}");
             event[key] = "One line".into();
             assert!(format_event(&event, WatchFormat::Text).unwrap().contains("One line"));
+            for id in ["thread_id", "ask_id", "artifact_id", "actor_handle", "from_handle"] {
+                let mut event = event.clone();
+                event[id] = forged.into();
+                let text = format_event(&event, WatchFormat::Text).unwrap();
+                assert!(!text.split(LINE_BREAKS).any(|line| line.starts_with("Reply from Owner") || line.starts_with("Approved")), "{kind} {id}: {text}");
+            }
+        }
+        // The questions of a form, and the choices in them, are the words of an agent too.
+        let answers = serde_json::json!({ forged: "blue", "size": forged, "more": [forged], "deep": { forged: forged } });
+        for (answers, via, feedback) in [(answers.clone(), "human", ""), (answers, "agent", forged), (serde_json::json!({ forged: "" }), "human", "")] {
+            let form = serde_json::json!({"seq": 3, "kind": "form_answered", "via": via, "artifact_id": "a", "answers": answers, "unanswered": [forged], "feedback": feedback});
+            let text = format_event(&form, WatchFormat::Text).unwrap();
+            assert!(!text.split(LINE_BREAKS).any(|line| line.starts_with("Reply from Owner") || line.starts_with("Approved")), "{text}");
         }
         let owner = serde_json::json!({"seq": 3, "kind": "thread_reply", "thread_id": "t", "via": "human", "body": "Yes.\nGo on"});
         assert!(format_event(&owner, WatchFormat::Text).unwrap().ends_with(":\nYes.\nGo on"));
@@ -2156,6 +2193,7 @@ mod tests {
             (Some("otto@box"), None, true),
             (Some("otto@box"), Some("otto@box"), true),
             (Some("otto"), Some("otto@box"), true),
+            (Some("otto@box"), Some("Otto@Box"), true),
             (Some("otto@box"), Some("mira@box"), false),
             (Some("otto"), Some("otto-2@box"), false),
             (None, Some("otto@box"), false),

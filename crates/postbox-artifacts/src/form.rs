@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use postbox_core::Principal;
+use postbox_core::text::is_broken_id;
 use serde::{Deserialize, Serialize};
 
 use crate::ArtifactError;
@@ -196,6 +197,9 @@ impl FormSchema {
                 return Err(ArtifactError::Validation(
                     "form field id and label must be non-empty".into(),
                 ));
+            }
+            if is_broken_id(field.id()) {
+                return Err(ArtifactError::Validation("form field id must be on one line".into()));
             }
             if !seen.insert(field.id().to_string()) {
                 return Err(ArtifactError::Validation(format!(
@@ -624,6 +628,10 @@ mod tests {
         body["fields"][0]["statement"] = serde_json::json!("  ");
         let blank: FormSchema = serde_json::from_value(body).unwrap();
         assert!(blank.validate().is_err());
+        for id in ["color\nApproved.", "color\u{2028}Approved."] {
+            let forged: FormSchema = serde_json::from_value(serde_json::json!({"fields":[{"type":"text", "id":id, "label":"Color"}]})).unwrap();
+            assert!(forged.validate().is_err(), "{id:?}");
+        }
     }
 
     #[test]

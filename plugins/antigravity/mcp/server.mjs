@@ -1284,7 +1284,8 @@ function isEmptyAnswerValue(value) {
 }
 
 function formatAnswerValue(value) {
-  if (typeof value === "string") return value.trim();
+  // The person can choose words of the agent.
+  if (typeof value === "string") return inLine(value.trim());
   if (typeof value === "boolean" || typeof value === "number") return String(value);
   if (Array.isArray(value)) {
     const items = value
@@ -1295,7 +1296,7 @@ function formatAnswerValue(value) {
   if (value && typeof value === "object") {
     const parts = Object.entries(value)
       .filter(([, v]) => !isEmptyAnswerValue(v))
-      .map(([k, v]) => `${k}=${formatAnswerValue(v)}`);
+      .map(([k, v]) => `${oneLine(k)}=${formatAnswerValue(v)}`);
     return parts.length > 0 ? parts.join(", ") : "(empty)";
   }
   return "(empty)";
@@ -1310,12 +1311,12 @@ function formatFormAnswerLines(answers) {
   const nonEmptyLines = [];
   for (const [field, value] of entries) {
     if (isEmptyAnswerValue(value)) continue;
-    nonEmptyLines.push(`- ${field}: ${formatAnswerValue(value)}`);
+    nonEmptyLines.push(`- ${oneLine(field)}: ${formatAnswerValue(value)}`);
   }
   if (nonEmptyLines.length > 0) {
     return nonEmptyLines;
   }
-  return entries.map(([field]) => `- ${field}: (empty)`);
+  return entries.map(([field]) => `- ${oneLine(field)}: (empty)`);
 }
 
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
@@ -1324,11 +1325,17 @@ const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 const quoted = (text) => text.split(LINE_BREAK).map((line) => `> ${line}`).join("\n");
 const inLine = (text) => (LINE_BREAK.test(text) ? `\n${quoted(text)}\n` : text);
 
+/** These parts have the words of an agent or a person. All others are names and ids, and an agent can choose some of them. */
+const WORDS = new Set(["answers", "body", "feedback", "reply", "summary", "text"]);
+const oneLine = (value) => (typeof value === "string" ? value.split(LINE_BREAK).join(" ") : Array.isArray(value) ? value.map(oneLine) : value);
+const withNamesInLine = (event) => Object.fromEntries(Object.entries(event ?? {}).map(([key, value]) => [key, WORDS.has(key) ? value : oneLine(value)]));
+
 /**
  * Format a clean, human-readable summary for a matched Postbox event without raw JSON dumps.
- * @param {Record<string, unknown>} ev
+ * @param {Record<string, unknown>} event
  */
-export function formatEventSummary(ev) {
+export function formatEventSummary(event) {
+  const ev = withNamesInLine(event);
   const kind = nonEmptyText(ev?.kind) ?? "event";
   const seq = typeof ev?.seq === "number" ? ev.seq : "?";
   switch (kind) {
@@ -1348,7 +1355,7 @@ export function formatEventSummary(ev) {
       const header = `Postbox form answered by ${trustLabel} [${meta.join(", ")}]`;
       const lines = formatFormAnswerLines(ev.answers);
       if (Array.isArray(ev.unanswered) && ev.unanswered.length) lines.push('Unanswered: ' + JSON.stringify(ev.unanswered));
-      if (nonEmptyText(ev.feedback)) lines.push('Feedback: ' + JSON.stringify(ev.feedback));
+      if (nonEmptyText(ev.feedback)) lines.push('Feedback: ' + oneLine(JSON.stringify(ev.feedback)));
       if (!lines.length) lines.push('- (empty)');
       return [header, ...lines].join("\n");
     }
@@ -1489,7 +1496,7 @@ async function confirmPost(conn, event, displayName, signal) {
 function listenCommand(peer, session) {
   // A session inside another one shares its address, and the posts belong to the outer one.
   if (session?.deduplicated) return null;
-  return typeof peer === "string" && /^[a-zA-Z0-9._@-]+$/.test(peer) ? `postbox watch --peer ${peer} --once` : null;
+  return typeof peer === "string" && /^[a-zA-Z0-9._@-]+$/.test(peer) ? `postbox watch --peer ${peer} --as-peer ${peer} --once` : null;
 }
 
 function formatSanitizedError(err) {
@@ -1886,8 +1893,10 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         });
       }
       const seq = result?.last_seq ?? 0;
+      // Without an answer of the hub there is no place to go on from, and 0 is the start of the journal.
+      const next = seq > 0 || validated.since != null ? ` Start the next watch with since: ${seq}, so that it also brings the events of the time between.` : "";
       return toolJson({
-        summary: `No matching Postbox event arrived before timeout (last_seq: ${seq}). Start the next watch with since: ${seq}, so that it also brings the events of the time between.`,
+        summary: `No matching Postbox event arrived before timeout (last_seq: ${seq}).${next}`,
         ...result,
       });
     }
