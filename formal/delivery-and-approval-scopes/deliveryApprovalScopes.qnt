@@ -259,8 +259,9 @@ module deliveryApprovalScopes {
       commit(w, d, tests, revoke),
     }
   }
-  // lib.rs, answer_in_words. Server lib.rs, post_message and notifications.rs, prepare_notifications. A person writes
-  // in a thread that asks. The post closes a question in words. It is not consent, and a form that waits keeps its question.
+  // questions.rs, answer_in_words. Store notifications.rs, prepare_notifications. Server lib.rs, post_message.
+  // A person writes in a thread that asks. The post closes a question in words. It is not consent, and a form that
+  // waits keeps its question.
   pure def formWaits(w: World): bool = load(w).id != 0 and load(w).stage == WaitingHuman
   action words = {
     val closes = not(formWaits(s))

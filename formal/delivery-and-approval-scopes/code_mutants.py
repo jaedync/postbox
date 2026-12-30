@@ -14,7 +14,7 @@ RECORD = "formal/delivery-and-approval-scopes"
 D = Path("crates/postbox-store/src/delivery.rs")
 P = Path("crates/postbox-store/src/artifacts/publish.rs")
 T = D.with_name("trash.rs")
-L = D.with_name("lib.rs")
+Q = D.with_name("questions.rs")
 A = Path("crates/postbox-server/src/artifacts_api.rs")
 
 # Pin the line and the fragment. The partial mutant needs both completeness
@@ -65,9 +65,9 @@ MUTANTS = (
     ("one-slot", (D, 698, "form_delivery_receipts", "form_deliveries")),
     ("forget-pickup", (D, 695, "d.picked_up_by_handle,", "CASE WHEN d.artifact_id = (SELECT artifact_id FROM form_deliveries WHERE thread_id = ?1) THEN d.picked_up_by_handle END,")),
     ("discard-hidden", (A, 884, "consent != FormConsent::Approved", "false")),
-    ("words-over-form", (L, 1855, " || delivery::form_waits(tx, thread_id)?", "")),
-    ("words-grant", (L, 1861, "Command::HumanAnswer", "Command::HumanApprove")),
-    ("words-keep-gate", (L, 1855, "!current.approval.pending", "true")),
+    ("words-over-form", (Q, 94, " || delivery::form_waits(tx, thread_id)?", "")),
+    ("words-grant", (Q, 100, "Command::HumanAnswer", "Command::HumanApprove")),
+    ("words-keep-gate", (Q, 94, "!current.approval.pending", "true")),
     ("trust-tie", (D, 546, "at >= ?2", "at > ?2")),
 )
 

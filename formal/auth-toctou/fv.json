@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "3aae55ccb4f3e20f5a61ac8d1044060c2d0448d8",
+  "syncCommit": "c14fd60d99bd20f36e5bf5052491e1e2f9ccb61c",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -37,7 +37,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "notify_token_revoked (:920-927), is_token_active_by_id (:1382-1396), revoke_token, revoke_token_by_secret (:1505-1644)"
+      "what": "notify_token_revoked (:926-933), is_token_active_by_id (:1388-1402), revoke_token, revoke_token_by_secret (:1511-1650)"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -73,7 +73,7 @@
     },
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "DeliveryStage::rank (:106-113), transition_delivery (:216-295), mark_delivery_delivered (:866-887)"
+      "what": "DeliveryStage::rank (:106-113), transition_delivery (:216-295), mark_delivery_delivered (:871-892)"
     }
   ],
   "checks": [

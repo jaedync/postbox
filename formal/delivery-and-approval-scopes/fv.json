@@ -25,11 +25,11 @@
     "revisionClearsApproval",
     "wordsClose"
   ],
-  "syncCommit": "3aae55ccb4f3e20f5a61ac8d1044060c2d0448d8",
+  "syncCommit": "c14fd60d99bd20f36e5bf5052491e1e2f9ccb61c",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "14-74,76-295,297-384,386-644,646-774,776-997,1289-1336: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
+      "what": "14-74,76-295,297-384,386-644,646-779,781-1002,1294-1341: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
     },
     {
       "path": "crates/postbox-store/src/trash.rs",
@@ -45,7 +45,11 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "540-588,949-1022,1752-1885,2126-2130,2156-2312: thread creation, commands, transactions and views"
+      "what": "544-592,955-1028,1758-1905,2146-2150,2176-2332: thread creation, commands, transactions and views"
+    },
+    {
+      "path": "crates/postbox-store/src/questions.rs",
+      "what": "60-115: an answer in words and the forms that wait"
     },
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -113,7 +117,7 @@
     {
       "name": "mutant-wrong-version",
       "base": "at-sync",
-      "mirrors": "delivery.rs:694 joins by ID alone",
+      "mirrors": "delivery.rs:699 joins by ID alone",
       "replace": [
         {
           "from": "r.id == id and r.server == f.server) r",
@@ -127,7 +131,7 @@
     {
       "name": "mutant-borrow-row",
       "base": "at-sync",
-      "mirrors": "delivery.rs:694 joins by server revision alone",
+      "mirrors": "delivery.rs:699 joins by server revision alone",
       "replace": [
         {
           "from": "val r = if (KEEP_BOTH and w.reserve.id == id) w.reserve else w.row",
@@ -229,7 +233,7 @@
     {
       "name": "mutant-allow-older",
       "base": "at-sync",
-      "mirrors": "delivery.rs:796 omits live form selection",
+      "mirrors": "delivery.rs:801 omits live form selection",
       "replace": [
         {
           "from": "live(w) == id and not(first",
@@ -243,7 +247,7 @@
     {
       "name": "mutant-floor-edge",
       "base": "at-sync",
-      "mirrors": "delivery.rs:811 excludes the answer at the floor",
+      "mirrors": "delivery.rs:816 excludes the answer at the floor",
       "replace": [
         {
           "from": "first <= floor",
@@ -401,7 +405,7 @@
     {
       "name": "mutant-accept-waiting",
       "base": "at-sync",
-      "mirrors": "delivery.rs:968 skips the waiting check",
+      "mirrors": "delivery.rs:973 skips the waiting check",
       "replace": [
         {
           "from": "else if (r.stage == WaitingHuman) Invalid",
@@ -415,7 +419,7 @@
     {
       "name": "mutant-no-live-answer",
       "base": "at-sync",
-      "mirrors": "delivery.rs:958 returns invalid for a missing versioned target",
+      "mirrors": "delivery.rs:963 returns invalid for a missing versioned target",
       "replace": [
         {
           "from": "if (versioned) Stale else Invalid",
@@ -569,7 +573,7 @@
     {
       "name": "mutant-one-slot",
       "base": "at-sync",
-      "mirrors": "delivery.rs:693 reads only the legacy thread row",
+      "mirrors": "delivery.rs:698 reads only the legacy thread row",
       "replace": [
         {
           "from": "pure val KEEP_BOTH = true",
@@ -611,7 +615,7 @@
     {
       "name": "mutant-forget-pickup",
       "base": "at-sync",
-      "mirrors": "delivery.rs:690 drops the pickup handle when the live form changes",
+      "mirrors": "delivery.rs:695 drops the pickup handle when the live form changes",
       "replace": [
         {
           "from": "w.reserve.id == id) w.reserve else w.row",
@@ -625,7 +629,7 @@
     {
       "name": "mutant-words-over-form",
       "base": "at-sync",
-      "mirrors": "lib.rs answer_in_words ignores a form that waits",
+      "mirrors": "questions.rs answer_in_words ignores a form that waits",
       "replace": [
         {
           "from": "val closes = not(formWaits(s))",
@@ -639,7 +643,7 @@
     {
       "name": "mutant-words-grant",
       "base": "at-sync",
-      "mirrors": "lib.rs answer_in_words approves in place of answers",
+      "mirrors": "questions.rs answer_in_words approves in place of answers",
       "replace": [
         {
           "from": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate",
@@ -653,7 +657,7 @@
     {
       "name": "mutant-words-keep-gate",
       "base": "at-sync",
-      "mirrors": "lib.rs answer_in_words leaves the question open",
+      "mirrors": "questions.rs answer_in_words leaves the question open",
       "replace": [
         {
           "from": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate",

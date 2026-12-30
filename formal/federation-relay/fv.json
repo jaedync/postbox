@@ -30,7 +30,7 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "3aae55ccb4f3e20f5a61ac8d1044060c2d0448d8",
+  "syncCommit": "c14fd60d99bd20f36e5bf5052491e1e2f9ccb61c",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -62,7 +62,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "56-61,183-286,1644-1697: wall clock, hub construction and HTTP router"
+      "what": "56-61,183-286,1649-1702: wall clock, hub construction and HTTP router"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -86,7 +86,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "1029-1039,1062-1194: SQLite journal head, publication transaction and replay window"
+      "what": "1035-1045,1068-1200: SQLite journal head, publication transaction and replay window"
     }
   ],
   "checks": [

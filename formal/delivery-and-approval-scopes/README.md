@@ -130,7 +130,7 @@ The generated corpus from `at-sync` with seed `0x5eed` contains 282 traces: 240 
 The witnesses cover revision approval clearing (`witnessRevisionClearsApproval`), pickup returns (`witnessPickupReturn`, `witnessRestoredPickup`), hidden withdrawal followed by restore (`witnessHiddenEdit`), equal versions (`witnessEqualVersions`), and word answers (`witnessWords`, `witnessWordsFormWaits`).
 The corpus covers 2,140 steps across 12 actions. `replay_quint` checks every state, both receipt tables, and the final transition of each witness.
 
-The [mutation runner](code_mutants.py) checks `replay_quint` against isolated source changes in `delivery.rs`, `artifacts/publish.rs`, `trash.rs`, `lib.rs`, and `artifacts_api.rs`.
+The [mutation runner](code_mutants.py) checks `replay_quint` against isolated source changes in `delivery.rs`, `artifacts/publish.rs`, `trash.rs`, `questions.rs`, and `artifacts_api.rs`.
 It copies tracked workspace inputs to a temporary folder outside the checkout and runs 46 isolated Rust changes plus two clean controls.
 Each change must cause a `MISMATCH trace` assertion inside `replay_quint`. Both clean controls must pass.
 All 41 model mutants have matching Rust changes. Five extra Rust changes cover form trash, thread restore, form identity in answers, pickup handles, and hidden-thread acknowledgments.
