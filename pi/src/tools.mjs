@@ -543,6 +543,14 @@ function wrapTool(def, client, handler) {
   };
 }
 
+/** The hub gives the same refusal when another agent has the thread and when nobody can have it. */
+function whyNoClaim(thread) {
+  const state = thread.record?.state;
+  if (state?.phase === "working") return `${thread.owner_handle ?? state.owner} has this thread and does the work.`;
+  if (state?.phase === "waiting_agent") return "This thread waits for another agent.";
+  return `No agent has this thread, and nobody can claim it: it is ${state?.phase === "inbox" ? "in the inbox of the owner" : state?.phase ?? "in an unknown state"}.`;
+}
+
 /**
  * Create the complete Postbox tool set for Pi registration.
  * @param {import("./client.d.ts").PostboxClient} client
@@ -725,11 +733,15 @@ export function createPostboxTools(client, options = {}) {
           const outcome = await client.sendCommand(p.thread_id, { action: "claim" });
           return okResult(`Claimed thread ${p.thread_id}.`, outcome);
         } catch (err) {
-          if (err?.status === 409) {
+          if (err?.status !== 409) throw err;
+          try {
             const outcome = await client.sendCommand(p.thread_id, { action: "renew" });
             return okResult(`Renewed lease on thread ${p.thread_id}.`, outcome);
+          } catch (refused) {
+            if (refused?.status !== 409) throw refused;
+            const thread = await client.getThread(p.thread_id).catch(() => null); // The refusal is the answer. This only explains it.
+            throw new Error(`${refused.message}${thread ? `. ${whyNoClaim(thread)}` : ""}`);
           }
-          throw err;
         }
       },
     ),
