@@ -175,6 +175,7 @@ For automated off-host backups with `restic`, see [deploy/postbox-backup.sh](../
 | `postbox publish --no-thread` | Publish a standalone artifact without creating an inbox thread. |
 | `postbox publish --public` | Opt out of private-by-default visibility for a public artifact. |
 | `postbox check <id> --file <path>` | Generate the artifact poster from a local video or image copy. |
+| `postbox watch --peer <name>` | Watch events for `<name>`. Takes posts only for its own address (`--as-peer`, or else `POSTBOX_PEER`) or with no own address. |
 | `postbox watch --as-peer <peer>` | Send `X-Postbox-Peer` for delivery attribution (defaults to `POSTBOX_PEER`). |
 | `postbox watch --name <name>` | Send `X-Postbox-Name` display label (defaults to `POSTBOX_NAME`). |
 | `postbox login --no-poll` | Start device-code login and print codes without polling. |

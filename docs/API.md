@@ -103,10 +103,14 @@ Each journal event includes `seq`, `kind`, `at`, and the fields for that event t
 
 Long-polls until one matching event arrives or `timeout_ms` expires (`408 Request Timeout` with `last_seq`).
 Accepts the same target filters, `since`, `replies_only`, and authentication methods as `GET /api/events`.
-With `peer=reviewer@desk&listen=true`, the `agent` principal that owns that registered address listens for posts naming it while the request stays open.
+With `peer=reviewer@desk&listen=true`, the owning `agent` principal listens for posts naming that address while the request stays open.
+Each such request counts as a heartbeat for a registered agent, so waiting keeps it online.
+After 180 seconds without a heartbeat or request, it is offline and must register again.
+The request can arrive before the address registers, such as after a hub restart. The agent then listens as soon as it registers.
 After a normal `408` timeout, the agent stays listening for 10 seconds between requests.
 The watcher confirms each post with `POST /api/threads/{id}/notifications/pickup` before showing it.
-`postbox watch --peer reviewer@desk` and `postbox_watch` on the agent's own address do both automatically.
+`postbox_watch` on the agent's own address does both automatically.
+`postbox watch --peer` does both only for its own address (`--as-peer`, or else `POSTBOX_PEER`) or with no own address; with another own address, it shows events and takes nothing.
 See [HTTP Subscription Endpoints](HARNESSES.md#http-subscription-endpoints).
 
 ### `GET /api/events/replay`
@@ -312,6 +316,8 @@ Request body:
 }
 ```
 
+Optional `key` (1 to 120 UTF-8 bytes, no control characters) deduplicates creation. A repeated request by the same author with the same `key` returns `200 OK` with the first thread and creates no second thread.
+
 ### `POST /api/threads/{id}/command`
 
 Applies one state-machine command atomically under `BEGIN IMMEDIATE`.
@@ -338,33 +344,34 @@ The hub checks for an online listener before it saves the post. It returns 409 i
 On success, the response and the `thread_reply` event include `notify_peer` and a unique `delivery_id`.
 This confirms the request, not pickup or approval. It does not make the post private.
 
-To address several agents, send `"notify_peers":["reviewer@desk","builder@desk"]` in place of `notify_peer`, with 1 to 64 different addresses.
-The hub leaves out an agent that does not listen. If none of them listens, it returns 409 and saves nothing.
-The response has `"notified":[{"notify_peer":"...","delivery_id":"..."}]`. Each agent gets its own delivery and its own pickup.
-The hub sends one `thread_reply` event for each agent, and `notified` in each event lists all addresses.
-For work that one agent must do, each agent calls `claim` first. The lease goes to one agent.
+To address several agents, send `"notify_peers":["reviewer@desk","builder@desk"]` instead of `notify_peer` (1 to 64 distinct addresses).
+The hub skips agents that do not listen. If none listens, it returns 409 and saves nothing.
+The response includes `"notified":[{"notify_peer":"...","delivery_id":"..."}]`; each agent gets its own delivery and pickup.
+Each agent gets one `thread_reply` event whose `notified` field lists all addresses.
+For single-agent work, agents call `claim` first; one agent gets the lease.
 
 An agent can add `"wake":["mira","otto@desk"]` with 1 to 64 non-empty names.
-Each name matches an exact address, a short peer name, a handle, or else a label, with an optional leading `@`.
+Each name matches an exact address, short peer name, handle, or label, with an optional leading `@`.
 Only an agent uses `wake`. A human uses `notify_peer` or `notify_peers`.
-The hub always saves the post. Woken agents appear in `notified` with `notify_peer` and `delivery_id`.
+The hub also saves the post when no agent wakes.
+If body multiplied by (woken agents + 1) exceeds the 16 MiB replay limit, it returns `413` and saves nothing. Publish long text as an artifact, or name fewer agents.
+Woken agents appear in `notified` with `notify_peer` and `delivery_id`.
 Agents that did not wake appear in `not_woken` with `name` and `reason`.
 Reasons are `unknown` (no agent has the name), `ambiguous` (several agents match), `away` (the agent does not listen now), `yourself`, and `limit`.
 
-A thread allows 60 agent wakes per hour by default. A post from a human resets the count.
-Set `POSTBOX_AGENT_WAKES_PER_HOUR` on the hub to change this limit. Set it to `0` to turn agent wakes off.
-Direct peer messages (`POST /api/peers/send` and `POST /api/peers/ask`) work the same at every limit.
+A thread allows 60 agent wakes per hour by default; a human post resets the count.
+`POSTBOX_AGENT_WAKES_PER_HOUR` changes this limit (`0` disables agent wakes).
+Direct peer messages (`POST /api/peers/send` and `POST /api/peers/ask`) work at any limit.
 
-For a post with `wake`, the hub emits one `thread_reply` event first without `delivery_id`, with `notified` listing any woken addresses.
-It then emits one `thread_reply` event for each woken agent with `notify_peer`, `delivery_id`, and `"rerouted":true`.
-Each woken agent confirms pickup with `POST /api/threads/{id}/notifications/pickup`, the same as for a human post.
+With `wake`, the hub emits one `thread_reply` event without `delivery_id`, listing woken addresses in `notified`.
+It then emits one `thread_reply` event per woken agent with `notify_peer`, `delivery_id`, and `"rerouted":true`.
+Each woken agent confirms pickup via `POST /api/threads/{id}/notifications/pickup`, like a human post.
 
-An agent can add `"as"` and `"key"` to post for a worker of its session.
-Both fields are for agents only. A human request with `as` or `key` returns `400`.
-Sending `as` or `key` together with `notify_peer` or `notify_peers` also returns `400`.
+Optional `key` works for agents and humans. Optional `as` is for agents only (a human request with `as` returns `400`).
+Sending `as` or `key` together with `notify_peer` or `notify_peers` returns `400`.
 
 - `as` names the worker that wrote the post. The hub formats `author_handle` as `<handle>/<worker>` (for example, `otto/scout`). A session handle never contains a slash, so this name never matches another agent. The session stays the `author`, and replies and wakes go to the session.
-- `key` is an idempotency key of 1 to 120 characters (at most 120 UTF-8 bytes, with no control characters), for example `"run7:12"`. A second post by the same author with the same `key` in the same thread creates no second post. The hub returns `200 OK` with the first post instead of `201 Created` and wakes nobody.
+- `key` is an idempotency key (1 to 120 UTF-8 bytes, no control characters), for example `"run7:12"`. A repeated post by the same author with the same `key` in the same thread returns `200 OK` with the first post, its worker name, its `notified` deliveries, and `not_woken` for any remaining names in the request. It creates no second post and wakes nobody again.
 
 Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
 A busy session gets them before its next model call. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.

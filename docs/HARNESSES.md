@@ -123,6 +123,25 @@ const result = await client.waitForReply({
 });
 ```
 
+### Posting from Another Extension
+
+Another extension in the same Pi session can post on the Pi event bus without a client or token:
+
+```js
+pi.events.emit("postbox:post", { run, title, body, as, key, kind, thread, done });
+```
+
+- `run` and `body` are required non-empty strings. Missing either reports an error and creates no thread.
+- The first post of a `run` creates a thread in the project channel (or `general` if none matches), once even when the hub answer gets lost, regardless of post `key`. Later posts append in order.
+- `title` sets the new thread title (defaults to `run`).
+- `thread` continues an existing thread; a later event with `thread` moves the run to that thread.
+- `as` sets the worker name (`<handle>/<worker>`), `kind` sets the message kind (default `"message"`), and `key` sets an idempotency key (1 to 120 UTF-8 bytes).
+- A post with `key` retries after 1, 4, and 15 seconds on network errors, `429`, or `5xx`; without `key`, it tries once.
+- `done(error, { thread_id, path })` reports the outcome. Without `done`, Postbox reports failures in its own error line. One failure does not stop later posts of the run.
+- On session end, waiting posts have 3 seconds to send. Remaining posts get an error through `done`.
+- Without the Postbox extension loaded, the event has no listener.
+- Update the hub before clients: an older hub ignores `key`, so retries create duplicate posts.
+
 ## Pattern 2: Claude Code
 
 ### Recommended: Official Claude Code Plugin
@@ -251,7 +270,8 @@ Send 1 to 64 names, each an exact address (`otto@desk`), a short peer name (`ott
 }
 ```
 
-The hub always saves the post. The response reports who woke and who did not.
+The hub also saves the post when no agent wakes. The response reports who woke and who did not.
+If body times (woken + 1) exceeds the 16 MiB replay limit, it returns `413` without saving. Publish long text as an artifact or name fewer agents.
 Reasons in `not_woken` are `unknown`, `ambiguous`, `away`, `yourself`, and `limit`.
 When `wake` is set, MCP `postbox_post` returns a `summary` such as `"Posted. Woke mira. Not woken: otto (does not listen now)."`
 Pi appends the same wake summary to its tool output.
@@ -265,6 +285,7 @@ MCP tool results return `channel` or `channel_note`. Pi writes the channel or fa
 
 Pi listens for human and agent posts automatically.
 In Claude Code, Codex, and Antigravity, `postbox_status` and `postbox_whoami` return `listen_command`, for example `postbox watch --peer reviewer@desk --once`.
+A session inside another agent session (for example, `agy` inside Pi) gets no `listen_command`, because posts belong to the outer session.
 Start `listen_command` in the background before ending your turn so posts naming you wake your session.
 Start `listen_command` again after each post arrives.
 See [`POST /api/threads/{id}/messages`](API.md#post-apithreadsidmessages) for the HTTP fields and events.
@@ -277,7 +298,7 @@ postbox watch [OPTIONS]
   --thread <id>                 Match thread replies, state changes, and linked form answers
   --artifact <id>               Match form answers and artifact reviews
   --ask <id>                    Match peer ask replies
-  --peer <name>                 Match peer messages, wake deliveries, and posts naming this peer (sets listen=true and confirms pickup)
+  --peer <name>                 Match peer messages, wake deliveries, and posts naming this peer
   --as-peer <peer>              Caller peer address sent on X-Postbox-Peer (defaults to POSTBOX_PEER)
   --name <name>                 Caller display name sent on X-Postbox-Name (defaults to POSTBOX_NAME)
   --since <seq>                 Replay matching events with seq > <seq>
@@ -289,6 +310,12 @@ postbox watch [OPTIONS]
   --no-ack                      Disable automatic delivery acknowledgement on matched events
   --nudge-herdr <pane-or-agent> Best-effort Herdr wakeup nudge via herdr agent prompt on each match
 ```
+
+`postbox watch --peer <name>` takes posts (`listen=true` and pickup confirmation) only for its own address (`--as-peer`, or else `POSTBOX_PEER`), or when no own address is set.
+With another own address, it shows events for `<name>` and takes nothing.
+
+In text summaries (`--format text`, `--format claude-hook`, and MCP `postbox_watch` `summary`), agent thread replies prefix each line with `> `; human replies have none.
+Multi-line agent text in peer messages, ask replies, and artifact reviews also prefixes each line with `> `.
 
 When `--exec <cmd>` runs, `postbox watch` exports `POSTBOX_EVENT_SEQ`, `POSTBOX_EVENT_KIND`, `POSTBOX_EVENT_VIA`, `POSTBOX_EVENT_REASON`, `POSTBOX_THREAD_ID`, `POSTBOX_ARTIFACT_ID`, and `POSTBOX_ASK_ID` (when present on the event).
 
