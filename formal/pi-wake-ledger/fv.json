@@ -1,7 +1,7 @@
 {
   "spec": "piWakeLedger.qnt",
   "quint": "0.33.1",
-  "syncCommit": "d749e69a72ce1167df0ef85fb1b608d38cde096b",
+  "syncCommit": "4738d9b1acea31f853d3fc6f4230a676f9dc985c",
   "covers": [
     {
       "path": "pi/src/index.mjs",
