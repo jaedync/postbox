@@ -60,6 +60,16 @@ fi
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export POSTBOX_BIN="${POSTBOX_BIN:-${TARGET_DIR}/debug/postbox}"
 
+# Each test hub syncs its new database many times. On a busy disk that alone takes longer than
+# the start limits in the tests, so keep test data in memory when there is room.
+if [[ -z "${TMPDIR:-}" && -d /dev/shm && -w /dev/shm ]] &&
+  (( $(df -Pk /dev/shm | awk 'NR == 2 { print $4 }') >= 2097152 )); then
+  # Keep this name short: a Unix socket path has a limit of about 100 bytes.
+  VERIFY_TMP="$(mktemp -d /dev/shm/pbv-XXXX)"
+  trap 'rm -rf "$VERIFY_TMP"' EXIT
+  export TMPDIR="$VERIFY_TMP"
+fi
+
 step() {
   printf '\n==> %s\n' "$1"
 }
