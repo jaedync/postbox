@@ -515,6 +515,41 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
   assert.deepEqual(faults, []);
 });
 
+test('iPhone 15: the box in Mail follows what its thread shows after a lost request or a lost answer', async (t) => {
+  const h = await hub(t);
+  const mira = await h.agent('mira');
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const thread = await mira.post('Old backups', 'Shall I go on?', 'atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  let fault = null; // 'request' stops it before the hub, 'answer' lets the hub take it and stops the answer later.
+  await page.route('**/api/threads/*/messages', async (route) => {
+    if (route.request().method() !== 'POST' || !fault) return route.continue();
+    if (fault === 'answer') { await route.fetch(); await new Promise((resolve) => setTimeout(resolve, 2500)); }
+    return route.abort('connectionreset');
+  });
+  const box = page.locator('.forum-composer textarea');
+  const mine = page.locator('.forum-stream').getByText('Continue', { exact: true });
+  const send = async (next) => { fault = next; await box.fill('Continue'); await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).tap(); };
+  await assertSoon(async () => (await page.locator('.forum-composer select').inputValue()) === mira.peer, 'Mail knows who listens');
+  await send(null);
+  await assertSoon(async () => (await mine.count()) === 1 && (await box.inputValue()) === '', 'the first one went out');
+
+  await send('request');
+  await page.locator('#notice-bar.is-error').getByRole('button', { name: 'Dismiss' }).tap();
+  await mira.say(thread, 'I wait for you.');
+  await page.getByText('I wait for you.').first().waitFor();
+  await page.waitForTimeout(1500);
+  assert.equal(await box.inputValue(), 'Continue', 'the same words a second time are a new reply');
+
+  await send('answer');
+  await assertSoon(async () => (await mine.count()) === 2, 'the thread shows it before its request ends');
+  assert.equal(await box.inputValue(), 'Continue', 'the request is still open');
+  await assertSoon(async () => (await box.inputValue()) === '', 'the box is empty when the request fails');
+  const { length } = (await h.person('GET', `/api/threads/${thread}/messages`)).filter((message) => message.body === 'Continue');
+  assert.equal(length, 2);
+  assert.deepEqual(faults.filter((text) => !/network connection|Failed to load resource|Load failed/i.test(text)), []);
+});
+
 test('iPhone 15: a page that the browser kept takes only the texts of now, and a quiet Mail page stays as it was', async (t) => {
   const h = await hub(t);
   const mira = await h.agent('mira');

@@ -377,23 +377,29 @@ async function mailTab() {
   const posts = [];
   let answer = null;
   let box = null;
+  let fail = null;
+  const told = [];
   const mount = () => {
     const handlers = {};
     const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
     const send = text => {
-      if (answer !== 'request lost' && answer !== 'refused') posts.push({ via: 'human', author_handle: 'ana', body: text, created_at: Date.now() / 1000 });
-      return { fine: async () => {}, refused: async () => { throw Object.assign(new Error('Gone'), { status: 409 }); }, 'never answers': () => new Promise(() => {}) }[answer]?.() ?? Promise.reject(new TypeError('Load failed'));
+      if (answer !== 'request lost' && answer !== 'refused') posts.push({ id: 'm-' + posts.length, via: 'human', author_handle: 'ana', body: text, created_at: Date.now() / 1000 });
+      return { fine: async () => {}, 'fails late': () => new Promise((_done, reject) => { fail = () => reject(new TypeError('Load failed')); }), refused: async () => { throw Object.assign(new Error('Gone'), { status: 409 }); }, 'never answers': () => new Promise(() => {}) }[answer]?.() ?? Promise.reject(new TypeError('Load failed'));
     };
-    bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-1', send, onError() {} });
+    bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-1', send, onError: () => told.push('error'), onSaved: () => told.push('saved') });
     box = { input, handlers };
   };
+  const settled = () => new Promise(done => setImmediate(done));
   dropDrafts();
+  settleReplies([], 'ana'); // The page of the test before is gone.
   mount();
   return {
-    kept, storage, posts,
+    kept, storage, posts, told,
     text: () => box.input.value,
     type(text) { box.input.value = text; box.handlers.input(); },
-    async send(how) { answer = how; void box.handlers.submit({ preventDefault() {} }); await new Promise(done => setImmediate(done)); },
+    async send(how) { answer = how; void box.handlers.submit({ preventDefault() {} }); await settled(); },
+    /** The request that waits fails now. */
+    async fail() { fail?.(); fail = null; await settled(); },
     /** The reader opens the channels, and then Mail again. */
     around() {
       for (let page = 0; page < 2; page += 1) {
@@ -403,9 +409,10 @@ async function mailTab() {
         returnDrafts(writer => writer.handle === 'ana');
         assert.equal(kept.size, 0);
       }
+      settleReplies([], 'ana'); // The new page has no topics yet.
       mount();
     },
-    hears(messages = posts) { settleReplies([{ id: 't-1', messages }], 'ana'); },
+    hears(messages = [...posts]) { settleReplies([{ id: 't-1', messages }], 'ana'); },
   };
 }
 
@@ -438,25 +445,105 @@ test('a reply without an answer stays in its box until its topic shows it', asyn
   dropDrafts();
 });
 
+test('the same words a second time are a new reply', async () => {
+  for (const how of ['request lost', 'refused']) {
+    const tab = await mailTab();
+    tab.type('Continue');
+    await tab.send('fine');
+    tab.hears();
+    tab.type('Continue');
+    await tab.send(how);
+    tab.hears();
+    assert.equal(tab.text(), 'Continue', how);
+    tab.around();
+    tab.hears();
+    assert.equal(tab.text(), 'Continue', how + ', and the reader went to the channels');
+    await tab.send('answer lost');
+    tab.hears();
+    assert.equal(tab.text(), '', 'the second one came');
+  }
+});
+
+test('a reply that its topic shows before the request fails leaves the box without an error', async () => {
+  const tab = await mailTab();
+  tab.type('Yes');
+  await tab.send('fails late');
+  tab.hears();
+  assert.equal(tab.text(), 'Yes', 'the request is still open');
+  await tab.fail();
+  assert.deepEqual([tab.text(), tab.told, hasDrafts()], ['', ['saved'], false]);
+  tab.type('No');
+  await tab.send('answer lost');
+  assert.deepEqual(tab.told, ['saved', 'error']);
+  tab.hears();
+  assert.deepEqual([tab.text(), tab.told], ['', ['saved', 'error', 'saved']], 'the editor can take its error away');
+});
+
+test('a second try keeps the time of the first one', async (t) => {
+  const tab = await mailTab();
+  const start = Date.now();
+  t.mock.method(Date, 'now', () => start);
+  tab.type('Yes');
+  await tab.send('answer lost');
+  t.mock.method(Date, 'now', () => start + 3_600_000);
+  await tab.send('refused');
+  assert.equal(tab.text(), 'Yes');
+  tab.hears();
+  assert.equal(tab.text(), '', 'the first one came an hour ago');
+});
+
 test('no order of sends, page changes and lost answers loses a reply or shows a sent one as unsent', async () => {
   let seed = 7;
   const pick = list => list[(seed = (seed * 1103515245 + 12345) % 2147483648) % list.length];
-  for (let run = 0; run < 300; run += 1) {
+  const ends = new Set();
+  for (let run = 0; run < 600; run += 1) {
     const tab = await mailTab();
-    let wrote = '';
     const steps = [];
+    let wrote = '';
+    let shown = [];
+    let before = null; // The posts that the reader saw before the first try of these words.
+    let waits = false;
+    const came = () => before != null && tab.posts.some(post => post.body === wrote && !before.includes(post));
+    const check = () => {
+      const where = 'run ' + run + ': ' + steps.join(', ');
+      if (!came()) assert.equal(tab.text(), wrote, where);
+      else if (!waits && tab.posts.every(post => shown.includes(post))) assert.equal(tab.text(), '', where);
+    };
     for (let step = 0; step < 12; step += 1) {
-      const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'around']);
-      if (move === 'type') { wrote = 'Text ' + step; tab.type(wrote); steps.push(wrote); }
-      else if (move === 'send') { const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers']); await tab.send(how); steps.push(how); }
-      else { tab[move](); steps.push(move); }
-      const came = tab.posts.some(post => post.body === wrote);
-      if (!came) assert.equal(tab.text(), wrote, 'run ' + run + ': ' + steps.join(', '));
+      const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'around', 'fail', 'hears']);
+      if (move === 'type') {
+        const words = pick(['Yes', 'No', 'Text ' + step]);
+        // The same words again, while nobody knows whether they came, are the same reply.
+        if (waits || words === wrote && tab.text()) continue;
+        [wrote, before] = [words, null];
+        tab.type(wrote);
+        steps.push(wrote);
+      } else if (move === 'send') {
+        if (waits || !tab.text()) continue;
+        before ??= shown;
+        const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers', 'fails late', 'fails late']);
+        await tab.send(how);
+        waits = how === 'never answers' || how === 'fails late';
+        steps.push(how);
+        if (how === 'fine') { tab.hears(); shown = [...tab.posts]; }
+      } else {
+        await tab[move]();
+        if (move === 'around') tab.hears(); // A composer comes with the messages of its topic.
+        if (move !== 'fail') shown = [...tab.posts];
+        if (move === 'around' || (move === 'fail' && steps.findLast(name => name.startsWith('never') || name.startsWith('fails')) === 'fails late')) waits = false;
+        steps.push(move);
+      }
+      check();
     }
     tab.around();
     tab.hears();
-    assert.equal(tab.text(), tab.posts.some(post => post.body === wrote) ? '' : wrote, 'run ' + run + ': ' + steps.join(', '));
+    shown = [...tab.posts];
+    waits = false;
+    steps.push('end');
+    check();
+    ends.add(tab.text() === '');
   }
+  assert.equal(ends.size, 2, 'some replies came, and some did not');
   dropDrafts();
 });
 

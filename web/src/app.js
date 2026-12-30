@@ -4715,7 +4715,7 @@ async function postThreadReply(threadId, text) {
   } catch (error) {
     if (!recipient || error.status !== 409) throw error;
     void refreshPeers();
-    throw new Error('This listener is unavailable. Choose another listener or select Post only.');
+    throw Object.assign(new Error('This listener is unavailable. Choose another listener or select Post only.'), { status: error.status });
   }
   if (recipient && msg.notify_peer !== recipient) {
     dispatch({type:'NOTICE_ERROR',text:'Message saved. The hub did not confirm the notification.'});
