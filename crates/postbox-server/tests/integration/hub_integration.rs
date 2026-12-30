@@ -252,6 +252,10 @@ async fn unix_socket_local_rpc_under_10ms_and_ask_reply() {
         "local Unix socket RPC avg latency {avg_ms:.2} ms exceeded 10 ms target"
     );
 
+    let to_nobody = RpcRequest::Send { from: "coord".into(), to: "nobody".into(), text: "hi".into(), thread_id: None };
+    let resp = unix_rpc_call(&sock, &to_nobody).await.unwrap();
+    assert!(matches!(resp, RpcResponse::Ok { note: Some(ref note), .. } if note.starts_with("No session has the name `nobody`")));
+
     // Full pi-intercom parity: concurrent ask -> poll -> reply round-trip.
     let sock_ask = sock.clone();
     let ask_task = tokio::spawn(async move {

@@ -73,6 +73,9 @@ pub enum RpcResponse {
         peers: Option<Vec<PeerInfo>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         messages: Option<Vec<PeerMessage>>,
+        /// For the sender, when no session has the name that the message goes to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Err {
         code: String,

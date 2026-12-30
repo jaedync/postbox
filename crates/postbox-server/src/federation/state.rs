@@ -658,6 +658,7 @@ impl FederationState {
             reply: None,
             peers: None,
             messages: None,
+            note: None,
         }
     }
 

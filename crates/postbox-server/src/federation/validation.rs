@@ -312,7 +312,7 @@ pub enum ThreadTargetResolution {
     },
 }
 
-fn read_store<T>(
+pub(super) fn read_store<T>(
     state: &AppState,
     f: impl FnOnce(&postbox_store::Store) -> Result<T, postbox_store::StoreError>,
 ) -> Result<T, (StatusCode, String)> {

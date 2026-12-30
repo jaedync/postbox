@@ -548,6 +548,7 @@ Never exposes stored remote bearer tokens.
 
 Requires `human` or `agent` scope.
 Delivers a message (up to 1 MiB text body) to a local peer or forwards it to a remote daemon.
+The `status` is `delivered`, `forwarded`, or `queued` when no session has the name. Then a `note` tells the sender, with the names near it, and the message waits for a session that takes the name.
 Local peer inboxes hold up to 4,096 unread messages and return HTTP `429 Too Many Requests` when full without dropping unread messages.
 
 ### `POST /api/peers/ask`
