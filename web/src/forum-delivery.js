@@ -161,6 +161,7 @@ export function createForumDelivery() {
       control.status.textContent = 'Wake requested';
     }
   }
+  const came = id => { if (routes.has(id)) routes.set(id,nextRoute(routes.get(id),{type:'saved'})); };
   const restore = (id,value) => { routes.set(id,nextRoute(routes.get(id),{type:'restore',value})); };
-  return {sync, saved, restore, clear: () => routes.clear(), route: id => routes.get(id), recipient: id => recipientOf(routes.get(id))};
+  return {sync, saved, came, restore, clear: () => routes.clear(), route: id => routes.get(id), recipient: id => recipientOf(routes.get(id))};
 }

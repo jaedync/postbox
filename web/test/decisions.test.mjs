@@ -368,6 +368,28 @@ test('a reply waits through a sign-in, and a consent does not', async () => {
   assert.equal(mount().value, '');
 });
 
+test('the page hears that a reply without an answer came, so that its recipient can end with it', async () => {
+  const { bindReply, settleReplies } = await import('../src/decisions.js');
+  const handlers = {};
+  const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
+  const came = [];
+  const shows = messages => settleReplies([{ id: 't-9', message_count: messages.length, messages }], 'ana', id => came.push(id));
+  dropDrafts();
+  shows([]);
+  bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-9', send: () => new Promise(() => {}) });
+  input.value = 'Go on';
+  handlers.input();
+  void handlers.submit({ preventDefault() {} });
+  holdDrafts('ana');
+  returnDrafts(() => true);
+  shows([]);
+  assert.deepEqual(came, []);
+  shows([{ id: 'm-1', via: 'human', author_handle: 'ana', body: 'Go on', created_at: Date.now() / 1000 }]);
+  assert.deepEqual(came, ['t-9']);
+  dropDrafts();
+  settleReplies([], undefined);
+});
+
 test('a reply takes its recipient along, also through a page that shows no recipient', async () => {
   const { bindReply } = await import('../src/decisions.js');
   const kept = new Map();
@@ -376,8 +398,9 @@ test('a reply takes its recipient along, also through a page that shows no recip
     const handlers = {};
     const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
     bindReply({ addEventListener() {} }, input, {}, { threadId, send: async () => {} });
-    input.value = text;
-    handlers.input();
+    const write = value => { input.value = value; handlers.input(); };
+    write(text);
+    return write;
   };
   const isAna = owner => owner === 'ana';
   const come = () => { const back = []; dropDrafts(); unstashDrafts(storage); assert.equal(returnDrafts(isAna, (...choice) => back.push(choice)), true); return back; };
@@ -391,6 +414,15 @@ test('a reply takes its recipient along, also through a page that shows no recip
   assert.deepEqual(come(), [['t-1', 'noor@desk']]);
   stashDrafts('ana', storage, id => (id === 't-1' ? 'post' : null));
   assert.deepEqual(come(), [['t-1', 'post']], 'the last choice counts');
+  // Mail knows that this text has no recipient any more, and an empty box ends the one of the text before.
+  stashDrafts('ana', storage, () => null);
+  assert.deepEqual(come(), []);
+  stashDrafts('ana', storage, inMail);
+  come();
+  const again = type('t-1', '');
+  again('A new text');
+  stashDrafts('ana', storage);
+  assert.deepEqual(come(), []);
   holdDrafts('ana', inMail);
   const back = [];
   assert.equal(returnDrafts(owner => owner === 'ben', (...choice) => back.push(choice)), false);

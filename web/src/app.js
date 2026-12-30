@@ -491,7 +491,7 @@ function inTab(run) {
 /** The texts of the page before are back, when the reader is their writer. */
 function takeDrafts() {
   if (!returnDrafts(writer => !viewerChanged(writer, state.viewer), forumDelivery?.restore)) return false;
-  settleReplies(state.threads, state.viewer?.handle);
+  settleReplies(state.threads, state.viewer?.handle, forumDelivery?.came);
   clearEditors();
   return true;
 }
@@ -505,10 +505,13 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
   // The browser kept this page, and the texts went on to the next one. That page can have changed or sent them.
+  // The recipients that this page knew are old too.
   const old = textsMoved && hasDrafts();
-  if (old) { dropDrafts(); forumDelivery?.clear(); clearEditors(); }
+  if (textsMoved) forumDelivery?.clear();
+  if (old) { dropDrafts(); clearEditors(); }
   inTab(unstashDrafts);
-  if (takeDrafts() || old) render();
+  takeDrafts();
+  if (textsMoved) render();
   hiddenAt = 0;
   saveNavigationState();
   if (!window.postboxReloadPending) return;
@@ -1558,7 +1561,7 @@ function dispatch(action) {
     clearEditors();
   }
   if (action.type === 'VIEWER_LOADED') takeDrafts();
-  if (state.threads !== prev.threads || state.viewer !== prev.viewer) settleReplies(state.threads, state.viewer?.handle);
+  if (state.threads !== prev.threads || state.viewer !== prev.viewer) settleReplies(state.threads, state.viewer?.handle, forumDelivery?.came);
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);

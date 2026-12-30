@@ -35,7 +35,7 @@ export const noAnswer = error => error?.status === undefined || error.status >= 
  * Mail gives the recipient of each reply. The channels have none, so there a reply keeps the one that it came with.
  */
 function waitingFor(owner, recipientOf) {
-  const texts = [...replies].map(([id, { state, recipient }]) => [id, unsentText(state), state.tried ?? null, recipientOf?.(id) ?? recipient ?? null]).filter(([, text]) => text.trim());
+  const texts = [...replies].map(([id, { state, recipient }]) => [id, unsentText(state), state.tried ?? null, (recipientOf ? recipientOf(id) : recipient) ?? null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
@@ -103,8 +103,8 @@ function joinedDraft(before, now) {
 /** The clocks of the device and the hub can differ. */
 const CLOCK_SLACK_MS = 120_000;
 
-/** The topics that the page showed last, and the handle of its reader. */
-let page = { threads: [], me: undefined };
+/** The topics that the page showed last, the handle of its reader, and who hears that a reply without an answer came. */
+let page = { threads: [], me: undefined, onCame: undefined };
 
 const topicOf = id => page.threads.find(thread => thread.id === id);
 const sameWords = (messages, text) => (messages ?? []).filter(message => message.body.trim() === text);
@@ -131,13 +131,14 @@ function settle() {
     else draft.state = transitionReply(draft.state, { type: 'came' });
     if (draft.state.text) continue;
     replies.delete(id);
+    page.onCame?.(id);
     draft.onSaved?.();
   }
 }
 
 /** The page shows these topics to this reader now. */
-export function settleReplies(threads, me) {
-  page = { threads, me };
+export function settleReplies(threads, me, onCame) {
+  page = { threads, me, onCame };
   settle();
 }
 
@@ -258,7 +259,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     button.disabled = state.tag === 'Sending' || !state.text.trim();
     if (!threadId) return;
     if (state.text.trim() || state.tag === 'Sending') session.set(threadId, draft);
-    else session.delete(threadId);
+    else { session.delete(threadId); delete draft.recipient; }
   };
   const editor = { sync, onError, onSaved };
   const submit = async event => {

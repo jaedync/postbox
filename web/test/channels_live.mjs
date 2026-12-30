@@ -639,6 +639,26 @@ test('iPhone 15: a page that the browser kept takes only the texts of now, and a
   await assertSoon(async () => (await reply.inputValue()) === 'Half a reply', 'the text is still there');
   await back('postbox.drafts.v1');
   await assertSoon(async () => (await reply.inputValue()) === '', 'the next page sent it');
+  // The next page has another text with another recipient. The one that this page chose for the text of before is old.
+  const recipient = page.locator('.forum-composer .forum-recipient');
+  await recipient.selectOption(mira.peer);
+  await reply.fill('For mira');
+  await page.evaluate((id) => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    const kept = JSON.parse(sessionStorage.getItem('postbox.drafts.v1'));
+    sessionStorage.removeItem('postbox.drafts.v1');
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    window.next = JSON.stringify({ ...kept, texts: [[id, 'No hurry', null, 'post']] });
+  }, thread);
+  await assertSoon(async () => (await reply.inputValue()) === '', 'the box is empty');
+  await recipient.selectOption(mira.peer);
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    sessionStorage.setItem('postbox.drafts.v1', window.next);
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await assertSoon(async () => (await reply.inputValue()) === 'No hurry', 'the text of the next page is here');
+  assert.equal(await recipient.inputValue(), 'post');
   await reply.fill('One more');
   await assertSoon(async () => !(await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).isDisabled()), 'the new box works');
 
