@@ -139,6 +139,55 @@ test("notification click closes the alert and opens a validated thread in a new 
   }
 });
 
+test("a post has its own alert, and a click opens it in its channel", async () => {
+  const w = worker();
+  const post = { thread_id: "t-1", channel: "infra", url: "https://other.example/", title: "sensitive", count: 0 };
+  await w.push(post);
+  await w.push({ thread_id: "t-1" });
+  assert.deepEqual([...w.visible.keys()], ["postbox-post-t-1", "postbox-thread-t-1"], "a question stays beside a post");
+  const alert = w.visible.get("postbox-post-t-1");
+  assert.doesNotMatch(JSON.stringify(alert), /sensitive|other\.example|infra(?!"})/);
+  assert.equal(alert.renotify, true);
+  const click = (data) => w.send("notificationclick", { notification: { data, close() {} } });
+  await click(alert.data);
+  assert.deepEqual(w.opened, [`${origin}/channels#/c/infra/t/t-1`]);
+
+  // A name that no channel can have opens the thread in Mail, and a post without a thread opens the inbox.
+  for (const channel of ["../x", "Infra", "", "a".repeat(41), 7, null]) {
+    await w.push({ ...post, thread_id: "t-2", channel });
+    await click(w.visible.get("postbox-thread-t-2").data);
+    assert.equal(w.opened.at(-1), `${origin}/#thread/t-2`);
+  }
+  await click({ threadId: "../", channel: "infra" });
+  assert.equal(w.opened.at(-1), `${origin}/`);
+});
+
+test("a click on a post uses the open page of the channels, and not the page of Mail", async () => {
+  const posted = [];
+  const page = (path) => ({ url: origin + path, postMessage: (data) => posted.push([path, { ...data }]), async focus() {} });
+  const w = worker([page("/"), page("/channels")]);
+  const click = (data) => w.send("notificationclick", { notification: { data, close() {} } });
+  await click({ threadId: "t-1", channel: "infra" });
+  await click({ threadId: "t-1" });
+  assert.deepEqual(posted, [
+    ["/channels", { type: "postbox:open-post", threadId: "t-1", channel: "infra" }],
+    ["/", { type: "postbox:open-thread", threadId: "t-1" }],
+  ]);
+  assert.deepEqual(w.opened, []);
+});
+
+test("the page takes away the alerts of the posts that its reader sees", async () => {
+  const { closePostAlerts } = await import("../src/push.js");
+  const closed = [];
+  const alert = (threadId, channel) => ({ data: { threadId, channel }, close: () => closed.push(threadId) });
+  const registration = { getNotifications: async () => [alert("a", "infra"), alert("b", "postbox"), alert("question"), { close: assert.fail }] };
+  const env = (permission) => ({ Notification: { permission }, navigator: { serviceWorker: { getRegistration: async () => registration } } });
+  await closePostAlerts(({ channel }) => channel === "infra", env("granted"));
+  assert.deepEqual(closed, ["a"]);
+  await closePostAlerts(assert.fail, env("default"));
+  await closePostAlerts(assert.fail, {});
+});
+
 test("no request of a page goes through the worker", () => {
   // WebKit waits up to 70 seconds for a worker with a fetch listener that does not answer.
   assert.equal(worker().listeners.fetch, undefined);

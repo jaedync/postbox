@@ -2202,6 +2202,10 @@ export function createApiClient({
     async changeChannelView(name, change) {
       return requestCommand(`/api/channels/${encodeURIComponent(name)}/view`, "PUT", change);
     },
+    /** Each channel sends a push only for a question again. */
+    async resetChannelPush() {
+      return requestCommand("/api/push/channels", "DELETE");
+    },
     async placeThread(threadId, channel) {
       return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/channel`, "PUT", { channel });
     },

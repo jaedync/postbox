@@ -18,6 +18,11 @@ function validThreadId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : null;
 }
 
+// The same grammar as the address of a channel (channel-route.js).
+function validChannel(name) {
+  return typeof name === "string" && /^[a-z0-9][a-z0-9._-]{0,39}$/.test(name) ? name : null;
+}
+
 async function updateAppBadge(count) {
   if (!Number.isInteger(count) || count < 0 || count > 999) return;
   try {
@@ -40,8 +45,16 @@ self.addEventListener("push", (event) => {
     payload = null;
   }
   const threadId = validThreadId(payload?.thread_id);
+  // Only a post names its channel. A request opens in the inbox.
+  const channel = threadId && validChannel(payload?.channel);
   // Start the required visible alert independently of optional badge support.
-  const alert = self.registration.showNotification("Postbox", {
+  const alert = self.registration.showNotification("Postbox", channel ? {
+    body: "Open Postbox to read a new post.",
+    tag: `postbox-post-${threadId}`,
+    // The hub sends the next post of a thread only after the reader saw the last one, so this one is news.
+    renotify: true,
+    data: { threadId, channel },
+  } : {
     body: "Open Postbox to check your inbox.",
     // Native replacement coalesces concurrent retries, including across worker restarts.
     tag: threadId ? `postbox-thread-${threadId}` : "postbox-inbox",
@@ -51,20 +64,24 @@ self.addEventListener("push", (event) => {
   event.waitUntil(Promise.all([alert, updateAppBadge(payload?.count)]));
 });
 
-async function appWindows() {
+async function appWindows(path = "/") {
   const windows = await self.clients.matchAll({ type: "window" });
   return windows.filter((client) => {
     const url = new URL(client.url);
-    return url.origin === self.location.origin && url.pathname === "/" && !url.search;
+    return url.origin === self.location.origin && url.pathname === path && !url.search;
   });
 }
 
-async function openRequest(threadId) {
-  const url = new URL(threadId ? `/#thread/${threadId}` : "/", self.location.origin);
-  for (const client of await appWindows()) {
+// Mail opens a request, and the page of the channels opens a post.
+async function openAlert(threadId, channel) {
+  const [path, hash, message] = channel
+    ? ["/channels", `#/c/${channel}/t/${threadId}`, { type: "postbox:open-post", threadId, channel }]
+    : ["/", threadId ? `#thread/${threadId}` : "", threadId && { type: "postbox:open-thread", threadId }];
+  const url = new URL(path + hash, self.location.origin);
+  for (const client of await appWindows(path)) {
     try {
       // Do not reload a running app or discard a draft. The page handles hashchange.
-      if (threadId) client.postMessage({ type: "postbox:open-thread", threadId });
+      if (message) client.postMessage(message);
       await client.focus();
       return;
     } catch {
@@ -77,7 +94,8 @@ async function openRequest(threadId) {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil(openRequest(validThreadId(event.notification.data?.threadId)));
+  const { threadId, channel } = event.notification.data ?? {};
+  event.waitUntil(openAlert(validThreadId(threadId), validThreadId(threadId) && validChannel(channel)));
 });
 
 self.addEventListener("pushsubscriptionchange", (event) => {

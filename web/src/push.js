@@ -304,6 +304,59 @@ export function initPush({ api, env = globalThis }) {
   return controllers.get(api);
 }
 
+/** This installation is on in Settings. */
+export function deviceGetsPush(env = globalThis) {
+  try {
+    return Boolean(env.localStorage?.getItem(SAVED_ID));
+  } catch {
+    return false;
+  }
+}
+
+/** Takes the alerts of posts away that the reader sees now on the page. */
+export async function closePostAlerts(isSeen, env = globalThis) {
+  if (env.Notification?.permission !== "granted") return;
+  try {
+    const registration = await env.navigator?.serviceWorker?.getRegistration();
+    const alerts = (await registration?.getNotifications?.()) ?? [];
+    for (const alert of alerts) if (alert.data?.channel && isSeen(alert.data)) alert.close();
+  } catch (error) {
+    console.warn("Postbox could not clear the alerts of posts.", error?.name);
+  }
+}
+
+/** Names the channels with their own choice, with one switch that ends all of them. */
+export async function mountChannelPush(container, { api }) {
+  const names = (await api.listChannels()).views.filter((view) => view.push !== "questions").map((view) => "#" + view.channel);
+  if (!names.length) return;
+  const document = container.ownerDocument;
+  const row = document.createElement("div");
+  const reset = document.createElement("button");
+  const status = document.createElement("span");
+  row.className = "push-controls push-channels";
+  reset.type = "button";
+  reset.className = "btn btn-secondary";
+  reset.textContent = "Questions only";
+  reset.setAttribute("aria-label", "Push only questions from all channels");
+  status.className = "meta-text push-status";
+  status.setAttribute("role", "status");
+  status.textContent = `${names.join(", ")} ${names.length === 1 ? "has its" : "have their"} own choice.`;
+  reset.addEventListener("click", async () => {
+    reset.disabled = true;
+    try {
+      await api.resetChannelPush();
+      reset.remove();
+      status.textContent = "All channels push only questions.";
+    } catch (error) {
+      console.warn("The push choices were not changed.", error?.status ?? error?.name);
+      reset.disabled = false;
+      status.textContent = "The choices were not changed. Try again.";
+    }
+  });
+  row.append(reset, status);
+  container.append(row);
+}
+
 export function mountPushSettings(container, options) {
   const controller = initPush(options);
   controller.mount(container);

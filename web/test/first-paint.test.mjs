@@ -127,6 +127,16 @@ test('a notification click sets the thread address or starts a new visit for the
   assert.equal(page.location.reloads, 0, 'no reload without one in flight');
 });
 
+test('a click on a post sets the address of its channel', () => {
+  const page = startClicks({ hash: '#/you' });
+  page.send({ type: 'postbox:open-post', threadId: 't_3', channel: 'infra' });
+  assert.equal(page.location.hash, '#/c/infra/t/t_3');
+  for (const channel of ['../x', 'Infra', '', null, undefined]) page.send({ type: 'postbox:open-post', threadId: 't_4', channel });
+  page.send({ type: 'postbox:open-post', threadId: '../t_4', channel: 'infra' });
+  page.send({ type: 'toString', threadId: 't_4', channel: 'infra' });
+  assert.equal(page.location.hash, '#/c/infra/t/t_3');
+});
+
 test('a history move during a reload that a page without the app router started restarts it', () => {
   for (const type of ['hashchange', 'popstate']) {
     const page = startClicks();

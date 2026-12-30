@@ -1,11 +1,12 @@
-//! Private Web Push for pending human requests.
+//! Private Web Push for pending human requests, and for the posts of a channel whose reader wants each of them.
 //!
 //! Push is off unless all four `POSTBOX_PUSH_*` / `POSTBOX_VAPID_*` variables are valid.
 //! Only the configured human principal can subscribe and receive notifications.
 //! Payloads are encrypted (RFC 8291, `aes128gcm`) and signed with VAPID (RFC 8292)
 //! by the `web-push-native` crate. Logs never contain endpoints, keys or thread content.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -35,6 +36,10 @@ const TTL: Duration = Duration::from_secs(PUSH_TTL_SECS);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 // Three sends plus both delays take at most 40 seconds, apart from waiting for a worker.
 const FORM_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
+/// A reader who looks at the page now needs no push, so look later whether the post is still unread.
+const POST_DELAY: Duration = Duration::from_secs(20);
+/// Threads with a new post that waits for this time.
+const MAX_WAITING_POSTS: usize = 256;
 const MAX_ENDPOINT_LEN: usize = 1024;
 const MAX_USER_AGENT_LEN: usize = 256;
 
@@ -250,12 +255,12 @@ impl DeliveryOutcome {
         } else {
             tracing::warn!("web push delivery failed temporarily");
         }
-        if target.is_form() {
+        if target.has_retries() {
             if retries_left > 0 {
                 return DeliveryStep::Retry;
             }
-            if store.release_push_form_delivery(target).is_err() {
-                tracing::warn!("web push: could not release form reservation");
+            if store.release_push(target).is_err() {
+                tracing::warn!("web push: could not release the reservation");
             }
         }
         DeliveryStep::Finished
@@ -267,8 +272,11 @@ pub(crate) struct Service {
     transport: Arc<dyn Transport>,
     slots: Arc<Semaphore>,
     outstanding: Arc<Semaphore>,
+    /// The threads with a new post that nobody looked at yet.
+    waiting_posts: Mutex<HashSet<String>>,
     retry_delays: [Duration; FORM_RETRY_DELAYS.len()],
     send_timeout: Duration,
+    post_delay: Duration,
 }
 
 impl Service {
@@ -278,8 +286,10 @@ impl Service {
             transport,
             slots: Arc::new(Semaphore::new(MAX_BATCHES as usize)),
             outstanding: Arc::new(Semaphore::new(MAX_OUTSTANDING as usize)),
+            waiting_posts: Mutex::default(),
             retry_delays: FORM_RETRY_DELAYS,
             send_timeout: SEND_TIMEOUT,
+            post_delay: POST_DELAY,
         }
     }
 
@@ -314,6 +324,40 @@ impl Service {
             let _permit = permit;
             if let Some(service) = state.push.as_ref() {
                 service.deliver_batch(&state, jobs).await;
+            }
+        });
+    }
+
+    /// An agent wrote a post or added a file. Requests have their own way, so these can never use up its places.
+    pub(crate) fn notify_post(&self, state: &Arc<AppState>, thread_id: &str) {
+        let Ok(mut waiting) = self.waiting_posts.lock() else {
+            return tracing::warn!("web push of a post skipped: lock poisoned");
+        };
+        if waiting.contains(thread_id) {
+            return;
+        }
+        if waiting.len() >= MAX_WAITING_POSTS {
+            return tracing::warn!("web push of a post skipped: too many threads wait");
+        }
+        waiting.insert(thread_id.to_string());
+        drop(waiting);
+        let (state, thread_id) = (Arc::clone(state), thread_id.to_string());
+        tokio::spawn(async move {
+            let Some(service) = state.push.as_ref() else { return };
+            tokio::time::sleep(service.post_delay).await;
+            // A post that comes after this look waits again.
+            match service.waiting_posts.lock() {
+                Ok(mut waiting) => waiting.remove(&thread_id),
+                Err(_) => return tracing::warn!("web push of a post skipped: lock poisoned"),
+            };
+            let jobs = match state.store.lock() {
+                Ok(mut store) => store.reserve_post_pushes(&thread_id, &service.keys.owner),
+                Err(_) => return tracing::warn!("web push of a post skipped: store lock poisoned"),
+            };
+            match jobs {
+                Ok(jobs) if jobs.is_empty() => {}
+                Ok(jobs) => service.deliver_batch(&state, jobs).await,
+                Err(_) => tracing::warn!("web push of a post skipped: reservation failed"),
             }
         });
     }
@@ -368,17 +412,32 @@ impl Service {
     fn build(&self, target: &PushTarget, thread_id: &str) -> Option<Request<Vec<u8>>> {
         let uri = endpoint(&target.endpoint)?;
         let (ua_public, ua_auth) = subscription_keys(&target.p256dh, &target.auth_key)?;
-        let payload = json!({
-            "thread_id": thread_id,
-            "url": format!("/#thread/{thread_id}"),
-            "count": target.count,
-        });
+        // A post opens in its channel, and a request opens in the inbox.
+        let (payload, urgency) = match &target.channel {
+            Some(channel) => (
+                json!({
+                    "thread_id": thread_id,
+                    "channel": channel,
+                    "url": format!("/channels#/c/{channel}/t/{thread_id}"),
+                    "count": target.count,
+                }),
+                "normal",
+            ),
+            None => (
+                json!({
+                    "thread_id": thread_id,
+                    "url": format!("/#thread/{thread_id}"),
+                    "count": target.count,
+                }),
+                "high",
+            ),
+        };
         let mut req = WebPushBuilder::new(uri, ua_public, ua_auth)
             .with_valid_duration(TTL)
             .with_vapid(&self.keys.pair, &self.keys.subject)
             .build(payload.to_string())
             .ok()?;
-        req.headers_mut().insert("urgency", axum::http::HeaderValue::from_static("high"));
+        req.headers_mut().insert("urgency", axum::http::HeaderValue::from_static(urgency));
         Some(req)
     }
 

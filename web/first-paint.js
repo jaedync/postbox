@@ -175,7 +175,7 @@
   });
 })();
 // Notification clicks. The service worker relays a click to an open page as a
-// message (sw.js openRequest). This script runs first in both documents, so a click
+// message (sw.js openAlert). This script runs first in both documents, so a click
 // that arrives before the app module runs or on the sign-in page still opens its
 // thread: the address names it.
 // A reload that this page starts (sign-in, Retry, a UI update) carries the address it
@@ -186,6 +186,11 @@
 // returns from the HTML full view.
 (() => {
   const VALID_ID = /^[A-Za-z0-9_-]{1,128}$/;
+  const VALID_CHANNEL = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+  const targets = {
+    'postbox:open-thread': ({ threadId }) => '#/thread/' + threadId,
+    'postbox:open-post': ({ threadId, channel }) => typeof channel === 'string' && VALID_CHANNEL.test(channel) ? '#/c/' + channel + '/t/' + threadId : null,
+  };
   if (typeof navigator === 'undefined' || typeof location === 'undefined') return;
   // The app saves its current address, whether a link is held, the time of the last
   // notification click and the time it left (ui-version.js saveNavigation). A request
@@ -227,9 +232,10 @@
     location.reload();
   };
   navigator.serviceWorker?.addEventListener('message', ({ origin, data }) => {
-    if (origin !== location.origin || data?.type !== 'postbox:open-thread') return;
+    if (origin !== location.origin || !Object.hasOwn(targets, data?.type ?? '')) return;
     if (typeof data.threadId !== 'string' || !VALID_ID.test(data.threadId)) return;
-    const hash = '#/thread/' + data.threadId;
+    const hash = targets[data.type](data);
+    if (!hash) return;
     // The app saves this time: a load that began earlier then takes this visit.
     window.postboxNoticeAt = Date.now();
     // A click for the open address fires no navigation event, but it is a new visit.

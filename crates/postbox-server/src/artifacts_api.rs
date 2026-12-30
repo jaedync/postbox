@@ -403,6 +403,9 @@ async fn publish_with_auth(
             )
         })??;
 
+    if let (1, Some(thread_id)) = (res.artifact.current_rev, &res.artifact.thread_id) {
+        state.notify_post(&principal, thread_id);
+    }
     // Build document views (including Markdown file-link rendering) after releasing `state.store`.
     let needs_view =
         res.artifact.kind.is_document() && (had_files || res.artifact.kind == ArtifactKind::Html);

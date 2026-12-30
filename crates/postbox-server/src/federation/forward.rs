@@ -710,7 +710,7 @@ async fn forward_peer_reply(
 
 #[allow(clippy::too_many_arguments)]
 fn forward_thread_handoff(
-    state: &AppState,
+    state: &Arc<AppState>,
     principal: &Principal,
     source_machine: String,
     slug: String,
@@ -738,6 +738,7 @@ fn forward_thread_handoff(
         created
     };
 
+    state.notify_post(principal, &summary.id);
     let _ = state.events.send(HubEvent {
         kind: "federation_thread_handoff".into(),
         thread_id: Some(summary.id.clone()),

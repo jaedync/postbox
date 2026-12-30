@@ -9,13 +9,13 @@ use postbox_store::Store;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-struct Hub {
-    app: axum::Router,
-    human: String,
-    agent: String,
+pub(crate) struct Hub {
+    pub(crate) app: axum::Router,
+    pub(crate) human: String,
+    pub(crate) agent: String,
 }
 
-fn hub() -> Hub {
+pub(crate) fn hub() -> Hub {
     let mut store = Store::open_in_memory(Config::default()).unwrap();
     let (_, human) = store.issue_scoped_token("human", "owner", "browser", 1000).unwrap();
     let (_, agent) = store.issue_scoped_token("agent", "agent-alpha", "alpha", 1001).unwrap();
@@ -23,7 +23,7 @@ fn hub() -> Hub {
 }
 
 impl Hub {
-    async fn call(&self, method: &str, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    pub(crate) async fn call(&self, method: &str, uri: &str, token: &str, body: Value) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(method)
             .uri(uri)
@@ -116,7 +116,7 @@ async fn a_mark_and_a_mute_follow_the_reader_and_not_the_agent() {
     let hub = hub();
     hub.call("POST", "/api/channels", &hub.human, json!({"name": "infra"})).await;
     let (status, view) = hub.call("PUT", "/api/channels/infra/view", &hub.human, json!({"seen_at": 500, "muted": true})).await;
-    assert_eq!((status, &view), (StatusCode::OK, &json!({"channel": "infra", "seen_at": 500, "muted": true})));
+    assert_eq!((status, &view), (StatusCode::OK, &json!({"channel": "infra", "seen_at": 500, "muted": true, "push": "questions"})));
     let (_, mine) = hub.call("GET", "/api/channels", &hub.human, Value::Null).await;
     assert_eq!(mine["views"], json!([view]));
     assert_eq!(hub.directory().await["views"], json!([]));

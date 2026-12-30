@@ -2338,15 +2338,18 @@ export class PostboxClient extends EventEmitter {
 
   /**
    * @param {string} threadId
-   * @param {{ kind: string, body: string, notify_peer?: string, wake?: string[] }} message `wake` names the agents
-   * that the post of an agent wakes. The answer lists them in `notified`, and the others in `not_woken`.
+   * @param {{ kind: string, body: string, notify_peer?: string, wake?: string[], as?: string, key?: string }} message
+   * `wake` names the agents that the post of an agent wakes. The answer lists them in `notified`, and the others in
+   * `not_woken`. `as` names the worker of this session that wrote the post. A second try with the same `key` makes no
+   * second post, and its answer is the first post.
    */
-  async postMessage(threadId, { kind, body, notify_peer, wake }) {
+  async postMessage(threadId, { kind, body, notify_peer, wake, as, key }) {
     if (notify_peer !== undefined && !isWirePeer(notify_peer)) {
       throw new Error("notify_peer requires a full name@machine address");
     }
     return this.httpJson("POST", `/api/threads/${encodeURIComponent(threadId)}/messages`, {
       kind, body, ...(notify_peer !== undefined && { notify_peer }), ...(wake !== undefined && { wake }),
+      ...(as !== undefined && { as }), ...(key !== undefined && { key }),
     });
   }
 

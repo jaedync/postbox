@@ -16,6 +16,7 @@ import { closeOverlay, openMenu, openPanel } from './overlay.js';
 import { DEFAULT_FAMILY, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
 import { isStageArtifact } from './stage.js';
 import { viewerChanged } from './state.js';
+import { closePostAlerts, deviceGetsPush } from './push.js';
 import { createScrollRest } from './tap-guard.js';
 import { createUiVersionController } from './ui-version.js';
 import { el, icon } from './viewers.js';
@@ -27,6 +28,7 @@ const CLOCK_MS = 30_000;
 const MAX_FRESH = 200;
 /** A new release loads the page again only when the reader did nothing for this time. */
 const REST_MS = 60_000;
+const PUSHES = Object.freeze([['all', 'Push all posts'], ['questions', 'Push only questions'], ['none', 'Push nothing']]);
 const PHONE = matchMedia('(max-width: 767.98px)');
 
 const $ = (id) => document.getElementById(id);
@@ -234,7 +236,7 @@ export function startChannels(api) {
     const row = place.tag === 'Channel' ? ctx.channels.find((entry) => entry.name === place.name) : null;
     const members = place.tag === 'Channel' ? ctx.agents.filter((agent) => agent.channel === place.name) : [];
     const working = members.filter((agent) => agent.state === 'Working').length;
-    const sig = JSON.stringify([place, row?.purpose, row?.muted, members.length, working, view.pane.tag]);
+    const sig = JSON.stringify([place, row?.purpose, row?.muted, row?.push, members.length, working, view.pane.tag]);
     reconcile(dom.head, [{ key: 'head', sig }], () => {
       if (!row && place.tag !== 'Channel') return el('div', 'head-row', el('h1', 'head-title', { You: 'For you', Channels: 'Channels', Agents: 'Agents', Search: 'Search' }[place.tag]),
         ...(place.tag === 'Channels' ? [iconButton('New channel', ART.plus, (_, node) => newChannel(node))] : []));
@@ -252,7 +254,15 @@ export function startChannels(api) {
     openMenu(anchor, [
       [{ label: row.muted ? 'Unmute' : 'Mute', icon: icon(...ART.bell), run: () => change(() => api.changeChannelView(row.name, { muted: !row.muted }), 'The mute was not saved. Try again.') },
         { label: 'Mark as read', icon: icon(...ART.check), run: () => markSeen(row.name) }],
+      PUSHES.map(([push, label]) => ({ label, checked: row.push === push, run: () => choosePush(row.name, push) })),
     ], { label: 'Channel options' });
+  }
+
+  async function choosePush(name, push) {
+    const saved = await attempt(() => api.changeChannelView(name, { push }), 'The choice was not saved. Try again.');
+    if (!saved) return;
+    store.refresh(['directory']);
+    if (push !== 'none' && !deviceGetsPush()) notice('This device gets no push. Turn it on in the Settings of Mail.');
   }
 
   function newChannel(anchor) {
@@ -471,7 +481,7 @@ export function startChannels(api) {
     const newest = here.reduce((at, thread) => Math.max(at, thread.created_at), 0);
     if (newest <= seenAtOf(name, ctx.data.directory)) return;
     // The time of the newest post, not of this device: a clock that is behind would leave the post new, and mark it again and again.
-    const save = async () => { await api.changeChannelView(name, { seen_at: newest }); store.refresh(['directory']); };
+    const save = async () => { await api.changeChannelView(name, { seen_at: newest }); store.refresh(['directory']); await closePostAlerts((alert) => alert.channel === name); };
     if (quiet) save().catch((error) => console.warn('The mark was not saved:', error?.status ?? error?.name));
     else void attempt(save, 'The channel was not marked as read. Try again.');
   }
@@ -485,7 +495,7 @@ export function startChannels(api) {
       : tab === 'replies' && thread.unread_for_human && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => store.patchThread(id, { unread_for_human: false })) : null;
     if (!reads) return;
     marking.add(id);
-    reads().catch((error) => console.warn('The read mark was not saved:', error?.status ?? error?.name)).finally(() => marking.delete(id));
+    reads().then(() => closePostAlerts((alert) => alert.threadId === id)).catch((error) => console.warn('The read mark was not saved:', error?.status ?? error?.name)).finally(() => marking.delete(id));
   }
 
   /** My own post is not new to me. */

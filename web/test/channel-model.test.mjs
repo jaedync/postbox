@@ -71,6 +71,8 @@ test('a channel is bold for news, has a number for requests, and a mute keeps th
   const mute = { ...place, views: [{ ...views[0], muted: true }] };
   const muted = channelRows({ directory: mute, threads, viewer: owner, now: NOW })[1];
   assert.deepEqual([muted.needs, muted.news], [1, false]);
+  const pushes = (change) => channelRows({ directory: { ...place, views: [{ ...views[0], ...change }] }, threads, viewer: owner, now: NOW }).map((row) => row.push);
+  assert.deepEqual(new Set(pushes({ push: 'all' })), new Set(['all', 'questions']), 'a channel without a choice sends questions');
 });
 
 test('a thread without a channel is in general, and general stays away while it is empty', () => {

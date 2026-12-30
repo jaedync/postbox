@@ -33,6 +33,7 @@ pub mod read_pool;
 pub mod remote_routes;
 pub mod session_history;
 pub mod trash;
+pub mod workers;
 
 pub use read_pool::{ReadStoreGuard, StoreReadPool, DEFAULT_READ_POOL_SIZE};
 pub use remote_routes::RemoteRouteRecord;
@@ -794,6 +795,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         channels::init_schema(&conn)?;
+        workers::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
@@ -850,6 +852,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         channels::init_schema(&conn)?;
+        workers::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;

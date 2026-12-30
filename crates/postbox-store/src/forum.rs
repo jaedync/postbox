@@ -1714,6 +1714,7 @@ impl Store {
             msg.reactions = reactions_by_msg.remove(&msg.id).unwrap_or_default();
             msg.read_by = read_by_msg.remove(&msg.id).unwrap_or_default();
         }
+        self.show_workers(thread_id, &mut messages)?;
         Ok(messages)
     }
 

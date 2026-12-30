@@ -2,7 +2,8 @@
 //! - `GET /api/channels`: the channels, the channel of each thread, and what each agent reports as its work
 //! - `POST /api/channels`, `PATCH /api/channels/{name}`: a person makes, describes or archives a channel
 //! - `PUT /api/threads/{id}/channel`: put a thread in a channel. An agent does it one time, and a person moves it
-//! - `PUT /api/channels/{name}/view`: how far this reader is in a channel, and a mute
+//! - `PUT /api/channels/{name}/view`: how far this reader is in a channel, a mute, and which posts send a push
+//! - `DELETE /api/push/channels`: each channel sends a push only for a question again
 //! - `PUT /api/me/work`: an agent reports that it works or is idle, with one line about the work
 //!
 //! Work reports stay in memory. They describe this moment, and an agent sends a new one after a restart.
@@ -12,10 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, patch, put};
+use axum::routing::{delete, get, patch, put};
 use axum::{Extension, Json, Router};
 use postbox_core::Principal;
-use postbox_store::channels::{clean_channel_name, nearest_channel, Channel, ChannelChange, ChannelView, ChannelViewChange, Mover, Placement};
+use postbox_store::channels::{clean_channel_name, nearest_channel, person_key, Channel, ChannelChange, ChannelView, ChannelViewChange, Mover, Placement};
 use serde::{Deserialize, Serialize};
 
 use crate::federation::CachedAuth;
@@ -147,7 +148,7 @@ fn caller(state: &AppState, headers: &HeaderMap, auth: &CachedAuth) -> Result<Pr
 
 fn view_key(principal: &Principal, headers: &HeaderMap) -> String {
     match effective_message_principal(principal, headers) {
-        Principal::Human { id } => format!("human:{id}"),
+        Principal::Human { id } => person_key(&id),
         Principal::Agent { id } => format!("agent:{id}"),
         Principal::Public => String::new(),
     }
@@ -281,7 +282,11 @@ async fn change_view(
     AxumPath(name): AxumPath<String>,
     Json(body): Json<ChannelViewChange>,
 ) -> Result<Json<ChannelView>, ApiError> {
-    let reader = view_key(&caller(&state, &headers, &auth)?, &headers);
+    let principal = caller(&state, &headers, &auth)?;
+    if body.push.is_some() && !matches!(principal, Principal::Human { .. }) {
+        return Err((StatusCode::FORBIDDEN, "only a person gets a push".into()));
+    }
+    let reader = view_key(&principal, &headers);
     let at = now_secs();
     let view = state.store.lock().map_err(poisoned)?
         .change_channel_view(&reader, &name, &body, at)
@@ -289,6 +294,24 @@ async fn change_view(
     // The other screens of this reader drop their marks too.
     announce(&state, "channel_updated", None, at);
     Ok(Json(view))
+}
+
+async fn reset_push(
+    State(state): State<Arc<AppState>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let principal = caller(&state, &headers, &auth)?;
+    if !matches!(principal, Principal::Human { .. }) {
+        return Err((StatusCode::FORBIDDEN, "only a person gets a push".into()));
+    }
+    let changed = state.store.lock().map_err(poisoned)?
+        .reset_push_choices(&view_key(&principal, &headers))
+        .map_err(map_store_err)?;
+    if changed {
+        announce(&state, "channel_updated", None, now_secs());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn report_work(
@@ -315,6 +338,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/channels", get(directory).post(create))
         .route("/api/channels/{name}", patch(change))
         .route("/api/channels/{name}/view", put(change_view))
+        .route("/api/push/channels", delete(reset_push))
         .route("/api/threads/{id}/channel", put(place))
         .route("/api/me/work", put(report_work))
         .layer(Extension(Arc::new(WorkBoard::default())))

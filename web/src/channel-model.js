@@ -81,6 +81,7 @@ const lastAt = (thread) => Math.max(thread.updated_at ?? 0, thread.created_at ??
 /** One row for each channel, in the order of the alphabet, so that a channel keeps its place in the list. */
 export function channelRows({ directory, threads, viewer, now, agents = [] }) {
   const muted = new Set(directory.views.filter((view) => view.muted).map((view) => view.channel));
+  const pushes = new Map(directory.views.map((view) => [view.channel, view.push]));
   const rows = new Map(directory.channels.map((channel) => [channel.name, { ...channel, needs: 0, news: false, at: 0, last: null, working: 0 }]));
   if (!rows.has(GENERAL)) rows.set(GENERAL, { name: GENERAL, purpose: '', state: 'open', needs: 0, news: false, at: 0, last: null, working: 0 });
   for (const thread of threads) {
@@ -97,7 +98,7 @@ export function channelRows({ directory, threads, viewer, now, agents = [] }) {
   }
   return [...rows.values()]
     .filter((row) => (row.state !== 'archived' || row.needs > 0) && (row.name !== GENERAL || row.at > 0 || rows.size === 1))
-    .map((row) => ({ ...row, muted: muted.has(row.name), quiet: row.needs === 0 && !row.news && row.working === 0 && now - row.at > QUIET_SECS && now - (row.created_at ?? 0) > QUIET_SECS }))
+    .map((row) => ({ ...row, muted: muted.has(row.name), push: pushes.get(row.name) ?? 'questions', quiet: row.needs === 0 && !row.news && row.working === 0 && now - row.at > QUIET_SECS && now - (row.created_at ?? 0) > QUIET_SECS }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

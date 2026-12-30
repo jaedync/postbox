@@ -177,6 +177,114 @@ impl Fixture {
         let service = self.state.push.as_ref().unwrap();
         let _all = service.outstanding.acquire_many(MAX_OUTSTANDING).await.unwrap();
     }
+
+    /// A device of a person who wants each post of the channel `infra`, with one thread in it. A post waits no time.
+    async fn in_channel(status: StatusCode) -> Self {
+        let mut f = Self::new(status);
+        let service = Arc::get_mut(&mut f.state).unwrap().push.as_mut().unwrap();
+        (service.post_delay, service.retry_delays) = (Duration::ZERO, [Duration::ZERO; 2]);
+        f.enroll().await;
+        f.ok("POST", "/api/channels", json!({"name": "infra"})).await;
+        f.ok("PUT", &format!("/api/threads/{}/channel", f.tid), json!({"channel": "infra"})).await;
+        f.choose("all").await;
+        f
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, answer) = self.req(&self.human, method, path, body).await;
+        assert!(status.is_success(), "{method} {path}: {status} {answer}");
+        answer
+    }
+
+    async fn choose(&self, push: &str) {
+        self.ok("PUT", "/api/channels/infra/view", json!({"push": push})).await;
+    }
+
+    async fn post(&self, token: &str, kind: &str) {
+        let path = format!("/api/threads/{}/messages", self.tid);
+        let (status, _) = self.req(token, "POST", &path, json!({"kind": kind, "body": "private"})).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    /// The pushes since the last look. The tests have one thread: a post that waits no more is sent.
+    async fn sent(&mut self) -> Vec<(Value, String)> {
+        while !self.state.push.as_ref().unwrap().waiting_posts.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.drain().await;
+        std::iter::from_fn(|| self.sent.try_recv().ok())
+            .map(|request| {
+                let urgency = request.headers()["urgency"].to_str().unwrap().to_string();
+                let body = web_push_native::decrypt(request.into_body(), &self.device, &AUTH).unwrap();
+                (serde_json::from_slice(&body).unwrap(), urgency)
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_channel_sends_each_post_one_time_until_the_person_reads_it() {
+    let mut f = Fixture::in_channel(StatusCode::CREATED).await;
+    let post = json!({"thread_id": f.tid, "channel": "infra", "url": format!("/channels#/c/infra/t/{}", f.tid), "count": 0});
+    let read = format!("/api/threads/{}/read", f.tid);
+
+    f.post(&f.human, "message").await;
+    f.post(&f.agent, "progress").await;
+    assert_eq!(f.sent().await, [], "an own post and a step of the work send nothing");
+    f.post(&f.agent, "message").await;
+    assert_eq!(f.sent().await, [(post.clone(), "normal".into())]);
+    f.post(&f.agent, "message").await;
+    assert_eq!(f.sent().await, [], "the first post is still unread");
+    f.ok("POST", &read, json!({})).await;
+    assert_eq!(f.sent().await, []);
+    let report = json!({"kind": "markdown", "title": "Report", "body": "Private", "thread_id": f.tid});
+    let (status, made) = f.req(&f.agent, "POST", "/api/artifacts", report.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(f.sent().await, [(post, "normal".into())]);
+    f.ok("POST", &read, json!({})).await;
+    f.ok("POST", &format!("/api/artifacts/{}/read", made["artifact"]["id"].as_str().unwrap()), json!({"artifact_rev": 1})).await;
+    let mut again = report;
+    again["artifact_id"] = made["artifact"]["id"].clone();
+    assert_eq!(f.req(&f.agent, "POST", "/api/artifacts", again).await.0, StatusCode::CREATED);
+    assert_eq!(f.sent().await, [], "a new version of a file is not a new post");
+}
+
+#[tokio::test]
+async fn a_person_chooses_which_posts_of_a_channel_send_a_push() {
+    let mut f = Fixture::in_channel(StatusCode::CREATED).await;
+    let question = (json!({"thread_id": f.tid, "url": format!("/#thread/{}", f.tid), "count": 1}), "high".to_string());
+    f.choose("questions").await;
+    f.post(&f.agent, "message").await;
+    assert_eq!(f.sent().await, []);
+    f.choose("none").await;
+    f.ask().await;
+    assert_eq!(f.sent().await, [], "this channel sends nothing");
+
+    let (status, _) = f.req(&f.agent, "DELETE", "/api/push/channels", Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = f.req(&f.agent, "PUT", "/api/channels/infra/view", json!({"push": "all"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    f.ok("DELETE", "/api/push/channels", Value::Null).await;
+    assert_eq!(f.ok("GET", "/api/channels", Value::Null).await["views"][0]["push"], "questions");
+    f.form(Some(&f.tid), None).await;
+    assert_eq!(f.sent().await, [question.clone()]);
+
+    // A question has its own push, so the posts around it send none.
+    f.choose("all").await;
+    f.post(&f.agent, "message").await;
+    assert_eq!(f.sent().await, []);
+}
+
+#[tokio::test]
+async fn a_post_that_no_device_got_is_sent_with_the_next_one() {
+    let mut f = Fixture::in_channel(StatusCode::SERVICE_UNAVAILABLE).await;
+    for post in 0..2 {
+        f.post(&f.agent, "message").await;
+        for one_try in 0..3 {
+            let sent = tokio::time::timeout(Duration::from_secs(20), f.sent.recv()).await;
+            assert!(sent.is_ok(), "post {post}, try {one_try}");
+        }
+    }
 }
 
 #[tokio::test]

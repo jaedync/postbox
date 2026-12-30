@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_core::rpc::{PeerMessage, RpcRequest, RpcResponse};
 use postbox_core::{Command, DeliveryEvent, Principal, SubMode, Target, ThreadState};
+use postbox_store::workers::WorkerPost;
 use postbox_store::{
     candidate_agent_handle, ActivityKind, ActivityStatus, NewActivity, SearchHit, Store,
     StoreError, ThreadSummary,
@@ -412,6 +413,13 @@ impl AppState {
         });
     }
 
+    /// A post or a new file is in a thread. A person can want a push for each one of an agent.
+    pub(crate) fn notify_post(self: &Arc<Self>, author: &Principal, thread_id: &str) {
+        if let (Principal::Agent { .. }, Some(push)) = (author, self.push.as_ref()) {
+            push.notify_post(self, thread_id);
+        }
+    }
+
     /// Sync an updated handle with the peer directory and session history.
     /// Broadcast `peer_updated` if the cached handle changed.
     pub(crate) fn sync_registered_peer_handle(
@@ -729,6 +737,12 @@ struct MessageBody {
     /// Names of the agents that the post of an agent wakes.
     #[serde(default, deserialize_with = "deserialize_notify_peers")]
     wake: Option<Vec<String>>,
+    /// The worker of the session that wrote the post.
+    #[serde(default, rename = "as")]
+    worker: Option<String>,
+    /// A second try with this key makes no second post.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 // Only omission means a normal post. Never silently downgrade a null recipient.
@@ -968,6 +982,9 @@ async fn create_thread(
     });
     if matches!(msg_principal, Principal::Agent { .. }) {
         state.broadcast_peer_activity_for(Some(summary.id.clone()), activity_handle, at);
+    }
+    if summary.message_count > 0 {
+        state.notify_post(&msg_principal, &summary.id);
     }
     let mut out = serde_json::to_value(&summary).unwrap_or_default();
     if let Some(obj) = out.as_object_mut() {
@@ -1270,13 +1287,17 @@ async fn post_message(
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
     if let Some(to) = notifications::Addressed::parse(body.notify_peer, body.notify_peers)? {
-        if body.wake.is_some() {
-            return Err((StatusCode::BAD_REQUEST, "send wake or notify_peers, not both".into()));
+        if body.wake.is_some() || body.worker.is_some() || body.key.is_some() {
+            return Err((StatusCode::BAD_REQUEST, "wake, as and key do not go with notify_peers".into()));
         }
         let posted = notifications::post_addressed(&state, &principal, &id, &body.kind, &body.body, to).await?;
         return Ok((StatusCode::CREATED, Json(posted)));
     }
     let effective = forum_api::effective_message_principal(&principal, &headers);
+    let of_worker = WorkerPost::parse(body.worker.as_deref(), body.key.as_deref()).map_err(map_store_err)?;
+    if !of_worker.is_empty() && !matches!(principal, Principal::Agent { .. }) {
+        return Err((StatusCode::BAD_REQUEST, "as and key are for agents".into()));
+    }
     let preferred_name = extract_preferred_name(&headers, None);
     let peer_header = headers
         .get("x-postbox-peer")
@@ -1296,7 +1317,8 @@ async fn post_message(
     let msg_kind = body.kind;
     let msg_body = body.body;
     let effective_c = effective.clone();
-    let ((msg, delivery_update, notified, not_woken), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+    let named = of_worker.clone();
+    let ((mut msg, status, delivery_update, notified, not_woken), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
         state_c
             .event_journal
             .commit_with_events(at, move |store| -> Result<_, (StatusCode, String)> {
@@ -1307,9 +1329,15 @@ async fn post_message(
                         .upsert_agent_handle(id, preferred_name.as_deref(), at)
                         .map_err(map_store_err)?;
                 }
+                if let Principal::Agent { ref id } = effective_c
+                    && let Some(before) = store.earlier_post(&tid, id, &named).map_err(map_store_err)?
+                {
+                    return Ok(((before, StatusCode::OK, None, Vec::new(), Vec::new()), Vec::new()));
+                }
                 let msg = store
                     .append_message(&tid, &effective_c, &msg_kind, &msg_body, at)
                     .map_err(map_store_err)?;
+                store.name_post(&msg, &named).map_err(map_store_err)?;
                 let delivery_update = if let Principal::Agent { ref id } = effective_c {
                     let _ = store.record_principal_activity(id, at);
                     store
@@ -1327,7 +1355,7 @@ async fn post_message(
                         delivery: delivery.clone(),
                     });
                 }
-                Ok(((msg, delivery_update, notified, wakes.not_woken), kinds))
+                Ok(((msg, StatusCode::CREATED, delivery_update, notified, wakes.not_woken), kinds))
             })
             .map_err(map_store_err)?
     })
@@ -1340,6 +1368,9 @@ async fn post_message(
         .unwrap_or_else(|| state.event_journal.head_seq());
     if let Principal::Agent { ref id } = principal {
         state.sync_registered_peer_handle(peer_header.as_deref(), id, &msg.author_handle, at);
+    }
+    if msg.kind != "progress" && status == StatusCode::CREATED {
+        state.notify_post(&principal, &msg.thread_id);
     }
     if delivery_update.is_some() {
         let _ = state.events.send(HubEvent {
@@ -1358,8 +1389,9 @@ async fn post_message(
             at,
         );
     }
+    msg.author_handle = of_worker.shown_as(&msg.author_handle);
     Ok((
-        StatusCode::CREATED,
+        status,
         Json(PostedMessage {
             message: msg,
             event_seq: ev_seq,

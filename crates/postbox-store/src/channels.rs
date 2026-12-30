@@ -33,6 +33,21 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             PRIMARY KEY(principal_id, channel)
         );",
     )?;
+    // The first release of channels had no push choice.
+    let has_push = |conn: &Connection| -> rusqlite::Result<bool> {
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_views') WHERE name = 'push')", [], |r| r.get(0))
+    };
+    if !has_push(conn)? {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if !has_push(&tx)? {
+            tx.execute(
+                "ALTER TABLE channel_views ADD COLUMN push TEXT NOT NULL DEFAULT 'questions'
+                 CHECK (push IN ('all','questions','none'))",
+                [],
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -109,12 +124,66 @@ pub enum Mover {
     Agent,
 }
 
+/// Which posts of a channel send a push to a person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushChoice {
+    All,
+    /// Only a question or a form that waits for the person. A channel without a choice has this rule.
+    #[default]
+    Questions,
+    None,
+}
+
+impl PushChoice {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Questions => "questions",
+            Self::None => "none",
+        }
+    }
+
+    fn parse(raw: &str) -> rusqlite::Result<Self> {
+        match raw {
+            "all" => Ok(Self::All),
+            "questions" => Ok(Self::Questions),
+            "none" => Ok(Self::None),
+            other => Err(rusqlite::Error::InvalidParameterName(format!("push choice {other}"))),
+        }
+    }
+}
+
+/// The reader key of a person in `channel_views`.
+pub fn person_key(principal_id: &str) -> String {
+    format!("human:{principal_id}")
+}
+
+/// The channel of a thread.
+pub(crate) fn channel_of_thread(conn: &Connection, thread_id: &str) -> rusqlite::Result<String> {
+    let channel = conn
+        .prepare_cached("SELECT channel FROM thread_channels WHERE thread_id = ?1")?
+        .query_row([thread_id], |row| row.get(0))
+        .optional()?;
+    Ok(channel.unwrap_or_else(|| GENERAL.to_string()))
+}
+
+/// What a person chose for a channel, and how far this person is in it.
+pub(crate) fn push_view(conn: &Connection, principal_id: &str, channel: &str) -> rusqlite::Result<(PushChoice, i64)> {
+    let view = conn
+        .prepare_cached("SELECT push, seen_at FROM channel_views WHERE principal_id = ?1 AND channel = ?2")?
+        .query_row(params![person_key(principal_id), channel], |row| Ok((PushChoice::parse(&row.get::<_, String>(0)?)?, row.get(1)?)))
+        .optional()?;
+    Ok(view.unwrap_or_default())
+}
+
 /// What one reader did with a channel. It follows the reader from the phone to the desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChannelView {
     pub channel: String,
     pub seen_at: u64,
     pub muted: bool,
+    pub push: PushChoice,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -122,6 +191,7 @@ pub struct ChannelView {
 pub struct ChannelViewChange {
     pub seen_at: Option<u64>,
     pub muted: Option<bool>,
+    pub push: Option<PushChoice>,
 }
 
 /// A channel name is a project folder name in lower case, so agents can derive it without a question.
@@ -270,24 +340,45 @@ impl Store {
         if name != GENERAL {
             self.get_channel(&name)?; // One row for each real channel, so a reader cannot fill the table.
         }
+        if change.muted == Some(true) && change.push == Some(PushChoice::All) {
+            return Err(StoreError::InvalidInput("a muted channel does not send all posts".into()));
+        }
+        // A mute sets a push of all posts back to questions, and a push of all posts ends a mute.
         // The mark only moves forward: a phone that was offline must not make old posts new again.
         let seen_at = change.seen_at.unwrap_or(0).min(now) as i64;
         self.conn.execute(
-            "INSERT INTO channel_views(principal_id, channel, seen_at, muted) VALUES(?1, ?2, ?3, coalesce(?4, 0))
+            "INSERT INTO channel_views(principal_id, channel, seen_at, muted, push)
+             VALUES(?1, ?2, ?3, coalesce(?4, 0), coalesce(?5, 'questions'))
              ON CONFLICT(principal_id, channel) DO UPDATE SET
-                seen_at = max(seen_at, excluded.seen_at), muted = coalesce(?4, muted)",
-            params![principal_id, name, seen_at, change.muted],
+                seen_at = max(seen_at, excluded.seen_at),
+                muted = coalesce(?4, muted AND ?5 IS NOT 'all'),
+                push = coalesce(?5, iif(?4 IS 1 AND push = 'all', 'questions', push))",
+            params![principal_id, name, seen_at, change.muted, change.push.map(PushChoice::as_str)],
         )?;
         let views = self.list_channel_views(principal_id)?;
         views.into_iter().find(|view| view.channel == name).ok_or(StoreError::ChannelNotFound(name))
     }
 
+    /// Set each channel of a reader back to the rule without a choice. Return whether there was a choice.
+    pub fn reset_push_choices(&mut self, principal_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE channel_views SET push = 'questions' WHERE principal_id = ?1 AND push <> 'questions'",
+            params![principal_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn list_channel_views(&self, principal_id: &str) -> Result<Vec<ChannelView>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT channel, seen_at, muted FROM channel_views WHERE principal_id = ?1 ORDER BY channel",
+            "SELECT channel, seen_at, muted, push FROM channel_views WHERE principal_id = ?1 ORDER BY channel",
         )?;
         let rows = stmt.query_map(params![principal_id], |row| {
-            Ok(ChannelView { channel: row.get(0)?, seen_at: row.get::<_, i64>(1)? as u64, muted: row.get(2)? })
+            Ok(ChannelView {
+                channel: row.get(0)?,
+                seen_at: row.get::<_, i64>(1)? as u64,
+                muted: row.get(2)?,
+                push: PushChoice::parse(&row.get::<_, String>(3)?)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -390,14 +481,26 @@ mod tests {
     #[test]
     fn the_mark_of_a_reader_only_moves_forward_and_belongs_to_one_reader() {
         let mut store = store_with(&["a"]);
-        let seen = |at| ChannelViewChange { seen_at: Some(at), muted: None };
+        let seen = |at| ChannelViewChange { seen_at: Some(at), ..Default::default() };
         assert_eq!(store.change_channel_view("owner", "a", &seen(50), 60).unwrap().seen_at, 50);
         assert_eq!(store.change_channel_view("owner", "a", &seen(40), 61).unwrap().seen_at, 50);
         assert_eq!(store.change_channel_view("owner", "a", &seen(900), 62).unwrap().seen_at, 62);
-        let mute = ChannelViewChange { seen_at: None, muted: Some(true) };
+        let mute = ChannelViewChange { muted: Some(true), ..Default::default() };
         let view = store.change_channel_view("owner", "a", &mute, 63).unwrap();
         assert_eq!((view.seen_at, view.muted), (62, true));
         assert!(store.change_channel_view("owner", "a", &seen(63), 64).unwrap().muted);
+        // A muted channel never sends all posts.
+        let mut after = |muted, push| {
+            let view = store.change_channel_view("owner", "a", &ChannelViewChange { seen_at: None, muted, push }, 65)?;
+            Ok::<_, StoreError>((view.muted, view.push))
+        };
+        assert_eq!(after(None, Some(PushChoice::All)).unwrap(), (false, PushChoice::All));
+        assert_eq!(after(Some(true), None).unwrap(), (true, PushChoice::Questions));
+        assert_eq!(after(None, Some(PushChoice::None)).unwrap(), (true, PushChoice::None));
+        assert_eq!(after(Some(false), None).unwrap(), (false, PushChoice::None));
+        assert_eq!(after(Some(false), Some(PushChoice::All)).unwrap(), (false, PushChoice::All));
+        assert_eq!(after(None, None).unwrap(), (false, PushChoice::All));
+        assert!(after(Some(true), Some(PushChoice::All)).is_err());
         assert!(store.list_channel_views("other").unwrap().is_empty());
         assert!(matches!(store.change_channel_view("owner", "none", &seen(63), 65), Err(StoreError::ChannelNotFound(_))));
         assert_eq!(store.change_channel_view("owner", GENERAL, &seen(63), 65).unwrap().channel, GENERAL);

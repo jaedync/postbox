@@ -120,6 +120,14 @@ CREATE TABLE IF NOT EXISTS push_form_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_push_form_deliveries_sub ON push_form_deliveries(subscription_id);
 
+-- The post of a thread that a device got last: the id of a message or of a file. The next one waits until it is read.
+CREATE TABLE IF NOT EXISTS push_posts (
+    subscription_id TEXT NOT NULL REFERENCES push_subscriptions(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    post_id TEXT NOT NULL,
+    PRIMARY KEY (subscription_id, thread_id)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_artifacts USING fts5(
     artifact_id UNINDEXED,
     source_kind UNINDEXED,

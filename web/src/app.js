@@ -87,7 +87,7 @@ import {
   visibleThreads,
 } from "./state.js";
 import { createPasswordSettings } from "./password-settings.js";
-import { initPush, mountPushSettings } from "./push.js";
+import { initPush, mountChannelPush, mountPushSettings } from "./push.js";
 import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
@@ -5670,6 +5670,7 @@ function syncPushSettings() {
   push.append(el("h3", "section-heading", "Decision alerts"), controls);
   section.before(push);
   mountPushSettings(controls, { api });
+  mountChannelPush(push, { api }).catch((error) => console.warn("The push choices of the channels did not load.", error?.status ?? error?.name));
 }
 
 function renderSettingsView() {

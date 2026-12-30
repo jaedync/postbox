@@ -25,6 +25,7 @@ import { createDirectory } from "./directory.mjs";
 import { createInboxFeed, eventSeconds, openInboxOverlay } from "./inbox_tui.mjs";
 import { onPaintProblem } from "./render_text.mjs";
 import { createWorkReporter } from "./channels.mjs";
+import { POST_EVENT, createEventPosts } from "./event_posts.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
@@ -1149,6 +1150,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const work = createWorkReporter(client, { onError: reportError });
+  const stopEventPosts = pi.events?.on?.(POST_EVENT, createEventPosts(client, { cwd: () => lastCtx?.cwd, onError: reportError }));
   pi.on("agent_start", (_event, ctx) => {
     if (sessionStarted) work.start(ctx);
     // A prior deferred action can run to completion before Pi invokes our trigger.
@@ -1730,6 +1732,7 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   pi.on("session_shutdown", async () => {
     const wasStarted = sessionStarted;
+    stopEventPosts?.();
     closed = true;
     sessionStarted = false;
     lastCtx = null;
