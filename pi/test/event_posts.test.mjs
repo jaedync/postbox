@@ -33,8 +33,8 @@ const refusal = (status) => Object.assign(new Error(`status ${status}`), { statu
 test("the first post of a run makes its thread, and the others are replies in their order", async () => {
   const { calls, send } = hub();
   const sent = [send({ run: "Run 7", title: "Check the fix", body: "one" }), send({ run: "Run 7", body: "two" }), send({ run: "other", thread: "t99", body: "three" })];
-  const posted = { thread_id: "t1", path: "/channels#/c/infra/t/t1" };
-  assert.deepEqual(await Promise.all(sent), [posted, posted, { thread_id: "t99", path: "/channels#/you/t/t99" }]);
+  const posted = { thread_id: "t1", path: "/#/c/infra/t/t1" };
+  assert.deepEqual(await Promise.all(sent), [posted, posted, { thread_id: "t99", path: "/#/you/t/t99" }]);
   assert.deepEqual(calls.filter(([, thread]) => thread !== "t99"), [
     ["thread", "run-7", "Check the fix"], ["channel", "t1", "infra"], ["post", "t1", "one"], ["post", "t1", "two"],
   ]);

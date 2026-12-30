@@ -124,15 +124,16 @@
       document.head.append(link);
     });
   }
+  // Each sheet sets the property that its preload names (data-mark).
   // WebKit can use a sheet some milliseconds after its media change. The first question comes at
   // once and the next ones follow with the shortest timer, because the app waits for the answer.
   // A timer and not a frame: a tab in the background draws no frames.
-  async function stylesApply() {
+  async function stylesApply(marks) {
     const styles = getComputedStyle(root);
     const applied = key => styles.getPropertyValue(key).trim() === '1';
     const end = Date.now() + 1000;
     for (let asked = 0; asked < 40 || Date.now() < end; asked++) {
-      if (['--postbox-styles','--postbox-agents'].every(applied)) return true;
+      if (marks.every(applied)) return true;
       await new Promise(done => setTimeout(done, 4));
     }
     return false;
@@ -144,7 +145,7 @@
     try {
       const links = await Promise.all(Array.from(sheets, loadStyle));
       for (const link of links) link.media = 'all';
-      if (!(await stylesApply())) return transition('error');
+      if (!(await stylesApply(Array.from(sheets, sheet => sheet.dataset.mark)))) return transition('error');
       const script = document.createElement('script');
       script.type = 'module';
       script.src = document.querySelector('link[data-entry]').href;

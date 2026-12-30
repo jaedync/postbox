@@ -117,8 +117,8 @@ export function aloneAsThread(id, artifact, version) {
   };
 }
 
-/** `onArtifact` runs when a file changed at the hub. */
-export function createChannelData(api, { onChange, onError, onArtifact = null, retryMs = RETRY_MS }) {
+/** `onFiles` runs when the list of files can have changed at the hub. */
+export function createChannelData(api, { onChange, onError, onFiles = null, retryMs = RETRY_MS }) {
   const data = {
     link: 'Loading', me: null, threads: [], peers: [], talk: [],
     directory: { channels: [], placements: {}, work: [], views: [] },
@@ -228,6 +228,7 @@ export function createChannelData(api, { onChange, onError, onArtifact = null, r
 
   const threadSig = (thread, stamp) => [thread.message_count, thread.updated_at, stamp].join(':');
   const stamps = new Map();
+  let looseFiles = 0;
   let lastChange = Promise.resolve();
   let stop = null;
 
@@ -253,9 +254,11 @@ export function createChannelData(api, { onChange, onError, onArtifact = null, r
         onAuthRequired: () => move('refused'),
         onEvent: (event, type) => {
           const id = event?.thread_id;
-          for (const changed of [id, event?.artifact_id]) if (changed) stamps.set(changed, (stamps.get(changed) ?? 0) + 1); // A reaction changes no count and no time.
-          if (event?.artifact_id) onArtifact?.(event.artifact_id);
-          refresh(partsOf(type, id));
+          if (id) stamps.set(id, (stamps.get(id) ?? 0) + 1); // A reaction changes no count and no time.
+          else if (type === 'artifact_updated') looseFiles += 1; // The event of a file without a thread does not name it.
+          const parts = partsOf(type, id);
+          if (parts.includes('threads')) onFiles?.();
+          refresh(parts);
         },
       });
     },
@@ -289,7 +292,7 @@ export function createChannelData(api, { onChange, onError, onArtifact = null, r
     },
     /** A file that has no thread. Its value is null until it loads. */
     alone(id) {
-      const version = 'alone:' + (stamps.get(id) ?? 0);
+      const version = 'alone:' + looseFiles;
       return aloneAsThread(id, cached(files, id, version, () => loadFile(id)).value, version);
     },
     /** The page changed a form before the hub did: an edit, a conflict or an answer that it just sent. */

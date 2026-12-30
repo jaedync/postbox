@@ -4,10 +4,10 @@ import { loadStoredToken } from './api.js';
 import { periodOf, seedOf } from './calm-pick.js';
 import { createCalmController } from './calm.js';
 import { ATTENTION, asksMe, authorOf, channelOf, isAgent, postTime, replyCount, takesPart } from './channel-model.js';
-import { ART, button, fileCard, moreButton, nameOf, postSig, replyBar, textBody, timeNode, wakeText, wholeForm, face } from './channel-parts.js';
+import { button, fileCard, moreButton, nameOf, postSig, replyBar, textBody, timeNode, wakeText, wholeForm, face } from './channel-parts.js';
 import { hashOf } from './channel-route.js';
 import { levelOf, section, threadRow } from './channel-views.js';
-import { el, icon } from './viewers.js';
+import { el } from './viewers.js';
 
 /** Each row loads its thread, so a long list starts with the newest ones. */
 const MAX_NEWS = 30;
@@ -43,6 +43,7 @@ function askCard(ctx, thread) {
     main.append(card);
   } else {
     if (words) main.append(...textBody(ctx, words.id, words.body));
+    else if (!messages) main.append(el('div', 'post-body is-loading'));
     if (thread.artifact_id) main.append(fileCard(ctx, thread));
     const box = el('section', 'form-card is-box');
     box.dataset.form = 'words:' + thread.id;
@@ -116,5 +117,3 @@ export function createPainting(api) {
 export function sentText(thread) {
   return isAgent(thread.artifact_author) ? 'Sent to ' + thread.artifact_author.handle : 'Sent';
 }
-
-export { ART, icon };

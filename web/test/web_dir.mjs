@@ -7,6 +7,8 @@ const folder = process.env.POSTBOX_WEB_DIR;
 const nameOf = (route) => new URL(route.request().url()).pathname.split('/').pop();
 const hashOf = (script) => createHash('sha256').update(script).digest('base64');
 // The hub writes first-paint.js into its documents, and the policy of a document names its hash.
+const PAGES = { '/': 'channels.html', '/mail': 'index.html' };
+const VERSION = /<meta name="postbox-ui-version" content="([^"]*)">/;
 const INLINE = /<script>(\/\/ The hub inlines this[\s\S]*?)<\/script>/;
 
 /** Serves the scripts, the styles and the inline script of POSTBOX_WEB_DIR to each page of this context. */
@@ -17,7 +19,11 @@ export async function webFromDisk(context) {
   await context.route(/\/(?:styles|agents|channels)\.css(?:\?|$)/, file('text/css'));
   await context.route(/\/first-paint\.js(?:\?|$)/, file('text/javascript'));
   const script = readFileSync(join(folder, 'first-paint.js'), 'utf8');
-  const isDocument = (url) => /^\/(?:$|channels$|index\.html$|login$|landing\.html$|[at]\/)/.test(url.pathname);
+  /** The page of the folder with the parts that the hub writes into it. */
+  const pageOf = (path, served) => PAGES[path] && readFileSync(join(folder, PAGES[path]), 'utf8')
+    .replace('<script src="./first-paint.js"></script>', () => `<script>${script}</script>`)
+    .replace('__POSTBOX_UI_VERSION__', VERSION.exec(served)?.[1] ?? '');
+  const isDocument = (url) => /^\/(?:$|mail$|index\.html$|login$|landing\.html$|[at]\/)/.test(url.pathname);
   await context.route(isDocument, async (route) => {
     const request = route.request();
     if (!request.isNavigationRequest() || request.frame().parentFrame()) return route.fallback();
@@ -28,7 +34,7 @@ export async function webFromDisk(context) {
     const headers = response.headers();
     const policy = headers['content-security-policy']?.replace(hashOf(served), hashOf(script));
     return route.fulfill({
-      response, body: html.replace(served, () => script),
+      response, body: pageOf(new URL(request.url()).pathname, html) ?? html.replace(served, () => script),
       headers: policy ? { ...headers, 'content-security-policy': policy } : headers,
     });
   });

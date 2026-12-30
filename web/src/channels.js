@@ -14,7 +14,7 @@ import { START, hashOf, linkOf, parentOf, viewOf } from './channel-route.js';
 import { createSettings } from './channel-settings.js';
 import { createSwitcher } from './channel-switcher.js';
 import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows } from './channel-views.js';
-import { createPainting, sentText, youRows } from './channel-you.js';
+import { asksOf, createPainting, sentText, youRows } from './channel-you.js';
 import { dropDrafts, hasDrafts, noAnswer, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
 import { createLibrary } from './library.js';
 import { moveRows } from './list-motion.js';
@@ -35,6 +35,7 @@ const CLOCK_MS = 30_000;
 const MAX_FRESH = 200;
 /** A new release loads the page again only when the reader did nothing for this time. */
 const REST_MS = 60_000;
+const FILL_MS = 1200;
 const PUSHES = Object.freeze([['all', 'Push all posts', ART.reply], ['questions', 'Push only questions', ART.form], ['none', 'Push nothing', ART.close]]);
 const PHONE = matchMedia('(max-width: 767.98px)');
 
@@ -89,7 +90,7 @@ export function startChannels(api) {
   let queued = false;
   let noticeTimer = null;
 
-  const store = createChannelData(api, { onChange: draw, onArtifact: () => libraryRest(), onError: (error, text) => { console.warn('Refresh failed:', error?.status ?? error?.name); notice(text, true); } });
+  const store = createChannelData(api, { onChange: draw, onFiles: () => libraryRest(), onError: (error, text) => { console.warn('Refresh failed:', error?.status ?? error?.name); notice(text, true); } });
 
   // ---------------------------------------------------------------- context for the views
 
@@ -307,6 +308,21 @@ export function startChannels(api) {
 
   const docks = { main: null, pane: null };
 
+  // Waiting: first-paint.js shows the word mark. Filling: the lists are here, and the first questions load, so that
+  // nothing grows under the finger. Shown: the page.
+  let start = { tag: 'Waiting' };
+  function appear() {
+    if (start.tag === 'Filling') clearTimeout(start.timer);
+    start = { tag: 'Shown' };
+    dispatchEvent(new Event('postbox-ready'));
+  }
+  const isFilled = (thread) => { const { value, error } = thread.artifact_kind === 'form' ? store.file(thread) : store.messages(thread); return Boolean(value ?? error); };
+  function fill() {
+    if (start.tag === 'Shown') return;
+    if (view.place.tag !== 'You' || view.pane.tag !== 'None' || asksOf(ctx).slice(0, 2).every(isFilled)) appear();
+    else if (start.tag === 'Waiting') start = { tag: 'Filling', timer: setTimeout(appear, FILL_MS) };
+  }
+
   function drawNow() {
     if (store.get().link === 'SignedOut') { if (!leaving) { leaving = true; goToSignIn(); } return; }
     if (store.get().me) takeDrafts();
@@ -324,6 +340,7 @@ export function startChannels(api) {
     drawTabs();
     if (store.get().link !== 'Loading') attention.update(ctx.channels.reduce((sum, row) => sum + row.needs, 0));
     armSeen();
+    if (store.get().link !== 'Loading' && !link) fill();
     void push?.reconcile(new Set(ctx.threads.filter((thread) => !asksMe(thread)).map((thread) => thread.id)));
   }
 
@@ -508,8 +525,7 @@ export function startChannels(api) {
   /** Many files can change at once, and one request then gets them all. */
   let libraryTimer = null;
   function libraryRest() {
-    clearTimeout(libraryTimer);
-    libraryTimer = setTimeout(() => { if (view.place.tag === 'Artifacts') void library.refresh(); }, 600);
+    libraryTimer ??= setTimeout(() => { libraryTimer = null; if (view.place.tag === 'Artifacts') void library.refresh(); }, 600);
   }
 
   /** New content must not move what the reader reads. At the end, the newest post stays in view. */
@@ -799,7 +815,7 @@ export function startChannels(api) {
       const channel = thread ? thread.id && channelOf(thread, ctx.data.directory) : place.name;
       const middle = file && thread.id ? el('div', 'tabs', tab('file', label), tab('replies', count ? `Replies ${count}` : 'Reply')) : el('h2', 'pane-title', title, channel ? el('span', 'pane-place phone-only', '#' + channel) : null);
       const wide = file && (thread.alone || pane.tab === 'file') ? iconButton(ui.full ? 'Leave full screen' : 'Full screen', ART.full, () => filePane.full(), staged ? '' : 'wide-only' + (ui.full ? ' is-active' : '')) : null;
-      return el('div', 'head-row', iconButton('Back', ART.back, back, 'phone-only'), middle, el('span', 'head-space'), wide, iconButton('Close', ART.close, up, 'wide-only'));
+      return el('div', 'head-row', iconButton('Back', ART.back, back, 'head-back phone-only'), middle, el('span', 'head-space'), wide, iconButton('Close', ART.close, up, 'wide-only'));
     });
   }
 
@@ -864,6 +880,7 @@ export function startChannels(api) {
 
   const push = initPush({ api });
   const ready = store.start().then(() => { void photos.refresh(store.get().me); draw(); }, (error) => {
+    appear();
     if (error?.sessionEnded || error?.status === 401) { goToSignIn(); return; }
     dom['flow-list'].replaceChildren(el('div', 'empty', el('h2', null, 'The hub did not answer'), button('btn btn-secondary', 'Try again', () => location.reload())));
   });

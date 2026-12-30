@@ -55,7 +55,7 @@ export function createEventPosts(client, { cwd = () => undefined, sleep, channel
       if (channel) run.place = `c/${channel}`;
     }
     await request(() => client.postMessage(run.thread, event.message), event.message.key);
-    return { thread_id: run.thread, path: `/channels#/${run.place ?? "you"}/t/${encodeURIComponent(run.thread)}` };
+    return { thread_id: run.thread, path: `/#/${run.place ?? "you"}/t/${encodeURIComponent(run.thread)}` };
   }
 
   /** Tells the end of a post one time: to its callback, or without one to the error handler. */

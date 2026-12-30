@@ -4,6 +4,7 @@ import { prefersReducedMotion } from './motion.js';
 const LEAVE_MS = 200;
 const GLIDE_MS = 460;
 const ENTER_MS = 220;
+const ENTER_AFTER_MS = 160; // The others make room first.
 const STEP_MS = 22;
 const EDGE = 12;
 const GLIDE = 'glide';
@@ -60,14 +61,16 @@ export function moveRows(flow, list, change, { hold = null } = {}) {
     const next = [...list.children].find((node) => before.get(node.dataset.key)?.rect.top > gone[0].rect.top);
     if (next) flow.scrollTop += topOf(next) - frame.top - EDGE;
   }
-  if (prefersReducedMotion()) return;
+  const comes = [...now].some((key) => !before.has(key));
+  // A card that only gets its content takes its place at once: a glide would show one card over the other.
+  if (prefersReducedMotion() || !(gone.length || comes)) return;
   if (gone.length) leave(flow, frame, gone);
   let step = 0;
   for (const node of list.children) {
     const rect = node.getBoundingClientRect();
     const old = before.get(node.dataset.key)?.rect;
     if (!old) {
-      if (isNear(rect)) node.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'none' }], { id: GLIDE, duration: ENTER_MS, easing: 'ease-out' });
+      if (isNear(rect)) node.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'none' }], { id: GLIDE, duration: ENTER_MS, delay: before.size ? ENTER_AFTER_MS : 0, fill: 'backwards', easing: 'ease-out' });
       continue;
     }
     const way = Math.max(-frame.height, Math.min(frame.height, old.top - rect.top));

@@ -451,7 +451,8 @@ async fn publish_with_auth(
         }
     } else if (had_artifact_id || had_thread_id) && let Some(tid) = &res.artifact.thread_id {
         notify_thread_changed(state, tid.clone(), at);
-    } else if had_artifact_id {
+    }
+    if res.artifact.thread_id.is_none() {
         // A screen can show an artifact without a thread. No other event tells it to look again.
         let _ = state.events.send(HubEvent {
             kind: "artifact_updated".into(),
