@@ -8,7 +8,8 @@ These transitions affect delivery across sessions. Rendering and heartbeat timin
 [Quint 0.33.1](piWakeLedger.qnt) defines the typed state transitions for the extension.
 TLC checks every reachable state within each fixture and reports short counterexamples.
 Quint also generates Informal Trace Format (ITF) walks for [Node replay](../../pi/test/pi_wake_ledger_conformance.test.mjs).
-The [manifest](fv.json) records the extension at `980fc5ee4f78c3f58f544a1c7ded95eb51b13fe8` and the expected checks.
+The [manifest](fv.json) records the current `syncCommit` and the expected checks.
+The 15-second replay timeout changes the duration of a request. The model uses the outcome of that request.
 The [Pi probe](live.mjs), the [hub probe](hub.mjs), and the [mutation runner](code_mutants.mjs) test the live runtime, the hub contract, and seeded code changes.
 
 ## Historical reproductions at `2ab352a`
@@ -75,7 +76,7 @@ At step 5, settlement changed the first batch to `Interrupted` after the schedul
 The Pi probe recorded one pickup and one send without a new turn.
 When step 4 ran after settlement, the probe recorded two pickups and the second send started a turn.
 
-## Current results at `980fc5e`
+## Verification at `980fc5e`
 
 The 398 non-daemon tests and the 8 separate daemon tests passed on Node.js 26.13.1.
 The [Pi probe](live.mjs) and the [hub probe](hub.mjs) verified the runtime behavior against Pi 1.12.0 and a prebuilt Postbox CLI:

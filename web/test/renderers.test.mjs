@@ -244,6 +244,13 @@ test("renderFormArtifact leaves the delivery state to the header, and shows one 
       assert.equal(walk(form).some((n) => (n.className || "").includes("form-delivery-bar")), false, stage);
     }
 
+    for (const [count, hidden] of [[64_000, true], [64_001, false]]) {
+      const form = renderFormArtifact({ ...formArt, editing: true, feedback: "𐀀".repeat(count) });
+      const error = walk(form).find(n => n.className === "feedback-error");
+      assert.equal(error.hidden, hidden, String(count));
+      if (!hidden) assert.equal(error.textContent, "Remove 1 character.");
+    }
+
     // One box for notes. The form has one at its end, and an agent often adds its own.
     const notesBoxes = (fields, more = {}) => walk(renderFormArtifact({ ...formArt, ...more, fields: [...formArt.fields, ...fields] }))
       .filter((n) => n.className === "form-feedback" && !n.hidden).length;

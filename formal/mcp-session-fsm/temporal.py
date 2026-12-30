@@ -20,13 +20,6 @@ LOST = {
 
 def check(prop, loss=None, variant="at-sync"):
     source = MODEL.read_text(encoding="utf-8")
-    if variant == "fixed":
-        manifest = json.loads((SUITE / "fv.json").read_text(encoding="utf-8"))
-        fixed = next(c for c in manifest["checks"] if c["name"] == variant)
-        for edit in fixed["replace"]:
-            if source.count(edit["from"]) != 1:
-                raise ValueError("Review the fixed variant")
-            source = source.replace(edit["from"], edit["to"])
     if loss:
         anchor, change = loss
         if source.count(anchor) != 1:
@@ -59,6 +52,5 @@ def check(prop, loss=None, variant="at-sync"):
 
 if __name__ == "__main__":
     check(",".join(LOST))
-    check(",".join(LOST), variant="fixed")
     for name, condition in LOST.items():
         check(name, condition)

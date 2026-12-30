@@ -13,43 +13,45 @@ SUITE = Path(__file__).resolve().parent
 ROOT = SUITE.parents[1]
 PLUGIN = Path("plugins/antigravity/mcp")
 CHANGES = [
-    ("reuse-generation", "server.mjs:280", "registrationGen + 1", "registrationGen"),
-    ("wrong-owner", "server.mjs:2308", "{ registrationGen, promise }", "{ registrationGen: registrationGen + 1, promise }"),
-    ("no-join", "server.mjs:2246", "session.registerTask?.registrationGen === registrationGen", "false"),
-    ("sync-finally", "server.mjs:2249", "Promise.resolve().then(async () => {", "(async () => {"),
-    ("retain-task", "server.mjs:2305", "session.registerTask = null", "return"),
-    ("probe-owner", "server.mjs:2051", "if (ownsProbe())", "if (true)"),
-    ("probe-success", "server.mjs:2054", "if (!ownsProbe()) return;", "if (false) return;"),
-    ("skip-local-check", "server.mjs:2042", "lastConn?.mode === \"local\"", "false"),
-    ("ignore-health", "server.mjs:2047", "if (!health.ok)", "if (false)"),
-    ("leak-retry", "server.mjs:2005", "clearTimeout(reconnectTimer);", "if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);"),
-    ("duplicate-retry", "server.mjs:2008", "reconnectTimer = setTimeout", "setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout"),
-    ("omit-retry", "server.mjs:2007", "next.phase === \"Backoff\"", "false"),
-    ("flat-retry", "server.mjs:152", "baseMs * 2 ** exp", "baseMs"),
-    ("uncapped", "server.mjs:152", "Math.min(baseMs * 2 ** exp, maxMs)", "baseMs * 2 ** exp"),
-    ("no-heartbeat", "server.mjs:2296", "startHeartbeat(registrationGen);", "void registrationGen;"),
-    ("keep-heartbeat", "server.mjs:2001", "clearInterval(session.heartbeatTimer);", "void session.heartbeatTimer;"),
-    ("wrong-handle", "server.mjs:2293", "resp.data.handle", "null"),
-    ("stale-heartbeat", "server.mjs:2190", "isOnline() && session.registration.registrationGen === registrationGen", "isOnline()"),
-    ("ignore-forgotten", "server.mjs:2225", "err?.status === 403", "false"),
-    ("lose-on-503", "server.mjs:2219", "shouldInvalidateConn(err)", "shouldInvalidateConn(err) || err?.status === 503"),
-    ("keep-dead-connection", "server.mjs:2220", "session.conn = null", "void activeConn"),
-    ("revive-closed", "server.mjs:2271", "if (isClosed()) {", "if (isClosed()) { startHeartbeat(registrationGen);"),
-    ("no-compensation", "server.mjs:2271", "if (isClosed())", "if (false)"),
-    ("reset-cache", "server.mjs:2299", "shouldInvalidateConn(err)", "false"),
-    ("all-transient", "server.mjs:2019", "isTransientWaitError(err)", "true"),
-    ("no-transient", "server.mjs:2019", "isTransientWaitError(err)", "false"),
-    ("drop-on-503", "server.mjs:2299", "shouldInvalidateConn(err)", "true"),
-    ("remote-mode", "daemon.mjs:1446", "\"REMOTE_CONNECTED\"", "\"RESOLVE\""),
+    ("late-cache", "server.mjs:1998", "if (!isClosed())", "if (true)"),
+    ("idle-spawn", "daemon.mjs:1567", "if (options.allowSpawn === false)", "if (false)"),
+    ("reuse-generation", "server.mjs:281", "registrationGen + 1", "registrationGen"),
+    ("wrong-owner", "server.mjs:2356", "{ registrationGen, promise }", "{ registrationGen: registrationGen + 1, promise }"),
+    ("no-join", "server.mjs:2294", "session.registerTask?.registrationGen === registrationGen", "false"),
+    ("sync-finally", "server.mjs:2297", "Promise.resolve().then(async () => {", "(async () => {"),
+    ("retain-task", "server.mjs:2353", "session.registerTask = null", "return"),
+    ("probe-owner", "server.mjs:2099", "if (ownsProbe())", "if (true)"),
+    ("probe-success", "server.mjs:2102", "if (!ownsProbe()) return;", "if (false) return;"),
+    ("skip-local-check", "server.mjs:2090", "lastConn?.mode === \"local\"", "false"),
+    ("ignore-health", "server.mjs:2095", "if (!health.ok)", "if (false)"),
+    ("leak-retry", "server.mjs:2053", "clearTimeout(reconnectTimer);", "if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);"),
+    ("duplicate-retry", "server.mjs:2056", "reconnectTimer = setTimeout", "setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout"),
+    ("omit-retry", "server.mjs:2055", "next.phase === \"Backoff\"", "false"),
+    ("flat-retry", "server.mjs:153", "baseMs * 2 ** exp", "baseMs"),
+    ("uncapped", "server.mjs:153", "Math.min(baseMs * 2 ** exp, maxMs)", "baseMs * 2 ** exp"),
+    ("no-heartbeat", "server.mjs:2344", "startHeartbeat(registrationGen);", "void registrationGen;"),
+    ("keep-heartbeat", "server.mjs:2049", "clearInterval(session.heartbeatTimer);", "void session.heartbeatTimer;"),
+    ("wrong-handle", "server.mjs:2341", "resp.data.handle", "null"),
+    ("stale-heartbeat", "server.mjs:2238", "isOnline() && session.registration.registrationGen === registrationGen", "isOnline()"),
+    ("ignore-forgotten", "server.mjs:2273", "err?.status === 403", "false"),
+    ("lose-on-503", "server.mjs:2267", "shouldInvalidateConn(err)", "shouldInvalidateConn(err) || err?.status === 503"),
+    ("keep-dead-connection", "server.mjs:2268", "session.conn = null", "void activeConn"),
+    ("revive-closed", "server.mjs:2319", "if (isClosed()) {", "if (isClosed()) { startHeartbeat(registrationGen);"),
+    ("no-compensation", "server.mjs:2319", "if (isClosed())", "if (false)"),
+    ("reset-cache", "server.mjs:2347", "shouldInvalidateConn(err)", "false"),
+    ("all-transient", "server.mjs:2067", "isTransientWaitError(err)", "true"),
+    ("no-transient", "server.mjs:2067", "isTransientWaitError(err)", "false"),
+    ("drop-on-503", "server.mjs:2347", "shouldInvalidateConn(err)", "true"),
+    ("remote-mode", "daemon.mjs:1447", "\"REMOTE_CONNECTED\"", "\"RESOLVE\""),
     ("private-dir", "daemon.mjs:391", "0o700", "0o750"),
     ("reject-link", "daemon.mjs:526", "fs.lstatSync(filePath).isSymbolicLink()", "false"),
-    ("wrong-scope", "daemon.mjs:1285", "scope !== \"agent\"", "false"),
+    ("wrong-scope", "daemon.mjs:1286", "scope !== \"agent\"", "false"),
     ("file-mode", "daemon.mjs:550", "0o600", "0o640"),
     ("no-rename", "daemon.mjs:554", "fs.renameSync(tmpPath, filePath);", "void tmpPath;"),
     ("orphan-temp", "daemon.mjs:566", "fs.unlinkSync(tmpPath);", "void tmpPath;"),
-    ("stale-pid", "daemon.mjs:1616", "childAlive && child.pid", "child.pid"),
-    ("no-pid", "daemon.mjs:1617", "writePidFileAtomic(pidFile, { pid: child.pid, addr: localAddr });", "void pidFile;"),
-    ("lose-local-token", "daemon.mjs:1556", "token,", "token: null,"),
+    ("stale-pid", "daemon.mjs:1622", "childAlive && child.pid", "child.pid"),
+    ("no-pid", "daemon.mjs:1623", "writePidFileAtomic(pidFile, { pid: child.pid, addr: localAddr });", "void pidFile;"),
+    ("lose-local-token", "daemon.mjs:1557", "token,", "token: null,"),
 ]
 # Exit 42 only for an observed mismatch, never for syntax or setup errors.
 RUN = """
@@ -103,9 +105,9 @@ def mutate(work, change, *, kill=True):
     lines[index] = lines[index].replace(old, new)
     if name == "sync-finally":
         # The IIFE can finish its catch/finally before registerTask is installed.
-        if lines[2306].strip() != "});":
-            raise ValueError("Review async closure at server.mjs:2307")
-        lines[2306] = lines[2306].replace("});", "})();")
+        if lines[2354].strip() != "});":
+            raise ValueError("Review async closure at server.mjs:2355")
+        lines[2354] = lines[2354].replace("});", "})();")
     try:
         path.write_text("".join(lines), encoding="utf-8")
         verify(work, name, kill=kill)
@@ -125,8 +127,8 @@ def main():
         for relative in [PLUGIN, SUITE.relative_to(ROOT)]:
             shutil.copytree(ROOT / relative, work / relative)
         verify(work, "control before", kill=False)
-        mutate(work, ("negative control", "server.mjs:264", "failures: 0", "failures: 0 + 0"), kill=False)
-        mutate(work, ("positive control", "server.mjs:264", "failures: 0", "failures: 1"))
+        mutate(work, ("negative control", "server.mjs:265", "failures: 0", "failures: 0 + 0"), kill=False)
+        mutate(work, ("positive control", "server.mjs:265", "failures: 0", "failures: 1"))
         for change in CHANGES:
             mutate(work, change)
         verify(work, "control after", kill=False)

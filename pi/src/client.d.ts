@@ -252,7 +252,9 @@ export interface WaitForReplyOptions {
   readonly askId?: string;
   readonly peer?: string;
   readonly since?: number | null;
+  /** Overall deadline in milliseconds. Omit to keep waiting. */
   readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 export type WaitForReplyResult =

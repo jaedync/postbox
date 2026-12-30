@@ -33,7 +33,7 @@ async function probe(run) {
   }
 }
 
-// server.mjs:1946-1957,2036-2061,2312-2336. Hold the real local resolver.
+// server.mjs:1994-2005,2084-2109,2366-2390. Hold the real local resolver.
 async function lateResolution(hub, options) {
   const handle = createMcpRequestHandler(options);
   const health = once(hub, "request");
@@ -44,14 +44,15 @@ async function lateResolution(hub, options) {
   await handle.shutdown();
   const before = Boolean(handle.inspect().session.conn);
   res.end("{}");
-  await inflightConn;
+  await inflightConn.promise;
   await turn();
   const { session, lastConn } = handle.inspect();
+  assert.deepEqual([before, !!session.conn, !!lastConn, session.registration.phase], [false, false, false, "Closed"]);
   console.log("F1", { before, after: Boolean(session.conn), saved: Boolean(lastConn),
     phase: session.registration.phase, task: Boolean(session.registerTask) });
 }
 
-// server.mjs:2042-2058 and daemon.mjs:1528-1598. Stop between two real probes.
+// server.mjs:2090-2106 and daemon.mjs:1529-1604. Stop between two real probes.
 async function stopAfterPreflight(hub, options, reset) {
   const paths = [];
   const rejected = Promise.withResolvers();
@@ -73,8 +74,8 @@ async function stopAfterPreflight(hub, options, reset) {
   let calls = 0;
   const done = Promise.withResolvers();
   const handle = createMcpRequestHandler({ ...options, heartbeatIntervalMs: 20, reconnectBaseMs: 10,
-    ensureConnection() {
-      const connection = ensurePostboxConnection(options);
+    ensureConnection(policy) {
+      const connection = ensurePostboxConnection({ ...options, ...policy });
       if (++calls === 2) connection.then(done.resolve, done.resolve);
       return connection;
     },
@@ -92,6 +93,8 @@ async function stopAfterPreflight(hub, options, reset) {
   let command;
   try { command = readFileSync(join(options.dataDir, "postbox.log"), "utf8").trim(); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+  assert.equal(command, undefined);
+  assert.equal(outcome, "Backoff");
   console.log("F2", { reset, paths, calls, command, toolCalls: 0, outcome });
 }
 

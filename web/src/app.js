@@ -7,6 +7,7 @@ import {
   hunkStateFromAction,
   isTransientError,
   loadStoredToken,
+  mergeActivityPage,
   normalizeArtifact,
   normalizePasswordStatus,
   saveStoredToken,
@@ -107,7 +108,7 @@ import {
 import { createCommandHold, createUiVersionController, hasUnsavedFormDraft } from "./ui-version.js";
 import { addressOf, isSearchAddress, isThreadAddress, mailAddress, viewOfAddress } from './addresses.js';
 import { onDeadLayerEntry, onLayerEntry } from './layers.js';
-import { createLibrary } from './library.js';
+import { createLibrary, transitionLibrary } from './library.js';
 import { closeLightbox } from './lightbox.js';
 import { closeOverlay, openMenu } from './overlay.js';
 import { STAGE_ICONS, createStage, isFullKey, isStageArtifact } from './stage.js';
@@ -917,7 +918,9 @@ const listRetry = createListRetry({ run: () => void refreshThreads({ live: true 
 const topicChanges = createTopicChanges();
 const trashReads = createReadOrder();
 const peerReads = createReadOrder();
-const activityReads = createReadOrder();
+// The stream and conversation list share the same pages and refresh order.
+let activityList = { tag: 'Idle' };
+let activityPage = null;
 const viewerReads = createReadOrder();
 const passwordReads = createReadOrder();
 const passwordSettings = createPasswordSettings({
@@ -1505,11 +1508,13 @@ function dispatch(action) {
     standaloneFormSubmitsInFlight = new Set();
     commandsRunning = new Set();
     topicChanges.clear();
-    for (const reads of [listReads, trashReads, activityReads, viewerReads, passwordReads]) reads.discard();
+    for (const reads of [listReads, trashReads, viewerReads, passwordReads]) reads.discard();
     if (pendingDeepLink) pendingDeepLink = {...pendingDeepLink};
     if (pendingDeepLink || postLink.tag === 'Waiting') state = reduce(state, { type: 'LINK_STARTED' });
   }
   if (action.type === 'SYNC_AUTH_REQUIRED' || (prev.viewer && viewerChanged(prev.viewer, state.viewer))) {
+    activityList = transitionLibrary(activityList, { type: 'CLOSED' });
+    activityPage = null;
     library?.destroy();
     library = null;
     profilePhotos?.clear();
@@ -2447,22 +2452,36 @@ async function refreshPasswordStatus() {
   }
 }
 
-async function refreshActivity() {
-  const read = activityReads.start();
+async function refreshActivity(type = 'REFRESH') {
+  if (state.sync.tag === 'AuthRequired') return;
+  const request = Symbol();
+  activityList = transitionLibrary(activityList, { type, request });
+  const current = () => activityList.tag === 'Loading' && activityList.request === request;
+  if (!current()) return;
+  const offset = activityList.before ?? 0;
+  if (type !== 'REFRESH' && state.view.tag === 'Agents') renderAgentsView();
+  let activity = state.activity;
   try {
-    const raw = await api.getActivity();
-    if (!raw || state.sync.tag === 'AuthRequired' || !read.show()) return;
-    const normalized = normalizeActivityPayload(raw, state.peers);
-    // Only the peer endpoint reports the current listener capability.
-    if (demoMode && Array.isArray(raw?.peers)) {
-      dispatch({ type: "PEERS_LOADED", peers: normalized.peers });
-    }
-    dispatch({ type: "ACTIVITY_LOADED", activity: normalized.items });
+    const raw = await api.getActivity(offset ? { offset } : {});
+    if (!current()) return;
+    const page = mergeActivityPage(activityPage, raw ?? [], offset);
+    const normalized = normalizeActivityPayload(page.items, state.peers);
+    if (demoMode && Array.isArray(raw?.peers)) dispatch({ type: 'PEERS_LOADED', peers: raw.peers });
+    activityPage = page;
+    activity = normalized.items;
   } catch (error) {
-    if (read.isNewest() && error?.status !== 401 && error?.status !== 403) {
-      console.warn("Could not refresh activity.");
-    }
+    if (!current()) return;
+    if (![401, 403].includes(error?.status)) console.warn('Could not refresh activity.');
+    const again = activityList.again;
+    activityList = transitionLibrary(activityList, { type: 'FAILED', request });
+    if (state.view.tag === 'Agents') renderAgentsView();
+    if (again) void refreshActivity();
+    return;
   }
+  const again = activityList.again;
+  activityList = transitionLibrary(activityList, { type: 'ANSWERED', request, next: activityPage.next });
+  dispatch({ type: 'ACTIVITY_LOADED', activity });
+  if (again) void refreshActivity();
 }
 
 /** `live`: an event asked for this list. It does not cancel a slow list that still runs. */
@@ -3719,9 +3738,9 @@ const MENU_ICONS = {
 
 function revisionMenuGroup(art) {
   const latest = art?.current_rev ?? 1;
-  if (latest < 2) return [];
+  if (!Number.isSafeInteger(latest) || latest < 2) return [];
   const activeRev = activeStage?.id === art.id ? activeStage.stage.rev : (art.artifact_rev ?? art.rev ?? latest);
-  const revisions = Array.from({ length: Math.min(latest, 12) }, (_, at) => latest - at);
+  const revisions = Array.from({ length: latest }, (_, at) => latest - at);
   return [revisions.map(rev => ({
     label: rev === latest ? `Revision ${rev}, latest` : `Revision ${rev}`,
     checked: rev === activeRev,
@@ -4893,6 +4912,8 @@ function renderAgentsView() {
   renderAgentsWorkspace(dom.mainContent, {
     peers: state.peers,
     activity: state.activity,
+    activityList,
+    onMoreActivity: () => void refreshActivity(activityList.tag === 'Failed' ? 'RETRY' : 'MORE'),
     threads: state.threads,
     timelines: state.timelines,
     mode: state.agentsMode,

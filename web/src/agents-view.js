@@ -2532,6 +2532,24 @@ function buildForumRailContent(rail, topics, activeTopic, selectedAgent, callbac
   focusRow?.focus?.({ preventScroll: true });
 }
 
+function pageButton(parent, list, onMore) {
+  if (!list || !parent) return;
+  const failed = list.tag === 'Failed';
+  let button = parent.querySelector('.activity-more');
+  if (!failed && !list.next) {
+    button?.remove();
+    return;
+  }
+  if (!button) {
+    button = el('button', 'btn btn-secondary activity-more');
+    button.type = 'button';
+    parent.append(button);
+  }
+  button.onclick = onMore;
+  button.disabled = list.tag === 'Loading';
+  button.textContent = failed ? 'Retry activity' : (button.disabled ? 'Loading…' : 'Load older activity');
+}
+
 function patchFeed(st, items, selectedAgent, peerIndex) {
   if (st.renderedMode !== 'feed' || st.feed?.filter !== selectedAgent) {
     const wrap = el('div','agents-feed-wrap');
@@ -2539,7 +2557,7 @@ function patchFeed(st, items, selectedAgent, peerIndex) {
     const empty = el('div','empty-state','No agent activity yet.');
     wrap.append(stream, empty);
     st.bodySlot.replaceChildren(wrap);
-    st.feed = {stream, empty, filter:selectedAgent, cards:new Map()};
+    st.feed = {wrap, stream, empty, filter:selectedAgent, cards:new Map()};
   }
   st.renderedMode = 'feed';
   st.forumState = null;
@@ -2575,6 +2593,8 @@ export function renderAgentsWorkspace(
   {
     peers = [],
     activity = [],
+    activityList,
+    onMoreActivity,
     threads = [],
     mode = "conversations",
     topicFilter = 'all',
@@ -2807,6 +2827,7 @@ export function renderAgentsWorkspace(
     const updates = filterActivityByAgent(activity, selectedAgent);
     updates.sort((a, b) => byTime(b.reply ?? b, a.reply ?? a));
     patchFeed(st, updates, selectedAgent, peerIndex);
+    pageButton(st.feed.wrap, activityList, onMoreActivity);
     return;
   }
 
@@ -2857,6 +2878,7 @@ export function renderAgentsWorkspace(
     buildForumRailContent(fs.rows, topics, activeTopic, selectedAgent, st.callbacks, focusKey);
     fs.railSig = nextRailSig;
   }
+  if (showRail) pageButton(fs.rail, activityList, onMoreActivity);
   if (showRail && fs.filterSelect) fs.filterSelect.value = topicFilter;
 
   if (!showStage) {

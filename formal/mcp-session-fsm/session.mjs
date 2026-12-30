@@ -22,13 +22,15 @@ export function session(hub, resolve, options, child) {
       transition(phase) { if (phase === "Registering") attempts++; },
       background() { background = true; },
     },
-    async ensureConnection() {
-      dial = event === "Healthy" ? "Rechecking" : "Connecting";
+    async ensureConnection({ allowSpawn }) {
+      if (dial === "Rechecking") background = false;
+      dial = allowSpawn ? "Connecting" : "Rechecking";
       // The resolver reads binPath after awaiting health. DialError exercises
-      // its real missing-binary or early-exit exception (daemon.mjs:603-608,1378).
-      const conn = await hub.dial(() => resolve({ ...options, token: child.marker,
+      // its real missing-binary or early-exit exception (daemon.mjs:603-608,1379).
+      const conn = await hub.dial(() => resolve({ ...options, allowSpawn, token: child.marker,
         get binPath() { return event === "DialError" ? join(options.dataDir, "absent") : options.binPath; },
       }));
+      if (!allowSpawn && event === "DialError") throw new Error("fixture");
       if (event === "DialRefused") throw Object.assign(new Error("fixture"), { code: "ECONNREFUSED" });
       // Only the first URL read can throw, before the registration HTTP await.
       if (event === "SyncThrow") {
@@ -86,7 +88,7 @@ export function session(hub, resolve, options, child) {
       case "Ready": case "SyncThrow": case "DialError": case "DialRefused": {
         const startup = dial === "Spawning";
         if (startup && op === "DialError") expireStartup();
-        await hub.reply(startup ? "probe" : "dial", op === "DialError" ? 503 : 200, -1);
+        await hub.reply(startup ? "probe" : "dial", op === "DialError" && dial !== "Rechecking" ? 503 : 200, -1);
         break;
       }
       case "Inspect": return;

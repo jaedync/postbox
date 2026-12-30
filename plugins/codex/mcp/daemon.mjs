@@ -1050,6 +1050,7 @@ export function httpJsonRequest({
   body = undefined,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
   acceptStatuses = null,
+  signal,
 }) {
   const url = new URL(routePath, `${baseUrl.replace(/\/+$/, "")}/`);
   const isHttps = url.protocol === "https:";
@@ -1083,7 +1084,7 @@ export function httpJsonRequest({
         }
       };
 
-      const req = mod.request(url, { method, headers, timeout: timeoutMs, agent }, (res) => {
+      const req = mod.request(url, { method, headers, timeout: timeoutMs, agent, signal }, (res) => {
         responseStarted = true;
         const status = res.statusCode ?? 0;
         const rawEnc = res.headers?.["content-encoding"];
@@ -1560,6 +1561,11 @@ export async function ensurePostboxConnection(options = {}) {
       pidFile,
       state,
     };
+  }
+
+  // A successful preflight does not guarantee the daemon is still running.
+  if (options.allowSpawn === false) {
+    throw Object.assign(new Error("the local Postbox daemon is not running"), { code: "ECONNREFUSED" });
   }
 
   let token = explicitToken ?? matchedLocalCreds?.token ?? null;
