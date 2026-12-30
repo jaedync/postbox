@@ -59,8 +59,9 @@ async fn report(
     let error = NewClientError { area, step, name, message, source, device, ui_version };
     let saved = state.store.lock().map_err(poisoned)?.record_client_error(&reader, &error, now_secs()).map_err(map_store_err)?;
     if saved.count == 1 {
-        let ClientError { area, step, name, message, source, device, ui_version, .. } = saved;
-        tracing::warn!(area, step, name, message, source, device, ui_version, "a page reported an error");
+        // `tracing` prints a field with the name `message` without quotes, so this text could look like other fields.
+        let ClientError { reader, area, step, name, message: text, source, device, ui_version, .. } = saved;
+        tracing::warn!(reader, area, step, name, text, source, device, ui_version, "a page reported an error");
     }
     Ok(StatusCode::NO_CONTENT)
 }

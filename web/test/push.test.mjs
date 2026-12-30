@@ -396,12 +396,30 @@ test("Settings and the hub get the step that failed and its reason", async () =>
     assert.equal(controller.state, "EnableFailed");
     assert.equal(status.textContent, `Push notifications did not turn on. ${reason}`);
     assert.deepEqual(f.reports.map((sent) => [sent.area, sent.step, sent.message]), [["push", step, message]]);
-    assert.doesNotMatch(JSON.stringify(f.reports), /\/sub|${keys.auth}/);
+    for (const secret of [new URL(endpoint).pathname, keys.auth, keys.p256dh]) assert.ok(!JSON.stringify(f.reports).includes(secret));
     Object.assign(f, { fail: null, id: null });
     f.registration.pushManager.subscribe = async () => (f.current = f.sub);
     await click();
     assert.equal(status.textContent, "On for this device.", "an old reason goes away");
   }
+});
+
+test("a browser that keeps the subscription or gives no reason leaves a button and a report", async () => {
+  const off = browser();
+  const on = await mount(off);
+  await on.click();
+  off.sub.unsubscribe = async () => false;
+  await on.click();
+  assert.equal(on.controller.state, "DisableFailed");
+  assert.match(on.status.textContent, /The browser kept the subscription\.$/);
+  assert.deepEqual(off.reports.map(({ step }) => step), ["unsubscribe"]);
+
+  const silent = browser();
+  const { controller, button, click } = await mount(silent);
+  silent.registration.pushManager.subscribe = () => Promise.reject(undefined);
+  await click();
+  assert.equal(controller.state, "EnableFailed");
+  assert.equal(button.disabled, false);
 });
 
 test("a check that fails names its reason too", async () => {
