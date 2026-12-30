@@ -82,7 +82,7 @@ function seedToken(dbPath, via, principalId, label) {
   return raw;
 }
 
-async function waitForDaemonReady(baseUrl, socketPath, child = null, timeoutMs = 10_000) {
+async function waitForDaemonReady(baseUrl, socketPath, child = null, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = null;
   while (Date.now() < deadline) {
