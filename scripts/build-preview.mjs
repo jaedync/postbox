@@ -81,7 +81,7 @@ function offlineSource(name, source) {
     case "password-settings.js":
       return "export function createPasswordSettings() { return { sync() {}, reset() {} }; }";
     case "push.js":
-      return "export function initPush() {} export function mountPushSettings() {}";
+      return "export function initPush() {} export function mountPushSettings() {} export async function mountChannelPush() {}";
     case "calm.js":
       source = replace(source, 'paintingBaseUrl = "/paintings"', 'paintingBaseUrl = ""');
       // Use the normal no-art fallback. Do not fetch or bundle the museum catalog.
