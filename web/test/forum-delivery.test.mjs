@@ -57,6 +57,21 @@ test('post only applies to one submission, and new listeners do not change a dra
   assert.throws(()=>destination(nextRoute(silent,{type:'saved'})),/Choose/);
 });
 
+test('a text that is in the box before the first list of listeners gets the same recipient as an empty box', () => {
+  const early = nextRoute(null, { type: 'refresh', listeners: null, editing: true });
+  assert.equal(early.tag, 'Waiting');
+  assert.throws(() => destination(early), /Choose/);
+  assert.equal(nextRoute(early, { type: 'refresh', listeners: null, editing: true }).tag, 'Waiting');
+  assert.equal(destination(nextRoute(early, { ...update(all), editing: true })), 'editor@desk');
+  // After the first list, the box waits for the choice of its writer.
+  const nobody = nextRoute(early, { ...update([]), editing: true });
+  assert.equal(nobody.tag, 'Choose');
+  assert.equal(nextRoute(nobody, { ...update(all), editing: true }).tag, 'Choose');
+  // A choice before the first list stays.
+  const silent = nextRoute(early, { type: 'choose', value: 'post' });
+  assert.equal(destination(nextRoute(silent, { ...update(all), editing: true })), undefined);
+});
+
 test('an expired recipient cannot silently change if a different handle takes the address', () => {
   const old = nextRoute(null,update(all));
   const changed = nextRoute(old,update([{...peer('proof'),address:'editor@desk'}]));

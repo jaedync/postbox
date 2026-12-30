@@ -31,7 +31,10 @@ export function listenersFor(thread, peers) {
 
 // A roster refresh must not change the recipient of a draft. A missing listener
 // blocks sending until that same listener returns or the writer chooses again.
+// Before the first roster (listeners: null) nobody knows who listens, so a draft
+// that is in the box already still gets its recipient from that roster.
 export function nextRoute(previous, event) {
+  if (event.type === 'refresh' && event.listeners === null) return previous ?? {tag:'Waiting', listeners:[]};
   const listeners = event.type === 'refresh' ? event.listeners : previous.listeners;
   if (event.type === 'choose') {
     if (event.value === 'post') return {tag:'PostOnly', listeners, choice:Symbol()};
@@ -72,14 +75,14 @@ function renderRoute(select, status, route) {
     const repeated = listeners.some(q => p.handle === q.handle && p.address !== q.address);
     return new Option('Notify ' + (repeated ? p.address : p.handle), p.address);
   });
-  if (tag === 'Choose' || tag === 'Unavailable') {
+  if (tag !== 'Notify' && tag !== 'PostOnly') {
     const prompt = new Option(tag === 'Unavailable' ? target.handle + ' unavailable' : 'Who to notify', '');
     prompt.disabled = true;
     options.unshift(prompt);
   }
   select.replaceChildren(...options, new Option('Post only', 'post'));
   select.value = tag === 'Notify' ? target.address : tag === 'PostOnly' ? 'post' : '';
-  status.textContent = listeners.length ? listeners.length + ' listening' : 'No listener';
+  status.textContent = tag === 'Waiting' ? '' : listeners.length ? listeners.length + ' listening' : 'No listener';
 }
 
 export function createForumDelivery() {
@@ -123,7 +126,7 @@ export function createForumDelivery() {
     const thread = state.threads.find(t => t.id === id);
     if (!thread) return;
     const control = controls.get(form) ?? mount(form, id);
-    const listeners = listenersFor(thread, state.peers);
+    const listeners = state.peersLoaded ? listenersFor(thread, state.peers) : null;
     const previous = routes.get(id);
     const signature = JSON.stringify(listeners);
     if (signature === control.signature && previous === control.route) return;

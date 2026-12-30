@@ -256,6 +256,7 @@ export function createInitialState(overrides = {}) {
     isDefaultPassword: false,
     ...UNKNOWN_PASSWORD_STATUS,
     peers: [],
+    peersLoaded: false,
     activity: [],
     threads: [],
     trashedThreads: [],
@@ -1002,7 +1003,7 @@ function reduceWorkspace(state, action) {
     }
 
     case "PEERS_LOADED":
-      return { ...state, peers: Array.isArray(action.peers) ? [...action.peers] : [] };
+      return { ...state, peers: Array.isArray(action.peers) ? [...action.peers] : [], peersLoaded: true };
 
     case "ACTIVITY_LOADED":
       return { ...state, activity: Array.isArray(action.activity) ? [...action.activity] : [] };
@@ -1659,6 +1660,7 @@ function reduceWorkspace(state, action) {
         trashedThreads: [],
         timelines: {},
         peers: [],
+        peersLoaded: false,
         activity: [],
         selectedIds: [],
         bulkMode: { tag: "Off" },
