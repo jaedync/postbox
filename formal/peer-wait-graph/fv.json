@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "1c994383b0bba15fe39f5d82e9410839d7eb12e4",
+  "syncCommit": "3aae55ccb4f3e20f5a61ac8d1044060c2d0448d8",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",

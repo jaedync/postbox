@@ -24,7 +24,7 @@
     "sameSecondReask",
     "revisionClearsApproval"
   ],
-  "syncCommit": "1c994383b0bba15fe39f5d82e9410839d7eb12e4",
+  "syncCommit": "3aae55ccb4f3e20f5a61ac8d1044060c2d0448d8",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
@@ -56,7 +56,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "42-114,283-473,849-1113: publication, form decisions and HTTP receipts"
+      "what": "42-114,283-474,850-1114: publication, form decisions and HTTP receipts"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -256,7 +256,7 @@
     {
       "name": "mutant-unbound",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:927,941 omits the revision binding",
+      "mirrors": "Server artifacts_api.rs:928,942 omits the revision binding",
       "replace": [
         {
           "from": "bound(a) and c == Positive",
@@ -284,7 +284,7 @@
     {
       "name": "mutant-partial",
       "base": "at-sync",
-      "mirrors": "delivery.rs:421 and Server artifacts_api.rs:872 accept a missing required answer",
+      "mirrors": "delivery.rs:421 and Server artifacts_api.rs:873 accept a missing required answer",
       "replace": [
         {
           "from": "Set(Yes, UnboundYes).contains(a)",
@@ -298,7 +298,7 @@
     {
       "name": "mutant-no-decline",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:942 reports a decline as a plain answer",
+      "mirrors": "Server artifacts_api.rs:943 reports a decline as a plain answer",
       "replace": [
         {
           "from": "if (c == Negative) Declined else Answered",
@@ -312,7 +312,7 @@
     {
       "name": "mutant-skip-withdrawal",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:961 skips the revoke command",
+      "mirrors": "Server artifacts_api.rs:962 skips the revoke command",
       "replace": [
         {
           "from": "c != Positive and matches",
@@ -340,7 +340,7 @@
     {
       "name": "mutant-other-artifact",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:963 compares only the revision",
+      "mirrors": "Server artifacts_api.rs:964 compares only the revision",
       "replace": [
         {
           "from": "g.id == id and g.rev == w.forms.get(id).rev",
@@ -582,7 +582,7 @@
     {
       "name": "mutant-discard-hidden",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:883 skips withdrawal for a hidden parent",
+      "mirrors": "Server artifacts_api.rs:884 skips withdrawal for a hidden parent",
       "replace": [
         {
           "from": "pure val REVOKE_HIDDEN = true",
