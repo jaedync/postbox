@@ -368,6 +368,47 @@ test('a reply waits through a sign-in, and a consent does not', async () => {
   assert.equal(mount().value, '');
 });
 
+test('a reply on its way comes back only when its thread does not have it', async () => {
+  const { bindReply, forgetStash } = await import('../src/decisions.js');
+  const kept = new Map([['postbox.channel_boxes.v1', '{}']]);
+  const storage = { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: key => kept.delete(key) };
+  const mount = () => {
+    const handlers = {};
+    const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
+    bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-1', send: () => new Promise(() => {}) });
+    return { input, type(text) { input.value = text; handlers.input(); }, send() { void handlers.submit({ preventDefault() {} }); } };
+  };
+  const seconds = Date.now() / 1000;
+  const mine = (body, created_at = seconds) => ({ via: 'human', author_handle: 'ana', body, created_at });
+  const cases = [
+    [async () => ({ viewer_handle: 'ana', messages: [mine('Delete the old one')] }), '', 'the hub has it'],
+    [async () => ({ viewer_handle: 'ana', messages: [mine('Delete the old one', seconds - 3600)] }), 'Delete the old one', 'the same words of an hour ago'],
+    [async () => ({ viewer_handle: 'ana', messages: [{ ...mine('Delete the old one'), author_handle: 'ben' }] }), 'Delete the old one', 'the words of another person'],
+    [async () => { throw new TypeError('Load failed'); }, 'Delete the old one', 'nobody can tell'],
+  ];
+  for (const [timeline, back, why] of cases) {
+    dropDrafts();
+    const first = mount();
+    first.type('Delete the old one');
+    first.send();
+    stashDrafts({ handle: 'ana' }, storage);
+    dropDrafts();
+    unstashDrafts(storage);
+    let late = 0;
+    assert.equal(returnDrafts(() => true, { timeline, onLate: () => { late += 1; } }), true);
+    assert.equal(mount().input.value, '', 'the page asks the hub first');
+    await new Promise(done => setTimeout(done));
+    assert.deepEqual([mount().input.value, late], [back, back ? 1 : 0], why);
+  }
+  dropDrafts();
+  mount().type('A secret half post');
+  stashDrafts({ handle: 'ana' }, storage);
+  assert.equal(kept.size, 2);
+  forgetStash(storage);
+  assert.equal(kept.size, 0, 'a sign-out leaves no text of Mail or the channels in the tab');
+  dropDrafts();
+});
+
 // What the page knows: the live list, the Trash and the open view.
 const workspace = (row, options = {}) => ({ threads: row ? [row] : [], trashedThreads: [], view: { tag: 'Mail' }, listLoaded: true, ...options });
 const asked = (row = {}) => ({

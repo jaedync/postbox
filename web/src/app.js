@@ -91,7 +91,7 @@ import { initPush, mountPushSettings } from "./push.js";
 import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
-import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, stashDrafts, supersededLoad, unstashDrafts, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, forgetStash, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, stashDrafts, supersededLoad, unstashDrafts, workStatus } from "./decisions.js";
 import { createKeyGuard, createScrollRest, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -485,19 +485,27 @@ window.addEventListener('postbox-notice', () => saveNavigationState());
 // The page that replaces this one compares this time with the start of its own load.
 /** The channels are a page of their own. The texts that the reader did not send go there and come back. */
 function inTab(run) {
-  if (demoMode) return;
-  try { run(window.sessionStorage); } catch (err) { console.warn('The unsent texts did not move:', err?.name); }
+  if (demoMode) return false;
+  try { run(window.sessionStorage); return true; } catch (err) { console.warn('The unsent texts did not move:', err?.name); return false; }
 }
+/** The texts of the page before are back, when the reader is their writer. */
+function takeDrafts() {
+  const late = () => { clearEditors(); render(); };
+  if (returnDrafts(writer => !viewerChanged(writer, state.viewer), { timeline: api.getThreadTimeline, onLate: late })) clearEditors();
+}
+let textsMoved = false;
 inTab(unstashDrafts);
 window.addEventListener('pagehide', () => {
   hiddenAt = Date.now();
   saveNavigationState({ leaving: true });
-  inTab(storage => stashDrafts(state.viewer, storage));
+  textsMoved = inTab(storage => stashDrafts(state.viewer, storage));
 });
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
+  // The browser kept this page, and the texts went on to the next one. That page can have changed or sent them.
+  if (textsMoved) { dropDrafts(); clearEditors(); }
   inTab(unstashDrafts);
-  if (returnDrafts(writer => !viewerChanged(writer, state.viewer))) clearEditors();
+  takeDrafts();
   hiddenAt = 0;
   saveNavigationState();
   if (!window.postboxReloadPending) return;
@@ -1535,7 +1543,10 @@ function dispatch(action) {
     library = null;
     profilePhotos?.clear();
     if (action.type === 'SYNC_AUTH_REQUIRED' && !action.signedOut) holdDrafts(prev.viewer);
-    else dropDrafts();
+    else {
+      dropDrafts();
+      if (action.type === 'SYNC_AUTH_REQUIRED') inTab(forgetStash);
+    }
     forumDelivery?.clear();
     forumReceipts?.clear();
     peerReads.discard();
@@ -1543,7 +1554,7 @@ function dispatch(action) {
     resetThreadLoads();
     clearEditors();
   }
-  if (action.type === 'VIEWER_LOADED' && returnDrafts(writer => !viewerChanged(writer, state.viewer))) clearEditors();
+  if (action.type === 'VIEWER_LOADED') takeDrafts();
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);

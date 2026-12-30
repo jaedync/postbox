@@ -27,9 +27,15 @@ function withoutConsent(draft) {
   return { ...draft, values: Object.fromEntries(Object.entries(draft.values).filter(([id]) => !isConsent(id))) };
 }
 
-/** The form answers and replies of `owner`, or else the ones that wait already. */
+/** No answer came, or a server on the way was in trouble. The hub can still have the text. */
+export const noAnswer = error => error?.status === undefined || error.status >= 500;
+
+/** A reply on its way, or one that got no answer: nobody knows yet whether the hub has it. */
+const isOpen = state => (state.tag === 'Sending' ? !state.edited : state.error !== undefined && noAnswer(state.error));
+
+/** The form answers and replies of `owner`, or else the ones that wait already. An open reply has the time of its send. */
 function waitingFor(owner) {
-  const texts = [...replies].map(([id, reply]) => [id, reply.state.text]).filter(([, text]) => text.trim());
+  const texts = [...replies].map(([id, { state, sentAt }]) => [id, state.text, isOpen(state) ? sentAt : null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
@@ -42,6 +48,12 @@ export function holdDrafts(owner) {
 }
 
 const STASH_KEY = 'postbox.drafts.v1';
+export const BOXES_KEY = 'postbox.channel_boxes.v1';
+
+/** The reader signed out. The next one at this tab must not find any text. */
+export function forgetStash(storage) {
+  for (const key of [STASH_KEY, BOXES_KEY]) storage.removeItem(key);
+}
 
 /** Mail and the channels are two pages. The page that the reader leaves gives the texts to the next page of this tab. */
 export function stashDrafts(owner, storage) {
@@ -58,14 +70,27 @@ export function unstashDrafts(storage) {
   if (forms) held = { owner, drafts: new Map(forms.map(([id, draft]) => [id, { ...draft, fields: new Map(draft.fields) }])), texts };
 }
 
-/** Someone signed in. Returns true when that is the writer, and the form answers are back. */
-export function returnDrafts(isWriter) {
+/** The clocks of the device and the hub can differ. */
+const CLOCK_SLACK_MS = 120_000;
+const arrived = ({ messages = [], viewer_handle: me }, text, sentAt) => messages.some(message =>
+  message.via === 'human' && (!me || message.author_handle === me) && message.body.trim() === text.trim() && message.created_at * 1000 > sentAt - CLOCK_SLACK_MS);
+
+/**
+ * Someone signed in. Returns true when that is the writer, and the form answers are back. A reply that was on its way
+ * comes back only when its thread does not have it, or when nobody can tell: `onLate` then draws its editor again.
+ */
+export function returnDrafts(isWriter, { timeline = null, onLate = () => {} } = {}) {
   if (!held) return false;
   const waiting = held;
   held = null;
   if (!isWriter(waiting.owner)) return false;
   for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
-  for (const [id, text] of waiting.texts) if (!replies.has(id)) replies.set(id, { state: { tag: 'Editing', text } });
+  const session = replies;
+  const put = (id, text) => { if (session === replies && !session.has(id)) session.set(id, { state: { tag: 'Editing', text } }); };
+  for (const [id, text, sentAt] of waiting.texts) {
+    if (!timeline || typeof sentAt !== 'number') put(id, text);
+    else timeline(id).then(thread => arrived(thread, text, sentAt), () => false).then(came => { if (!came) { put(id, text); onLate(); } });
+  }
   return true;
 }
 
@@ -179,6 +204,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     event.preventDefault();
     if (session !== replies || draft.state.tag !== 'Editing' || !input.value?.trim()) return;
     if (input.value !== draft.state.text) sync({ type: 'input', value: input.value });
+    draft.sentAt = Date.now();
     sync({ type: 'submit', editor });
     try {
       await send(draft.state.text.trim());
