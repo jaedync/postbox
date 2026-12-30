@@ -32,7 +32,7 @@ export const noAnswer = error => error?.status === undefined || error.status >= 
 
 /** The form answers and replies of `owner`, or else the ones that wait already. A reply without an answer has its first try. */
 function waitingFor(owner) {
-  const texts = [...replies].map(([id, { state }]) => [id, state.text, state.tried ?? null]).filter(([, text]) => text.trim());
+  const texts = [...replies].map(([id, { state }]) => [id, unsentText(state), state.tried ?? null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
@@ -73,16 +73,26 @@ export function returnDrafts(isWriter) {
   const waiting = held;
   held = null;
   if (!isWriter(waiting.owner)) return false;
-  for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
+  for (const [id, draft] of waiting.drafts) drafts.set(id, drafts.has(id) ? joinedDraft(draft, drafts.get(id)) : draft);
   for (const [id, text, tried] of waiting.texts) {
     const now = replies.get(id);
     if (!now) { replies.set(id, { state: { tag: 'Editing', text, ...(Array.isArray(tried?.known) && { tried }) } }); continue; }
-    // The reader wrote here before the page knew who it is. Both texts stay, and one that goes out now is not in the box.
-    const value = now.state.tag === 'Sending' || now.state.text.trim() === text.trim() ? text : text + '\n\n' + now.state.text;
-    if (now.sync) now.sync({ type: 'input', value });
-    else now.state = transitionReply(now.state, { type: 'input', value });
+    if (now.sync) now.sync({ type: 'held', text });
+    else now.state = transitionReply(now.state, { type: 'held', text });
   }
   return true;
+}
+
+/** The reader answered here before the page knew who it is. The questions without a new answer take the one of before. */
+function joinedDraft(before, now) {
+  const isNew = (id, value) => {
+    const field = JSON.parse(now.fields.get(id) ?? '{}');
+    if (before.fields.get(id) !== now.fields.get(id) || !Object.hasOwn(before.values, id)) return true;
+    const start = field.default ?? (kindOf(field) === 'scale' ? field.min ?? 1 : '');
+    return value != null && String(value) !== '' && String(value) !== String(start);
+  };
+  const values = Object.fromEntries(Object.entries(now.values).map(([id, value]) => [id, isNew(id, value) ? value : before.values[id]]));
+  return { ...now, values, feedback: now.feedback || before.feedback, boxOpen: now.boxOpen || before.boxOpen };
 }
 
 /** The clocks of the device and the hub can differ. */
@@ -92,8 +102,8 @@ const CLOCK_SLACK_MS = 120_000;
 let page = { threads: [], me: undefined };
 
 const topicOf = id => page.threads.find(thread => thread.id === id);
-const sameWords = (messages, text) => (messages ?? []).filter(message =>
-  message.via === 'human' && message.author_handle === page.me && message.body.trim() === text);
+const sameWords = (messages, text) => (messages ?? []).filter(message => message.body.trim() === text);
+const isMine = message => message.via === 'human' && message.author_handle === page.me;
 
 /** The first try of a reply. The messages can load later than the box, so the count of the topic also says what it had. */
 function firstTry(id, value) {
@@ -111,7 +121,7 @@ function settle() {
     const { tag, tried } = draft.state;
     if (tag !== 'Editing' || !tried) continue;
     const later = topicOf(id)?.messages?.slice(tried.count);
-    if (!sameWords(later, tried.text).some(message => !tried.known.includes(message.id) && message.created_at * 1000 > tried.at - CLOCK_SLACK_MS)) continue;
+    if (!sameWords(later, tried.text).some(message => isMine(message) && !tried.known.includes(message.id) && message.created_at * 1000 > tried.at - CLOCK_SLACK_MS)) continue;
     if (draft.sync) draft.sync({ type: 'came' });
     else draft.state = transitionReply(draft.state, { type: 'came' });
     if (draft.state.text) continue;
@@ -197,6 +207,12 @@ export function transitionSubmission(mode, event) {
   return Object.hasOwn(transitions, event) ? transitions[event] : mode;
 }
 
+const joined = (...texts) => texts.filter(text => text.trim()).join('\n\n');
+/** The words that are on their way leave the box when an older text comes back to it. They still can fail. */
+const unsentText = state => (state.sentApart ? joined(state.text, state.tried.text) : state.text);
+/** A box that the reader emptied is done with its reply: the same words later are a new one. */
+const editing = (text, tried) => ({ tag: 'Editing', text, ...(tried && text.trim() && { tried }) });
+
 // Only a pending send needs a reference to the latest mounted editor. A new
 // edit survives the send even if the user types the same words a second time.
 export function transitionReply(state, event) {
@@ -206,7 +222,11 @@ export function transitionReply(state, event) {
     case 'mount':
       return sending ? { ...state, editor: event.editor } : state;
     case 'input':
-      return sending ? { ...state, text: event.value, edited: true } : { tag: 'Editing', text: event.value, ...(state.tried && { tried: state.tried }) };
+      return sending ? { ...state, text: event.value, edited: true } : editing(event.value, state.tried);
+    case 'held': // The text of the page before. The reader wrote here before the page knew who it is, so both texts stay.
+      if (state.text.trim() === event.text.trim()) return state;
+      if (!sending) return editing(joined(event.text, state.text), state.tried);
+      return { ...state, text: state.edited ? joined(event.text, state.text) : event.text, edited: true, sentApart: state.sentApart || !state.edited };
     case 'submit':
       if (sending || !state.text.trim()) return state;
       return { tag: 'Sending', text: state.text, edited: false, editor: event.editor, tried: again ? state.tried : event.tried, again };
@@ -215,7 +235,7 @@ export function transitionReply(state, event) {
       if (!sending) return state;
       if (event.type === 'saved') return { tag: 'Editing', text: state.edited ? state.text : '' };
       // A second try can get a refusal while the hub has the text of the first one.
-      return { tag: 'Editing', text: state.text, error: event.error, ...((state.again || noAnswer(event.error)) && { tried: state.tried }) };
+      return { ...editing(unsentText(state), (state.again || noAnswer(event.error)) && state.tried), error: event.error };
     case 'came':
       return sending ? state : { tag: 'Editing', text: again ? '' : state.text };
     default:

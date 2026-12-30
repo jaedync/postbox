@@ -402,7 +402,8 @@ async function mailTab() {
     async fail() { fail?.(); fail = null; await settled(); },
     /** Mail opens again, and it does not know its reader yet. */
     leave() { stashDrafts(ana, storage); dropDrafts(); unstashDrafts(storage); mount(); },
-    signsIn: () => returnDrafts(writer => writer.handle === 'ana'),
+    /** The page knows its reader, and it draws its boxes again. */
+    signsIn() { if (returnDrafts(writer => writer.handle === 'ana')) mount(); },
     /** The list has the count of the posts, and the posts and the name of the reader come later. */
     rows: () => settleReplies([{ id: 't-1', message_count: posts.length }], undefined),
     /** The reader opens the channels, and then Mail again. */
@@ -504,14 +505,15 @@ test('a second try keeps the time of the first one', async (t) => {
   assert.equal(tab.text(), '', 'the first one came an hour ago');
 });
 
+const picker = seed => list => { // mulberry32
+  let n = (seed = (seed + 0x6D2B79F5) | 0);
+  n = Math.imul(n ^ (n >>> 15), n | 1);
+  n ^= n + Math.imul(n ^ (n >>> 7), n | 61);
+  return list[((n ^ (n >>> 14)) >>> 0) % list.length];
+};
+
 test('no order of sends, page changes and lost answers loses a reply or shows a sent one as unsent', async () => {
-  let seed = 7;
-  const pick = list => { // mulberry32
-    let n = (seed = (seed + 0x6D2B79F5) | 0);
-    n = Math.imul(n ^ (n >>> 15), n | 1);
-    n ^= n + Math.imul(n ^ (n >>> 7), n | 61);
-    return list[((n ^ (n >>> 14)) >>> 0) % list.length];
-  };
+  const pick = picker(7);
   const ends = new Set();
   for (let run = 0; run < 1000; run += 1) {
     const tab = await mailTab();
@@ -522,6 +524,7 @@ test('no order of sends, page changes and lost answers loses a reply or shows a 
     let listed = 0; // The count of posts that the page knows.
     let waits = null;
     const settle = () => {
+      if (!waits && !wrote) tried = null; // The reader is done with that reply.
       if (waits || !tried || !shown.some(post => post.body === tried.words && !tried.before.includes(post))) return;
       if (wrote === tried.words) wrote = '';
       tried = null;
@@ -530,9 +533,10 @@ test('no order of sends, page changes and lost answers loses a reply or shows a 
     for (let step = 0; step < 14; step += 1) {
       const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'late page', 'fail', 'hears']);
       if (move === 'type') {
-        wrote = pick(['Yes', 'No', 'Text ' + step]);
+        wrote = pick(['Yes', 'No', 'Text ' + step, '']);
         tab.type(wrote);
-        steps.push(wrote);
+        if (!waits && !wrote) tried = null;
+        steps.push(wrote || 'empty');
       } else if (move === 'send') {
         if (waits || !wrote) continue;
         const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers', 'fails late', 'fails late']);
@@ -547,6 +551,7 @@ test('no order of sends, page changes and lost answers loses a reply or shows a 
       } else if (move === 'around' || move === 'late page') {
         tab.around();
         [waits, shown] = [null, []];
+        settle();
         // The composer can come before the posts of its topic and the name of the reader. The row has the count.
         if (move === 'around') { tab.hears(); see(); } else { tab.rows(); listed = tab.posts.length; }
         steps.push(move);
@@ -595,6 +600,119 @@ test('a text that the reader wrote before the page knew the name joins the text 
   void tab.send('never answers');
   tab.signsIn();
   assert.equal(tab.text(), 'From the page before\n\nHi', 'and stays after a send');
+  dropDrafts();
+});
+
+test('a box that the reader emptied forgets its reply, and the same words later are a new one', async () => {
+  for (const when of ['after the send', 'during the send']) {
+    const tab = await mailTab();
+    tab.type('Yes');
+    await tab.send(when === 'after the send' ? 'answer lost' : 'fails late');
+    tab.type('');
+    await tab.fail();
+    tab.hears();
+    tab.type('Yes');
+    tab.hears();
+    assert.equal(tab.text(), 'Yes', when);
+    await tab.send('request lost');
+    tab.hears();
+    assert.deepEqual([tab.text(), tab.told.at(-1)], ['Yes', 'error'], when);
+    dropDrafts();
+  }
+});
+
+test('the text of the page before replaces no words that are on their way', async () => {
+  for (const [how, box] of [['fine', 'Old text'], ['request lost', 'Old text\n\nHi'], ['fails late', 'Old text\n\nHi']]) {
+    const tab = await mailTab();
+    tab.type('Old text');
+    tab.leave();
+    tab.type('Hi');
+    const sent = tab.send(how);
+    tab.signsIn();
+    await sent;
+    assert.equal(how === 'fails late' ? tab.text() : 'Old text', 'Old text', 'the words on their way are not in the box');
+    await tab.fail();
+    assert.equal(tab.text(), box, how);
+    dropDrafts();
+  }
+  const tab = await mailTab();
+  tab.type('Old text');
+  tab.leave();
+  tab.type('Hi');
+  const sent = tab.send('fine');
+  tab.type('Follow up');
+  tab.signsIn();
+  await sent;
+  assert.equal(tab.text(), 'Old text\n\nFollow up');
+  tab.leave();
+  tab.type('Hi');
+  await tab.send('never answers');
+  tab.signsIn();
+  tab.leave();
+  tab.signsIn();
+  assert.equal(tab.text(), 'Old text\n\nFollow up\n\nHi', 'the page went before the answer');
+  dropDrafts();
+});
+
+test('the same words before the page knows its reader are two replies', async () => {
+  const tab = await mailTab();
+  tab.type('Continue');
+  await tab.send('fine');
+  const [first] = tab.posts;
+  const { settleReplies } = await import('../src/decisions.js');
+  settleReplies([{ id: 't-1', message_count: 0, messages: [first] }], undefined);
+  tab.type('Continue');
+  await tab.send('request lost');
+  tab.hears([first], 0);
+  assert.equal(tab.text(), 'Continue');
+  dropDrafts();
+});
+
+test('no order of page changes, sign-ins and lost requests loses a word', async () => {
+  const pick = picker(11);
+  for (let run = 0; run < 1000; run += 1) {
+    const tab = await mailTab();
+    const steps = [];
+    const words = [];
+    let known = true;
+    for (let step = 0; step < 12; step += 1) {
+      const move = pick(['adds', 'adds', 'send', 'send', 'leave', 'signsIn', 'signsIn', 'hears', 'fail']);
+      const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers', 'fails late']);
+      if (move === 'adds') {
+        words.push('w' + step + '.');
+        tab.type([tab.text(), words.at(-1)].filter(Boolean).join(' '));
+      } else if (move === 'send') await tab.send(how);
+      else if (move === 'hears') { if (known) tab.hears(); else tab.rows(); }
+      else if (move === 'leave') { if (known) tab.leave(); known = false; }
+      else if (move === 'signsIn') { tab.signsIn(); known = true; }
+      else await tab.fail();
+      steps.push(move === 'send' ? how : move);
+    }
+    tab.signsIn();
+    tab.leave(); // A request that never ends gives its words back here.
+    tab.signsIn();
+    const kept = [tab.text(), ...tab.posts.map(post => post.body)].join(' ');
+    assert.deepEqual(words.filter(word => !kept.includes(word)), [], 'run ' + run + ': ' + steps.join(', '));
+  }
+  dropDrafts();
+});
+
+test('an answer before the page knows its reader joins the answers of the page before', () => {
+  const fields = [{ id: 'why', kind: 'text' }, { id: 'size', kind: 'scale', min: 1 }, { id: 'more', kind: 'text' }, { id: 'ok', kind: 'confirm' }];
+  const form = { id: 'joined', artifact_rev: 1, server_rev: 0, fields };
+  dropDrafts();
+  saveDraft(form, { why: 'A long answer', size: 4, more: 'Before', ok: true }, 'Old note');
+  holdDrafts('ana');
+  saveDraft(form, { why: '', size: 1, more: 'After', ok: null });
+  assert.equal(returnDrafts(() => true), true);
+  assert.deepEqual([draftFor(form).values, draftFor(form).feedback], [{ why: 'A long answer', size: 4, more: 'After', ok: null }, 'Old note']);
+  dropDrafts();
+  saveDraft(form, { why: 'A long answer', size: 4, more: '', ok: null });
+  holdDrafts('ana');
+  const changed = { ...form, artifact_rev: 2, fields: [{ id: 'why', kind: 'text', label: 'Why not?' }, ...fields.slice(1)] };
+  saveDraft(changed, { why: '', size: 1, more: 'x', ok: null });
+  returnDrafts(() => true);
+  assert.deepEqual(draftFor(changed).values, { why: '', size: 4, more: 'x', ok: null }, 'another question takes no old answer');
   dropDrafts();
 });
 
