@@ -3,7 +3,7 @@
 
 import { createApiClient } from './api.js';
 import { createAttention } from './attention.js';
-import { createChannelData, noAnswer, sendPost, sendText } from './channel-data.js';
+import { createChannelData, sendPost, sendText } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
 import { GENERAL, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
@@ -11,13 +11,13 @@ import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
 import { createSwitcher } from './channel-switcher.js';
 import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows, youRows } from './channel-views.js';
-import { dropDrafts, hasDrafts, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
+import { dropDrafts, hasDrafts, noAnswer, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
 import { closeOverlay, openMenu, openPanel } from './overlay.js';
 import { DEFAULT_FAMILY, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
 import { isStageArtifact } from './stage.js';
 import { viewerChanged } from './state.js';
 import { createScrollRest } from './tap-guard.js';
-import { createUiVersionController } from './ui-version.js';
+import { createUiVersionController, hasUnsavedFormDraft } from './ui-version.js';
 import { el, icon } from './viewers.js';
 
 const PAGE = 40;
@@ -541,7 +541,8 @@ export function startChannels(api) {
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
       const here = () => store.thread(thread.id) ?? thread;
       drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, known: ctx.known, thread: here(), notified: store.messages(here()).notices.map((entry) => entry.notify_peer), near: (agent) => (here().contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to, draft) => {
-        await sendText(api, draft, { id: thread.id, text, known: (store.messages(here()).value ?? []).map((message) => message.id), deliver: (id) => post(id, text, to) });
+        const { value, current } = store.messages(here());
+        await sendText(api, draft, { id: thread.id, text, known: current && store.get().link === 'Live' ? value.map((message) => message.id) : null, deliver: (id) => post(id, text, to) });
         posted(thread.id);
         // From the end, the pane follows to the new reply. The reader can be in another thread by now.
         if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
@@ -606,22 +607,33 @@ export function startChannels(api) {
 
   // ---------------------------------------------------------------- texts that wait, and a new release
 
-  let mine = false; // The texts of the page before belong to the reader of this one.
+  // Who has the texts: Before (the last page left them in the tab), Here (this page), Moved (the next page has them now).
+  let texts = 'Before';
   /** The tab can refuse its storage. The texts then live only as long as the page. */
-  const inTab = (run) => { try { run(sessionStorage); } catch (error) { console.warn('The unsent texts did not move:', error?.name); } };
+  const inTab = (run) => { try { run(sessionStorage); return true; } catch (error) { console.warn('The unsent texts did not move:', error?.name); return false; } };
   function takeDrafts() {
-    if (mine) return;
-    mine = true;
+    if (texts !== 'Before') return;
+    texts = 'Here';
     const isWriter = (writer) => !viewerChanged(writer, store.get().me);
     inTab((storage) => { unstashDrafts(storage); unstashBoxes(ui.drafts, isWriter, storage); });
     returnDrafts(isWriter);
   }
-  addEventListener('pagehide', () => inTab((storage) => { if (mine) { stashDrafts(store.get().me, storage); stashBoxes(ui.drafts, store.get().me, storage); } }));
-  addEventListener('pageshow', (event) => { if (event.persisted && mine) { mine = false; draw(); } });
+  addEventListener('pagehide', () => {
+    if (texts === 'Here' && inTab((storage) => { stashDrafts(store.get().me, storage); stashBoxes(ui.drafts, store.get().me, storage); })) texts = 'Moved';
+  });
+  // The browser kept this page. The reader, the texts and the lists can be others now.
+  addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    if (texts === 'Here') store.resume(); // The tab refused its storage, so only this page has the texts.
+    else location.reload();
+  });
 
   let touched = Date.now();
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove']) addEventListener(type, () => { touched = Date.now(); }, { passive: true, capture: true });
-  const version = createUiVersionController({ isBusy: () => !document.hidden && Date.now() - touched < REST_MS, hasDraft: () => hasDrafts() || [...ui.drafts.values()].some((draft) => draft.text.trim()) });
+  const typed = () => [...document.querySelectorAll('.text-input:not(.artifact-find-input)')].some((field) => field.value !== field.defaultValue && field.value.trim());
+  // The page cannot see what the reader types in a frame, so a frame with the focus counts as in use.
+  const inUse = () => Date.now() - touched < REST_MS || document.activeElement?.tagName === 'IFRAME';
+  const version = createUiVersionController({ isBusy: inUse, hasDraft: () => hasDrafts() || hasUnsavedFormDraft() || typed() || [...ui.drafts.values()].some((draft) => draft.text.trim()) });
 
   setInterval(() => { version.flushPendingIfIdle(); draw(); }, CLOCK_MS);
   PHONE.addEventListener('change', draw);

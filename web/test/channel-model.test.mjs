@@ -279,6 +279,13 @@ test('a post goes to the agents that it names, to the agents of its thread, or t
   assert.deepEqual(to({ known, text: '@old-one are you there?' }), ['Away', 'old-one'], 'the hub forgot its address, and its posts are here');
   assert.deepEqual(to({ known, text: '@mira and @reviewer' }), ['Agents', 'reviewer']);
   assert.deepEqual(to({ known, text: 'Hi @nobody-here' }), ['Agents', 'builder,reviewer'], 'this name is no agent');
+  assert.deepEqual(to({ known, text: '@kira, delete the old backups' }), ['Away', 'kira'], 'a post that starts with a name goes to no other agent, also when the hub forgot the name');
+  for (const text of ['@kira! stop', '@kira. Stop', '@kira? Stop', '@kira) stop', "@kira's job must stop", '@kira- stop', '(@kira) stop', '"@kira" stop', '**@kira** stop', '@kira@box stop', '@kira', '- @kira stop', '> @kira stop', '<@kira> stop', '`@kira` stop', '~@kira stop', '¡@kira stop']) {
+    assert.deepEqual(to({ known, text }), ['Away', 'kira'], text);
+  }
+  assert.equal(to({ known, text: '@scope/tool does not build' })[0], 'Agents', 'a package is not an agent');
+  assert.deepEqual(to({ known, text: '@media rules break on iPad', chosen: 'reviewer' }), ['Agents', 'reviewer'], 'the reader can still choose');
+  assert.deepEqual(recipientsFor({ agents: near.toReversed(), home: 'postbox' }).agents.map((agent) => agent.handle), ['builder', 'reviewer'], 'the names keep their order when an agent starts to work');
   const correct = (more, notified = ['builder@m', 'far@m', 'late@m', 'gone@m']) => to({ home: null, notified, thread: thread('t', more) });
   assert.deepEqual(correct({ contributors: [owner] }), ['Agents', 'builder,far'], 'before the first answer, my next words go to the agents that got the post');
   assert.deepEqual(correct({ contributors: [owner, bot('reviewer')] }), ['Agents', 'reviewer'], 'then the thread belongs to the ones that wrote');
@@ -288,6 +295,7 @@ test('a long first line is cut between words and never inside an emoji', () => {
   assert.equal(titleFrom('x'.repeat(80)), 'x'.repeat(80));
   assert.equal(titleFrom('word '.repeat(30)), 'word '.repeat(15).trim() + '…');
   assert.equal(titleFrom('x'.repeat(78) + '🚀🚀🚀'), 'x'.repeat(78) + '🚀…');
+  for (const sign of ['🇩🇪', '👨‍👩‍👧', '👍🏽']) assert.equal(titleFrom('x'.repeat(78) + sign.repeat(3)), 'x'.repeat(78) + sign + '…');
 });
 
 test('the receipt of a post to several agents counts them', () => {

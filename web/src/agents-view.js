@@ -2039,7 +2039,7 @@ function renderForumComposer(threadId, getOnPostForumReply) {
     },
     onError: showFailure,
     onRestoreError: showFailure,
-    onSaved: fit,
+    onSaved: () => { errEl.textContent = ''; fit(); },
   });
   row.append(input, submitBtn);
   form.append(row, errEl);
