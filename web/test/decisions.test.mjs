@@ -654,6 +654,28 @@ test('the text of the page before replaces no words that are on their way', asyn
   dropDrafts();
 });
 
+test('a reply that came leaves the box also when the reader wrote before the page knew its reader', async () => {
+  const same = await mailTab();
+  same.type('Go');
+  await same.send('answer lost');
+  same.leave();
+  same.type('Go');
+  same.signsIn();
+  same.hears();
+  assert.equal(same.text(), '');
+  const other = await mailTab();
+  other.type('Old text');
+  other.leave();
+  other.type('Hi');
+  const sent = other.send('answer lost');
+  other.signsIn();
+  await sent;
+  assert.equal(other.text(), 'Old text\n\nHi');
+  other.hears();
+  assert.equal(other.text(), 'Old text', 'the thread shows the words that went out');
+  dropDrafts();
+});
+
 test('the same words before the page knows its reader are two replies', async () => {
   const tab = await mailTab();
   tab.type('Continue');
@@ -705,7 +727,11 @@ test('an answer before the page knows its reader joins the answers of the page b
   holdDrafts('ana');
   saveDraft(form, { why: '', size: 1, more: 'After', ok: null });
   assert.equal(returnDrafts(() => true), true);
-  assert.deepEqual([draftFor(form).values, draftFor(form).feedback], [{ why: 'A long answer', size: 4, more: 'After', ok: null }, 'Old note']);
+  assert.deepEqual([draftFor(form).values, draftFor(form).feedback], [{ why: 'A long answer', size: 4, more: 'Before\n\nAfter', ok: null }, 'Old note']);
+  holdDrafts('ana');
+  saveDraft(form, { why: 'A long answer', size: 2, more: '', ok: null }, 'New note');
+  returnDrafts(() => true);
+  assert.deepEqual([draftFor(form).values, draftFor(form).feedback], [{ why: 'A long answer', size: 2, more: 'Before\n\nAfter', ok: null }, 'Old note\n\nNew note']);
   dropDrafts();
   saveDraft(form, { why: 'A long answer', size: 4, more: '', ok: null });
   holdDrafts('ana');

@@ -77,22 +77,25 @@ export function returnDrafts(isWriter) {
   for (const [id, text, tried] of waiting.texts) {
     const now = replies.get(id);
     if (!now) { replies.set(id, { state: { tag: 'Editing', text, ...(Array.isArray(tried?.known) && { tried }) } }); continue; }
-    if (now.sync) now.sync({ type: 'held', text });
-    else now.state = transitionReply(now.state, { type: 'held', text });
+    const event = { type: 'held', text, ...(Array.isArray(tried?.known) && { tried }) };
+    if (now.sync) now.sync(event);
+    else now.state = transitionReply(now.state, event);
   }
   return true;
 }
 
-/** The reader answered here before the page knew who it is. The questions without a new answer take the one of before. */
+/** The reader answered here before the page knew who it is. No text of before gets lost, and a new choice takes the place of the old one. */
 function joinedDraft(before, now) {
-  const isNew = (id, value) => {
+  const answer = (id, value) => {
     const field = JSON.parse(now.fields.get(id) ?? '{}');
-    if (before.fields.get(id) !== now.fields.get(id) || !Object.hasOwn(before.values, id)) return true;
+    const old = before.values[id];
+    if (before.fields.get(id) !== now.fields.get(id) || old === undefined) return value;
     const start = field.default ?? (kindOf(field) === 'scale' ? field.min ?? 1 : '');
-    return value != null && String(value) !== '' && String(value) !== String(start);
+    if (value == null || String(value) === '' || String(value) === String(start)) return old;
+    return kindOf(field) === 'text' ? joined(String(old ?? ''), value) : value;
   };
-  const values = Object.fromEntries(Object.entries(now.values).map(([id, value]) => [id, isNew(id, value) ? value : before.values[id]]));
-  return { ...now, values, feedback: now.feedback || before.feedback, boxOpen: now.boxOpen || before.boxOpen };
+  const values = Object.fromEntries(Object.entries(now.values).map(([id, value]) => [id, answer(id, value)]));
+  return { ...now, values, feedback: joined(before.feedback, now.feedback), boxOpen: now.boxOpen || before.boxOpen };
 }
 
 /** The clocks of the device and the hub can differ. */
@@ -207,9 +210,11 @@ export function transitionSubmission(mode, event) {
   return Object.hasOwn(transitions, event) ? transitions[event] : mode;
 }
 
-const joined = (...texts) => texts.filter(text => text.trim()).join('\n\n');
+/** Both texts, the older one first. The same words count one time. */
+const joined = (older, newer) => (older.trim() === newer.trim() ? [newer] : [older, newer]).filter(text => text.trim()).join('\n\n');
 /** The words that are on their way leave the box when an older text comes back to it. They still can fail. */
 const unsentText = state => (state.sentApart ? joined(state.text, state.tried.text) : state.text);
+const withoutEnd = (text, end) => (text.endsWith(end) ? text.slice(0, -end.length) : text);
 /** A box that the reader emptied is done with its reply: the same words later are a new one. */
 const editing = (text, tried) => ({ tag: 'Editing', text, ...(tried && text.trim() && { tried }) });
 
@@ -224,7 +229,7 @@ export function transitionReply(state, event) {
     case 'input':
       return sending ? { ...state, text: event.value, edited: true } : editing(event.value, state.tried);
     case 'held': // The text of the page before. The reader wrote here before the page knew who it is, so both texts stay.
-      if (state.text.trim() === event.text.trim()) return state;
+      if (state.text.trim() === event.text.trim()) return sending ? state : editing(state.text, state.tried ?? event.tried);
       if (!sending) return editing(joined(event.text, state.text), state.tried);
       return { ...state, text: state.edited ? joined(event.text, state.text) : event.text, edited: true, sentApart: state.sentApart || !state.edited };
     case 'submit':
@@ -237,7 +242,9 @@ export function transitionReply(state, event) {
       // A second try can get a refusal while the hub has the text of the first one.
       return { ...editing(unsentText(state), (state.again || noAnswer(event.error)) && state.tried), error: event.error };
     case 'came':
-      return sending ? state : { tag: 'Editing', text: again ? '' : state.text };
+      if (sending) return state;
+      // An older text can stand before the words that came.
+      return { tag: 'Editing', text: again ? '' : withoutEnd(state.text, '\n\n' + state.tried.text) };
     default:
       return state;
   }
