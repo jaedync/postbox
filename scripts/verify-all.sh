@@ -67,7 +67,9 @@ if [[ -z "${TMPDIR:-}" && -d /dev/shm && -w /dev/shm ]] &&
   # Keep this name short: a Unix socket path has a limit of about 100 bytes.
   VERIFY_TMP="$(mktemp -d /dev/shm/pbv-XXXX)"
   trap 'rm -rf "$VERIFY_TMP"' EXIT
-  export TMPDIR="$VERIFY_TMP"
+  # Some tests run a script from there, which a noexec mount refuses.
+  printf '#!/bin/sh\n' >"$VERIFY_TMP/run" && chmod +x "$VERIFY_TMP/run"
+  if "$VERIFY_TMP/run"; then export TMPDIR="$VERIFY_TMP"; fi
 fi
 
 step() {
