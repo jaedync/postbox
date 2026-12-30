@@ -514,9 +514,13 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
     return undefined;
   });
   const bodies = async () => ((messages) => (messages.messages ?? messages).filter((message) => message.via === 'human').map((message) => message.body))(await h.person('GET', '/api/threads/' + thread + '/messages'));
+  const sent = [];
+  page.on('request', (request) => { if (request.method() === 'POST' && request.url().endsWith('/messages')) sent.push(request.postDataJSON().body); });
   const leave = async (text) => {
     await box.fill(text);
+    await assertSoon(async () => (await page.locator('.forum-composer .forum-recipient').inputValue()) === mira.peer, 'the page knows who listens');
     await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).tap();
+    await assertSoon(() => sent.includes(text), 'the reply left the page');
     if (hold === 'answer') await assertSoon(async () => (await bodies()).includes(text), 'the hub has the reply');
     await page.goto(h.origin + '/channels');
     await page.locator('.tab-bar').waitFor();
@@ -531,6 +535,42 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
   await leave('And the one before');
   await assertSoon(async () => (await box.inputValue()) === 'And the one before', 'a reply that the hub does not have comes back');
   assert.deepEqual(await bodies(), ['Delete it']);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a text that comes back to Mail goes to the agent that listens, also when the list of agents is late', async (t) => {
+  const h = await hub(t);
+  const mira = await h.agent('mira');
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const box = page.locator('.forum-composer textarea');
+  await box.fill('Delete it');
+  await page.goto(h.origin + '/channels');
+  await page.locator('.tab-bar').waitFor();
+  const roster = Promise.withResolvers();
+  await page.route('**/api/peers', async (route) => { await roster.promise; await route.continue(); });
+  await page.goto(h.origin + '/#/thread/' + thread);
+  await assertSoon(async () => (await box.inputValue()) === 'Delete it', 'the text is back');
+  roster.resolve();
+  const recipient = page.locator('.forum-composer .forum-recipient');
+  await assertSoon(async () => (await recipient.inputValue()) === mira.peer, 'the reply goes to the agent that listens');
+  await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).tap();
+  await assertSoon(async () => {
+    const answer = await h.person('GET', '/api/threads/' + thread + '/messages');
+    return (answer.messages ?? answer).some((message) => message.body === 'Delete it');
+  }, 'the hub has the reply');
+
+  // A choice of the writer goes to the channels and back with the text.
+  await assertSoon(async () => (await box.inputValue()) === '', 'the box is empty again');
+  await box.fill('No hurry');
+  await recipient.selectOption('post');
+  await page.goto(h.origin + '/channels');
+  await page.locator('.tab-bar').waitFor();
+  await page.goto(h.origin + '/#/thread/' + thread);
+  await assertSoon(async () => (await box.inputValue()) === 'No hurry', 'the second text is back');
+  await assertSoon(async () => (await recipient.locator('option', { hasText: 'Notify mira' }).count()) === 1, 'the list of agents is there');
+  assert.equal(await recipient.inputValue(), 'post');
   assert.deepEqual(faults, []);
 });
 
@@ -702,6 +742,26 @@ test('iPhone 15: a page that the browser kept takes only the texts of now, and a
   await assertSoon(async () => (await reply.inputValue()) === 'Half a reply', 'the text is still there');
   await back('postbox.drafts.v1');
   await assertSoon(async () => (await reply.inputValue()) === '', 'the next page sent it');
+  // The next page has another text with another recipient. The one that this page chose for the text of before is old.
+  const recipient = page.locator('.forum-composer .forum-recipient');
+  await recipient.selectOption(mira.peer);
+  await reply.fill('For mira');
+  await page.evaluate((id) => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    const kept = JSON.parse(sessionStorage.getItem('postbox.drafts.v1'));
+    sessionStorage.removeItem('postbox.drafts.v1');
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    window.next = JSON.stringify({ ...kept, texts: [[id, 'No hurry', null, 'post']] });
+  }, thread);
+  await assertSoon(async () => (await reply.inputValue()) === '', 'the box is empty');
+  await recipient.selectOption(mira.peer);
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    sessionStorage.setItem('postbox.drafts.v1', window.next);
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await assertSoon(async () => (await reply.inputValue()) === 'No hurry', 'the text of the next page is here');
+  assert.equal(await recipient.inputValue(), 'post');
   await reply.fill('One more');
   await assertSoon(async () => !(await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).isDisabled()), 'the new box works');
 

@@ -30,16 +30,19 @@ function withoutConsent(draft) {
 /** No answer came, or a server on the way was in trouble. The hub can still have the text. */
 export const noAnswer = error => error?.status === undefined || error.status >= 500;
 
-/** The form answers and replies of `owner`, or else the ones that wait already. A reply without an answer has its first try. */
-function waitingFor(owner) {
-  const texts = [...replies].map(([id, { state }]) => [id, unsentText(state), state.tried ?? null]).filter(([, text]) => text.trim());
+/**
+ * The form answers and replies of `owner`, or else the ones that wait already. A reply without an answer has its first try.
+ * Mail gives the recipient of each reply. The channels have none, so there a reply keeps the one that it came with.
+ */
+function waitingFor(owner, recipientOf) {
+  const texts = [...replies].map(([id, { state, recipient }]) => [id, unsentText(state), state.tried ?? null, (recipientOf ? recipientOf(id) : recipient) ?? null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
 
 /** A session ended. The form answers and replies wait out of reach until `owner` signs in again, who then gives a consent again. */
-export function holdDrafts(owner) {
-  const waiting = waitingFor(owner);
+export function holdDrafts(owner, recipientOf) {
+  const waiting = waitingFor(owner, recipientOf);
   dropDrafts();
   held = waiting;
 }
@@ -53,8 +56,8 @@ export function forgetStash(storage) {
 }
 
 /** Mail and the channels are two pages. The page that the reader leaves gives the texts to the next page of this tab. */
-export function stashDrafts(owner, storage) {
-  const waiting = waitingFor(owner);
+export function stashDrafts(owner, storage, recipientOf) {
+  const waiting = waitingFor(owner, recipientOf);
   if (!waiting) return storage.removeItem(STASH_KEY);
   const forms = [...waiting.drafts].map(([id, draft]) => [id, { ...draft, fields: [...draft.fields] }]);
   return storage.setItem(STASH_KEY, JSON.stringify({ owner: waiting.owner, forms, texts: waiting.texts }));
@@ -67,16 +70,18 @@ export function unstashDrafts(storage) {
   if (forms) held = { owner, drafts: new Map(forms.map(([id, draft]) => [id, { ...draft, fields: new Map(draft.fields) }])), texts };
 }
 
-/** Someone signed in. Returns true when that is the writer, and the form answers and replies are back. */
-export function returnDrafts(isWriter) {
+/** Someone signed in. Returns true when that is the writer, and the form answers and replies are back. `onRecipient` gets the recipient of each reply that had one. */
+export function returnDrafts(isWriter, onRecipient) {
   if (!held) return false;
   const waiting = held;
   held = null;
   if (!isWriter(waiting.owner)) return false;
   for (const [id, draft] of waiting.drafts) drafts.set(id, drafts.has(id) ? joinedDraft(draft, drafts.get(id)) : draft);
-  for (const [id, text, tried] of waiting.texts) {
+  for (const [id, text, tried, recipient] of waiting.texts) {
+    if (recipient) onRecipient?.(id, recipient);
     const now = replies.get(id);
-    if (!now) { replies.set(id, { state: { tag: 'Editing', text, ...(Array.isArray(tried?.known) && { tried }) } }); continue; }
+    if (!now) { replies.set(id, { recipient, state: { tag: 'Editing', text, ...(Array.isArray(tried?.known) && { tried }) } }); continue; }
+    now.recipient ??= recipient;
     const event = { type: 'held', text, ...(Array.isArray(tried?.known) && { tried }) };
     if (now.sync) now.sync(event);
     else now.state = transitionReply(now.state, event);
@@ -101,8 +106,8 @@ function joinedDraft(before, now) {
 /** The clocks of the device and the hub can differ. */
 const CLOCK_SLACK_MS = 120_000;
 
-/** The topics that the page showed last, and the handle of its reader. */
-let page = { threads: [], me: undefined };
+/** The topics that the page showed last, the handle of its reader, and who hears that a reply without an answer came. */
+let page = { threads: [], me: undefined, onCame: undefined };
 
 const topicOf = id => page.threads.find(thread => thread.id === id);
 const sameWords = (messages, text) => (messages ?? []).filter(message => message.body.trim() === text);
@@ -129,13 +134,14 @@ function settle() {
     else draft.state = transitionReply(draft.state, { type: 'came' });
     if (draft.state.text) continue;
     replies.delete(id);
+    page.onCame?.(id);
     draft.onSaved?.();
   }
 }
 
 /** The page shows these topics to this reader now. */
-export function settleReplies(threads, me) {
-  page = { threads, me };
+export function settleReplies(threads, me, onCame) {
+  page = { threads, me, onCame };
   settle();
 }
 
@@ -260,7 +266,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     button.disabled = state.tag === 'Sending' || !state.text.trim();
     if (!threadId) return;
     if (state.text.trim() || state.tag === 'Sending') session.set(threadId, draft);
-    else session.delete(threadId);
+    else { session.delete(threadId); delete draft.recipient; }
   };
   const editor = { sync, onError, onSaved };
   const submit = async event => {
