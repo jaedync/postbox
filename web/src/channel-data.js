@@ -58,7 +58,10 @@ export async function sendText(api, draft, { id, text, known = [], deliver }) {
     await deliver(id);
   } catch (error) {
     if (!noAnswer(error)) draft.open = null;
-    if (draft.open === null || !await came().catch(() => false)) throw error; // Without this answer too, the next try asks again.
+    let sent = false;
+    // Without an answer here too, the next try asks again.
+    try { sent = draft.open !== null && await came(); } catch (lookup) { console.warn('The thread did not say if the text came:', lookup?.status ?? lookup?.name); }
+    if (!sent) throw error;
   }
   draft.open = null;
 }

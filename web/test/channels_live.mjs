@@ -313,11 +313,13 @@ test('iPad Pro 11: an address of an older file shows that file, and Back goes to
   const second = await builder.ask('Second question', 'infra', undefined, first.id);
   assert.equal(second.id, first.id);
   const { page, faults } = await open(t, h, 'iPad Pro 11');
-  await page.route('**/api/artifacts?*', async (route) => { await new Promise((resolve) => setTimeout(resolve, 600)); await route.continue(); });
+  const files = Promise.withResolvers();
+  await page.route('**/api/artifacts?*', async (route) => { await files.promise; await route.continue(); });
   await page.goto(h.origin + `/channels#/c/infra/t/${first.id}/file/${first.artifact}`);
   const pane = page.locator('.pane');
   await pane.getByText('Loading').waitFor();
   assert.equal(await pane.getByText('Second question').count(), 0);
+  files.resolve();
   await pane.getByRole('heading', { name: 'First question' }).waitFor();
   assert.equal(await pane.getByText('Second question').count(), 0);
   await pane.getByRole('button', { name: 'Full screen' }).tap();
@@ -383,7 +385,8 @@ test('iPhone 15: a post or a version that did not load stays new', async (t) => 
   const report = await builder.run('POST', '/api/artifacts', { title: 'The report', kind: 'markdown', create_thread: true, body: 'First version' });
   const [file, thread] = [report.id ?? report.artifact.id, report.thread_id ?? report.artifact.thread_id];
   await builder.run('PUT', `/api/threads/${thread}/channel`, { channel: 'infra' });
-  await new Promise((resolve) => setTimeout(resolve, 1100)); // Times are whole seconds, and only a post after the start of its channel is new.
+  const start = Math.floor(Date.now() / 1000);
+  await assertSoon(() => Math.floor(Date.now() / 1000) > start, 'times are whole seconds, and only a post after the start of its channel is new');
   const words = await builder.post('Read me', 'The words of the post', 'site');
   const { page } = await open(t, h, 'iPhone 15');
   const seen = async () => (await h.person('GET', '/api/channels')).views.find((view) => view.channel === 'site')?.seen_at ?? 0;
@@ -537,10 +540,11 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'Shall I go on?', 'atlas');
   const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
-  let fault = null; // 'request' stops it before the hub, 'answer' lets the hub take it and stops the answer later.
+  let fault = null; // 'request' stops it before the hub, 'answer' lets the hub take it and stops the answer when the test says so.
+  const answer = Promise.withResolvers();
   await page.route('**/api/threads/*/messages', async (route) => {
     if (route.request().method() !== 'POST' || !fault) return route.continue();
-    if (fault === 'answer') { await route.fetch(); await new Promise((resolve) => setTimeout(resolve, 2500)); }
+    if (fault === 'answer') { await route.fetch(); await answer.promise; }
     return route.abort('connectionreset');
   });
   const box = page.locator('.forum-composer textarea');
@@ -558,8 +562,8 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   assert.equal(await box.inputValue(), 'Continue', 'the same words a second time are a new reply');
 
   // Mail opens again. The box shows before the posts of the thread and before the name of the reader.
-  let late = true;
-  const slow = async (route) => { if (late) await new Promise((resolve) => setTimeout(resolve, 2500)); await route.continue(); };
+  const loaded = Promise.withResolvers();
+  const slow = async (route) => { await loaded.promise; await route.continue(); };
   await page.route('**/api/threads/*/timeline', slow);
   await page.route('**/api/me', slow);
   await box.fill('');
@@ -567,15 +571,16 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   await assertSoon(async () => (await page.locator('.forum-composer select').inputValue()) === mira.peer, 'Mail knows who listens');
   assert.equal(await mine.count(), 0, 'the posts are not here yet');
   await send('request');
+  loaded.resolve();
   await assertSoon(async () => (await mine.count()) === 1, 'the posts are here');
   await page.waitForTimeout(500);
   assert.equal(await box.inputValue(), 'Continue', 'a post that loads late is not the new reply');
   await page.locator('#notice-bar.is-error').getByRole('button', { name: 'Dismiss' }).tap();
-  late = false;
 
   await send('answer');
   await assertSoon(async () => (await mine.count()) === 2, 'the thread shows it before its request ends');
   assert.equal(await box.inputValue(), 'Continue', 'the request is still open');
+  answer.resolve();
   await assertSoon(async () => (await box.inputValue()) === '', 'the box is empty when the request fails');
   await send('request');
   await page.locator('#notice-bar.is-error').waitFor();
@@ -749,7 +754,8 @@ test('iPhone 15: a slow post goes out one time, also when the reader leaves its 
   await h.agent('builder');
   for (const name of ['infra', 'site']) await h.person('POST', '/api/channels', { name, purpose: '' });
   const { page, faults } = await open(t, h, 'iPhone 15');
-  await page.route('**/api/threads/*/messages', async (route) => { if (route.request().method() === 'POST') await new Promise((resolve) => setTimeout(resolve, 1500)); await route.continue(); });
+  const slow = Promise.withResolvers();
+  await page.route('**/api/threads/*/messages', async (route) => { if (route.request().method() === 'POST') await slow.promise; await route.continue(); });
   const go = (name) => page.evaluate((to) => { location.hash = '#/c/' + to; }, name);
   await go('infra');
   const box = page.locator('#dock .composer-input');
@@ -761,6 +767,7 @@ test('iPhone 15: a slow post goes out one time, also when the reader leaves its 
   await go('infra');
   await page.getByRole('heading', { name: '#infra' }).first().waitFor();
   assert.equal(await page.locator('#dock .composer-send').isDisabled(), true, 'the post is still on its way');
+  slow.resolve();
   await page.locator('.post').getByText('Slow post').waitFor();
   assert.equal(await box.inputValue(), '');
   const threads = await h.person('GET', '/api/threads');
