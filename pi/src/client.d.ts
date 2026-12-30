@@ -78,6 +78,15 @@ export interface StoredMessage {
   readonly created_at: number;
 }
 
+/** The answer to a post. An agent that names others in `wake` gets both lists. */
+export interface PostedMessage extends StoredMessage {
+  readonly notified?: readonly { readonly notify_peer: string; readonly delivery_id: string }[];
+  readonly not_woken?: readonly {
+    readonly name: string;
+    readonly reason: "unknown" | "ambiguous" | "away" | "yourself" | "limit";
+  }[];
+}
+
 export type ArtifactKind =
   | "markdown"
   | "html"
@@ -423,7 +432,7 @@ export declare class PostboxClient extends EventEmitter {
   claimThread(threadId: string): Promise<TransitionOutcome>;
   pickupNotifications(threadId: string, deliveryIds: readonly string[], batchId: string, recoverFor?: string): Promise<{ readonly accepted: readonly string[] }>;
   ackDelivery(threadId: string, stage: "picked_up" | "delivered", artifactId?: string | null, serverRev?: number): Promise<unknown>;
-  postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string }): Promise<StoredMessage>;
+  postMessage(threadId: string, message: { kind: string; body: string; notify_peer?: string; wake?: string[] }): Promise<PostedMessage>;
   publishArtifact(input: PublishArtifactOptions): Promise<PublishArtifactResult>;
   /** Publish files or folders from disk with their original bytes. */
   publishPaths(input: {

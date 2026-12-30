@@ -107,6 +107,37 @@ test("a report that fails goes to the error handler, and the next one goes out",
   assert.deepEqual([errors, client.calls.length], [[503], 2]);
 });
 
+test("a post wakes the agents that it names, and the agent reads who has it and who does not", async () => {
+  const sent = [];
+  let answer = {};
+  const client = Object.assign(fakeClient(), {
+    baseUrl: "http://hub", createThread: async () => ({ id: "t1", slug: "s" }),
+    postMessage: async (_thread, message) => { sent.push(message.wake); return { id: "m1", ...answer }; },
+  });
+  const post = new Map(createPostboxTools(client, {}).map((tool) => [tool.name, tool])).get("postbox_post");
+  const run = async (params) => (await post.execute("c", params, undefined, undefined, { cwd: "/kiln" })).content[0].text;
+  const reply = { thread_id: "t1", body: "Please review" };
+
+  assert.equal(await run(reply), "Posted message m1 to thread t1.");
+  assert.equal(await run({ ...reply, wake: [] }), "Posted message m1 to thread t1.");
+  answer = {
+    notified: [{ notify_peer: "otto@desk", delivery_id: "d1" }],
+    not_woken: [{ name: "mira", reason: "away" }, { name: "max", reason: "limit" }, { name: "new", reason: "a later reason" }],
+  };
+  const mixed = await run({ ...reply, wake: [" otto ", "mira", "max", "new"] });
+  assert.match(mixed, / Woke otto\. Not woken: mira \(does not listen now\), max \(this thread has used .* owner starts them again\), new \(a later reason\)\.$/);
+  answer = { notified: answer.notified };
+  assert.match(await run({ slug: "s", title: "T", body: "Please review", wake: ["otto"] }), /^Created thread t1 \(s\).* Woke otto\.$/);
+  answer = {};
+  assert.match(await run({ ...reply, wake: ["otto"] }), /Nobody was woken: this Postbox server is too old/);
+  assert.deepEqual(sent, [undefined, undefined, ["otto", "mira", "max", "new"], ["otto"], ["otto"]]);
+
+  for (const wake of ["otto", [""], [7], Array(65).fill("otto")]) {
+    assert.throws(() => validateToolParams("postbox_post", { ...reply, wake }), /wake/);
+  }
+  assert.throws(() => validateToolParams("postbox_post", { slug: "s", title: "T", wake: ["otto"] }), /body/);
+});
+
 test("the tools put a new thread or file in the channel that the agent names, or in the one of its project", async () => {
   const client = Object.assign(fakeClient(), {
     baseUrl: "http://hub", createThread: async () => ({ id: "t1", slug: "s" }), postMessage: async () => ({ id: "m1" }),

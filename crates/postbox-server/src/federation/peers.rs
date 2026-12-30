@@ -16,8 +16,8 @@ use super::auth::CachedAuth;
 use super::history::{self, Observation};
 use super::state::MAX_TOTAL_PEERS;
 use super::types::{
-    transition_peer_status, FederatedPeerRecord, PeerEvent, PeerStatus, PeerTransport, PeerView,
-    RelayMessage, ResolvedPeer,
+    transition_peer_status, FederatedPeerRecord, ForumOptIn, ForumSender, PeerEvent, PeerStatus,
+    PeerTransport, PeerView, RelayMessage, ResolvedPeer,
 };
 use super::validation::{
     extract_peer_harness, extract_peer_model, lock_inner, parse_peer_identity,
@@ -43,6 +43,7 @@ fn is_numbered_variant_for_peer(handle: &str, base: &str) -> bool {
 pub(crate) fn require_forum_listener(
     state: &AppState,
     address: &str,
+    sender: ForumSender,
     now: u64,
 ) -> Result<String, (StatusCode, String)> {
     let (wire, _, _) = parse_peer_identity(Some(address), None, None)?;
@@ -53,25 +54,53 @@ pub(crate) fn require_forum_listener(
         ));
     }
     let mut inner = lock_inner(state)?;
-    let (went_offline, listening_owner) = if let Some(rec) = inner.peers.get_mut(address) {
-        let off = rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
-        let owner = rec
-            .forum_listening()
-            .then(|| rec.owner_principal_id.clone());
-        (off, owner)
-    } else {
-        (false, None)
-    };
+    let went_offline = inner
+        .peers
+        .get_mut(address)
+        .is_some_and(|rec| rec.tick(now, PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS));
     if went_offline {
         inner.offline_epoch = inner.offline_epoch.wrapping_add(1);
     }
-    if let Some(owner) = listening_owner {
-        return Ok(owner);
+    if let Some(rec) = inner.peers.get(address)
+        && inner.listens_to(rec, sender, now)
+    {
+        return Ok(rec.owner_principal_id.clone());
     }
     Err((
         StatusCode::CONFLICT,
         "peer is not listening for forum replies".into(),
     ))
+}
+
+/// The agent that a name in a post means.
+pub(crate) enum NamedPeer {
+    Found(String),
+    Ambiguous,
+    Unknown,
+}
+
+/// Find an agent by its address, its short name or its handle, with or without `@` before it.
+pub(crate) fn find_named_peer(
+    state: &AppState,
+    name: &str,
+) -> Result<NamedPeer, (StatusCode, String)> {
+    let name = name.trim().trim_start_matches('@');
+    let inner = lock_inner(state)?;
+    Ok(match inner.resolve_peer(name) {
+        ResolvedPeer::Local(address) | ResolvedPeer::Remote { address, .. } => {
+            NamedPeer::Found(address.canonical())
+        }
+        ResolvedPeer::Ambiguous(_) => NamedPeer::Ambiguous,
+        ResolvedPeer::Unknown(_) => {
+            let mut named =
+                inner.peers.values().filter(|peer| peer.handle.eq_ignore_ascii_case(name));
+            match (named.next(), named.next()) {
+                (Some(peer), None) => NamedPeer::Found(peer.address.clone()),
+                (Some(_), Some(_)) => NamedPeer::Ambiguous,
+                (None, _) => NamedPeer::Unknown,
+            }
+        }
+    })
 }
 
 pub(super) fn prune_expired_offline_peers(
@@ -186,6 +215,8 @@ struct PeerLivenessBody {
     forum_listening: bool,
     #[serde(default)]
     forum_receipts: bool,
+    #[serde(default)]
+    agent_wakes: bool,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +239,8 @@ pub(super) struct PeerRegisterBody {
     forum_listening: bool,
     #[serde(default)]
     forum_receipts: bool,
+    #[serde(default)]
+    agent_wakes: bool,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -408,8 +441,9 @@ pub(super) async fn register_peer(
             return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
         }
     };
-    // Older clients can wake on a reply but cannot confirm pickup.
-    let forum_opt_in = !is_human && body.forum_listening && body.forum_receipts;
+    let forum_opt_in = ForumOptIn::from_flags(
+        !is_human && body.forum_listening, body.forum_receipts, body.agent_wakes,
+    );
     let (address, name, machine) = parse_peer_identity(
         body.peer.as_deref(),
         body.name.as_deref(),
@@ -592,7 +626,7 @@ pub(super) async fn register_peer(
             if incoming_model.is_some()
                 || incoming_harness.is_some()
                 || incoming_label.is_some()
-                || forum_opt_in
+                || forum_opt_in != ForumOptIn::Nobody
             {
                 metadata_changed = true;
             }
@@ -637,7 +671,7 @@ pub(super) async fn register_peer(
             last_preferred_name: preferred_name.clone(),
             last_db_touch_at: now,
         };
-        let view = rec.view(existing_last_activity);
+        let view = inner.peer_view(&rec, existing_last_activity, now);
         inner.peers.insert(address.clone(), rec);
         // Evict stale Offline ghosts owned by the same token whose reclaimed handle now belongs to this live peer.
         let duplicate_offline_addrs: Vec<String> = inner
@@ -711,7 +745,7 @@ pub(super) async fn list_peers(
             if !rec.owner_principal_id.is_empty() {
                 owners_by_addr.insert(rec.address.clone(), rec.owner_principal_id.clone());
             }
-            views_by_addr.insert(rec.address.clone(), rec.view(None));
+            views_by_addr.insert(rec.address.clone(), inner.peer_view(rec, None, now));
         }
         let expired_any = !expired_fed.is_empty();
         let active = if expired_any {
@@ -892,7 +926,9 @@ pub(super) async fn heartbeat_peer(
         Principal::Public => return Err((StatusCode::UNAUTHORIZED, "bearer token required".into())),
     };
     let now = now_secs();
-    let forum_opt_in = !is_human && parsed.forum_listening && parsed.forum_receipts;
+    let forum_opt_in = ForumOptIn::from_flags(
+        !is_human && parsed.forum_listening, parsed.forum_receipts, parsed.agent_wakes,
+    );
     let preferred_name = crate::extract_preferred_name(&headers, parsed.display_name.as_deref());
     let incoming_label = preferred_name.as_deref().and_then(postbox_store::sanitize_agent_label);
     let incoming_model = extract_peer_model(&headers, parsed.model.as_deref());
@@ -1376,7 +1412,7 @@ pub(super) async fn heartbeat_peer(
             if incoming_model.is_some()
                 || incoming_harness.is_some()
                 || incoming_label.is_some()
-                || forum_opt_in
+                || forum_opt_in != ForumOptIn::Nobody
             {
                 metadata_changed = true;
             }
@@ -1434,7 +1470,7 @@ pub(super) async fn heartbeat_peer(
 
     let mut resp_obj = serde_json::json!({
         "status": "online",
-        "forum_listening": forum_opt_in,
+        "forum_listening": forum_opt_in != ForumOptIn::Nobody,
         "peer": resolved,
         "handle": response_handle,
         "last_seen_at": now,
@@ -1630,8 +1666,8 @@ pub(super) async fn disconnect_peer(
                         }
                         rec.status = transition_peer_status(rec.status, PeerEvent::Disconnect, now);
                         rec.rpc_idle = false;
-                        listener_removed |= rec.forum_opt_in;
-                        rec.forum_opt_in = false;
+                        listener_removed |= rec.forum_opt_in != ForumOptIn::Nobody;
+                        rec.forum_opt_in = ForumOptIn::Nobody;
                         updated_addrs.push(rec.address.clone());
                         updated = true;
                     }
@@ -1670,7 +1706,7 @@ pub(super) async fn disconnect_peer(
                                 owner_principal_id: insert_owner_for_new,
                                 status: PeerStatus::Offline,
                                 rpc_idle: false,
-                                forum_opt_in: false,
+                                forum_opt_in: ForumOptIn::Nobody,
                                 transport: PeerTransport::LocalUnix,
                                 endpoint: None,
                                 bearer_token: None,

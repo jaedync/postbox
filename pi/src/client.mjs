@@ -24,6 +24,8 @@ import {
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:7740";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+/** This client confirms each pickup, and it takes the posts of people and of agents. */
+const FORUM_LISTENER = Object.freeze({ forum_listening: true, forum_receipts: true, agent_wakes: true });
 const KEEP_ALIVE_TIMEOUT_MS = 45_000;
 const MAX_IDLE_UNIX_SOCKETS = 4;
 const VALID_CLIENT_TRANSPORTS = new Set(["auto", "unix", "http"]);
@@ -925,7 +927,7 @@ export function matchesSubscriptionTarget(target, ev) {
     // A reissue changes the destination of a comment. It is not another reply.
     if (ev.rerouted !== undefined && typeof ev.rerouted !== "boolean") return false;
     if (ev.rerouted && (target.kind !== "peer" || ev.delivery_id === undefined)) return false;
-    if (ev.delivery_id !== undefined && (!isDeliveryId(ev.delivery_id) || ev.via !== "human" ||
+    if (ev.delivery_id !== undefined && (!isDeliveryId(ev.delivery_id) || !["human", "agent"].includes(ev.via) ||
         !isWirePeer(ev.notify_peer) || !Number.isSafeInteger(ev.seq) || ev.seq <= 0 ||
         !nonEmptyTrimmed(ev.thread_id) || !nonEmptyTrimmed(ev.body))) return false;
   }
@@ -948,7 +950,9 @@ export function matchesSubscriptionTarget(target, ev) {
       return (ev.kind === "ask_replied" || ev.kind === "ask_failed") && ev.ask_id === target.ask_id;
     case "peer":
       if (ev.kind === "thread_reply") {
-        return target.forum_listening === true && ev.via === "human" &&
+        // Only the hub makes a delivery, so the wake of an agent needs one.
+        return target.forum_listening === true &&
+          (ev.via === "human" || (ev.via === "agent" && ev.delivery_id !== undefined)) &&
           isWirePeer(ev.notify_peer) && ev.notify_peer === target.peer &&
           Number.isSafeInteger(ev.seq) && ev.seq > 0 && !!nonEmptyTrimmed(ev.thread_id) && !!nonEmptyTrimmed(ev.body);
       }
@@ -1907,7 +1911,7 @@ export class PostboxClient extends EventEmitter {
       if (resolvedHarness) {
         body.harness = resolvedHarness;
       }
-      if (forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
+      if (forum_listening === true) Object.assign(body, FORUM_LISTENER);
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (this.transport === "auto" && this.usesHttpTransport()) this.#resolvedTransport = "http";
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
@@ -2036,7 +2040,7 @@ export class PostboxClient extends EventEmitter {
     if (resolvedHarness) {
       body.harness = resolvedHarness;
     }
-    if (params.forum_listening === true) Object.assign(body, { forum_listening: true, forum_receipts: true });
+    if (params.forum_listening === true) Object.assign(body, FORUM_LISTENER);
     return this.httpJson("POST", "/api/peers/heartbeat", body);
   }
 
@@ -2334,14 +2338,15 @@ export class PostboxClient extends EventEmitter {
 
   /**
    * @param {string} threadId
-   * @param {{ kind: string, body: string, notify_peer?: string }} message
+   * @param {{ kind: string, body: string, notify_peer?: string, wake?: string[] }} message `wake` names the agents
+   * that the post of an agent wakes. The answer lists them in `notified`, and the others in `not_woken`.
    */
-  async postMessage(threadId, { kind, body, notify_peer }) {
+  async postMessage(threadId, { kind, body, notify_peer, wake }) {
     if (notify_peer !== undefined && !isWirePeer(notify_peer)) {
       throw new Error("notify_peer requires a full name@machine address");
     }
     return this.httpJson("POST", `/api/threads/${encodeURIComponent(threadId)}/messages`, {
-      kind, body, ...(notify_peer !== undefined && { notify_peer }),
+      kind, body, ...(notify_peer !== undefined && { notify_peer }), ...(wake !== undefined && { wake }),
     });
   }
 

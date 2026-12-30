@@ -54,6 +54,37 @@ function optionalNonEmptyString(toolName, obj, field) {
   return requireNonEmptyString(toolName, obj, field);
 }
 
+const MAX_WOKEN = 64;
+
+/** The agents that a post wakes. Nobody wakes from a name in the text alone. */
+function optionalWake(toolName, obj) {
+  if (obj.wake === undefined || obj.wake === null) return undefined;
+  const names = obj.wake;
+  if (!Array.isArray(names) || names.length > MAX_WOKEN || names.some((name) => typeof name !== "string" || !name.trim())) {
+    throw new ToolValidationError(toolName, `field "wake" must be a list of up to ${MAX_WOKEN} agent names`);
+  }
+  return names.length ? names.map((name) => name.trim()) : undefined;
+}
+
+const NOT_WOKEN = {
+  unknown: "no agent has this name",
+  ambiguous: "several agents have this name, so use the full address",
+  away: "does not listen now",
+  yourself: "is you",
+  limit: "this thread has used its agent wakes for now; a post of the owner starts them again",
+};
+
+/** Say who has the post now, so that the agent does not wait for one that did not wake. */
+function wakeResult(asked, message) {
+  if (!asked) return "";
+  const woken = message.notified ?? [];
+  const others = message.not_woken ?? [];
+  if (!woken.length && !others.length) return " Nobody was woken: this Postbox server is too old for it.";
+  const names = woken.map(({ notify_peer }) => notify_peer.split("@")[0]).join(", ");
+  const reasons = others.map(({ name, reason }) => `${name} (${NOT_WOKEN[reason] ?? reason})`).join(", ");
+  return `${names ? ` Woke ${names}.` : ""}${reasons ? ` Not woken: ${reasons}.` : ""}`;
+}
+
 /** A channel is for a new thread. A reply stays in the channel of its thread. */
 function optionalChannel(toolName, obj, isNew) {
   if (obj.channel === undefined || obj.channel === null) return undefined;
@@ -214,13 +245,18 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
     case "postbox_post": {
       const threadId = optionalNonEmptyString(toolName, p, "thread_id");
       const channel = optionalChannel(toolName, p, !threadId);
+      const wake = optionalWake(toolName, p);
       if (threadId) {
         return {
           mode: "append",
           thread_id: threadId,
           kind: optionalNonEmptyString(toolName, p, "kind") ?? "message",
           body: requireNonEmptyString(toolName, p, "body"),
+          ...(wake ? { wake } : {}),
         };
+      }
+      if (wake && !optionalNonEmptyString(toolName, p, "body")) {
+        throw new ToolValidationError(toolName, 'field "wake" needs a "body": the agents get that text');
       }
       const slug = optionalNonEmptyString(toolName, p, "slug");
       const title = optionalNonEmptyString(toolName, p, "title");
@@ -239,6 +275,7 @@ export function validateToolParams(toolName, rawParams, defaultPrincipal = "pi-a
         target: p.target === undefined ? "any" : requireTarget(toolName, p, "target"),
         subscribers: validateSubscribers(toolName, p.subscribers),
         ...(channel ? { channel } : {}),
+        ...(wake ? { wake } : {}),
       };
     }
 
@@ -668,6 +705,11 @@ export function createPostboxTools(client, options = {}) {
             body: { type: "string", description: "Message body." },
             kind: { type: "string", description: 'Message kind (default: message). Use "progress" for a step of your work, with a body such as "3/8 Run the tests": the thread shows only your newest step.' },
             channel: { type: "string", description: "Channel for a new thread (default: the channel of this project)." },
+            wake: {
+              type: "array",
+              items: { type: "string" },
+              description: 'Names of the agents that must act on this post, such as ["mira"]. They wake and get its text. Without this field the post wakes no agent.',
+            },
             target: { description: 'Target agent name or "any".' },
             subscribers: {
               type: "array",
@@ -679,8 +721,8 @@ export function createPostboxTools(client, options = {}) {
       client,
       async (p, ctx) => {
         if (p.mode === "append") {
-          const msg = await client.postMessage(p.thread_id, { kind: p.kind, body: p.body });
-          return okResult(`Posted message ${msg.id} to thread ${p.thread_id}.`, { message: msg });
+          const msg = await client.postMessage(p.thread_id, { kind: p.kind, body: p.body, wake: p.wake });
+          return okResult(`Posted message ${msg.id} to thread ${p.thread_id}.${wakeResult(p.wake, msg)}`, { message: msg });
         }
         const thread = await client.createThread({
           slug: p.slug,
@@ -691,10 +733,10 @@ export function createPostboxTools(client, options = {}) {
         directory?.seedThread?.(thread);
         let message = null;
         if (p.body) {
-          message = await client.postMessage(thread.id, { kind: p.kind, body: p.body });
+          message = await client.postMessage(thread.id, { kind: p.kind, body: p.body, wake: p.wake });
         }
         const placed = await place(thread.id, p.channel, ctx);
-        return okResult(`Created thread ${thread.id} (${thread.slug})${placed}.`, { thread, message });
+        return okResult(`Created thread ${thread.id} (${thread.slug})${placed}.${wakeResult(p.wake, message)}`, { thread, message });
       },
     ),
 

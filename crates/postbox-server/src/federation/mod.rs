@@ -12,6 +12,7 @@ mod forward;
 pub(crate) mod history;
 mod http_client;
 mod peers;
+mod post_watches;
 mod relay;
 mod state;
 mod types;
@@ -35,11 +36,14 @@ pub use http_client::{
     http_request, http_request_pinned, http_request_with_headers, HttpClientError, HttpResponse,
     MAX_HTTP_RESPONSE_BYTES,
 };
-pub(crate) use peers::{drain_peer_inbox, require_forum_listener, InboxCaller};
+pub(crate) use peers::{
+    drain_peer_inbox, find_named_peer, require_forum_listener, InboxCaller, NamedPeer,
+};
 pub use peers::{
     resolve_peer_last_activity, PEER_OFFLINE_AFTER_SECS, PEER_PRUNE_AFTER_SECS,
     PEER_STALE_AFTER_SECS,
 };
+pub(crate) use post_watches::PostWatch;
 pub(crate) use relay::{
     enforce_ask_target, execute_peer_ask, execute_peer_reply, execute_peer_send, PeerAskInput,
     PeerAskOutcome, PeerReplyInput, PeerSendInput,
@@ -49,6 +53,7 @@ pub use state::{
     extract_raw_auth_token, extract_session_cookie, FederationState, MAX_INBOX_MESSAGES_PER_PEER,
     REMOTE_REPLY_TTL_SECS, SESSION_COOKIE_NAME,
 };
+pub(crate) use types::ForumSender;
 pub use types::{
     transition_device_auth, transition_peer_status, transition_remote_reply, transition_token,
     AuthContext, DeviceAuthCommand, DeviceAuthError, DeviceAuthState, ForwardEnvelope, PeerAddress,

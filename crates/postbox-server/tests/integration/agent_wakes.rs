@@ -1,0 +1,236 @@
+//! An agent wakes other agents by name with a post. The post is always saved, and the answer says who was not woken.
+use serde_json::{Value, json};
+
+use super::forum_notifications::{FIRST, Hub, SECOND};
+
+const MIRA: &str = "mira@one";
+
+async fn hub() -> Hub {
+    let hub = Hub::memory().await;
+    let me = json!({"peer":MIRA,"display_name":"Mira"});
+    hub.call(&hub.agent, None, "/api/peers/register", Some(me), 200).await;
+    for peer in [FIRST, SECOND] {
+        listen(&hub, "/api/peers/heartbeat", json!({"peer":peer})).await;
+    }
+    hub
+}
+
+/// Register or refresh an agent that takes the posts of agents.
+async fn listen(hub: &Hub, path: &str, mut me: Value) -> Value {
+    for flag in ["forum_listening", "forum_receipts", "agent_wakes"] {
+        me[flag] = json!(true);
+    }
+    hub.call(&hub.agent, None, path, Some(me), 200).await
+}
+
+async fn send(hub: &Hub, token: &str, peer: Option<&str>, body: Value, status: u16) -> Value {
+    let path = format!("/api/threads/{}/messages", hub.thread);
+    hub.call(token, peer, &path, Some(body), status).await
+}
+
+async fn wake(hub: &Hub, names: Value) -> Value {
+    let body = json!({"kind":"message","body":"Please review.","wake":names});
+    send(hub, &hub.agent, Some(MIRA), body, 201).await
+}
+
+fn woken(posted: &Value) -> Vec<&str> {
+    let list = posted["notified"].as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter().map(|n| n["notify_peer"].as_str().unwrap()).collect()
+}
+
+fn reasons(posted: &Value) -> Value {
+    let list = posted["not_woken"].as_array().cloned().unwrap_or_default();
+    list.iter().map(|n| json!([n["name"], n["reason"]])).collect()
+}
+
+async fn count(hub: &Hub) -> usize {
+    let path = format!("/api/threads/{}/messages", hub.thread);
+    let list = hub.call(&hub.human, None, &path, None, 200).await;
+    list.as_array().or(list["messages"].as_array()).unwrap().len()
+}
+
+#[tokio::test]
+async fn an_agent_wakes_another_agent_with_a_post() {
+    let hub = hub().await;
+    let posted = wake(&hub, json!([FIRST])).await;
+    assert_eq!(woken(&posted), [FIRST]);
+    assert_eq!(posted["via"], "agent");
+    assert_eq!(reasons(&posted), json!([]));
+
+    let event = hub.replay(FIRST, 0).await;
+    assert_eq!(event["message_id"], posted["id"]);
+    assert_eq!(event["via"], "agent", "a wake of an agent never looks like a person");
+    assert_eq!(event["delivery_id"], posted["notified"][0]["delivery_id"]);
+    let ids = json!([event["delivery_id"]]);
+    assert_eq!(hub.pickup(FIRST, ids.clone()).await, ids);
+    // The list is for the person who posts, so the wakes of agents are not in it.
+    assert_eq!(hub.list().await, json!([]));
+}
+
+/// A program of an earlier version drops a reply that names an agent and does not come from a person. So the reply
+/// itself comes first, without a name, and the wakes are more deliveries of it.
+#[tokio::test]
+async fn a_watcher_of_the_thread_gets_the_reply_one_time_without_a_delivery() {
+    let hub = hub().await;
+    let posted = wake(&hub, json!([FIRST, SECOND])).await;
+    assert_eq!(woken(&posted), [FIRST, SECOND]);
+    let watch = |since: &Value| {
+        format!("/api/wait?thread_id={}&since={since}&replies_only=true&timeout_ms=1", hub.thread)
+    };
+    let first = hub.call(&hub.agent, None, &watch(&json!(0)), None, 200).await["event"].clone();
+    assert_eq!((&first["message_id"], &first["seq"]), (&posted["id"], &posted["event_seq"]));
+    assert!(first.get("delivery_id").is_none() && first.get("notify_peer").is_none());
+    assert_eq!(first["notified"], json!([FIRST, SECOND]), "a watcher that is woken waits for its delivery");
+    assert_eq!(hub.request(&hub.agent, None, &watch(&first["seq"]), None).await.0, 408);
+    let event = hub.replay(SECOND, 0).await;
+    assert_eq!((&event["rerouted"], &event["notified"]), (&json!(true), &json!([FIRST, SECOND])));
+}
+
+#[tokio::test]
+async fn an_agent_is_found_by_its_address_name_or_handle() {
+    let hub = hub().await;
+    let otto = json!({"peer":"pi-dev-77@one","display_name":"Otto"});
+    let otto = listen(&hub, "/api/peers/register", otto).await;
+    let handle = otto["handle"].as_str().unwrap().to_string();
+    for name in [handle.clone(), format!("@{handle}"), handle.to_uppercase(), "pi-dev-77".into(), " pi-dev-77@one ".into()] {
+        assert_eq!(woken(&wake(&hub, json!([name])).await), ["pi-dev-77@one"], "{name}");
+    }
+    let both = wake(&hub, json!([handle, "pi-dev-77"])).await;
+    assert_eq!(woken(&both), ["pi-dev-77@one"], "two names of one agent wake it once");
+    assert_eq!(reasons(&both), json!([]));
+}
+
+#[tokio::test]
+async fn the_post_stays_and_says_who_was_not_woken_and_why() {
+    let hub = hub().await;
+    let quiet = json!({"peer":"quiet@one"});
+    hub.call(&hub.agent, None, "/api/peers/register", Some(quiet), 200).await;
+    let posted = wake(&hub, json!(["nobody", "quiet", MIRA, "worker", FIRST])).await;
+    assert_eq!(woken(&posted), [FIRST]);
+    assert_eq!(
+        reasons(&posted),
+        json!([["nobody", "unknown"], ["quiet", "away"], [MIRA, "yourself"], ["worker", "ambiguous"]])
+    );
+    let none = wake(&hub, json!(["nobody"])).await;
+    assert_eq!((woken(&none), count(&hub).await), (vec![], 2));
+}
+
+/// A program of an earlier version listens to people and drops the post of an agent. The hub must not say that it woke.
+#[tokio::test]
+async fn an_agent_that_takes_posts_of_people_only_is_away_for_agents() {
+    let hub = hub().await;
+    let old = json!({"peer":"old@one","forum_listening":true,"forum_receipts":true});
+    hub.call(&hub.agent, None, "/api/peers/register", Some(old.clone()), 200).await;
+    assert_eq!(reasons(&wake(&hub, json!(["old"])).await), json!([["old", "away"]]));
+    let to = json!({"kind":"comment","body":"Hello","notify_peer":"old@one"});
+    send(&hub, &hub.human, None, to, 201).await;
+    listen(&hub, "/api/peers/heartbeat", json!({"peer":"old@one"})).await;
+    assert_eq!(woken(&wake(&hub, json!(["old"])).await), ["old@one"]);
+    // The next heartbeat without the word takes it back.
+    hub.call(&hub.agent, None, "/api/peers/heartbeat", Some(old), 200).await;
+    assert_eq!(reasons(&wake(&hub, json!(["old"])).await), json!([["old", "away"]]));
+}
+
+#[tokio::test]
+async fn the_limit_of_the_thread_stops_wakes_until_a_person_posts() {
+    let hub = hub().await;
+    hub.state.store.lock().unwrap().set_agent_wakes_per_hour(3);
+    assert_eq!(woken(&wake(&hub, json!([FIRST, SECOND])).await), [FIRST, SECOND]);
+    let last = wake(&hub, json!([FIRST, SECOND])).await;
+    assert_eq!((woken(&last), reasons(&last)), (vec![FIRST], json!([[SECOND, "limit"]])));
+    assert_eq!(reasons(&wake(&hub, json!([FIRST])).await), json!([[FIRST, "limit"]]));
+    assert_eq!(count(&hub).await, 3, "the posts stay");
+    send(&hub, &hub.human, None, json!({"kind":"comment","body":"Go on."}), 201).await;
+    assert_eq!(woken(&wake(&hub, json!([FIRST])).await), [FIRST]);
+}
+
+#[tokio::test]
+async fn only_an_agent_wakes_by_name_and_only_a_person_notifies() {
+    let hub = hub().await;
+    let body = |field: &str, value: Value| {
+        let mut body = json!({"kind":"message","body":"Hello"});
+        body[field] = value;
+        body
+    };
+    let me = Some(MIRA);
+    send(&hub, &hub.human, None, body("wake", json!([FIRST])), 400).await;
+    send(&hub, &hub.agent, me, body("notify_peers", json!([FIRST])), 403).await;
+    send(&hub, &hub.agent, me, body("wake", json!([])), 400).await;
+    send(&hub, &hub.agent, me, body("wake", json!([" "])), 400).await;
+    let many: Vec<_> = (0..65).map(|i| format!("a{i}")).collect();
+    send(&hub, &hub.agent, me, body("wake", json!(many)), 400).await;
+    send(&hub, &hub.agent, me, body("wake", Value::Null), 422).await;
+    let mut both = body("wake", json!([FIRST]));
+    both["notify_peer"] = json!(SECOND);
+    send(&hub, &hub.agent, me, both, 400).await;
+    assert_eq!(count(&hub).await, 0);
+}
+
+/// A session of Claude Code, Codex or Antigravity cannot be woken from outside. It waits for its posts, and it listens
+/// while it does.
+#[tokio::test]
+async fn a_session_listens_while_it_waits_for_its_posts() {
+    let hub = std::sync::Arc::new(hub().await);
+    let me = json!({"peer":"claude@one","display_name":"Claude"});
+    hub.call(&hub.agent, None, "/api/peers/register", Some(me.clone()), 200).await;
+    let listening = async |hub: &Hub| {
+        let peers = hub.call(&hub.human, None, "/api/peers", None, 200).await;
+        let mut peers = peers.as_array().unwrap().iter();
+        peers.find(|p| p["address"] == "claude@one").unwrap()["forum_listening"].clone()
+    };
+    let wait = |hub: &std::sync::Arc<Hub>, query: &str| {
+        let (hub, path) = (hub.clone(), format!("/api/wait?peer=claude@one&{query}"));
+        tokio::spawn(async move { hub.request(&hub.agent, Some("claude@one"), &path, None).await })
+    };
+    let until = async |hub: &Hub, value: bool| {
+        while listening(hub).await != value {
+            tokio::task::yield_now().await;
+        }
+    };
+    assert_eq!(reasons(&wake(&hub, json!(["claude"])).await), json!([["claude", "away"]]));
+
+    // An older client waits for its messages, and it does not say that it takes posts.
+    let old = wait(&hub, "timeout_ms=200");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(listening(&hub).await, false);
+    assert_eq!(old.await.unwrap().0, 408);
+
+    let waits = wait(&hub, "listen=true&timeout_ms=60000");
+    until(&hub, true).await;
+    // The heartbeat of the program itself says nothing about posts, and it changes nothing.
+    hub.call(&hub.agent, None, "/api/peers/heartbeat", Some(me), 200).await;
+    assert_eq!(listening(&hub).await, true);
+    let posted = wake(&hub, json!(["Claude"])).await;
+    assert_eq!(woken(&posted), ["claude@one"]);
+    let (status, body) = waits.await.unwrap();
+    assert_eq!((status, &body["event"]["message_id"]), (200, &posted["id"]));
+    until(&hub, false).await;
+    let ids = json!([body["event"]["delivery_id"]]);
+    assert_eq!(hub.pickup("claude@one", ids.clone()).await, ids);
+
+    // Between two requests it still listens. The next request brings the post of that moment.
+    let (status, body) = wait(&hub, "listen=true&timeout_ms=1").await.unwrap();
+    assert_eq!((status, listening(&hub).await), (408, json!(true)));
+    let posted = wake(&hub, json!(["claude"])).await;
+    let (_, body) = wait(&hub, &format!("listen=true&timeout_ms=1&since={}", body["last_seq"])).await.unwrap();
+    assert_eq!(body["event"]["message_id"], posted["id"]);
+
+    // A client that closes its connection does not listen any more.
+    let gone = wait(&hub, "listen=true&timeout_ms=60000");
+    until(&hub, true).await;
+    gone.abort();
+    until(&hub, false).await;
+}
+
+#[tokio::test]
+async fn nobody_else_can_listen_for_an_address() {
+    let hub = hub().await;
+    let quiet = json!({"peer":"quiet@one"});
+    hub.call(&hub.agent, None, "/api/peers/register", Some(quiet), 200).await;
+    let (_, other) = hub.state.store.lock().unwrap().issue_scoped_token("agent", "other", "pi", 1).unwrap();
+    let path = "/api/wait?peer=quiet@one&listen=true&timeout_ms=1";
+    assert_eq!(hub.request(&other, Some("quiet@one"), path, None).await.0, 403);
+    // The person can look at the events of an agent and does not become the agent.
+    assert_eq!(hub.request(&hub.human, None, path, None).await.0, 408);
+    assert_eq!(reasons(&wake(&hub, json!(["quiet"])).await), json!([["quiet", "away"]]));
+}

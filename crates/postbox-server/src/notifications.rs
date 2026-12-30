@@ -9,9 +9,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use postbox_core::Principal;
 use postbox_store::notifications::{ForumNotification, NotificationRequest, PickupMode, Recipient};
+use postbox_store::{Store, StoreError, StoredMessage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::federation::{ForumSender, NamedPeer};
 use crate::{AppState, HubEvent, events, federation, map_store_err, now_secs};
 
 type ApiError = (StatusCode, String);
@@ -69,6 +71,122 @@ pub(crate) struct Notified {
     delivery_id: String,
 }
 
+impl From<ForumNotification> for Notified {
+    fn from(receipt: ForumNotification) -> Self {
+        Self {
+            notify_peer: receipt.notify_peer,
+            delivery_id: receipt.delivery_id,
+        }
+    }
+}
+
+/// Why a post did not wake an agent that it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NotWokenReason {
+    /// No agent has this name.
+    Unknown,
+    /// Several agents have this name.
+    Ambiguous,
+    /// The agent does not listen now.
+    Away,
+    /// An agent cannot wake itself.
+    Yourself,
+    /// The thread has had its agent wakes of this hour.
+    Limit,
+}
+
+#[derive(Serialize)]
+pub(crate) struct NotWoken {
+    name: String,
+    reason: NotWokenReason,
+}
+
+/// The agents that a post of an agent names: those that listen now, and the others.
+#[derive(Default)]
+pub(crate) struct Wakes {
+    /// The name in the post, the address and the owner of the address.
+    listeners: Vec<(String, String, String)>,
+    pub not_woken: Vec<NotWoken>,
+}
+
+impl Wakes {
+    pub(crate) fn resolve(
+        state: &AppState,
+        principal: &Principal,
+        caller: Option<&str>,
+        names: Vec<String>,
+        at: u64,
+    ) -> Result<Self, ApiError> {
+        let bad = |text: &str| Err((StatusCode::BAD_REQUEST, text.to_string()));
+        if !matches!(principal, Principal::Agent { .. }) {
+            return bad("wake is for agents; send notify_peers");
+        }
+        if !(1..=MAX_NOTIFIED).contains(&names.len()) || names.iter().any(|n| n.trim().is_empty()) {
+            return bad("wake needs 1 to 64 names");
+        }
+        let mut wakes = Self::default();
+        let mut seen = HashSet::new();
+        for name in names {
+            let found = match federation::find_named_peer(state, &name)? {
+                NamedPeer::Unknown => Err(NotWokenReason::Unknown),
+                NamedPeer::Ambiguous => Err(NotWokenReason::Ambiguous),
+                NamedPeer::Found(address) if !seen.insert(address.clone()) => continue,
+                NamedPeer::Found(address) if caller == Some(address.as_str()) => {
+                    Err(NotWokenReason::Yourself)
+                }
+                NamedPeer::Found(address) => {
+                    match federation::require_forum_listener(state, &address, ForumSender::Agent, at) {
+                        Ok(owner) => Ok((address, owner)),
+                        Err((StatusCode::CONFLICT, _)) => Err(NotWokenReason::Away),
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            match found {
+                Ok((address, owner)) => wakes.listeners.push((name, address, owner)),
+                Err(reason) => wakes.not_woken.push(NotWoken { name, reason }),
+            }
+        }
+        Ok(wakes)
+    }
+
+    /// Make the deliveries in the transaction that saves the post. The reply itself is the first event. Each delivery
+    /// is one more event, which a watcher of the thread does not see. The reply names the woken agents: an agent that
+    /// also watches the thread then waits for its delivery and does not get the post twice.
+    pub(crate) fn deliver(
+        &mut self,
+        store: &mut Store,
+        msg: &StoredMessage,
+        at: u64,
+        events: &mut Vec<events::ResponseEventKind>,
+    ) -> Result<Vec<Notified>, StoreError> {
+        let to: Vec<_> = self
+            .listeners
+            .iter()
+            .map(|(_, address, principal)| Recipient { address, principal })
+            .collect();
+        let woken = if to.is_empty() { Vec::new() } else { store.wake_agents(msg, &to, at)? };
+        if (woken.len() + 1).saturating_mul(msg.body.len()) > events::MAX_REPLAY_BYTES {
+            return Err(StoreError::NotificationBatchTooLarge);
+        }
+        self.not_woken
+            .extend(self.listeners.drain(woken.len()..).map(|(name, ..)| NotWoken {
+                name,
+                reason: NotWokenReason::Limit,
+            }));
+        let notified: Vec<Box<str>> =
+            woken.iter().map(|n| Box::from(n.notify_peer.as_str())).collect();
+        events.push(events::ResponseEventKind::thread_reply(msg, None, false, &notified));
+        events.extend(
+            woken
+                .iter()
+                .map(|n| events::ResponseEventKind::thread_reply(msg, Some(n), true, &notified)),
+        );
+        Ok(woken.into_iter().map(Notified::from).collect())
+    }
+}
+
 pub(crate) async fn post_addressed(
     state: &AppState,
     principal: &Principal,
@@ -92,7 +210,7 @@ pub(crate) async fn post_addressed(
     let mut listeners = Vec::with_capacity(addresses.len());
     let mut away = None;
     for address in &addresses {
-        match federation::require_forum_listener(state, address, at) {
+        match federation::require_forum_listener(state, address, ForumSender::Person, at) {
             Ok(owner) => listeners.push((address, owner)),
             Err(error) if several && error.0 == StatusCode::CONFLICT => away = Some(error),
             Err(error) => return Err(error),
@@ -118,10 +236,7 @@ pub(crate) async fn post_addressed(
     let mut notified = Vec::with_capacity(publication.replies.len());
     for (saved, receipt) in publication.replies {
         message.get_or_insert(saved);
-        notified.push(Notified {
-            notify_peer: receipt.notify_peer,
-            delivery_id: receipt.delivery_id,
-        });
+        notified.push(Notified::from(receipt));
     }
     let one = if several { None } else { notified.pop() };
     let (notify_peer, delivery_id) = one.map(|n| (n.notify_peer, n.delivery_id)).unzip();
@@ -131,6 +246,7 @@ pub(crate) async fn post_addressed(
         notify_peer,
         delivery_id,
         notified,
+        not_woken: Vec::new(),
     })
 }
 
@@ -275,7 +391,7 @@ async fn reroute(
     validate_ids(&body.delivery_ids)?;
     let _order = state.reply_order.lock().await;
     let at = now_secs();
-    let owner = federation::require_forum_listener(&state, &body.notify_peer, at)?;
+    let owner = federation::require_forum_listener(&state, &body.notify_peer, ForumSender::Person, at)?;
     let recipient = Recipient {
         address: &body.notify_peer,
         principal: &owner,

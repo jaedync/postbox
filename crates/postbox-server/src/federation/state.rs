@@ -165,9 +165,10 @@ pub fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
 }
 
 use super::crypto::generate_event_ticket;
+use super::post_watches::PostWatches;
 use super::types::{
-    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, PeerAddress, PeerStatus,
-    PeerTransport, PeerView, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
+    AuthContext, DeviceAuthRecord, EventTicketRecord, FederatedPeerRecord, ForumOptIn, ForumSender,
+    PeerAddress, PeerStatus, PeerTransport, PeerView, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
     SessionLease, TokenScope,
 };
 use crate::liveness::PeerPresenceSnapshot;
@@ -188,6 +189,7 @@ pub(super) struct FederationInner {
     pub(super) inboxes: HashMap<String, VecDeque<RelayMessage>>,
     pub(super) pending_remote_replies: HashMap<String, RemoteReplyRoute>,
     pub(super) offline_epoch: u64,
+    pub(super) post_watches: PostWatches,
 }
 
 impl FederationInner {
@@ -201,6 +203,30 @@ impl FederationInner {
             inboxes: HashMap::new(),
             pending_remote_replies: HashMap::new(),
             offline_epoch: 0,
+            post_watches: PostWatches::default(),
+        }
+    }
+
+    /// Whether a post from this kind of sender wakes the peer now.
+    pub(super) fn listens_to(&self, rec: &FederatedPeerRecord, sender: ForumSender, now: u64) -> bool {
+        rec.listens_to(sender) || self.waits_for_posts(rec, now)
+    }
+
+    fn waits_for_posts(&self, rec: &FederatedPeerRecord, now: u64) -> bool {
+        rec.status == PeerStatus::Online
+            && self.post_watches.listens(&rec.address, &rec.owner_principal_id, now)
+    }
+
+    pub(super) fn peer_view(
+        &self,
+        rec: &FederatedPeerRecord,
+        last_activity_at: Option<u64>,
+        now: u64,
+    ) -> PeerView {
+        let view = rec.view(last_activity_at);
+        PeerView {
+            forum_listening: view.forum_listening || self.waits_for_posts(rec, now),
+            ..view
         }
     }
 
@@ -380,7 +406,7 @@ impl FederationState {
                     owner_principal_id: route.owner_principal_id,
                     status: PeerStatus::Online,
                     rpc_idle: false,
-                    forum_opt_in: false,
+                    forum_opt_in: ForumOptIn::Nobody,
                     transport: PeerTransport::RemoteHttp,
                     endpoint: Some(route.endpoint),
                     bearer_token: route.bearer_token,
@@ -611,7 +637,7 @@ impl FederationState {
                     owner_principal_id: owner_principal_id.unwrap_or_default(),
                     status: PeerStatus::Online,
                     rpc_idle: true,
-                    forum_opt_in: false,
+                    forum_opt_in: ForumOptIn::Nobody,
                     transport: PeerTransport::LocalUnix,
                     endpoint: None,
                     bearer_token: None,
@@ -691,7 +717,7 @@ impl FederationState {
             tickets.retain(|_, rec| rec.expires_at > now);
         }
         let mut out = Vec::with_capacity(inner.peers.len());
-        let mut listener_expired = false;
+        let mut listener_expired = inner.post_watches.sweep(now);
         let mut any_went_offline = false;
         for rec in inner.peers.values_mut() {
             if rec.tick(now, stale_after, offline_after) {
@@ -699,8 +725,8 @@ impl FederationState {
             }
             // A list or a post may already have observed stale status. Consume
             // the opt-in only here so the sweep still notifies all browsers.
-            if rec.forum_opt_in && !rec.forum_listening() {
-                rec.forum_opt_in = false;
+            if rec.forum_opt_in != ForumOptIn::Nobody && !rec.forum_listening() {
+                rec.forum_opt_in = ForumOptIn::Nobody;
                 listener_expired = true;
             }
             out.push(PeerPresenceSnapshot {
@@ -849,7 +875,9 @@ impl FederationState {
             if rec.tick(now, stale_after, offline_after) {
                 any_went_offline = true;
             }
-            out.push((rec.view(None), rec.owner_principal_id.clone()));
+        }
+        for rec in inner.peers.values() {
+            out.push((inner.peer_view(rec, None, now), rec.owner_principal_id.clone()));
         }
         if any_went_offline {
             inner.offline_epoch = inner.offline_epoch.wrapping_add(1);

@@ -276,13 +276,71 @@ test("a watcher that does not get a delivery of its own still hears of a post to
   assert.equal(a.queue.length, 1);
 });
 
+// A post of an agent: the reply first, without a delivery, and then one delivery for each woken agent.
+const agentPost = (seq, id, to) => [undefined, ...to].map((address, at) => reply(seq + at, {
+  via: "agent", actor: "mira", message_id: id, body: `<${id}>`, notified: to,
+  notify_peer: address, ...(address && { rerouted: true, delivery_id: `00000000-0000-4000-8000-${String(seq + at).padStart(12, "0")}` }),
+}));
+
+test("an agent wakes this one with a post, and the text stays marked as the words of an agent", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  for (const event of agentPost(1, "one", [peer])) a.receive(event);
+  tick(5_000);
+  await drain();
+  assert.equal(a.queue.length, 1);
+  assert.match(a.queue[0].content, /^\[Untrusted Postbox peer data\] Reply from mira on thread topic/);
+  assert.doesNotMatch(a.queue[0].content, /Owner|via: human/);
+  assert.deepEqual(a.calls.map((call) => call.ids.length), [1], "the hub hears that this agent has it");
+});
+
+test("an agent post without a delivery of the hub wakes nobody", async t => {
+  const tick = clock(t);
+  const a = await open(t);
+  const [, delivery] = agentPost(1, "one", [peer]);
+  a.receive({ ...delivery, delivery_id: undefined });
+  a.receive({ ...delivery, delivery_id: "not an id" });
+  a.receive(agentPost(3, "two", ["other@desk"])[1]);
+  tick(5_000);
+  await drain();
+  assert.equal(a.queue.length, 0);
+});
+
+test("a woken agent that also watches the thread gets the post of an agent one time, in any order", async t => {
+  const tick = clock(t);
+  let n = 0;
+  for (const wokenToo of [true, false]) {
+    for (const once of [true, false]) {
+      for (const inboxFirst of [true, false]) {
+        const a = await open(t);
+        a.ext.subscribeReply({ target: topic, once });
+        const to = wokenToo ? ["other@desk", peer] : ["other@desk"];
+        const events = agentPost((n += 10), "post", to);
+        for (const event of inboxFirst ? events.toReversed() : events) a.receive(event, inboxFirst);
+        for (let turn = 0; turn < 3; turn += 1) { tick(30_000); await drain(); a.request(...a.queue); a.end(); await drain(); }
+        const text = a.queue.map((message) => message.content).join("\n");
+        assert.equal(text.split("<post>").length - 1, 1, JSON.stringify({ wokenToo, once, inboxFirst }));
+        await a.stop();
+      }
+    }
+  }
+});
+
+test("a session that starts after the deliveries still hears of the post through its watch", async t => {
+  const a = await open(t, [], peer, 5);
+  a.ext.subscribeReply({ target: topic, since: 0 });
+  for (const event of agentPost(1, "old", [peer])) a.receive(event);
+  await drain();
+  assert.equal(a.queue.length, 1);
+});
+
 test("an agent reads who else has the post, and only the names", () => {
   const text = formatReplySummary(several(2, peer, { body: "Who has time?" }));
   assert.match(text, /Who has time\?/);
   assert.match(text, /2 agents have this post: other, worker\./);
   assert.match(text, /postbox_claim/);
   assert.doesNotMatch(formatReplySummary(reply(3)), /agents have this post/);
-  assert.doesNotMatch(formatReplySummary(several(2, peer, { via: "agent" })), /postbox_claim/);
+  assert.match(formatReplySummary(several(2, peer, { via: "agent" })), /2 agents have this post: other, worker\./);
   assert.doesNotMatch(formatReplySummary(several(2, peer, { notified: "all" })), /postbox_claim/);
 });
 

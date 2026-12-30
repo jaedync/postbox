@@ -726,6 +726,9 @@ struct MessageBody {
     notify_peer: Option<String>,
     #[serde(default, deserialize_with = "deserialize_notify_peers")]
     notify_peers: Option<Vec<String>>,
+    /// Names of the agents that the post of an agent wakes.
+    #[serde(default, deserialize_with = "deserialize_notify_peers")]
+    wake: Option<Vec<String>>,
 }
 
 // Only omission means a normal post. Never silently downgrade a null recipient.
@@ -753,6 +756,9 @@ struct PostedMessage {
     /// The agents that get a post to several agents, with the delivery of each.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notified: Vec<notifications::Notified>,
+    /// The agents that the post of an agent names and did not wake, with the reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_woken: Vec<notifications::NotWoken>,
 }
 
 #[derive(Deserialize)]
@@ -1264,6 +1270,9 @@ async fn post_message(
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
     if let Some(to) = notifications::Addressed::parse(body.notify_peer, body.notify_peers)? {
+        if body.wake.is_some() {
+            return Err((StatusCode::BAD_REQUEST, "send wake or notify_peers, not both".into()));
+        }
         let posted = notifications::post_addressed(&state, &principal, &id, &body.kind, &body.body, to).await?;
         return Ok((StatusCode::CREATED, Json(posted)));
     }
@@ -1278,12 +1287,16 @@ async fn post_message(
     // Serialize reply commits so another writer cannot publish first or sample an earlier timestamp.
     let order = state.reply_order.lock().await;
     let at = now_secs();
+    let mut wakes = match body.wake {
+        Some(names) => notifications::Wakes::resolve(&state, &principal, peer_header.as_deref(), names, at)?,
+        None => notifications::Wakes::default(),
+    };
     let state_c = Arc::clone(&state);
     let tid = id.clone();
     let msg_kind = body.kind;
     let msg_body = body.body;
     let effective_c = effective.clone();
-    let ((msg, delivery_update), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+    let ((msg, delivery_update, notified, not_woken), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
         state_c
             .event_journal
             .commit_with_events(at, move |store| -> Result<_, (StatusCode, String)> {
@@ -1306,7 +1319,7 @@ async fn post_message(
                     None
                 };
                 let mut kinds = Vec::with_capacity(2);
-                kinds.push(events::ResponseEventKind::thread_reply(&msg, None, false, &[]));
+                let notified = wakes.deliver(store, &msg, at, &mut kinds).map_err(map_store_err)?;
                 if let Some(ref delivery) = delivery_update {
                     kinds.push(events::ResponseEventKind::DeliveryUpdated {
                         thread_id: tid.clone(),
@@ -1314,7 +1327,7 @@ async fn post_message(
                         delivery: delivery.clone(),
                     });
                 }
-                Ok(((msg, delivery_update), kinds))
+                Ok(((msg, delivery_update, notified, wakes.not_woken), kinds))
             })
             .map_err(map_store_err)?
     })
@@ -1352,7 +1365,8 @@ async fn post_message(
             event_seq: ev_seq,
             notify_peer: None,
             delivery_id: None,
-            notified: Vec::new(),
+            notified,
+            not_woken,
         }),
     ))
 }

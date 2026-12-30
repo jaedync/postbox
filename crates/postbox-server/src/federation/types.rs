@@ -244,6 +244,40 @@ pub enum ResolvedPeer {
     Unknown(String),
 }
 
+/// Who sends a post that wakes a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForumSender {
+    Person,
+    Agent,
+}
+
+/// Whose posts wake a peer. The peer says so at registration and with each heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForumOptIn {
+    Nobody,
+    People,
+    PeopleAndAgents,
+}
+
+impl ForumOptIn {
+    /// A client that cannot confirm a pickup is not woken. An older client drops the posts of agents, so a client
+    /// has to say that it takes them.
+    pub(super) fn from_flags(listening: bool, receipts: bool, agent_wakes: bool) -> Self {
+        match (listening && receipts, agent_wakes) {
+            (false, _) => Self::Nobody,
+            (true, false) => Self::People,
+            (true, true) => Self::PeopleAndAgents,
+        }
+    }
+
+    pub(super) fn accepts(self, sender: ForumSender) -> bool {
+        match (self, sender) {
+            (Self::Nobody, _) | (Self::People, ForumSender::Agent) => false,
+            (Self::People, ForumSender::Person) | (Self::PeopleAndAgents, _) => true,
+        }
+    }
+}
+
 /// Events accepted by [`transition_peer_status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerEvent {
@@ -358,7 +392,7 @@ pub(super) struct FederatedPeerRecord {
     pub(super) status: PeerStatus,
     /// Preserves `"idle"` status formatting for RPC-registered peers while [`PeerStatus::Online`].
     pub(super) rpc_idle: bool,
-    pub(super) forum_opt_in: bool,
+    pub(super) forum_opt_in: ForumOptIn,
     pub(super) transport: PeerTransport,
     pub(super) endpoint: Option<String>,
     pub(super) bearer_token: Option<String>,
@@ -373,12 +407,17 @@ pub(super) struct FederatedPeerRecord {
 
 impl FederatedPeerRecord {
     pub(super) fn forum_listening(&self) -> bool {
-        self.status == PeerStatus::Online && self.forum_opt_in
+        self.status == PeerStatus::Online && self.forum_opt_in != ForumOptIn::Nobody
+    }
+
+    /// Whether a post from this kind of sender wakes the peer now.
+    pub(super) fn listens_to(&self, sender: ForumSender) -> bool {
+        self.status == PeerStatus::Online && self.forum_opt_in.accepts(sender)
     }
 
     /// A refresh can restore an expired opt-in before the next sweep.
-    pub(super) fn forum_listing_changes(&self, next: bool) -> bool {
-        self.forum_opt_in != next || self.forum_listening() != next
+    pub(super) fn forum_listing_changes(&self, next: ForumOptIn) -> bool {
+        self.forum_opt_in != next || self.forum_listening() != (next != ForumOptIn::Nobody)
     }
 
     /// Advance presence status from `last_seen_at`; returns `true` when the peer transitions to `Offline`.

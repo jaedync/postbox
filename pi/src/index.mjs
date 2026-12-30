@@ -238,13 +238,19 @@ function forumInbox(active, event) {
 
 /** The agents of a post to several agents. Each one gets its own delivery, so its event names all of them. */
 function notifiedPeers(event) {
-  return event?.via === "human" && Array.isArray(event.notified) ? event.notified.filter((peer) => nonEmptyString(peer)) : [];
+  return Array.isArray(event?.notified) ? event.notified.filter((peer) => nonEmptyString(peer)) : [];
 }
 
 /** A watch of a thread also sees the delivery of another agent. The delivery for this inbox brings the same post. */
 function ownDeliveryComes(active, event) {
-  return event.kind === "thread_reply" && notifiedPeers(event).some((peer) =>
-    peer !== event.notify_peer && !!forumInbox(active, { ...event, notify_peer: peer }));
+  if (event.kind !== "thread_reply") return false;
+  return notifiedPeers(event).some((peer) => {
+    if (peer === event.notify_peer) return false;
+    if (event.via !== "agent") return !!forumInbox(active, { ...event, notify_peer: peer });
+    // The reply of an agent has no delivery. Each woken agent gets one after it, if its inbox starts before that.
+    const inbox = active.get(`auto-peer:${peer}`);
+    return inbox?.auto === true && inbox.target.forum_listening === true && (inbox.since === null || event.seq > inbox.since);
+  });
 }
 
 function rememberSeq(cache, seq) {

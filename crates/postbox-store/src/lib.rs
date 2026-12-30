@@ -21,6 +21,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod activity;
+pub mod agent_wakes;
 pub mod artifacts;
 pub mod auth_settings;
 pub mod channels;
@@ -505,6 +506,7 @@ pub struct Store {
     cfg: Config,
     in_tx: bool,
     activity_retention_cap: Option<usize>,
+    agent_wakes_per_hour: u32,
     on_purge: Option<ReplayPurgeHandler>,
     on_token_revoked: Option<TokenRevokedHandler>,
     on_token_revoked_ids: Option<TokenRevokedIdsHandler>,
@@ -803,6 +805,7 @@ impl Store {
             cfg,
             in_tx: false,
             activity_retention_cap: activity::env_activity_retention_cap(),
+            agent_wakes_per_hour: agent_wakes::env_wakes_per_hour(),
             on_purge: None,
             on_token_revoked: None,
             on_token_revoked_ids: None,
@@ -825,6 +828,7 @@ impl Store {
             cfg,
             in_tx: false,
             activity_retention_cap: None,
+            agent_wakes_per_hour: 0,
             on_purge: None,
             on_token_revoked: None,
             on_token_revoked_ids: None,
@@ -857,6 +861,7 @@ impl Store {
             cfg,
             in_tx: false,
             activity_retention_cap: activity::env_activity_retention_cap(),
+            agent_wakes_per_hour: agent_wakes::env_wakes_per_hour(),
             on_purge: None,
             on_token_revoked: None,
             on_token_revoked_ids: None,

@@ -12,6 +12,7 @@ mod channels;
 mod consent_semantics;
 mod federation;
 mod forum_and_calm;
+mod agent_wakes;
 mod forum_notifications;
 mod forum_notify;
 mod full_v01_e2e;

@@ -357,42 +357,46 @@ impl Store {
                 messages.into_iter().map(|msg| (msg, recipient)).collect()
             }
         };
-        let mut replies = Vec::with_capacity(deliveries.len());
-        {
-            let mut insert = tx.prepare(
-                "INSERT INTO forum_notifications(message_id,delivery_id,notify_peer,recipient_id,requested_at)
-                 VALUES(?1,?2,?3,?4,?5)",
-            )?;
-            let mut has = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM forum_notifications WHERE message_id=?1 AND notify_peer=?2)",
-            )?;
-            for (msg, recipient) in deliveries {
-                if has.query_row(params![msg.id, recipient.address], |row| row.get(0))? {
-                    return Err(StoreError::StaleNotification);
-                }
-                let delivery_id = uuid::Builder::from_random_bytes(rand::random())
-                    .into_uuid()
-                    .to_string();
-                insert.insert(params![
-                    msg.id,
-                    delivery_id,
-                    recipient.address,
-                    recipient.principal,
-                    now
-                ])?;
-                let receipt = ForumNotification {
-                    thread_id: thread.into(),
-                    message_id: msg.id.clone(),
-                    delivery_id,
-                    notify_peer: recipient.address.into(),
-                    requested_at: now,
-                    state: NotificationState::Waiting(()),
-                };
-                replies.push((msg, receipt));
-            }
-        }
+        let replies = deliveries
+            .into_iter()
+            .map(|(msg, recipient)| {
+                let receipt = insert_delivery(&tx, &msg, recipient, now)?;
+                Ok((msg, receipt))
+            })
+            .collect::<Result<_, StoreError>>()?;
         Ok(NotificationBatch { tx, replies })
     }
+}
+
+/// Add the delivery of a post to one agent. An agent that has the post does not get it again.
+pub(crate) fn insert_delivery(
+    tx: &Connection,
+    msg: &StoredMessage,
+    recipient: Recipient<'_>,
+    now: u64,
+) -> Result<ForumNotification, StoreError> {
+    let has = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM forum_notifications WHERE message_id=?1 AND notify_peer=?2)")?
+        .query_row(params![msg.id, recipient.address], |row| row.get(0))?;
+    if has {
+        return Err(StoreError::StaleNotification);
+    }
+    let delivery_id = uuid::Builder::from_random_bytes(rand::random())
+        .into_uuid()
+        .to_string();
+    tx.prepare_cached(
+        "INSERT INTO forum_notifications(message_id,delivery_id,notify_peer,recipient_id,requested_at)
+         VALUES(?1,?2,?3,?4,?5)",
+    )?
+    .insert(params![msg.id, delivery_id, recipient.address, recipient.principal, now])?;
+    Ok(ForumNotification {
+        thread_id: msg.thread_id.clone(),
+        message_id: msg.id.clone(),
+        delivery_id,
+        notify_peer: recipient.address.into(),
+        requested_at: now,
+        state: NotificationState::Waiting(()),
+    })
 }
 
 /// Take the previous attempts inside the write transaction. A stale ID, a foreign

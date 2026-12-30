@@ -104,6 +104,10 @@ pub enum WatchLoopEvent {
     Matched {
         seq: u64,
     },
+    /// A post that another session at this address has. The watch goes on after it.
+    Skipped {
+        seq: u64,
+    },
     AskFailed {
         seq: u64,
     },
@@ -150,6 +154,12 @@ pub fn transition_watch_loop(
                 WatchLoopState::Done
             } else {
                 WatchLoopState::Delivered { seq }
+            }
+        }
+        (WatchLoopState::WaitingSlice { .. }, WatchLoopEvent::Skipped { seq }) => {
+            WatchLoopState::Idle {
+                cursor: Some(seq),
+                consecutive_errors: 0,
             }
         }
         (WatchLoopState::WaitingSlice { .. }, WatchLoopEvent::AskFailed { seq }) => {
@@ -753,6 +763,74 @@ async fn send_delivery_ack(
     }
 }
 
+/// Tell the hub that this session has a post, before it shows it. The sender then sees that it arrived. Return
+/// `false` when another session at the same address has it. When the hub gives no answer, the session shows the post:
+/// a post that comes twice is better than a post that is lost.
+async fn confirm_post(
+    server: &str,
+    bearer: Option<&str>,
+    name_header: Option<&str>,
+    event: &Value,
+    backoff: WatchBackoffConfig,
+    stderr: &mut (impl Write + Send),
+) -> Result<bool, String> {
+    const ATTEMPTS: u32 = 4;
+    let (Some(thread), Some(delivery), Some(peer)) = (
+        non_empty_str(event, "thread_id"),
+        non_empty_str(event, "delivery_id"),
+        non_empty_str(event, "notify_peer"),
+    ) else {
+        return Ok(true);
+    };
+    let url = format!(
+        "{}/api/threads/{}/notifications/pickup",
+        server.trim_end_matches('/'),
+        url_encode(thread)
+    );
+    // The same batch in each attempt: the hub gives the same answer again when the first one got lost.
+    let body = serde_json::json!({
+        "delivery_ids": [delivery],
+        "batch_id": uuid::Uuid::now_v7().to_string(),
+    });
+    let headers = build_identity_headers(Some(peer), name_header);
+    let mut reason = String::new();
+    for attempt in 1..=ATTEMPTS {
+        let answer = http_or_https_request_with_headers(
+            "POST",
+            &url,
+            bearer,
+            &headers,
+            Some(body.clone()),
+            Duration::from_secs(5),
+        )
+        .await;
+        match answer {
+            Ok(resp) if resp.status == 200 => {
+                let answer: Value = serde_json::from_str(&resp.body).unwrap_or_default();
+                if let Some(accepted) = answer["accepted"].as_array() {
+                    return Ok(accepted.iter().any(|id| id.as_str() == Some(delivery)));
+                }
+                reason = "the answer has no list of accepted posts".to_string();
+                break;
+            }
+            Ok(resp) => {
+                reason = format_http_error_summary(resp.status, &resp.body);
+                if !is_transient_http_status(resp.status) {
+                    break;
+                }
+            }
+            Err(err) => reason = err.to_string(),
+        }
+        if attempt < ATTEMPTS {
+            let delay = backoff_delay_ms(attempt, backoff.base_delay_ms, backoff.max_delay_ms);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+    writeln!(stderr, "postbox watch: could not confirm this post ({})", sanitize_single_line_reason(&reason))
+        .map_err(|e| format!("failed to write stderr: {e}"))?;
+    Ok(true)
+}
+
 async fn run_herdr_nudge(target: &str, event: &Value) {
     let args = build_herdr_nudge_args(target, event);
     let mut cmd = TokioCommand::new("herdr");
@@ -891,6 +969,10 @@ fn build_wait_url(
     if let Some(seq) = cursor {
         params.push(format!("since={seq}"));
     }
+    // An agent that waits at its own address also takes the posts that name it.
+    if target.is_some_and(|(key, _)| *key == "peer") {
+        params.push("listen=true".to_string());
+    }
     params.push(format!("timeout_ms={slice_ms}"));
     format!(
         "{}/api/wait?{}",
@@ -1025,13 +1107,20 @@ async fn deliver_matched_response(
     name_header: Option<&str>,
     nudge_target_clean: Option<&str>,
     opts: &WatchOptions,
+    backoff: WatchBackoffConfig,
     stdout: &mut (impl Write + Send),
+    stderr: &mut (impl Write + Send),
 ) -> Result<WatchLoopState, String> {
     let event = parsed
         .get("event")
         .ok_or_else(|| "missing `event` field in /api/wait 200 response".to_string())?;
     let is_ask_failed = parsed.get("failed").and_then(Value::as_bool) == Some(true)
         || event.get("kind").and_then(Value::as_str) == Some("ask_failed");
+    if opts.peer.is_some()
+        && !confirm_post(server, bearer, name_header, event, backoff, stderr).await?
+    {
+        return Ok(transition_watch_loop(state, WatchLoopEvent::Skipped { seq }, opts.once));
+    }
 
     let line = format_event(event, opts.format)?;
     writeln!(stdout, "{line}").map_err(|e| format!("failed to write stdout: {e}"))?;
@@ -1257,7 +1346,9 @@ pub async fn run_watch_with_config(
                     name_header.as_deref(),
                     nudge_target_clean.as_deref(),
                     &opts,
+                    backoff,
                     stdout,
+                    stderr,
                 )
                 .await?;
                 match after {
@@ -1320,7 +1411,9 @@ pub async fn run_watch_with_config(
                                     name_header.as_deref(),
                                     nudge_target_clean.as_deref(),
                                     &opts,
+                                    backoff,
                                     stdout,
+                                    stderr,
                                 )
                                 .await?;
                             }

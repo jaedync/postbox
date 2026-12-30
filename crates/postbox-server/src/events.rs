@@ -2657,6 +2657,9 @@ pub struct EventsQuery {
     pub timeout_ms: Option<u64>,
     pub limit: Option<usize>,
     pub ticket: Option<String>,
+    /// An agent that waits for its own address also takes the posts that name it. It listens while it waits.
+    #[serde(default)]
+    pub listen: bool,
     /// Browser opt-in: send a named `heartbeat` event so the page can detect a silent stream.
     #[serde(default)]
     pub heartbeat: bool,
@@ -3173,11 +3176,23 @@ pub async fn wait_handler(
         WaitOutcome::Matched(ev)
     } else {
         sub.last_seq = sub.last_seq.max(sub.replay_through);
+        // The subscription is open, so a post from now on reaches this request or the next one.
+        let post_watch = match (&target_peer, &auth) {
+            (
+                Some(peer),
+                crate::federation::AuthContext::Scoped {
+                    scope: crate::federation::TokenScope::Agent,
+                    principal_id,
+                    ..
+                },
+            ) if q.listen => crate::federation::PostWatch::open(&state, peer, principal_id),
+            _ => None,
+        };
         let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
         tokio::pin!(deadline);
         let expiry = wait_for_lease_expiry(lease.expires_at);
         tokio::pin!(expiry);
-        loop {
+        let outcome = loop {
             tokio::select! {
                 biased;
                 changed = gen_rx.changed() => {
@@ -3225,7 +3240,11 @@ pub async fn wait_handler(
                     }
                 }
             }
+        };
+        if let (Some(watch), WaitOutcome::TimedOut { .. }) = (post_watch, &outcome) {
+            watch.time_out();
         }
+        outcome
     };
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
@@ -4489,6 +4508,7 @@ mod tests {
 
     fn thread_wait_query(thread_id: &str, since: Option<u64>, timeout_ms: u64) -> EventsQuery {
         EventsQuery {
+            listen: false,
             replies_only: false,
             thread_id: Some(thread_id.to_string()),
             artifact_id: None,
@@ -4886,6 +4906,7 @@ mod tests {
         // Spawn `wait_handler` onto a Tokio worker task (matching Axum/Hyper) so Tokio's
         // 128-op cooperative task budget is active (top-level `block_on` is unconstrained).
         let wait_query = EventsQuery {
+            listen: false,
             replies_only: false,
             thread_id: None,
             artifact_id: None,
