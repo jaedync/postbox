@@ -1,7 +1,7 @@
 {
   "spec": "mcpSessionFsm.qnt",
   "quint": "0.33.1",
-  "syncCommit": "c14fd60d99bd20f36e5bf5052491e1e2f9ccb61c",
+  "syncCommit": "be6eafccec2d4355f788c2075fae363e6a535817",
   "covers": [
     {
       "path": "plugins/antigravity/mcp/server.mjs",
