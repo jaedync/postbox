@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "a35d1a40a9f9defac6dfe1e6a701211bfc8c3316",
+  "syncCommit": "1c994383b0bba15fe39f5d82e9410839d7eb12e4",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -29,7 +29,7 @@
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",
-      "what": "may_open_workspace (:209-212)"
+      "what": "may_open_workspace (:210-213)"
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
@@ -37,7 +37,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "notify_token_revoked (:917-924), is_token_active_by_id (:1379-1393), revoke_token, revoke_token_by_secret (:1502-1641)"
+      "what": "notify_token_revoked (:920-927), is_token_active_by_id (:1382-1396), revoke_token, revoke_token_by_secret (:1505-1644)"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -49,7 +49,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:238-248), resolve_auth_or_ticket_async (:354-381)"
+      "what": "on_token_revoked_ids wiring (:239-249), resolve_auth_or_ticket_async (:355-382)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
@@ -207,7 +207,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:237-246 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:238-247 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",

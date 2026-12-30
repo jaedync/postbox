@@ -30,7 +30,7 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "a35d1a40a9f9defac6dfe1e6a701211bfc8c3316",
+  "syncCommit": "1c994383b0bba15fe39f5d82e9410839d7eb12e4",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -62,7 +62,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "55-60,182-285,1643-1695: wall clock, hub construction and HTTP router"
+      "what": "56-61,183-286,1644-1697: wall clock, hub construction and HTTP router"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -86,7 +86,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "1026-1036,1059-1191: SQLite journal head, publication transaction and replay window"
+      "what": "1029-1039,1062-1194: SQLite journal head, publication transaction and replay window"
     }
   ],
   "checks": [
@@ -487,7 +487,7 @@
     {
       "name": "mutant-head-reset",
       "base": "fixed",
-      "mirrors": "lib.rs:217: head reset",
+      "mirrors": "lib.rs:218: head reset",
       "replace": [
         {
           "from": "...s, restarted:true",
