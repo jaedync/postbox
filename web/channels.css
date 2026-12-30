@@ -89,7 +89,8 @@
 .post-tag.is-needs { color: var(--signal-ink); }
 .post-title { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; overflow-wrap: anywhere; }
 .post-body { font-size: 15px; line-height: 22px; overflow-wrap: anywhere; }
-.post-body.is-cut { max-height: 154px; overflow: hidden; }
+:is(.post-body, .form-brief).is-cut { overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.post-body.is-cut { max-height: 154px; }
 .post-body .md-block > :first-child { margin-top: 0; }
 .post-body .md-block > :last-child { margin-bottom: 0; }
 .post-body .md-block + .md-block { margin-top: 8px; }
@@ -308,7 +309,7 @@
 .ask .post-body.is-loading { min-height: 24px; }
 .ask .form-brief { margin: 0 0 4px; max-width: none; font-size: 15px; line-height: 22px; }
 .ask .form-brief + .post-more { margin-bottom: 8px; }
-.form-brief.is-cut { max-height: 110px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.form-brief.is-cut { max-height: 110px; }
 .ask .postbox-form textarea { background: var(--bg); }
 .ask .composer { padding: 0; }
 .ask .composer-box { background: var(--bg); }

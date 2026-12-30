@@ -6,6 +6,8 @@ import { reportLayout } from './client-errors.js';
 const SKIP = 'script, style, template, noscript, iframe, [hidden], [inert], [data-layout-ok]';
 const CONTROL = 'button, a[href], input, textarea, select, summary, [role="button"], [role="tab"], [role="option"], [role="menuitem"], [role="menuitemradio"]';
 const PICTURE = 'svg, img, video, canvas';
+/** These scroll to the side on purpose: code, and a table that the keyboard can scroll. */
+const SIDE = 'pre, [role="region"][tabindex]';
 const MAX_NODES = 3000;
 const SLACK = 2;
 const TOUCH = 3; // Two things lie on each other when they share more than this in both directions.
@@ -86,8 +88,9 @@ export function layoutFaults(doc = document) {
     const rect = boxOf(node.getBoundingClientRect());
     const flat = style.display === 'contents';
     if (!flat && (wide(rect) <= 1 || high(rect) <= 1) && style.overflowX !== 'visible') return null; // Only for a screen reader, or folded.
-    const own = style.position === 'fixed' || style.position === 'sticky' || node.matches('dialog, [popover]');
-    const here = own ? { ...(style.position === 'sticky' ? around : { seen: screen, clips: [], free: { x: false, y: false } }), layer: node } : around;
+    const isFree = style.position === 'fixed' || node.matches('dialog, [popover]');
+    const isAbove = style.position === 'sticky' || (style.position !== 'static' && Number(style.zIndex) > 0);
+    const here = isFree ? { seen: screen, clips: [], free: { x: false, y: false }, layer: node } : isAbove ? { ...around, layer: node } : around;
     if (node.matches(PICTURE)) return rect;
     const isControl = node.matches(CONTROL);
     const hidden = style.visibility !== 'visible';
@@ -97,7 +100,7 @@ export function layoutFaults(doc = document) {
       const x = style.overflowX, y = style.overflowY;
       const frame = { left: rect.left + node.clientLeft, top: rect.top + node.clientTop, right: rect.left + node.clientLeft + node.clientWidth, bottom: rect.top + node.clientTop + node.clientHeight };
       const free = { x: scrolls(x) && node.scrollWidth > node.clientWidth + 1, y: scrolls(y) && node.scrollHeight > node.clientHeight + 1 };
-      if (free.x && scrolls(y) && (free.y || node.clientHeight > high(screen) / 2) && node.localName !== 'pre') add('sideways', node, { ...frame, right: frame.left + node.scrollWidth }, frame);
+      if (free.x && scrolls(y) && (free.y || node.clientHeight > high(screen) / 2) && !node.matches(SIDE)) add('sideways', node, { ...frame, right: frame.left + node.scrollWidth }, frame);
       if (x !== 'visible' || y !== 'visible') {
         // What scrolls away in a direction is not cut in that direction, also not by the boxes around.
         const kept = here.clips.map((clip) => ({ ...clip, x: clip.x && !free.x, y: clip.y && !free.y }));
