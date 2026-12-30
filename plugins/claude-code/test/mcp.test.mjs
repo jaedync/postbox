@@ -3178,7 +3178,11 @@ test("Q1: MCP daemon and Claude Code session hook keep saved token bound to its 
 test("D2 / H13: MCP daemon honors saved loopback address and handles concurrent local starts without dead PIDs", async (t) => {
   const binPath = resolvePostboxBin();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-mcp-d2-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // One hook: hooks run in the order they were added, and the daemon is found through its PID file in root.
+  t.after(async () => {
+    await stopManagedDaemon(path.join(root, "xdg2", "postbox"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 
   // 1. Saved loopback address in credentials.json is reused instead of spawning on port 7740.
   const xdg1 = path.join(root, "xdg1");
@@ -3250,10 +3254,6 @@ test("D2 / H13: MCP daemon honors saved loopback address and handles concurrent 
     JSON.stringify({ server: `http://127.0.0.1:${port2}`, token: tok2, scope: "agent" }),
     { mode: 0o600 },
   );
-
-  t.after(async () => {
-    await stopManagedDaemon(dataDir2);
-  });
 
   const [cA, cB, cC] = await Promise.all([
     ensurePostboxConnection({
