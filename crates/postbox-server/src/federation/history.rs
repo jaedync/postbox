@@ -17,7 +17,8 @@ use serde::Deserialize;
 
 use super::peers::{PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS};
 use super::state::MAX_TOTAL_PEERS;
-use super::validation::{parse_peer_identity, require_relay_principal, validate_identifier};
+use super::types::PeerStatus;
+use super::validation::{lock_inner, parse_peer_identity, require_relay_principal, validate_identifier};
 use crate::{AppState, map_store_err};
 
 #[cfg(test)]
@@ -308,7 +309,17 @@ pub(crate) fn sweep(state: &AppState, now: u64) {
 }
 
 fn sweep_due(state: &AppState, now: u64) -> Result<(), ApiError> {
-    lock(state)?.sweep(state, now)
+    let mut tracker = lock(state)?;
+    {
+        // An open request is as good as a heartbeat, here as in the list of agents.
+        let inner = lock_inner(state)?;
+        for (peer, session) in &mut tracker.open {
+            if inner.peers.get(peer).is_some_and(|rec| rec.status != PeerStatus::Offline && inner.post_watches.listens(peer, &rec.owner_principal_id, now)) {
+                session.history.last_seen_at = session.history.last_seen_at.max(Some(now));
+            }
+        }
+    }
+    tracker.sweep(state, now)
 }
 
 #[derive(Deserialize)]

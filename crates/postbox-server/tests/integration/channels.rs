@@ -16,7 +16,10 @@ pub(crate) struct Hub {
 }
 
 pub(crate) fn hub() -> Hub {
-    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    hub_on(Store::open_in_memory(Config::default()).unwrap())
+}
+
+pub(crate) fn hub_on(mut store: Store) -> Hub {
     let (_, human) = store.issue_scoped_token("human", "owner", "browser", 1000).unwrap();
     let (_, agent) = store.issue_scoped_token("agent", "agent-alpha", "alpha", 1001).unwrap();
     Hub { app: router(Arc::clone(&AppState::new(store))), human, agent }

@@ -91,7 +91,7 @@ pub(crate) fn find_named_peer(
     }
     let is = |text: &str| text.eq_ignore_ascii_case(name);
     let names: [&dyn Fn(&FederatedPeerRecord) -> bool; 3] =
-        [&|peer| peer.name == name, &|peer| is(&peer.handle), &|peer| peer.label.as_deref().is_some_and(is)];
+        [&|peer| is(&peer.name), &|peer| is(&peer.handle), &|peer| peer.label.as_deref().is_some_and(is)];
     // A session that ended keeps its names for some minutes. They must not hide the session that runs now.
     for ended_too in [false, true] {
         for has_name in names {

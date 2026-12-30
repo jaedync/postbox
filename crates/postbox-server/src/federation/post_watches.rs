@@ -188,10 +188,8 @@ mod tests {
         assert!(watches.open(ME.0, ME.1, 111), "it starts again");
     }
 
-    /// The program of the agent sends no heartbeat, for example because only `postbox watch` runs.
-    #[tokio::test]
-    async fn an_agent_that_only_waits_stays_online_until_it_is_offline_one_time() {
-        use crate::federation::{ForumSender, peers::PEER_STALE_AFTER_SECS, require_forum_listener};
+    /// A hub with the agent `ME`, which registered now.
+    async fn registered() -> Arc<AppState> {
         use axum::{Json, http::HeaderMap};
 
         let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
@@ -202,6 +200,15 @@ mod tests {
         let me = serde_json::from_value(serde_json::json!({ "peer": ME.0 })).unwrap();
         let me = super::super::peers::register_peer(axum::extract::State(state.clone()), super::super::CachedAuth(None), headers, Json(me));
         assert!(me.await.is_ok());
+        state
+    }
+
+    /// The program of the agent sends no heartbeat, for example because only `postbox watch` runs.
+    #[tokio::test]
+    async fn an_agent_that_only_waits_stays_online_until_it_is_offline_one_time() {
+        use crate::federation::{ForumSender, peers::PEER_STALE_AFTER_SECS, require_forum_listener};
+
+        let state = registered().await;
         // Time that passes since the agent was seen.
         let passes = |secs: u64| {
             let mut inner = state.federation.inner.lock().unwrap();
@@ -226,16 +233,8 @@ mod tests {
     #[tokio::test]
     async fn an_agent_with_one_long_request_is_not_offline() {
         use crate::federation::{ForumSender, peers::{PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS}, require_forum_listener};
-        use axum::{Json, http::HeaderMap};
 
-        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
-        let (_, token) = store.issue_scoped_token("agent", ME.1, "one", 1).unwrap();
-        let state = AppState::new(store);
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
-        let me = serde_json::from_value(serde_json::json!({ "peer": ME.0 })).unwrap();
-        let me = super::super::peers::register_peer(axum::extract::State(state.clone()), super::super::CachedAuth(None), headers, Json(me));
-        assert!(me.await.is_ok());
+        let state = registered().await;
         let listens = || require_forum_listener(&state, ME.0, ForumSender::Agent, now_secs()).is_ok();
         let request = PostWatch::open(&state, ME.0, ME.1).unwrap();
         assert!(listens());
@@ -249,6 +248,24 @@ mod tests {
         request.time_out();
         let _next = PostWatch::open(&state, ME.0, ME.1).unwrap();
         assert_eq!((while_open, listens()), (true, true), "(while the request is open, with the next request)");
+    }
+
+    #[tokio::test]
+    async fn the_history_of_an_agent_ends_after_its_last_request_and_not_before() {
+        let state = registered().await;
+        let request = PostWatch::open(&state, ME.0, ME.1).unwrap();
+        let history = || {
+            let row = state.store.lock().unwrap().session_history(postbox_store::session_history::SessionLookup::Peer(ME.0));
+            row.unwrap().unwrap()
+        };
+        let now = now_secs();
+        for passed in [70, 140, 210, 280] {
+            state.snapshot_peer_presence(now + passed).await;
+        }
+        assert!(history().active(), "{:?}", history().events);
+        drop(request);
+        state.snapshot_peer_presence(now + 280 + PEER_OFFLINE_AFTER_SECS).await;
+        assert!(!history().active(), "{:?}", history().events);
     }
 
     /// Requests that overlap and end in any order, against a plain list of them.

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use postbox_core::Principal;
+use postbox_core::text::is_broken_id;
 use serde::{Deserialize, Serialize};
 
 use crate::form::require_human_principal;
@@ -101,6 +102,9 @@ impl GalleryPayload {
                 return Err(ArtifactError::Validation(
                     "gallery item id and src must be non-empty".into(),
                 ));
+            }
+            if is_broken_id(&item.id) {
+                return Err(ArtifactError::Validation("gallery item id must be on one line".into()));
             }
             if !is_safe_image_src(&item.src) {
                 return Err(ArtifactError::Validation(format!(

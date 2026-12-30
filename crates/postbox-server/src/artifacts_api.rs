@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use postbox_artifacts::diff::{DiffDocument, HunkReviewAction};
-use postbox_artifacts::form::FormSchema;
+use postbox_artifacts::form::{FormField, FormSchema};
 use postbox_core::text::one_line;
 use postbox_artifacts::gallery::{GalleryAction, GalleryPayload};
 use postbox_artifacts::markdown::{escape_html, export_offline_html};
@@ -810,21 +810,23 @@ fn format_form_answer_summary(
     stored: &StoredFormAnswer,
 ) -> String {
     let answers = &stored.answers;
-    // The agent wrote the questions, and this message is one of the person.
+    // The agent wrote the questions and the options, and this message is one of the person.
     let mut lines = vec![format!("Submitted answers for \"{}\":", one_line(title))];
     let mut emitted = std::collections::HashSet::new();
 
     if let Ok(schema) = serde_json::from_value::<FormSchema>(payload.clone()) {
         for field in &schema.fields {
             if let Some(val) = answers.get(field.id()) {
-                lines.push(format!("- {}: {}", one_line(field.label()), format_answer_value(val)));
+                let value = format_answer_value(val);
+                let value = if matches!(field, FormField::Text { .. }) { value } else { one_line(&value) };
+                lines.push(format!("- {}: {value}", one_line(field.label())));
                 emitted.insert(field.id().to_string());
             }
         }
     }
     for (key, val) in answers {
         if !emitted.contains(key) {
-            lines.push(format!("- {}: {}", one_line(key), format_answer_value(val)));
+            lines.push(format!("- {}: {}", one_line(key), one_line(&format_answer_value(val))));
         }
     }
     if !stored.unanswered.is_empty() {
@@ -1170,7 +1172,7 @@ async fn post_comment(
             action: "comment_added".into(),
             via: stored.via.clone(),
             actor: stored.author.clone(),
-            summary: format!("comment on {}: {}", stored.anchor_target, stored.body),
+            summary: format!("comment on {}: {}", one_line(&stored.anchor_target), stored.body),
         },
         at,
     );
@@ -1250,7 +1252,7 @@ async fn post_hunk_review(
             action: "hunk_reviewed".into(),
             via: res.via.clone(),
             actor: res.principal_id.clone(),
-            summary: format!("hunk {} {:?}", res.hunk_id, res.state),
+            summary: format!("hunk {} {:?}", one_line(&res.hunk_id), res.state),
         },
         at,
     );
@@ -1291,7 +1293,7 @@ async fn post_gallery_decide(
             action: "gallery_decided".into(),
             via: res.via.clone(),
             actor: res.principal_id.clone(),
-            summary: format!("item {} {:?}", res.item_id, res.decision),
+            summary: format!("item {} {:?}", one_line(&res.item_id), res.decision),
         },
         at,
     );

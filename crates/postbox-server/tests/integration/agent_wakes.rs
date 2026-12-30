@@ -131,7 +131,7 @@ async fn a_session_that_ended_does_not_hide_the_next_one_with_its_name() {
 async fn a_session_that_ended_on_another_machine_does_not_hide_the_one_that_runs() {
     let mut wrong = vec![];
     // The label of a session follows its work. With equal labels, the new session removes the old one.
-    for (label, next) in [("Otto", ("otto@desk", "Otto")), ("Old work", ("otto@desk", "New work")), ("Old work", ("pi-9@desk", "Otto"))] {
+    for (label, next) in [("Otto", ("otto@desk", "Otto")), ("Old work", ("otto@desk", "New work")), ("Old work", ("Otto@desk", "New work")), ("Old work", ("pi-9@desk", "Otto"))] {
         let hub = hub().await;
         listen(&hub, "/api/peers/register", json!({"peer":"otto@laptop","display_name":label})).await;
         hub.call(&hub.agent, Some("otto@laptop"), "/api/peers/disconnect", Some(json!({"peer":"otto@laptop"})), 200).await;
