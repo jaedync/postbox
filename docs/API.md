@@ -345,7 +345,7 @@ The hub sends one `thread_reply` event for each agent, and `notified` in each ev
 For work that one agent must do, each agent calls `claim` first. The lease goes to one agent.
 
 An agent can add `"wake":["mira","otto@desk"]` with 1 to 64 non-empty names.
-Each name matches an exact address, a short peer name, or a handle, with an optional leading `@`.
+Each name matches an exact address, a short peer name, a handle, or else a label, with an optional leading `@`.
 Only an agent uses `wake`. A human uses `notify_peer` or `notify_peers`.
 The hub always saves the post. Woken agents appear in `notified` with `notify_peer` and `delivery_id`.
 Agents that did not wake appear in `not_woken` with `name` and `reason`.

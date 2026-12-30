@@ -1,0 +1,268 @@
+{
+  "spec": "agentWakes.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "21152ebb53b8bd556b5a30300ef7a1cea0c5fcdd",
+  "covers": [
+    {
+      "path": "crates/postbox-store/src/agent_wakes.rs",
+      "what": "The limit of a thread: which deliveries count, and how many are left."
+    },
+    {
+      "path": "crates/postbox-server/src/notifications.rs",
+      "what": "Wakes: names, reasons, the order of the deliveries and their events."
+    },
+    {
+      "path": "crates/postbox-server/src/federation/post_watches.rs",
+      "what": "Which agents listen while they wait."
+    },
+    {
+      "path": "pi/src/index.mjs",
+      "what": "ownDeliveryComes and handleReply: one post in the inbox and in a watch of the thread."
+    }
+  ],
+  "invariants": [
+    "TalkEnds",
+    "LimitIsExact",
+    "EachNameHasAnAnswer",
+    "ListensWhileItWaits",
+    "ReadOnce",
+    "NoPostLost",
+    "NoSilentLoss"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "All promises hold for the recorded code.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-no-limit",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-store/src/agent_wakes.rs:52 wakes each listener.",
+      "replace": [
+        {
+          "from": "val n = if (r.to.length() < left) r.to.length() else left",
+          "to": "val n = r.to.length()"
+        }
+      ],
+      "expect": {
+        "violates": "TalkEnds"
+      }
+    },
+    {
+      "name": "mutant-any-post-restarts",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-store/src/agent_wakes.rs:47 starts the count again after each post.",
+      "replace": [
+        {
+          "from": "if (p.person) 0",
+          "to": "if (true) 0"
+        }
+      ],
+      "expect": {
+        "violates": "TalkEnds"
+      }
+    },
+    {
+      "name": "mutant-count-forever",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-store/src/agent_wakes.rs:46 counts the wakes of every hour.",
+      "replace": [
+        {
+          "from": "else if (p.at + HOUR > at) n + p.woken.length()",
+          "to": "else if (true) n + p.woken.length()"
+        }
+      ],
+      "expect": {
+        "violates": "LimitIsExact"
+      }
+    },
+    {
+      "name": "mutant-person-does-not-restart",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-store/src/agent_wakes.rs:47 counts the wakes before the post of a person.",
+      "replace": [
+        {
+          "from": "if (p.person) 0",
+          "to": "if (false) 0"
+        }
+      ],
+      "expect": {
+        "violates": "LimitIsExact"
+      }
+    },
+    {
+      "name": "mutant-limit-without-answer",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-server/src/notifications.rs:176 leaves out the names above the limit.",
+      "replace": [
+        {
+          "from": "refused: r.refused.concat(over) }",
+          "to": "refused: r.refused }"
+        }
+      ],
+      "expect": {
+        "violates": "EachNameHasAnAnswer"
+      }
+    },
+    {
+      "name": "mutant-wakes-itself",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-server/src/notifications.rs:135 lets an agent wake itself.",
+      "replace": [
+        {
+          "from": "else if (name == author) refuse(Yourself)",
+          "to": "else if (false) refuse(Yourself)"
+        }
+      ],
+      "expect": {
+        "violates": "EachNameHasAnAnswer"
+      }
+    },
+    {
+      "name": "mutant-wakes-twice",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-server/src/notifications.rs:134 keeps a second name of the same agent.",
+      "replace": [
+        {
+          "from": "else if (name.in(r.seen)) r",
+          "to": "else if (false) r"
+        }
+      ],
+      "expect": {
+        "violates": "EachNameHasAnAnswer"
+      }
+    },
+    {
+      "name": "mutant-stopped-client-listens",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:64 keeps a client that went away.",
+      "replace": [
+        {
+          "from": "if (timedOut) Between(now + GRACE) else Gone",
+          "to": "Between(now + GRACE)"
+        }
+      ],
+      "expect": {
+        "violates": "ListensWhileItWaits"
+      }
+    },
+    {
+      "name": "mutant-one-end-closes-all",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:62 stops at the first of two requests that ends.",
+      "replace": [
+        {
+          "from": "if (n > 1) Open(n - 1) else",
+          "to": "if (false) Open(n - 1) else"
+        }
+      ],
+      "expect": {
+        "violates": "ListensWhileItWaits"
+      }
+    },
+    {
+      "name": "mutant-no-grace",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:63 has no time between two requests.",
+      "replace": [
+        {
+          "from": "if (timedOut) Between(now + GRACE) else Gone",
+          "to": "Gone"
+        }
+      ],
+      "expect": {
+        "violates": "ListensWhileItWaits"
+      }
+    },
+    {
+      "name": "mutant-watch-shows-all",
+      "base": "at-sync",
+      "mirrors": "pi/src/index.mjs:1300 shows each reply that the watch gets.",
+      "replace": [
+        {
+          "from": "val leaves = e.seq.in(had) or ownDeliveryComes(e, posts[e.post].woken, started, had)",
+          "to": "val leaves = e.seq.in(had)"
+        }
+      ],
+      "expect": {
+        "violates": "ReadOnce"
+      }
+    },
+    {
+      "name": "mutant-ignore-start",
+      "base": "at-sync",
+      "mirrors": "pi/src/index.mjs:260 leaves out a post that came before the inbox started.",
+      "replace": [
+        {
+          "from": "(mine > start or mine.in(had_))",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "NoSilentLoss"
+      }
+    },
+    {
+      "name": "mutant-forget-had",
+      "base": "at-sync",
+      "mirrors": "pi/src/index.mjs:260 forgets the posts that it had before the restart.",
+      "replace": [
+        {
+          "from": "(mine > start or mine.in(had_))",
+          "to": "mine > start"
+        }
+      ],
+      "expect": {
+        "violates": "ReadOnce"
+      }
+    },
+    {
+      "name": "mutant-wrong-place",
+      "base": "at-sync",
+      "mirrors": "pi/src/index.mjs:259 counts the reply of an agent as the first delivery.",
+      "replace": [
+        {
+          "from": "val mine = e.seq + place(ME) - place(e.to)",
+          "to": "val mine = e.seq + place(ME)"
+        }
+      ],
+      "expect": {
+        "violates": "ReadOnce"
+      }
+    },
+    {
+      "name": "mutant-inbox-only",
+      "base": "at-sync",
+      "mirrors": "pi/src/index.mjs:254 leaves each reply that names other agents to the inbox.",
+      "replace": [
+        {
+          "from": "has(peers, ME) and e.to != ME and",
+          "to": "e.to != ME and (peers != [] and not(has(peers, ME))) or has(peers, ME) and e.to != ME and"
+        }
+      ],
+      "expect": {
+        "violates": "NoPostLost"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "traces.itf.jsonl.gz",
+    "n": 320,
+    "steps": 14,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessLimit",
+      "witnessLimitInOnePost",
+      "witnessLimitTwoTimes",
+      "witnessPersonThenLimit",
+      "witnessAgainAfterPerson",
+      "witnessGrace",
+      "witnessHourEnds",
+      "witnessWatchBrings",
+      "witnessLeaves",
+      "witnessBoth"
+    ]
+  }
+}

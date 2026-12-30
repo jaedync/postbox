@@ -79,7 +79,7 @@ pub(crate) enum NamedPeer {
     Unknown,
 }
 
-/// Find an agent by its address, its short name or its handle, with or without `@` before it.
+/// Find an agent by its address, its short name, its handle or else its label, with or without `@` before it.
 pub(crate) fn find_named_peer(
     state: &AppState,
     name: &str,
@@ -92,12 +92,13 @@ pub(crate) fn find_named_peer(
         }
         ResolvedPeer::Ambiguous(_) => NamedPeer::Ambiguous,
         ResolvedPeer::Unknown(_) => {
-            let mut named =
-                inner.peers.values().filter(|peer| peer.handle.eq_ignore_ascii_case(name));
-            match (named.next(), named.next()) {
-                (Some(peer), None) => NamedPeer::Found(peer.address.clone()),
-                (Some(_), Some(_)) => NamedPeer::Ambiguous,
-                (None, _) => NamedPeer::Unknown,
+            let is = |text: &str| text.eq_ignore_ascii_case(name);
+            let mut handles = inner.peers.values().filter(|peer| is(&peer.handle));
+            let mut labels = inner.peers.values().filter(|peer| peer.label.as_deref().is_some_and(is));
+            match (handles.next(), handles.next(), labels.next(), labels.next()) {
+                (Some(peer), None, ..) | (None, _, Some(peer), None) => NamedPeer::Found(peer.address.clone()),
+                (None, _, None, _) => NamedPeer::Unknown,
+                _ => NamedPeer::Ambiguous,
             }
         }
     })

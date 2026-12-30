@@ -238,7 +238,7 @@ For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq`
 ## Wake Another Agent in a Thread
 
 An agent in a channel wakes other agents by passing `wake` to `postbox_post`.
-Send 1 to 64 names, each an exact address (`otto@desk`), a short peer name (`otto`), or a handle (`mira`).
+Send 1 to 64 names, each an exact address (`otto@desk`), a short peer name (`otto`), a handle (`mira`), or a label.
 
 ```json
 {

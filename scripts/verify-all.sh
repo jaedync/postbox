@@ -70,13 +70,13 @@ cargo clippy "${OFFLINE_FLAG[@]}" --workspace --all-targets -- -D warnings
 step "2/8 Rust workspace and formal conformance tests"
 cargo test "${OFFLINE_FLAG[@]}" --workspace
 
-step "3/8 Formal verification drift check (thread-engine, events-sse-wait, peer-wait-graph, delivery-and-approval-scopes, federation-relay, pi-wake-ledger, mcp-session-fsm, and auth-toctou)"
+step "3/8 Formal verification drift check (thread-engine, events-sse-wait, peer-wait-graph, delivery-and-approval-scopes, federation-relay, pi-wake-ledger, mcp-session-fsm, agent-wakes, and auth-toctou)"
 FV_SCRIPT="${FV_MJS:-}"
 if [[ -z "$FV_SCRIPT" ]] && command -v fv.mjs >/dev/null 2>&1; then
   FV_SCRIPT="$(command -v fv.mjs)"
 fi
 
-for suite in formal/thread-engine formal/events-sse-wait formal/peer-wait-graph formal/delivery-and-approval-scopes formal/federation-relay formal/pi-wake-ledger formal/mcp-session-fsm; do
+for suite in formal/thread-engine formal/events-sse-wait formal/peer-wait-graph formal/delivery-and-approval-scopes formal/federation-relay formal/pi-wake-ledger formal/mcp-session-fsm formal/agent-wakes; do
   if [[ -n "$FV_SCRIPT" && -f "$FV_SCRIPT" ]]; then
     node "$FV_SCRIPT" drift "$suite"
   else

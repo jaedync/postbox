@@ -91,7 +91,7 @@ async fn a_watcher_of_the_thread_gets_the_reply_one_time_without_a_delivery() {
 }
 
 #[tokio::test]
-async fn an_agent_is_found_by_its_address_name_or_handle() {
+async fn an_agent_is_found_by_its_address_name_handle_or_label() {
     let hub = hub().await;
     let otto = json!({"peer":"pi-dev-77@one","display_name":"Otto"});
     let otto = listen(&hub, "/api/peers/register", otto).await;
@@ -102,6 +102,16 @@ async fn an_agent_is_found_by_its_address_name_or_handle() {
     let both = wake(&hub, json!([handle, "pi-dev-77"])).await;
     assert_eq!(woken(&both), ["pi-dev-77@one"], "two names of one agent wake it once");
     assert_eq!(reasons(&both), json!([]));
+    // A session gets a new label when its work gets a new name, and its handle stays.
+    let renamed = json!({"peer":"pi-dev-77@one","display_name":"harness-review"});
+    assert_eq!(listen(&hub, "/api/peers/register", renamed).await["handle"], handle);
+    assert_eq!(woken(&wake(&hub, json!(["@Harness-Review"])).await), ["pi-dev-77@one"]);
+    // An agent that nobody woke yet would get its new name as its handle.
+    for name in ["Kim", "harness-review"] {
+        listen(&hub, "/api/peers/register", json!({"peer":"pi-dev-78@one","display_name":name})).await;
+        assert_eq!(woken(&wake(&hub, json!(["kim"])).await), ["pi-dev-78@one"]);
+    }
+    assert_eq!(reasons(&wake(&hub, json!(["harness-review"])).await), json!([["harness-review", "ambiguous"]]));
 }
 
 #[tokio::test]
