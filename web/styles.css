@@ -133,7 +133,7 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
 .nav-item, .mail-nav-slot .mail-filter-pill {
   position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 12px;
   width: 100%; min-height: var(--nav-h); padding: 0 10px; border: 0; border-radius: 10px;
-  background: transparent; color: var(--fg-2); font: 500 15px/20px var(--font-sans); text-align: left; cursor: pointer;
+  background: transparent; color: var(--fg-2); font: 500 15px/20px var(--font-sans); text-align: left; text-decoration: none; cursor: pointer;
 }
 :is(.nav-item, .mail-nav-slot .mail-filter-pill):hover { background: var(--hover); color: var(--fg); }
 :is(.nav-item, .mail-nav-slot .mail-filter-pill).is-active { background: var(--press); color: var(--fg); font-weight: 600; }
@@ -323,7 +323,7 @@ a { color: var(--accent-ink); text-underline-offset: 3px; text-decoration-thickn
   .page-title { font-size: 24px; }
   .main-content, .main-content.is-wide-stage { padding: 8px 16px 32px; }
   .mobile-tab-bar { flex: none; display: flex; padding: 6px 4px calc(4px + env(safe-area-inset-bottom)); background: var(--rail); z-index: 20; }
-  .mobile-tab-btn { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-width: 0; min-height: 48px; padding: 0; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--fg-2); font: 550 11px/14px var(--font-sans); cursor: pointer; }
+  .mobile-tab-btn { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-width: 0; min-height: 48px; padding: 0; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--fg-2); font: 550 11px/14px var(--font-sans); text-decoration: none; cursor: pointer; }
   .mobile-tab-btn svg { width: 24px; height: 24px; }
   .mobile-tab-btn.is-active { color: var(--accent-ink); font-weight: 650; }
   .mobile-tab-icon-wrap { position: relative; display: inline-flex; }

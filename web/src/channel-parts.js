@@ -3,12 +3,11 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
+  ago, asksMe, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
 import { renderFormArtifact, renderMarkdownFragment } from './renderers.js';
-import { isRequest } from './state.js';
 import { ICONS, el, icon } from './viewers.js';
 
 const LONG_CHARS = 420;
@@ -303,7 +302,7 @@ export function formCard(ctx, thread, { inPane = false, short = false } = {}) {
   const { value: artifact } = ctx.store.file(thread);
   if (!artifact) return el('div', 'form-card is-loading');
   // A form that nobody answered stays open, also when its thread does not wait for the reader.
-  const waits = isRequest(thread) || artifact.editing || (!artifact.submittedAt && thread.record?.state?.phase !== 'settled');
+  const waits = asksMe(thread) || artifact.editing || (!artifact.submittedAt && thread.record?.state?.phase !== 'settled');
   if (!waits && artifact.submittedAt) return answerLine(ctx, thread, artifact);
   if (!waits) return button('doc-card', `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), el('span', 'file-tile', icon(...ART.form)), el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', 'Questions · closed')));
   const card = el('section', 'form-card');
@@ -385,7 +384,7 @@ function stateTag(ctx, thread) {
   const phase = thread.record?.state;
   if (phase?.phase === 'settled') return el('span', 'post-tag is-done', icon(...ART.check), 'Done');
   if (phase?.phase === 'snoozed') return el('span', 'post-tag', icon(...ART.clock), 'Back ' + wakeText(phase.wake_at ?? 0, ctx.now()));
-  if (isRequest(thread)) return el('span', 'post-tag is-needs', 'Waits for you');
+  if (asksMe(thread)) return el('span', 'post-tag is-needs', 'Waits for you');
   return null;
 }
 
@@ -432,7 +431,7 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   const { value: messages } = ctx.store.messages(thread);
   const author = authorOf(thread, messages);
   const first = openingOf(thread, messages);
-  const node = el('article', 'post' + (compact ? ' is-compact' : '') + (isRequest(thread) ? ' is-request' : '') + (thread.record?.state?.phase === 'settled' ? ' is-done' : ''));
+  const node = el('article', 'post' + (compact ? ' is-compact' : '') + (asksMe(thread) ? ' is-request' : '') + (thread.record?.state?.phase === 'settled' ? ' is-done' : ''));
   node.dataset.thread = thread.id;
   const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at));
   if (showChannel) head.append(el('span', 'post-place', '#' + channelOf(thread, ctx.data.directory)));

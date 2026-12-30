@@ -1,6 +1,6 @@
 // cargo build --bin postbox && node --test web/test/channels_live.mjs
 // A real hub, two agents and a person in WebKit with touch. The person answers a form in its channel, writes in a
-// thread, and the hub gives each post to one agent. POSTBOX_WEB_DIR tests the scripts of a folder on that hub.
+// thread, and a post goes to all agents of its channel or to the named one. POSTBOX_WEB_DIR tests the scripts of a folder on that hub.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -150,15 +150,35 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await page.locator('.pane').getByText('The first copy is complete.').waitFor();
     assert.equal(await page.locator('.pane .live').count(), 0, 'a post ends the progress line');
 
-    // A new post in the channel goes to the lead or to nobody, and it becomes a thread.
+    // A new post in the channel goes to all its agents, and it becomes a thread. Each agent has its own receipt.
+    await checker.work('Check the copies', 1, 3, 'infra');
     await page.locator('.pane').getByRole('button', { name: phone ? 'Back' : 'Close', exact: true }).filter({ visible: true }).tap();
-    await page.locator('.dock .composer-input').first().fill('@builder what is next?');
+    const goesTo = page.locator('#dock .goes-to');
+    await goesTo.getByText('builder, checker').waitFor();
+    await goesTo.tap();
+    assert.deepEqual((await page.getByRole('menuitemradio').or(page.getByRole('menuitem')).allInnerTexts()).map((text) => text.split('\n')[0]), ['All 2 agents', 'builder', 'checker', 'Nobody']);
+    await page.keyboard.press('Escape');
+    await page.locator('.dock .composer-input').first().fill('What is next?');
     await page.locator('#dock').getByRole('button', { name: 'Send' }).tap();
-    await page.locator('.post').getByText('what is next?').waitFor();
+    await page.locator('.post').getByText('Sent to 2 agents').waitFor();
     const all = await h.person('GET', '/api/threads');
-    const mine = (all.threads ?? all).find((thread) => thread.title.includes('what is next'));
+    const mine = (all.threads ?? all).find((thread) => thread.title.includes('What is next'));
+    const sent = await h.person('GET', `/api/threads/${mine.id}/notifications`);
+    const [first] = (sent.notifications ?? sent).filter((notice) => notice.notify_peer === checker.peer);
+    assert.deepEqual((sent.notifications ?? sent).map((notice) => notice.notify_peer).sort(), [builder.peer, checker.peer]);
+    await checker.run('POST', `/api/threads/${mine.id}/notifications/pickup`, { delivery_ids: [first.delivery_id], batch_id: crypto.randomUUID() });
+    await page.locator('.post').getByText('1 of 2 agents has it').waitFor();
     const { placements } = await h.person('GET', '/api/channels');
     assert.equal(placements[mine.id], 'infra');
+
+    // A question waits for the person below a newer report too, and also when no agent asked for the Inbox.
+    const held = await checker.post('Copy report', 'I read the copies.', 'infra');
+    const later = await checker.ask('Delete the old copy', 'infra', undefined, held);
+    await checker.run('POST', '/api/artifacts', { title: 'Copies', kind: 'markdown', thread_id: held, body: '# Copies' });
+    await page.locator(`.post[data-thread="${held}"]`).getByText('Waits for you').waitFor();
+    await page.locator(`.post[data-thread="${held}"]`).getByText('No', { exact: true }).tap();
+    await page.locator(`.post[data-thread="${held}"]`).getByRole('button', { name: 'Submit' }).tap();
+    await assertSoon(async () => (await checker.run('GET', `/api/artifacts/${later.artifact}/answers`)).answers.at(-1)?.answers.go === 'No', 'the answer went to the question');
 
     // Done and Remind are the states of the thread engine.
     await post.getByRole('button', { name: 'More' }).tap();

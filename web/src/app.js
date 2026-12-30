@@ -1212,6 +1212,13 @@ function buildPaletteCommands() {
       run: () => dispatch({ type: "OPEN_SEARCH", query: "" }),
     },
     {
+      id: "act-channels",
+      group: "Actions",
+      title: "Channels",
+      keywords: "chat projects posts",
+      run: () => window.location.assign("/channels"),
+    },
+    {
       id: "act-settings",
       group: "Actions",
       title: "Settings",
@@ -6064,7 +6071,7 @@ dom.mobileBackBtn?.addEventListener("click", goBack);
 dom.menuBtn.addEventListener("click", () => dispatch({ type: "DRAWER_TOGGLE" }));
 dom.sidebar.addEventListener("keydown", event => {
   if (!state.drawerOpen || event.key !== "Tab") return;
-  const buttons = [...dom.sidebar.querySelectorAll("button:enabled")].filter(button => button.getClientRects().length);
+  const buttons = [...dom.sidebar.querySelectorAll("button:enabled, a[href]")].filter(button => button.getClientRects().length);
   const first = buttons[0];
   const last = buttons.at(-1);
   if (event.target !== (event.shiftKey ? first : last)) return;
@@ -6418,7 +6425,7 @@ attachPaneResizer();
 document.querySelector('.mobile-brand').append(makeBrandMarkSvg(20));
 
 // Keep the same navigation symbols in the sidebar and touch bar.
-for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavBtn], ["settings", dom.settingsNavBtn]]) {
+for (const [tab, button] of [["mail", dom.mailNavBtn], ["agents", dom.agentsNavBtn], ["channels", document.getElementById("nav-channels-link")], ["settings", dom.settingsNavBtn]]) {
   const icon = dom.mobileTabBar.querySelector('[data-mobile-tab="' + tab + '"] svg').cloneNode(true);
   icon.setAttribute("aria-hidden", "true");
   button.prepend(icon);

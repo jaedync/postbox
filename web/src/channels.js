@@ -5,7 +5,7 @@ import { createApiClient } from './api.js';
 import { createAttention } from './attention.js';
 import { createChannelData, sendPost } from './channel-data.js';
 import { createComposer } from './channel-composer.js';
-import { GENERAL, agentRows, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
+import { GENERAL, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
@@ -14,7 +14,6 @@ import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, p
 import { dropDrafts } from './decisions.js';
 import { closeOverlay, openMenu, openPanel } from './overlay.js';
 import { DEFAULT_FAMILY, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
-import { isRequest } from './state.js';
 import { isStageArtifact } from './stage.js';
 import { createScrollRest } from './tap-guard.js';
 import { el, icon } from './viewers.js';
@@ -53,7 +52,7 @@ export function startChannels(api) {
     redraw: draw,
     closeMenu: () => closeOverlay(),
     open,
-    openThread: (thread, tab) => open({ place: ctx.view.place, pane: { tag: 'Thread', id: thread.id, tab, ...(tab === 'file' && store.thread(thread.id)?.artifact_id !== thread.artifact_id ? { file: thread.artifact_id } : {}) } }),
+    openThread: (thread, tab) => open({ place: ctx.view.place, pane: { tag: 'Thread', id: thread.id, tab, ...(tab === 'file' && (thread.newest_file || store.thread(thread.id)?.artifact_id !== thread.artifact_id) ? { file: thread.artifact_id } : {}) } }),
   };
 
   function notice(text, isError = false) {
@@ -164,7 +163,7 @@ export function startChannels(api) {
   }
 
   function derive() {
-    const data = { ...store.get(), threads: store.get().threads.filter(isPosted) };
+    const data = { ...store.get(), threads: store.threads().filter(isPosted) };
     const now = ctx.now();
     const agents = agentRows({ peers: data.peers, directory: data.directory, threads: data.threads, now });
     Object.assign(ctx, { data, viewer: data.me, threads: data.threads, agents, agentsByName: new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent])), homes: homesOf(data) });
@@ -455,7 +454,7 @@ export function startChannels(api) {
   }
 
   /** A post that names the reader and has no replies is read when it is in view. */
-  const callsHere = (thread) => levelOf(ctx, thread) === 'Needs' && !isRequest(thread) && replyCount(thread) === 0 && whereIs(thread.id, '.post-body') === 'Here';
+  const callsHere = (thread) => levelOf(ctx, thread) === 'Needs' && !asksMe(thread) && replyCount(thread) === 0 && whereIs(thread.id, '.post-body') === 'Here';
 
   function markSeen(name, { quiet = false } = {}) {
     const here = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name);

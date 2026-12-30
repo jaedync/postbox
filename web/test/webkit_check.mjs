@@ -513,7 +513,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.waitForSelector(".thread-row");
   await page.waitForSelector(".artifact-form");
 
-  // 1. Minimal 3-item sidebar without a password dot
+  // 1. Minimal 4-item sidebar without a password dot
   const sidebarCheck = await page.evaluate(() => {
     const items = [...document.querySelectorAll("#sidebar .nav-item")].map((b) => b.textContent.trim());
     const dotVisible = !document.getElementById("settings-default-pw-dot").hidden;
@@ -521,7 +521,7 @@ async function runDesktopSuite(browser, baseUrl) {
     const agentsBadge = document.getElementById("nav-agents-badge").textContent.trim();
     return { items, dotVisible, mailBadge, agentsBadge };
   });
-  assert.equal(sidebarCheck.items.length, 3, `Sidebar must have exactly 3 nav items, got ${JSON.stringify(sidebarCheck.items)}`);
+  assert.equal(sidebarCheck.items.length, 4, `Sidebar must have exactly 4 nav items, got ${JSON.stringify(sidebarCheck.items)}`);
   assert.equal(sidebarCheck.dotVisible, false, "Postbox has no default password, so Settings shows no dot");
   assert.equal(sidebarCheck.mailBadge, "1", "The badge counts Inbox items, not reports");
   assert.equal(sidebarCheck.agentsBadge, "3");

@@ -2,12 +2,11 @@
 // (channels.js) owns the state and gives it here as `ctx`.
 
 import { stripMarkdownPreview } from './agents-view.js';
-import { ATTENTION, ago, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, lastWordOf, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadOfAgent, threadRows } from './channel-model.js';
+import { ATTENTION, ago, asksMe, attentionOf, authorOf, channelOf, channelTimeline, dayLabel, lastWordOf, replyCount, repliesOf, seenAtOf, talkOf, threadFiles, threadOfAgent, threadRows } from './channel-model.js';
 import {
   ART, button, face, iconButton, kindOf, liveLine, nameOf, postSig, reconcile, renderDay, renderNew, renderPost, renderProgress, renderReply, renderTalk, stepsBar, stepsText, textBody, wakeText,
 } from './channel-parts.js';
 import { hashOf } from './channel-route.js';
-import { isRequest } from './state.js';
 import { el, icon } from './viewers.js';
 
 const minutes = (ctx, at) => ago(Math.max(0, ctx.now() - at));
@@ -117,9 +116,9 @@ const section = (key, title, extra = null) => ({ key: 'h-' + key, sig: title + (
 
 /** All that needs the reader, from every channel, and one line that says how the agents do. */
 export function youRows(ctx) {
-  const waits = ctx.threads.filter((thread) => isRequest(thread)).sort((a, b) => b.created_at - a.created_at);
+  const waits = ctx.threads.filter((thread) => asksMe(thread)).sort((a, b) => b.created_at - a.created_at);
   const options = { showChannel: true, short: ctx.phone() && waits.length > 1 }; // One question can fill a phone, and then the next one is out of sight.
-  const news = ctx.threads.filter((thread) => !isRequest(thread) && replyCount(thread) > 0 && [ATTENTION.news, ATTENTION.needs].includes(levelOf(ctx, thread))).sort((a, b) => b.updated_at - a.updated_at);
+  const news = ctx.threads.filter((thread) => !asksMe(thread) && replyCount(thread) > 0 && [ATTENTION.news, ATTENTION.needs].includes(levelOf(ctx, thread))).sort((a, b) => b.updated_at - a.updated_at);
   const later = ctx.threads.filter((thread) => thread.record?.state?.phase === 'snoozed').sort((a, b) => a.record.state.wake_at - b.record.state.wake_at);
   const working = ctx.agents.filter((agent) => agent.state === 'Working');
   const silent = ctx.agents.filter((agent) => agent.state === 'Silent');

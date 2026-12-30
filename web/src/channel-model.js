@@ -1,7 +1,7 @@
 // Channels as a view over the threads of the hub. A thread is one post in a channel, and its messages are
 // the replies. All functions here are pure: the page gives them the time and the data.
 
-import { isRequest, senderOf } from './state.js';
+import { senderOf } from './state.js';
 
 export const GENERAL = 'general';
 export const STALL_SECS = 20 * 60;
@@ -25,6 +25,16 @@ export function takesPart(thread) {
   return thread.following === true || (thread.contributors ?? []).some(isPerson);
 }
 
+/**
+ * A question for the reader: a form that nobody answered, or an approval. Mail counts it only in the Inbox and only
+ * as the newest file of its thread. In a channel it waits until the reader answers it.
+ */
+export function asksMe(thread) {
+  const phase = thread.record?.state?.phase;
+  if (phase === 'settled' || phase === 'snoozed') return false;
+  return thread.record?.approval?.pending === true || thread.delivery?.stage === 'waiting_human';
+}
+
 /** The mark of the reader in a channel. A channel without a mark is new since the day that it was made. */
 export function seenAtOf(name, directory) {
   return directory.views.find((view) => view.channel === name)?.seen_at ??
@@ -36,7 +46,7 @@ export function seenAtOf(name, directory) {
  * are news in a thread where the reader takes part. Replies between agents never make a channel bold.
  */
 export function attentionOf(thread, viewer, seenAt = 0) {
-  if (isRequest(thread)) return ATTENTION.needs;
+  if (asksMe(thread)) return ATTENTION.needs;
   const phase = thread.record?.state?.phase;
   if (phase === 'settled' || phase === 'snoozed') return ATTENTION.seen;
   const unread = thread.unread_for_human === true;
@@ -49,7 +59,7 @@ export function attentionOf(thread, viewer, seenAt = 0) {
 }
 
 /** A post is three writes. A thread that has no text and no file yet is not a post: its writer has the words in a box. */
-export const isPosted = (thread) => thread.message_count > 0 || Boolean(thread.artifact_id) || isRequest(thread);
+export const isPosted = (thread) => thread.message_count > 0 || Boolean(thread.artifact_id) || asksMe(thread);
 
 export function mentionsIn(text) {
   const found = [];
@@ -121,16 +131,33 @@ export function repliesOf(thread, messages) {
   if (!thread.artifact_id) return messages.filter((message) => message !== opening);
   const answers = messages.filter((message) => message.kind === 'form_answer');
   const shown = new Set(new Map(answers.map((message) => [formAnswerOf(message)?.title, message])).values());
-  if (isRequest(thread)) shown.delete(answers.at(-1));
+  if (asksMe(thread)) shown.delete(answers.at(-1));
   return messages.filter((message) => message !== opening && !isFormData(message) && !shown.has(message));
 }
 
-/** The same thread, seen with one of its files. Only the newest file of a thread can wait for an answer. */
+/** The same thread, seen with one of its files. Only the file that the thread has now can wait for an answer. */
 export function withFile(thread, file) {
   if (!file || file.id === thread.artifact_id) return thread;
   return { ...thread, title: file.title, artifact_id: file.id, artifact_kind: file.kind, artifact_rev: file.current_rev, artifact_server_rev: file.server_rev,
     artifact_author: { handle: file.author_handle, via: file.via }, artifact_view: null, artifact_unread: false, delivery: null, record: { ...thread.record, approval: null } };
 }
+
+/**
+ * While a question waits, it is the file of its thread, and a report that came later does not take its place. The list
+ * of threads names only the newest file, so the writer of the question comes with the `files` of the thread.
+ */
+export function withQuestion(thread, files = null) {
+  const { delivery, record, title } = thread;
+  if (delivery?.stage !== 'waiting_human' || !delivery.artifact_id || delivery.artifact_id === thread.artifact_id) return thread;
+  const file = files?.find((entry) => entry.id === delivery.artifact_id);
+  if (files && !file) return { ...thread, delivery: null }; // Its form is gone, so nothing waits.
+  const seen = file ? withFile(thread, file) : { ...thread, artifact_id: delivery.artifact_id, artifact_kind: 'form', artifact_rev: null, artifact_server_rev: delivery.server_rev, artifact_author: null, artifact_view: null, artifact_unread: false };
+  return { ...seen, title, delivery, record, newest_file: versionOf(thread) };
+}
+
+const versionOf = (thread) => [thread.artifact_id, thread.artifact_rev, thread.artifact_server_rev].join(':');
+/** Names the newest file of a thread and its version. The list of files loads again when it changes. */
+export const newestFileOf = (thread) => thread.newest_file ?? versionOf(thread);
 
 /** The files of a thread at the place where each one came. The file that opened the thread belongs to its post. */
 export function threadFiles(thread, messages, files) {
@@ -145,7 +172,7 @@ export function threadFiles(thread, messages, files) {
 /** A step of the work is not a reply. Without the messages, the count of the hub is the best answer. */
 export function replyCount(thread, messages = null) {
   if (messages) return repliesOf(thread, messages).filter((message) => message.kind !== 'progress').length;
-  const inCard = !thread.artifact_id || (thread.artifact_kind === 'form' && !isRequest(thread));
+  const inCard = !thread.artifact_id || (thread.artifact_kind === 'form' && !asksMe(thread));
   return Math.max(0, (thread.message_count ?? 0) - (inCard ? 1 : 0));
 }
 
@@ -188,7 +215,7 @@ const dayKey = (at) => new Date(at * 1000).toDateString();
  */
 function noticeKey(thread) {
   const author = authorOf(thread);
-  if (thread.artifact_id || !isAgent(author) || isRequest(thread) || takesPart(thread)) return null;
+  if (thread.artifact_id || !isAgent(author) || asksMe(thread) || takesPart(thread)) return null;
   return author.handle + ' ' + String(thread.title).replace(/\([^)]*\)/g, '').replace(/\d+/g, '#').trim();
 }
 

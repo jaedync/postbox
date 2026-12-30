@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  asksMe, withQuestion,
   homesOf, talkOf,
   ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
   isPosted, onlyNames, openingOf, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
@@ -25,6 +26,33 @@ test('only a thing that the reader must answer has the level Needs', () => {
   assert.equal(level({ ...agents, contributors: [bot('builder'), owner] }), ATTENTION.news);
   assert.equal(level({ ...agents, last_message_preview: 'Ready. @owner can you look?' }), ATTENTION.needs);
   assert.equal(level({ ...agents, record: { state: { phase: 'settled' } } }), ATTENTION.seen);
+});
+
+test('a question waits until the reader answers it, also outside the Inbox and below a newer report', () => {
+  const waits = { stage: 'waiting_human', artifact_id: 'ask', server_rev: 0 };
+  const asked = form('f', { artifact_id: 'ask', delivery: waits, artifact_author: bot('builder'), record: { state: { phase: 'waiting_agent' } } });
+  assert.equal(asksMe(asked), true, 'a form that came without a request to the Inbox');
+  assert.equal(asksMe({ ...asked, delivery: { ...waits, stage: 'sent' } }), false);
+  for (const phase of ['settled', 'snoozed']) assert.equal(asksMe({ ...asked, record: { state: { phase } } }), false);
+  assert.equal(asksMe(form('g')), true, 'an approval');
+  assert.equal(asksMe(thread('t', { record: { state: { phase: 'inbox' } } })), false, 'a report in the Inbox asks nothing');
+
+  const report = { id: 'report', kind: 'markdown', title: 'Review', author_handle: 'checker', via: 'agent', current_rev: 3, server_rev: 0, created_at: NOW - 20 };
+  const ask = { id: 'ask', kind: 'form', title: 'Which time?', author_handle: 'builder', via: 'agent', current_rev: 2, server_rev: 0, created_at: NOW - 80 };
+  const below = { ...asked, title: 'Release', artifact_id: 'report', artifact_kind: 'markdown', artifact_rev: 3, artifact_server_rev: 0, artifact_author: bot('checker') };
+  const early = withQuestion(below);
+  assert.deepEqual([early.artifact_id, early.artifact_kind, early.artifact_author, early.title], ['ask', 'form', null, 'Release']);
+  assert.notEqual(early.newest_file, withQuestion({ ...below, artifact_rev: 4 }).newest_file, 'a new version of the report loads the files again');
+  const seen = withQuestion(below, [report, ask]);
+  assert.deepEqual([seen.artifact_id, seen.artifact_rev, seen.artifact_author, seen.delivery], ['ask', 2, bot('builder'), waits]);
+  assert.equal(attentionOf(seen, owner, NOW), ATTENTION.needs);
+  const { post, rows } = threadFiles(seen, [], [report, ask]);
+  assert.deepEqual([post.artifact_id, asksMe(post)], ['ask', true]);
+  assert.deepEqual(rows.map((row) => [row.thread.artifact_id, asksMe(row.thread)]), [['report', false]]);
+  assert.equal(asksMe(withQuestion(below, [report])), false, 'the form is gone from the hub');
+  const answered = { ...below, delivery: { ...waits, stage: 'sent' } };
+  assert.equal(withQuestion(answered), answered);
+  assert.equal(withQuestion(asked), asked);
 });
 
 test('a channel is bold for news, has a number for requests, and a mute keeps the number', () => {

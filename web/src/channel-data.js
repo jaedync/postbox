@@ -2,7 +2,7 @@
 
 import { normalizeActivityPayload } from './agents-view.js';
 import { normalizeArtifact } from './api.js';
-import { GENERAL } from './channel-model.js';
+import { GENERAL, newestFileOf, withQuestion } from './channel-model.js';
 
 const SETTLE_MS = 120;
 const RETRY_MS = 4000;
@@ -166,6 +166,10 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
     return { messages, notices: Array.isArray(notices) ? notices : notices?.notifications ?? [] };
   }
 
+  const filesOf = (thread) => cached(lists, thread.id, newestFileOf(thread), async () => (await api.listArtifacts({ thread_id: thread.id })).artifacts ?? []);
+  /** Only a question below a newer file needs the other files of its thread. */
+  const asked = (thread) => (withQuestion(thread) === thread ? thread : withQuestion(thread, filesOf(thread).value));
+
   const threadSig = (thread, stamp) => [thread.message_count, thread.updated_at, stamp].join(':');
   const stamps = new Map();
   let stop = null;
@@ -200,7 +204,11 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
     stop: () => stop?.(),
     resume: () => { stop?.checkLiveness?.(); retryNow(); refresh(); },
     refresh,
-    thread: (id) => data.threads.find((thread) => thread.id === id) ?? null,
+    threads: () => data.threads.map(asked),
+    thread(id) {
+      const thread = data.threads.find((entry) => entry.id === id);
+      return thread ? asked(thread) : null;
+    },
     messages(thread) {
       if (!thread.message_count) return { value: [], notices: [], error: null, sig: 'empty' };
       const entry = cached(details, thread.id, threadSig(thread, stamps.get(thread.id) ?? 0), () => loadMessages(thread.id));
@@ -209,8 +217,7 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
     /** All files of a thread: `value` is null before they load. The list of threads has only the newest one. */
     files(thread) {
       if (!thread.artifact_id) return { value: [], error: null };
-      const sig = [thread.artifact_id, thread.artifact_rev, thread.artifact_server_rev].join(':');
-      return cached(lists, thread.id, sig, async () => (await api.listArtifacts({ thread_id: thread.id })).artifacts ?? []);
+      return filesOf(thread);
     },
     file(thread) {
       const sig = [thread.artifact_rev, thread.artifact_server_rev, thread.delivery?.stage === 'waiting_human'].join(':');
