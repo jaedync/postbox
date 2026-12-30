@@ -300,7 +300,8 @@ test("restart resumes the event stream from the saved cursor for a subscription 
   a.ext.subscribeReply({ target: { kind: "thread", thread_id: "thr-9" }, once: true });
   await waitUntil(() => hub.streams.size === 1);
   hub.emit({ kind: "thread_reply", thread_id: "other", actor: "someone", body: "x" });
-  await waitUntil(() => a.ext.getWatcher()?.cursor !== null);
+  // The stop saves the position that each watch reached, so every replay must be done.
+  await waitUntil(() => a.ext.getWatcher()?.safeCursor() === "101");
   await a.stop("reload");
   assert.ok(store.some((e) => e.data?.op === "cursor"), "shutdown must persist the stream cursor");
   hub.emit({ kind: "thread_reply", thread_id: "thr-9", actor: "owner", via: "human", body: "done" });
