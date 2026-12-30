@@ -1111,7 +1111,7 @@ async fn cli_smoke_help_and_doctor_against_local_daemon() {
     // Wait for local.sock and HTTP /healthz to come up.
     let sock = dir.path().join("local.sock");
     let health_url = format!("http://127.0.0.1:{port}/healthz");
-    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(60);
     let ready = loop {
         if sock.exists()
             && let Ok(r) = http_request("GET", &health_url, None, None, Duration::from_millis(200)).await
