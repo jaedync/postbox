@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "4738d9b1acea31f853d3fc6f4230a676f9dc985c",
+  "syncCommit": "a35d1a40a9f9defac6dfe1e6a701211bfc8c3316",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
