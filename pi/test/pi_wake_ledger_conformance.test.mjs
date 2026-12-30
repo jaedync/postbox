@@ -52,7 +52,7 @@ function observe(h) {
   return data;
 }
 
-// pi/src/index.mjs:1486-1509,1697-1699. A restart uses new runtime objects and the same branch.
+// pi/src/index.mjs:1487-1510,1694-1696. A restart uses new runtime objects and the same branch.
 async function wakeFixture(fixture, tick) {
   let h = await session(register);
   const isForum = fixture === "Topic" || fixture === "Busy";
@@ -168,7 +168,7 @@ async function wakeFixture(fixture, tick) {
   return { drive: (op, prev) => drive(op, prev.w), check, stop: () => h.stop() };
 }
 
-// pi/src/index.mjs:547-562,1209-1267,1282-1302. Both orders start with a
+// pi/src/index.mjs:550-565,1210-1268,1283-1303. Both orders start with a
 // frozen addressed batch and an empty request. Only the second post moves.
 async function gapFixture(tick) {
   const h = await session(register);

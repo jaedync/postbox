@@ -92,7 +92,7 @@ export interface RegisterPostboxOptions {
   readonly now?: () => number;
   /**
    * Identity of this process and a look at the process table (tests). They decide if a session
-   * takes its address again after a crash. Default: /proc on Linux, ps on macOS.
+   * takes its last address again. Default: /proc on Linux, ps on macOS.
    */
   readonly processes?: {
     self(): { machine: string; boot: string; space: string; pid: number; start: string };

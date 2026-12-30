@@ -293,10 +293,13 @@ function sessionRecords(entries, sessionId) {
 /** Read the records that other processes wrote after this process loaded the session file. */
 function readSessionRecords(file, sessionId) {
   const entries = [];
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (!line.includes(SUBSCRIPTION_ENTRY_TYPE)) continue;
+  // A long session is larger than the longest string, so decode only the lines of the ledger.
+  const data = readFileSync(file);
+  for (let at = 0, end; (at = data.indexOf(SUBSCRIPTION_ENTRY_TYPE, at)) !== -1; at = end) {
+    end = data.indexOf("\n", at);
+    if (end === -1) break;
     try {
-      entries.push(JSON.parse(line));
+      entries.push(JSON.parse(data.toString("utf8", data.lastIndexOf("\n", at) + 1, end)));
     } catch (err) {
       if (!(err instanceof SyntaxError)) throw err; // A power loss can cut a line. Pi skips it too.
     }
@@ -765,6 +768,8 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** Watcher subscription id -> stable ledger key. */
   const watcherIdToKey = new Map();
   let sessionId = null;
+  /** This process, or null when it cannot be identified or the peer name is explicit. */
+  let holder = null;
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
   const processes = options.processes ?? { self: currentHolder, probe: probeProcess };
   const readTabLabel = typeof options.readTabLabel === "function" ? options.readTabLabel : () => readRexTabLabel();
@@ -829,14 +834,13 @@ export default function registerPostboxExtension(pi, options = {}) {
     return true;
   };
 
-  // An explicit name needs no hold: the next start gets the same name.
-  const identifyHolder = () => {
-    if (client.hasExplicitPeer !== false || typeof client.setPeer !== "function" || sessionId === null) return null;
+  // Without the last address a session gets a new one, so a problem here is no error of the start.
+  const orNull = (what, run) => {
     try {
-      return processes.self();
+      return run();
     } catch (err) {
       if (process.env.POSTBOX_DEBUG === "1") {
-        process.stderr.write(`[postbox] address hold unavailable: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[postbox] ${what}: ${err instanceof Error ? err.message : String(err)}\n`);
       }
       return null;
     }
@@ -844,23 +848,20 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   // After a crash the hub can show the old address as online for a minute. Do not ask the hub:
   // the process table tells if the holder is gone.
-  const reclaimLastAddress = (sm, holder, file, claim) => {
-    try {
-      const all = () => sessionRecords(sm.getEntries?.() ?? sm.getBranch(), sessionId);
-      return reclaimAddress({
-        branch: sessionRecords(sm.getBranch?.() ?? sm.getEntries(), sessionId),
-        all: all(),
-        file,
-        self: holder,
-        probe: processes.probe,
-        claim,
-        reread: () => (file ? readSessionRecords(file, sessionId) : all()),
-      });
-    } catch (err) {
-      reportError(err);
-      return null;
-    }
-  };
+  const reclaimLastAddress = (sm, file, released, claim) => orNull("last address unavailable", () => {
+    const all = () => sessionRecords(sm.getEntries?.() ?? sm.getBranch(), sessionId);
+    return reclaimAddress({
+      branch: sessionRecords(sm.getBranch?.() ?? sm.getEntries(), sessionId),
+      all: all(),
+      file,
+      self: holder,
+      probe: processes.probe,
+      released,
+      claim,
+      // Before the first prompt there is no file, and no other process can have it open.
+      reread: () => (file && existsSync(file) ? readSessionRecords(file, sessionId) : all()),
+    });
+  });
 
   const attachToWatcher = (spec) => {
     const handle = watcher.subscribe({ target: spec.target, since: spec.since, once: spec.once });
@@ -1550,25 +1551,18 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
     }
     const { cursor, release } = ledger;
+    // An explicit name needs no hold: the next start gets the same name.
+    const automatic = client.hasExplicitPeer === false && typeof client.setPeer === "function";
+    holder = automatic && sessionId !== null ? orNull("address hold unavailable", processes.self) : null;
     // A clean release is valid for one restart only. A later crash cannot reuse it.
-    if (release) persist("cursor", { cursor });
+    if (release) persist("cursor", { cursor, holder });
     if (typeof client.setHarness === "function" && !client.harness) {
       client.setHarness("pi");
     }
 
-    const holder = identifyHolder();
     const sessionFile = nonEmptyString(sm?.getSessionFile?.());
-    let heldPeer = null;
     // Not an environment variable: child processes would inherit it. Only address.mjs folds this entry.
-    const hold = (peer) => {
-      if (!holder || !peer || peer === heldPeer) return true;
-      if (!persist("hold", { peer, file: sessionFile, holder })) return false;
-      heldPeer = peer;
-      return true;
-    };
-    const reclaimed = holder && !release ? reclaimLastAddress(sm, holder, sessionFile, hold) : null;
-    if (reclaimed) client.setPeer(reclaimed.peer);
-
+    const hold = (peer) => persist("hold", { peer, file: sessionFile, holder });
     // Read the peer list before this session registers, so its own new registration does not count.
     let peersBeforeRegister = null;
     if (release && typeof client.listPeers === "function") {
@@ -1580,19 +1574,17 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
     if (closed) return;
 
-    // On reload with no explicit peer name, reuse the cleanly released peer address when no
-    // other active session claimed it in the gap.
-    if (
-      release?.peer &&
-      client.hasExplicitPeer === false &&
-      typeof client.setPeer === "function" &&
-      decidePeerReplay({ release, currentPeer: release.peer, peers: peersBeforeRegister }) === "replay"
-    ) {
-      client.setPeer(release.peer);
-    }
+    // With no explicit peer name, reuse the cleanly released address when no other active session
+    // claimed it in the gap. After a crash, or when the hub does not answer, the session file decides.
+    const free = decidePeerReplay({ release, currentPeer: release?.peer, peers: peersBeforeRegister }) === "replay";
+    const released = free ? release.peer : null;
+    const reclaimed = holder && (free || peersBeforeRegister === null)
+      ? reclaimLastAddress(sm, sessionFile, released, hold)
+      : null;
+    const lastPeer = holder ? reclaimed?.peer : released;
+    if (automatic && lastPeer) client.setPeer(lastPeer);
 
     const currentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
-    hold(currentPeer);
     const peerReplay = decidePeerReplay({
       release,
       currentPeer,
@@ -1633,7 +1625,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
 
     if (closed) return;
-    hold(nonEmptyString(client.peer));
+    if (holder && nonEmptyString(client.peer) && client.peer !== reclaimed?.peer) hold(client.peer);
     exportParentPeerEnv();
     sessionStarted = true;
 
@@ -1661,11 +1653,16 @@ export default function registerPostboxExtension(pi, options = {}) {
     )];
     stopWatcher();
     watcherIdToKey.clear();
+    // Resume the event stream where this session left it, so events sent while away replay.
+    let resumeAt = maxSeq(cursor ? Number(cursor) : null, reclaimed?.since ?? null);
+    if (reclaimed && initialCursor !== null && resumeAt > Number(initialCursor)) {
+      // The hub has a new journal. Its events use the old numbers again, and all of them are unread.
+      persist("reset", { head: 0 });
+      resumeAt = reclaimed.since = 0;
+    }
     watcher = client.createWatcher({
-      initialCursor,
+      initialCursor: resumeAt === null ? initialCursor : String(resumeAt),
       selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
-      // Resume the event stream where this session left it, so events sent while away replay.
-      ...(cursor ? { initialCursor: cursor } : {}),
     });
     const bindWatcher = () => {
       watcher.on("replay_error", reportError);
@@ -1701,12 +1698,11 @@ export default function registerPostboxExtension(pi, options = {}) {
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
       if (closed) return;
       let peerSince = initialCursor === null ? head : Number(initialCursor);
-      if (reclaimed) {
-        peerSince = reclaimed.since ?? peerSince;
-      } else if (peerReplay === "replay") {
-        const cursorSeq = cursor ? Number(cursor) : null;
+      if (peerReplay === "replay") {
         const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
-        peerSince = maxSeq(prev?.lastSeq ?? null, cursorSeq);
+        peerSince = maxSeq(prev?.lastSeq ?? null, resumeAt);
+      } else if (reclaimed) {
+        peerSince = reclaimed.since;
       } else if (cursor !== null && head === null && initialCursor === null) {
         // Without a trusted release or a current head, fail closed: no stream replay.
         stopWatcher();
@@ -1866,6 +1862,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         ...(releasedAt !== null ? { releasedAt } : {}),
         ...(releaseClock ? { releaseClock } : {}),
         peer: shutdownPeer,
+        holder,
       });
     }
     ledger = restoreSubscriptionLedger([], null);

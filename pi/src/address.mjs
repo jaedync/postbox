@@ -1,5 +1,5 @@
-// A crash leaves no release entry. A session may take its own last address again only when
-// every process that the session file records as a holder of that address is gone.
+// A session may take its own last address again only when every process that the session file
+// records as a holder of that address before its own claim has stopped or is surely gone.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, readlinkSync } from "node:fs";
@@ -24,7 +24,7 @@ function run(file, args) {
 
 /** Fields 3 and 22 of /proc/<pid>/stat. The name in field 2 can contain spaces and brackets. */
 export function parseProcStat(text) {
-  const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
+  const fields = (/.*\) (.*)/s.exec(text)?.[1] ?? "").split(" ");
   return { state: fields[0], start: fields[19] };
 }
 
@@ -56,11 +56,16 @@ export function probeProcess(pid) {
   return found.start ? { phase: "Running", start: found.start } : { phase: "Unknown" };
 }
 
+/** An image that was not set up yet has no ID, or one that many machines share: "uninitialized" or zeros. */
+export function parseMachineId(text) {
+  return /^(?!0+$)[0-9a-f]{32}$/.exec(text.trim())?.[0];
+}
+
 /** Identify this process. Throws when the system cannot give each part. @returns {Holder} */
 export function currentHolder() {
   let machine, boot, space;
   if (process.platform === "linux") {
-    machine = readFileSync("/etc/machine-id", "utf8").trim();
+    machine = parseMachineId(readFileSync("/etc/machine-id", "utf8"));
     boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     space = readlinkSync("/proc/self/ns/pid");
   } else if (process.platform === "darwin") {
@@ -104,20 +109,24 @@ function transitionHolds({ holds, seen }, d) {
     case "hold": {
       if (!validHolder(d.holder) || typeof d.peer !== "string" || !d.peer) return;
       const key = holderKey(d.holder);
-      holds.delete(key);
+      holds.delete(key); // A new claim goes to the end: the first claim in the file wins.
       holds.set(key, { phase: "Held", peer: d.peer, file: d.file ?? null, holder: d.holder });
       return;
     }
-    case "cursor":
-      for (const [key, hold] of holds) {
-        if (hold.peer !== d.peer) continue;
-        // Without a release time the hub did not confirm, but the session did stop.
-        if (Number.isSafeInteger(d.releasedAt)) holds.delete(key);
-        else holds.set(key, { ...hold, phase: "Stopped" });
+    case "cursor": {
+      if (!validHolder(d.holder)) {
+        // A version without holds ran this session. It can have any address that was free.
+        for (const [key, hold] of holds) if (hold.phase === "Stopped") holds.delete(key);
+        return;
       }
+      // The entry of a stop names the peer. The one of a start does not.
+      const hold = holds.get(holderKey(d.holder));
+      if (hold && d.peer) hold.phase = "Stopped";
       return;
+    }
     case "add":
-      if (d.auto === true && Number.isSafeInteger(d.since)) seen.set(d.key, d.since);
+      // Without a position the hub was down. The address was new then, so all its messages are unread.
+      if (d.auto === true) seen.set(d.key, Number.isSafeInteger(d.since) ? d.since : 0);
       return;
     case "pending":
     case "consume":
@@ -142,24 +151,29 @@ export function foldHolds(records) {
  * Take the last address of this session again, or return null.
  *
  * Two processes can read the file before either one writes. So claim first, then read the file
- * again: a holder that is earlier in the file and not surely dead keeps the address.
+ * again. Only a claim that is in the file wins, and only when each earlier holder let go.
  *
  * @param {{
  *   branch: object[], all: object[], file: string | null, self: Holder, probe?: (pid: number) => Probe,
- *   claim: (peer: string) => boolean, reread: () => object[],
+ *   released: string | null, claim: (peer: string) => boolean, reread: () => object[],
  * }} input `branch` and `all` are ledger records of this session: the active branch and the whole file.
- * @returns {{ peer: string, since: number | null } | null}
+ *   `released` is the address of a clean stop that nobody used since then, as the hub shows.
+ * @returns {{ peer: string, since: number } | null}
  */
-export function reclaimAddress({ branch, all, file, self, probe, claim, reread }) {
+export function reclaimAddress({ branch, all, file, self, probe, released, claim, reread }) {
   const lastHold = (records) => [...foldHolds(records).holds.values()].at(-1);
   // Prefer the active branch: a second process leaves its own holds on another branch.
   const last = lastHold(branch) ?? lastHold(all);
-  if (!last || last.file !== file || !claim(last.peer)) return null;
-  const { peer } = last;
+  const peer = released ?? (last?.file === file ? last.peer : null);
+  if (!peer || !claim(peer)) return null;
   const { holds, seen } = foldHolds(reread());
-  const own = [...holds.keys()].indexOf(holderKey(self));
-  const free = [...holds.values()].every((h, i) =>
-    h.peer !== peer || h.phase === "Stopped" || (own !== -1 && i >= own) ||
-    holderPhase(h.holder, self, probe) === "Dead");
-  return free ? { peer, since: seen.get(INBOX_KEY + peer) ?? null } : null;
+  const own = holds.get(holderKey(self));
+  for (const hold of holds.values()) {
+    if (hold === own) return hold.phase === "Held" && hold.peer === peer ? { peer, since: seen.get(INBOX_KEY + peer) ?? 0 } : null;
+    if (hold.peer !== peer) continue;
+    // An address does not leave its machine: a copy of the file does not show a later start there.
+    const stopped = hold.phase === "Stopped" && hold.holder.machine === self.machine;
+    if (!stopped && holderPhase(hold.holder, self, probe) !== "Dead") return null;
+  }
+  return null; // The claim did not reach the file.
 }

@@ -50,7 +50,7 @@ See [Posting from Another Extension](../docs/HARNESSES.md#posting-from-another-e
 
 ## Address after a restart
 
-After a crash or power loss, a session takes its last address again and gets the peer messages it missed. This needs proof that the old process is gone (Linux and macOS). Without proof, and for a fork, a copied session file or a second process, the address is new.
+After a stop, crash or hub outage, a session keeps its address and gets missed peer messages (Linux and macOS). A fork, a copied session file, a second process or another machine gets a new address.
 
 ## Install
 

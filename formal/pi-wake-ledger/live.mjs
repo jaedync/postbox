@@ -207,7 +207,7 @@ async function archive(reset) {
   }
 }
 
-// index.mjs:547-562,1282-1302. An addressed post can arrive after Esc but before settlement.
+// index.mjs:550-565,1283-1303. An addressed post can arrive after Esc but before settlement.
 async function gap(beforeSettle) {
   const h = await session(register, { host });
   const { pi } = h.state;
