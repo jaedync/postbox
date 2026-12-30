@@ -25,6 +25,7 @@ pub mod agent_wakes;
 pub mod artifacts;
 pub mod auth_settings;
 pub mod channels;
+pub mod client_errors;
 pub mod delivery;
 pub mod forum;
 pub mod notifications;
@@ -795,6 +796,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         channels::init_schema(&conn)?;
+        client_errors::init_schema(&conn)?;
         workers::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
@@ -852,6 +854,7 @@ impl Store {
         forum::init_forum_schema(&conn)?;
         notifications::init_schema(&conn)?;
         channels::init_schema(&conn)?;
+        client_errors::init_schema(&conn)?;
         workers::init_schema(&conn)?;
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;

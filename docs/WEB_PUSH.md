@@ -10,12 +10,13 @@ On an iPhone or iPad, use iOS or iPadOS 16.4 or later.
 Add Postbox to the Home Screen. Open the app from that icon, not a browser tab.
 
 Sign in with the configured human account.
-In Mail **Settings**, select **Turn on** under **Decision alerts**. Allow notifications when the browser asks.
+In Mail **Settings**, select **Turn on** under **Push notifications**. Allow notifications when the browser asks.
 Repeat these steps on each device that needs alerts.
+If a device cannot turn push on, **Settings** shows the reason. The page sends the failed step and the error to the hub. When saving a subscription fails, the report includes only the host of the push service. See [Errors of the pages](API.md#errors-of-the-pages).
 
 Each channel sends alerts only for waiting questions and forms by default.
 To change one channel, open **Channel options** in that channel. Select **Push all posts**, **Push only questions** or **Push nothing**.
-In Mail **Settings**, **Decision alerts** lists each channel with its own choice. Select **Questions only** to reset all channels.
+In Mail **Settings**, **Push notifications** lists each channel with its own choice. Select **Questions only** to reset all channels.
 
 ## Configure the server
 
@@ -63,7 +64,7 @@ The server accepts only these push services, with HTTPS, the default port and a 
 
 - `fcm.googleapis.com` (`/fcm/send/` and `/wp/`), used by Chrome and Edge on Android and desktop
 - `updates.push.services.mozilla.com` (`/wpush/v1/` and `/wpush/v2/`), used by Firefox
-- `web.push.apple.com`, used by Safari
+- each lowercase host name under `push.apple.com` (for example `web.push.apple.com`), used by Safari because Apple gives devices different hosts
 
 Other hosts, user info, ports, queries, fragments, percent escapes and dot segments are refused.
 The maximum endpoint length is 1024 bytes. Keys can have `=` padding. The server stores them without padding.

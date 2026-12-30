@@ -9,6 +9,7 @@ mod artifact_files;
 mod artifacts_integration;
 mod blob_uploads;
 mod channels;
+mod client_errors;
 mod consent_semantics;
 mod federation;
 mod forum_and_calm;

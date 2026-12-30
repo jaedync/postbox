@@ -80,6 +80,8 @@ function offlineSource(name, source) {
     case "api.js": return offlineApi(source);
     case "password-settings.js":
       return "export function createPasswordSettings() { return { sync() {}, reset() {} }; }";
+    case "client-errors.js":
+      return "export function watchErrors() {} export function reportRefusal() {} export function reportError() {}";
     case "push.js":
       return "export function initPush() {} export function mountPushSettings() {} export async function mountChannelPush() {}";
     case "calm.js":

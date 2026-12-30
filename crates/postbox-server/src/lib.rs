@@ -30,6 +30,7 @@ pub mod artifacts_api;
 pub mod blobs;
 pub mod calm_api;
 pub mod channels_api;
+mod client_errors;
 pub mod events;
 pub mod federation;
 pub mod forum_api;
@@ -1673,6 +1674,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(activity_api::router())
         .merge(calm_api::router())
         .merge(channels_api::router())
+        .merge(client_errors::router())
         .merge(forum_api::router())
         .merge(lan_access::router())
         .merge(notifications::router())

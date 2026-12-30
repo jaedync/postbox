@@ -351,7 +351,7 @@ for (const profile of profiles) {
   scenario('the card for decision alerts goes with the session and comes back with a token', async (hub) => {
     const { page } = hub;
     await hub.settings();
-    const card = page.getByRole('heading', { name: 'Decision alerts' });
+    const card = page.getByRole('heading', { name: 'Push notifications' });
     await card.waitFor();
     hub.ended = true;
     hub.mock.emitSse('thread_updated', { thread_id: 'review-3' });

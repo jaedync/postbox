@@ -1,5 +1,6 @@
 // Browser opt-in belongs to this installation. Only the opaque server ID is stored.
 import { loadStoredToken } from "./api.js";
+import { reportError } from "./client-errors.js";
 
 const SUBSCRIPTIONS = "/api/push/subscriptions";
 const SAVED_ID = "postbox.push.id";
@@ -9,22 +10,23 @@ const controllers = new WeakMap();
 // State -> button, status, and action. No action means the control is disabled.
 const controls = Object.freeze({
   Idle: ["Check", "", "Checking"],
-  Checking: ["Checking…", "Checking notifications on this device."],
-  Demo: ["Unavailable", "The demo does not send notifications."],
-  Unsupported: ["Unavailable", "This browser does not support notifications here."],
-  Unconfigured: ["Unavailable", "The server does not send notifications."],
-  Blocked: ["Blocked", "Allow notifications in your browser settings."],
-  Off: ["Turn on", "Off on this device. Postbox hides request details.", "Enabling"],
+  Checking: ["Checking…", "Checking this device."],
+  Demo: ["Unavailable", "The demo does not send push notifications."],
+  Unsupported: ["Unavailable", "This browser does not support push notifications here."],
+  Unconfigured: ["Unavailable", "The hub does not send push notifications."],
+  Blocked: ["Blocked", "Allow notifications in the settings of your device."],
+  Off: ["Turn on", "Off on this device.", "Enabling"],
   Enabling: ["Turning on…", "Waiting for this device."],
-  On: ["Turn off", "On for this device. Postbox hides request details.", "Disabling"],
+  On: ["Turn off", "On for this device.", "Disabling"],
   Disabling: ["Turning off…", "Removing this device."],
-  CheckFailed: ["Try again", "Postbox could not check notifications.", "Checking"],
-  EnableFailed: ["Try again", "Postbox could not turn on notifications.", "Enabling"],
-  DisableFailed: ["Try again", "This device may still receive notifications.", "Disabling"],
-  CleanupFailed: ["Try again", "Off on this device. The server still has the subscription.", "Disabling"],
-  Outdated: ["Turn off", "The subscription changed. Turn notifications off and then on again.", "Disabling"],
+  CheckFailed: ["Try again", "Postbox could not check push notifications.", "Checking"],
+  EnableFailed: ["Try again", "Push notifications did not turn on.", "Enabling"],
+  DisableFailed: ["Try again", "This device may still get push notifications.", "Disabling"],
+  CleanupFailed: ["Try again", "Off on this device. The hub still has the subscription.", "Disabling"],
+  Outdated: ["Turn off", "The subscription changed. Turn push notifications off and then on again.", "Disabling"],
   SyncFailed: ["Turn off", "Postbox could not confirm delivery to this device.", "Disabling"],
 });
+const FAILED = new Set(["CheckFailed", "EnableFailed", "DisableFailed", "CleanupFailed", "SyncFailed"]);
 
 const results = {
   Checking: ["Idle", "Demo", "Unsupported", "Unconfigured", "Blocked", "Off", "On", "CheckFailed", "CleanupFailed", "Outdated", "SyncFailed"],
@@ -62,6 +64,17 @@ function validId(value) {
   return value;
 }
 
+async function refusalOf(res) {
+  const text = await res.json().then((body) => body?.error, () => "");
+  return Object.assign(new Error(typeof text === "string" ? text : ""), { status: res.status });
+}
+
+function reasonOf({ status, name, message }) {
+  const text = String(message ?? "").slice(0, 160).replace(/[.\s]+$/, "");
+  if (status) return `The hub answered ${status}${text && `: ${text}`}.`;
+  return `${text || name || "The browser gave no reason"}.`;
+}
+
 function createController(api, env) {
   const workers = env.navigator?.serviceWorker;
   let state = "Idle";
@@ -71,6 +84,15 @@ function createController(api, env) {
   let inboxVersion = 0;
   let applicationServerKey;
   let render;
+  // What the work does now, and why it failed. One work runs at a time.
+  let step = "";
+  let reason = "";
+  let service = "";
+
+  function failed(error) {
+    reason = reasonOf(error);
+    void reportError("push", step, error, { detail: step === "save" ? service : "", env });
+  }
 
   async function request(path, method = "GET", body) {
     // This check can be the first request of a page, before the browser has a session.
@@ -84,7 +106,7 @@ function createController(api, env) {
       });
     });
     if (method === "DELETE" && res.status === 404) return;
-    if (!res.ok) throw new Error("Push request failed");
+    if (!res.ok) throw await refusalOf(res);
     if (method !== "DELETE") return res.json();
   }
 
@@ -116,6 +138,9 @@ function createController(api, env) {
   const remove = (id) => request(`${SUBSCRIPTIONS}/${validId(id)}`, "DELETE");
 
   async function save(subscription) {
+    step = "save";
+    // Apple, Google and Mozilla each have their own hosts. The rest of the address is private.
+    service = new URL(subscription.toJSON().endpoint).host;
     const previous = savedId();
     const data = await request(SUBSCRIPTIONS, "POST", subscriptionBody(subscription));
     const id = validId(data?.id);
@@ -133,6 +158,7 @@ function createController(api, env) {
   }
 
   async function cleanUp() {
+    step = "remove";
     const id = savedId();
     if (id) {
       await remove(id);
@@ -143,6 +169,7 @@ function createController(api, env) {
   async function check() {
     if (api.isDemo) return "Demo";
     if (!env.isSecureContext || !workers) return "Unsupported";
+    step = "worker";
     // WebKit can block on a native push query before this installation has
     // granted permission. Do not start enrollment until Settings is open.
     if (!manager) {
@@ -160,7 +187,8 @@ function createController(api, env) {
     if (!subscription) {
       try {
         await cleanUp();
-      } catch {
+      } catch (error) {
+        failed(error);
         return "CleanupFailed";
       }
     }
@@ -168,6 +196,7 @@ function createController(api, env) {
     // No authenticated API calls at startup for a browser that never opted in.
     if (!subscription && !render) return "Idle";
     try {
+      step = "config";
       const config = await request("/api/push/vapid-public-key");
       if (config.enabled === false) {
         applicationServerKey = null;
@@ -184,23 +213,27 @@ function createController(api, env) {
       }
       await save(subscription);
       return "On";
-    } catch {
+    } catch (error) {
+      failed(error);
       return subscription ? "SyncFailed" : "CheckFailed";
     }
   }
 
   async function enable() {
     const notifications = env.Notification;
+    step = "permission";
     // This must run synchronously in the click handler, before any network request.
     const permission = notifications.permission === "default"
       ? await notifications.requestPermission() : notifications.permission;
     if (permission === "denied") return "Blocked";
     if (permission !== "granted") return "Off";
+    step = "subscribe";
     const subscription = await manager.subscribe({ userVisibleOnly: true, applicationServerKey });
     try {
       await save(subscription);
       return "On";
-    } catch {
+    } catch (error) {
+      failed(error);
       try {
         await subscription.unsubscribe();
         return (await manager.getSubscription()) ? "DisableFailed" : "EnableFailed";
@@ -211,6 +244,7 @@ function createController(api, env) {
   }
 
   async function disable() {
+    step = "unsubscribe";
     const subscription = await manager.getSubscription();
     if (subscription) {
       await subscription.unsubscribe();
@@ -218,7 +252,8 @@ function createController(api, env) {
     }
     try {
       await cleanUp();
-    } catch {
+    } catch (error) {
+      failed(error);
       return "CleanupFailed";
     }
     if (env.Notification.permission === "denied") return "Blocked";
@@ -229,11 +264,15 @@ function createController(api, env) {
     const next = transitionPush(state, event);
     if (next === state) return ready;
     state = next;
+    reason = "";
     render?.();
     const [work, failure] = {
       Checking: [check, "CheckFailed"], Enabling: [enable, "EnableFailed"], Disabling: [disable, "DisableFailed"],
     }[state];
-    ready = work().catch(() => failure).then((result) => {
+    ready = work().catch((error) => {
+      failed(error);
+      return failure;
+    }).then((result) => {
       state = transitionPush(state, result);
       if (state === "Idle" && render) return run("Refresh");
       render?.();
@@ -257,8 +296,8 @@ function createController(api, env) {
       container.dataset.pushState = state;
       button.textContent = label;
       button.disabled = !action;
-      button.setAttribute("aria-label", `${label}: notifications on this device`);
-      status.textContent = description;
+      button.setAttribute("aria-label", `${label}: push notifications on this device`);
+      status.textContent = FAILED.has(state) && reason ? `${description} ${reason}` : description;
     };
     render();
     run("Refresh");

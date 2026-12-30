@@ -1242,6 +1242,8 @@ export function createApiClient({
   onServerUiVersion = null,
   // Runs one time for each sign-in that the hub ended.
   onSessionEnded = null,
+  // Gets each answer of the hub that is an error, with its address.
+  onRefusal = null,
   sessionMissing = pageWithoutSession(),
 } = {}) {
   if (demoMode) {
@@ -1913,6 +1915,7 @@ export function createApiClient({
   async function errorOf(res) {
     const err = await parseErrorResponse(res);
     if (endedAnswers.has(res)) err.sessionEnded = true;
+    onRefusal?.(err, res.url);
     return err;
   }
 

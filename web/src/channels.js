@@ -7,6 +7,7 @@ import { createChannelData, sendPost, sendText } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
 import { GENERAL, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
+import { reportError, reportRefusal, watchErrors } from './client-errors.js';
 import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
 import { createSwitcher } from './channel-switcher.js';
@@ -76,6 +77,7 @@ export function startChannels(api) {
       return await run();
     } catch (error) {
       console.warn(failure, error?.status ?? error?.name);
+      if (!error?.status) void reportError('action', failure, error);
       notice(failure, true);
       return null;
     }
@@ -671,6 +673,7 @@ export function startChannels(api) {
 
 applyTheme();
 if (!globalThis.postboxChannelsManual) {
-  globalThis.postboxChannels = startChannels(createApiClient({ onServerUiVersion: (found) => globalThis.postboxChannels?.version.observeServerVersion(found) }));
+  watchErrors();
+  globalThis.postboxChannels = startChannels(createApiClient({ onRefusal: reportRefusal, onServerUiVersion: (found) => globalThis.postboxChannels?.version.observeServerVersion(found) }));
 }
 export { applyTheme, channelRow };
