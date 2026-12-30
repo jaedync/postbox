@@ -16,7 +16,7 @@ export const post = (seq, label, thread = topic) => ({
   thread_id: thread, body: label,
 });
 
-// pi/src/client.mjs:1133-1160,1194-1243. The driver supplies matched frames.
+// pi/src/client.mjs:1137-1164,1198-1247. The driver supplies matched frames.
 // A new watcher owns new handles, even when the persisted branch is the same.
 export function transport() {
   const subscriptions = new Map();

@@ -1001,6 +1001,7 @@ export class PostboxWatcher extends EventEmitter {
   #backoff;
   #filter;
   #initialSince;
+  #lastSeen;
   #state;
   #req = null;
   #res = null;
@@ -1014,7 +1015,9 @@ export class PostboxWatcher extends EventEmitter {
   #batchedReplay = true;
 
   /**
-   * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, filter?: Record<string, unknown> | null, since?: number | null, connectTimeoutMs?: number, idleTimeoutMs?: number }} options
+   * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, lastSeen?: number | null, filter?: Record<string, unknown> | null, since?: number | null, connectTimeoutMs?: number, idleTimeoutMs?: number }} options
+   *   `lastSeen` is the last event that the caller knows from an earlier stream. This stream does not resume there,
+   *   but a hub with a lower head at the first connect has another journal: the watcher emits `cursor_reset`.
    */
   constructor(options) {
     super();
@@ -1027,6 +1030,7 @@ export class PostboxWatcher extends EventEmitter {
       typeof options.since === "number" && Number.isInteger(options.since) && options.since >= 0
         ? options.since
         : null;
+    this.#lastSeen = options.lastSeen ?? 0;
     this.#state = createConnectionState(options.initialCursor ?? null);
     // The server sends a keepalive comment about every 15 s. Silence for longer than this
     // means a half-open stream (for example after suspend or a NAT drop): reconnect with the cursor.
@@ -1529,8 +1533,9 @@ export class PostboxWatcher extends EventEmitter {
       const baseline = res.headers["x-postbox-cursor"];
       const initial = typeof baseline === "string" && /^[0-9]+$/.test(baseline) ? baseline : null;
       // A disconnect may arrive before the reset control frame.
-      let headerReset = requested !== null && initial !== null && Number(requested) > Number(initial)
+      let headerReset = initial !== null && Math.max(Number(requested ?? 0), this.#lastSeen) > Number(initial)
         ? Number(initial) : null;
+      this.#lastSeen = 0;
       this.#dispatch({ type: "CONNECTED", transport: "http", cursor: initial ?? cursor }, () => {
         if (headerReset !== null) this.#rebaseSubscriptions(headerReset);
       });
@@ -2505,6 +2510,7 @@ export class PostboxClient extends EventEmitter {
       selfPrincipal: opts.selfPrincipal ?? (defaultSelf.length > 1 ? defaultSelf : (defaultSelf[0] ?? null)),
       backoff: opts.backoff ?? this.backoff,
       initialCursor: opts.initialCursor ?? null,
+      lastSeen: opts.lastSeen ?? null,
       filter: opts.filter ?? null,
       since: opts.since ?? null,
       connectTimeoutMs: opts.connectTimeoutMs,

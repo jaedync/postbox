@@ -1,5 +1,5 @@
-// Event orders of crash, restart, second process, fork, reboot, hub outage and a second machine,
-// against the real extension. Only Pi, the hub and the process table are fixtures. The session
+// Event orders of crash, restart, second process, fork, copied file, reboot, hub outage, replaced
+// hub database and a second machine, against the real extension. Only Pi, the hub and the process table are fixtures. The session
 // file is a real file.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -50,6 +50,8 @@ class World {
   constructor(dir) {
     Object.assign(this, {
       dir, ids: 0, now: 1000, hubUp: true, journal: [], unfinished: false,
+      // Peers that did not meet the hub since its database changed, or never. They can miss messages.
+      unmet: new Set(), replaced: false, notices: 0,
       peers: new Map(), sent: new Map(), done: new Map(), live: new Map(), held: new Set(), forkHeld: new Set(),
       machines: new Map(),
     });
@@ -74,8 +76,17 @@ class World {
     const text = `m${++this.ids}`;
     const event = { kind: "peer_message", seq: this.journal.length + 1, from: "worker@desk", to, text };
     this.journal.push(event);
-    this.sent.set(to, [...(this.sent.get(to) ?? []), text]);
+    if (!this.unmet.has(to)) this.sent.set(to, [...(this.sent.get(to) ?? []), text]);
     for (const p of this.live.values()) p.receive(event);
+  }
+  /** The hub lost its last events: all of them, or those since a backup. */
+  replaceHub(keep) {
+    this.replaced = true;
+    this.journal.length = keep;
+    for (const peer of this.held) {
+      this.unmet.add(peer);
+      this.sent.set(peer, [...(this.done.get(peer) ?? [])]);
+    }
   }
   setHub(up) {
     this.hubUp = up;
@@ -90,7 +101,7 @@ class World {
 }
 
 class Process {
-  constructor(world, slot, { file = slot === "R" ? world.copy : world.main, explicit = null, holder, manager, appends = true } = {}) {
+  constructor(world, slot, { file = slot === "R" ? world.copy : world.main, explicit = null, holder, manager, appends = true, answer, rename } = {}) {
     Object.assign(this, { world, slot, busy: false, connected: false, subs: new Map() });
     this.holder = holder ?? world.spawn(slot === "R" ? "laptop" : "desk");
     this.manager = manager ?? new SessionFile(world, file);
@@ -104,9 +115,13 @@ class Process {
       harness: "pi", hasExplicitPeer: explicit !== null, peer: explicit ?? `pi-repo-${++world.ids}@desk`,
       setPeer(peer) { this.peer = this.principal = peer; return true; },
       usesHttpPresence: () => true,
-      register: hub(({ id }) => {
+      register: hub(async ({ id }) => {
         seenNow(id, "online");
-        return { event_seq: world.journal.length };
+        const event_seq = world.journal.length;
+        this.registering = true;
+        await answer;
+        if (rename) client.peer = rename;
+        return { event_seq };
       }),
       whoami: hub(() => ({ principal_id: client.peer })),
       listPeers: hub(() => [...world.peers.values()]),
@@ -115,13 +130,18 @@ class Process {
         return { at: world.now };
       }),
       close() {},
-      createWatcher: ({ initialCursor }) => {
+      createWatcher: ({ initialCursor, lastSeen }) => {
         this.cursor = initialCursor === null ? null : Number(initialCursor);
+        this.lastSeen = lastSeen ?? 0;
         this.watcher = Object.assign(new EventEmitter(), {
           start: () => this.connect(),
           stop: () => { this.subs.clear(); this.connected = false; },
           setSelfPrincipal() {},
-          safeCursor: () => String(world.journal.length),
+          // Before the first connect, the position is still the one of the subscription.
+          safeCursor: (id) => {
+            const at = this.lastSeen === null ? this.cursor : this.subs.get(id)?.at ?? null;
+            return at === null ? null : String(at);
+          },
           subscribe: ({ target, since }) => {
             const sub = { id: `s${++world.ids}`, target, at: since, unsubscribe: () => this.subs.delete(sub.id) };
             this.subs.set(sub.id, sub);
@@ -132,7 +152,7 @@ class Process {
       },
     });
     client.principal = client.peer;
-    this.ctx = { mode: "rpc", cwd: "/work/repo", sessionManager: this.manager };
+    this.ctx = { mode: "rpc", cwd: "/work/repo", sessionManager: this.manager, ui: { notify: () => { world.notices++; } } };
     registerPostboxExtension({
       registerTool() {}, registerCommand() {},
       on: (name, hook) => { hooks[name] = hook; },
@@ -152,21 +172,27 @@ class Process {
       },
     });
   }
-  /** The stream opens. The hub rebases a cursor from an older journal, then each watch replays its gap. */
+  /** The stream opens. A position from an older journal moves to the head, then each watch replays its gap. */
   connect() {
     if (!this.world.hubUp) return;
     this.connected = true;
     const head = this.world.journal.length;
-    if (this.cursor > head) {
+    if (Math.max(this.cursor, this.lastSeen) > head) {
+      for (const sub of this.subs.values()) if (sub.at > head) sub.at = head;
       this.watcher.emit("cursor_reset", head);
-      for (const sub of this.subs.values()) sub.at = Math.min(sub.at, head);
+    } else if (this.lastSeen !== null) {
+      assert.ok(this.cursor === null || this.cursor === head, "the stream sends old events of every thread");
     }
+    this.lastSeen = null;
     this.cursor = head;
+    this.watcher.emit("state", { kind: "Live", cursor: String(head) });
+    this.world.unmet.delete(this.client.peer);
     for (const sub of this.subs.values()) sub.at ??= head;
     for (const event of [...this.world.journal]) this.receive(event);
   }
   receive(event) {
     if (!this.connected) return;
+    this.cursor = event.seq;
     for (const sub of [...this.subs.values()]) {
       if (event.seq <= sub.at || !matchesSubscriptionTarget(sub.target, event)) continue;
       sub.at = event.seq;
@@ -200,22 +226,25 @@ class Process {
   }
 }
 
-const isMain = (p) => p.slot !== "F";
+const isMain = (p) => p.slot !== "F" && p.slot !== "C";
 function claim(world, p, rivals) {
   const peer = p.client.peer;
   assert.ok(!rivals.includes(peer), `${p.slot} took the address of a live process`);
   if (!isMain(p)) {
-    assert.ok(!world.held.has(peer), "a fork took the address of its parent");
+    assert.ok(!world.held.has(peer), "a fork or a copy took the address of the session");
     world.forkHeld.add(peer);
     return;
   }
-  assert.ok(!world.forkHeld.has(peer), "the session took the address of its fork");
+  assert.ok(!world.forkHeld.has(peer), "the session took the address of its fork or copy");
   // An address does not leave its machine. Each sync overwrites what the laptop wrote.
   if (p.slot !== "R" && world.held.size && !rivals.length) {
     assert.ok(world.held.has(peer), "no live process, but the session lost its address");
   }
   if (p.slot === "R") assert.ok(!world.held.has(peer), "the address left its machine");
-  else world.held.add(peer);
+  else if (!world.held.has(peer)) {
+    world.held.add(peer);
+    if (!p.connected) world.unmet.add(peer);
+  }
 }
 async function open(world, slot, options) {
   const rivals = [...world.live.values()].filter(isMain).map((p) => p.client.peer);
@@ -240,6 +269,27 @@ async function openWhileStopping(world, a) {
 async function reload(world, a) {
   const next = await open(world, "A", { holder: a.holder, manager: a.manager });
   if (world.live.size === 1) assert.equal(next.client.peer, a.client.peer, "a reload lost the address");
+}
+/** B waits for the answer of the hub while `during` runs. */
+async function openSlow(world, during) {
+  let answer;
+  const b = new Process(world, "B", { answer: new Promise((resolve) => { answer = resolve; }) });
+  const started = b.hooks.session_start({ reason: "startup" }, b.ctx);
+  await flush();
+  assert.ok(b.registering);
+  if (world.live.has("A")) await OPS.reloadA[1](world);
+  await during(b);
+  answer();
+  await started;
+  await flush();
+  return b;
+}
+async function openCopy(world, slot, id) {
+  await world.live.get(slot)?.kill();
+  const [, ...rest] = fs.readFileSync(world.main, "utf8").split("\n");
+  const file = path.join(world.dir, `${slot}-${++world.ids}.jsonl`);
+  fs.writeFileSync(file, [JSON.stringify({ type: "session", id }), ...rest].join("\n"));
+  await open(world, slot, { file });
 }
 const on = (slot, run) => [(w) => w.live.has(slot), (w) => run(w, w.live.get(slot))];
 const settled = (w) => !w.live.get("A")?.busy && !w.unfinished;
@@ -276,22 +326,45 @@ const OPS = {
     await openWhileStopping(w, a);
     await reload(w, a);
   }],
+  openWhileWaiting: [(w) => w.live.has("A") && w.hubUp && !w.live.has("B") && settled(w), async (w) => {
+    const b = await openSlow(w, async (b) => { w.live.set("B", b); });
+    claim(w, b, [w.live.get("A").client.peer]);
+  }],
+  // The user opens another session in this process before the hub answers. The process lives on.
+  leaveWhileWaiting: [(w) => w.hubUp && !w.live.has("B") && settled(w), async (w) => {
+    const b = await openSlow(w, (b) => b.shutdown("new"));
+    claim(w, b, w.live.has("A") ? [w.live.get("A").client.peer] : []);
+  }],
   // The model does not finish its turn, so a crash now must bring the message back.
   busyA: [(w) => w.live.has("A") && !w.live.has("B") && !w.live.get("A").moved, (w) => { w.live.get("A").busy = true; }],
   // The ledger is on the branch, so an unfinished message does not follow the user to another branch.
-  tree: [(w) => w.live.has("A") && !w.live.get("A").busy, (w) => {
+  // A ledger reset is on the branch too. Entries after a move to before it count as unfinished: left out here.
+  tree: [(w) => w.live.has("A") && !w.live.get("A").busy && !(w.replaced && w.unmet.size), (w) => {
     w.live.get("A").moved = true;
     w.live.get("A").manager.leaf = "root";
   }],
   send: [(w) => w.held.size > 0 && w.hubUp, (w) => { for (const peer of w.held) w.send(peer); }],
   hub: [() => true, (w) => w.setHub(!w.hubUp)],
-  fork: [(w) => w.held.size > 0, async (w) => {
-    await w.live.get("F")?.kill();
-    const [, ...rest] = fs.readFileSync(w.main, "utf8").split("\n");
-    const file = path.join(w.dir, `fork-${++w.ids}.jsonl`);
-    fs.writeFileSync(file, [JSON.stringify({ type: "session", id: "fork" }), ...rest].join("\n"));
-    await open(w, "F", { file });
+  // An event of another thread. It moves the head of the hub, and no session here gets it.
+  noise: [(w) => w.hubUp, (w) => {
+    w.journal.push({ kind: "thread_reply", seq: w.journal.length + 1, thread_id: "other", actor: "worker@desk" });
+    for (const p of w.live.values()) p.receive(w.journal.at(-1));
   }],
+  // The hub is back for the others before the live sessions connect again.
+  sendFirst: [(w) => w.held.size > 0 && !w.hubUp, (w) => {
+    for (const peer of w.held) w.send(peer);
+    w.setHub(true);
+  }],
+  newHub: [(w) => w.held.size > 0 && settled(w), (w) => {
+    w.replaceHub(0);
+    if (w.hubUp) w.setHub(true);
+  }],
+  oldHub: [(w) => w.held.size > 0 && settled(w), (w) => {
+    w.replaceHub(w.journal.length >> 1);
+    if (w.hubUp) w.setHub(true);
+  }],
+  fork: [(w) => w.held.size > 0, (w) => openCopy(w, "F", "fork")],
+  copy: [(w) => w.held.size > 0 && settled(w), (w) => openCopy(w, "C", "main")],
   // Every dead pid now belongs to a foreign process.
   reusePids: [(w) => w.held.size > 0, (w) => {
     const { table, nextPid } = w.machines.get("desk");
@@ -314,11 +387,13 @@ const OPS = {
 /** A message has one completed turn at most. The live holder of an address has completed all of them. */
 function check(world) {
   for (const [peer, texts] of world.done) assert.equal(new Set(texts).size, texts.length, `${peer} got a message twice`);
+  if (!world.replaced) assert.equal(world.notices, 0, "a notice without a cause");
   if (!world.hubUp) return;
   for (const p of world.live.values()) {
     if (p.busy) continue;
     const peer = p.client.peer;
-    assert.deepEqual(world.done.get(peer) ?? [], world.sent.get(peer) ?? [], `${peer} lost a message`);
+    const done = new Set(world.done.get(peer));
+    for (const text of world.sent.get(peer) ?? []) assert.ok(done.has(text), `${peer} lost a message`);
   }
 }
 
@@ -366,6 +441,24 @@ const ORDERS = {
     "openA killA openBoth send killA openA",
     "openA quitA openBoth send",
     "openA killA fork openA send",
+    "openA quitA copy openA send",
+    "openA quitA copy hub openA",
+    "openA killA copy openA copy",
+  ],
+  "a second process that waits for the hub does not take the address from the first one": [
+    "openA openWhileWaiting send",
+    "openA leaveWhileWaiting reloadA send",
+    "openA killA leaveWhileWaiting openA send",
+    "openA quitA leaveWhileWaiting openA",
+  ],
+  "a replaced hub database delivers no message twice and the next messages once": [
+    "openA send send killA newHub openA send",
+    "openA send send send send quitA oldHub openA send",
+    "openA send send quitA newHub hub openA hub send",
+    "openA send send killA newHub send hub openA sendFirst send",
+    "openA send send killA newHub openBoth send",
+    "noise noise openA killA newHub openA killA send openA send",
+    "openA send send hub quitA hub newHub openA send tree quitA openA send",
   ],
   "a stop does not end the hold of another process": [
     "openA openWhileQuit openA",
@@ -386,6 +479,7 @@ const ORDERS = {
     "openA send quitA send hub openA hub",
     "openA send killA send hub openA hub send",
     "openA hub reloadA hub send",
+    "hub openA hub quitA send hub openA hub",
   ],
 };
 for (const [name, orders] of Object.entries(ORDERS)) {
@@ -438,25 +532,48 @@ test("long random orders keep the same properties", async (t) => {
 });
 
 for (const outage of [false, true]) {
-  test(`a hub with a new journal delivers its messages (${outage ? "down" : "up"} at the start)`, async (t) => {
+  test(`a session tells the user that the hub database is another one (${outage ? "down" : "up"} at the start)`, async (t) => {
     const world = new World(scratch(t));
     const a = await open(world, "A");
     const { peer } = a.client;
     for (let i = 0; i < 5; i++) world.send(peer);
     await flush();
     await a.kill();
-    world.journal.length = 0;
+    world.replaceHub(0);
     world.peers.clear();
+    world.send(peer);
     if (outage) world.setHub(false);
-    else world.send(peer);
     const next = await open(world, "A");
+    assert.equal(next.client.peer, peer);
     if (outage) world.setHub(true);
     for (let i = 0; i < 3; i++) world.send(peer);
     await flush();
     check(world);
+    assert.equal(world.notices, 1);
+    assert.equal(world.done.get(peer).length, 8);
     await next.kill();
   });
 }
+
+test("an explicit name gets the notice too, and a name from the hub is the one to keep", async (t) => {
+  const world = new World(scratch(t));
+  await OPS.noise[1](world);
+  const named = await open(world, "A", { explicit: "named@desk" });
+  await named.quit();
+  world.replaceHub(0);
+  const again = new Process(world, "A", { explicit: "named@desk" });
+  await again.start();
+  assert.equal(world.notices, 1);
+  await again.kill();
+  const other = new World(scratch(t));
+  const first = new Process(other, "A", { rename: "from-hub@desk" });
+  await first.start();
+  await first.kill();
+  const next = new Process(other, "A");
+  await next.start();
+  assert.equal(next.client.peer, "from-hub@desk");
+  await next.kill();
+});
 
 /** Crash, then start again after `change`. Returns the old and the new address. */
 async function restart(t, change, options) {

@@ -31,7 +31,7 @@ test("only a claim that is in the file and has no rival before it wins", () => {
   const reclaim = (claim, records, released = null) => reclaimAddress({
     branch: [crashed], all: [crashed], file: "f", self, probe, released, claim: () => claim, reread: () => records,
   });
-  const won = { peer: "x@m", since: 0 };
+  const won = { peer: "x@m", since: null };
   assert.deepEqual(reclaim(true, [crashed, own]), won);
   assert.deepEqual(reclaim(true, [crashed, own, rival]), won, "the first claim wins");
   assert.deepEqual(reclaim(true, [rival, stop(rival.holder), own]), won);
@@ -41,6 +41,11 @@ test("only a claim that is in the file and has no rival before it wins", () => {
   assert.equal(reclaim(true, [crashed]), null, "the claim is not in the file");
   assert.equal(reclaim(true, [crashed, own, stop(self)]), null, "the claim is over");
   assert.equal(reclaim(true, [crashed, { ...own, peer: "y@m" }]), null, "the claim is for another address");
+  const elsewhere = { ...crashed, file: "original" };
+  assert.equal(reclaimAddress({
+    branch: [elsewhere], all: [elsewhere], file: "f", self, probe, released: "x@m",
+    claim: () => assert.fail("a claim here does not reach the original file"),
+  }), null);
   const copy = { ...self, machine: "other" };
   for (const released of [null, "x@m"]) {
     assert.equal(reclaim(true, [{ ...crashed, holder: copy }, stop(copy), own], released), null, "it stays on its machine");
@@ -89,8 +94,11 @@ test("the last inbox position follows deliveries and a hub reset", () => {
   assert.deepEqual([...foldHolds(records).seen], [[key, 9]]);
   assert.deepEqual([...foldHolds([...records, { op: "reset", head: 3 }]).seen], [[key, 3]]);
   const hubDown = [{ op: "add", key, auto: true, since: null }];
-  assert.deepEqual([...foldHolds(hubDown).seen], [[key, 0]]);
+  assert.deepEqual([...foldHolds(hubDown).seen], [], "no position before the first contact");
   assert.deepEqual([...foldHolds([...hubDown, ...records.slice(2)]).seen], [[key, 9]]);
+  const stop = { op: "cursor", peer: "x@m", holder: self };
+  assert.deepEqual([...foldHolds([...records, { ...stop, cursor: "20" }]).seen], [[key, 20]]);
+  assert.deepEqual([...foldHolds([...records, { ...stop, cursor: null }, { op: "cursor", cursor: "30" }]).seen], [[key, 9]]);
 });
 
 const supported = ["linux", "darwin"].includes(process.platform);

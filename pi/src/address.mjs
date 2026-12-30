@@ -105,6 +105,7 @@ const holderKey = (holder) => JSON.stringify(HOLDER_FIELDS.map((f) => holder[f])
 
 /** The only transition of address holds and of the last inbox position of each address. */
 function transitionHolds({ holds, seen }, d) {
+  const advance = (key, seq) => seen.set(key, Math.max(seen.get(key) ?? 0, seq));
   switch (d.op) {
     case "hold": {
       if (!validHolder(d.holder) || typeof d.peer !== "string" || !d.peer) return;
@@ -114,6 +115,7 @@ function transitionHolds({ holds, seen }, d) {
       return;
     }
     case "cursor": {
+      if (d.peer && /^\d+$/.test(d.cursor)) advance(INBOX_KEY + d.peer, Number(d.cursor));
       if (!validHolder(d.holder)) {
         // A version without holds ran this session. It can have any address that was free.
         for (const [key, hold] of holds) if (hold.phase === "Stopped") holds.delete(key);
@@ -125,12 +127,11 @@ function transitionHolds({ holds, seen }, d) {
       return;
     }
     case "add":
-      // Without a position the hub was down. The address was new then, so all its messages are unread.
-      if (d.auto === true) seen.set(d.key, Number.isSafeInteger(d.since) ? d.since : 0);
+      if (d.auto === true && Number.isSafeInteger(d.since)) seen.set(d.key, d.since);
       return;
     case "pending":
     case "consume":
-      if (seen.has(d.key) && Number.isSafeInteger(d.seq)) seen.set(d.key, Math.max(seen.get(d.key), d.seq));
+      if (typeof d.key === "string" && d.key.startsWith(INBOX_KEY) && Number.isSafeInteger(d.seq)) advance(d.key, d.seq);
       return;
     case "reset":
       if (!Number.isSafeInteger(d.head)) return;
@@ -157,19 +158,21 @@ export function foldHolds(records) {
  *   branch: object[], all: object[], file: string | null, self: Holder, probe?: (pid: number) => Probe,
  *   released: string | null, claim: (peer: string) => boolean, reread: () => object[],
  * }} input `branch` and `all` are ledger records of this session: the active branch and the whole file.
- *   `released` is the address of a clean stop that nobody used since then, as the hub shows.
- * @returns {{ peer: string, since: number } | null}
+ *   `released` is the address of a clean stop that nobody used since then, as the hub shows. It counts
+ *   only for a version that wrote no holds.
+ * @returns {{ peer: string, since: number | null } | null} `since` is null before the first contact with a hub.
  */
 export function reclaimAddress({ branch, all, file, self, probe, released, claim, reread }) {
   const lastHold = (records) => [...foldHolds(records).holds.values()].at(-1);
   // Prefer the active branch: a second process leaves its own holds on another branch.
   const last = lastHold(branch) ?? lastHold(all);
-  const peer = released ?? (last?.file === file ? last.peer : null);
+  // A copied file names its original here. The two cannot see each other's claims.
+  const peer = !last ? released : last.file === file ? last.peer : null;
   if (!peer || !claim(peer)) return null;
   const { holds, seen } = foldHolds(reread());
   const own = holds.get(holderKey(self));
   for (const hold of holds.values()) {
-    if (hold === own) return hold.phase === "Held" && hold.peer === peer ? { peer, since: seen.get(INBOX_KEY + peer) ?? 0 } : null;
+    if (hold === own) return hold.phase === "Held" && hold.peer === peer ? { peer, since: seen.get(INBOX_KEY + peer) ?? null } : null;
     if (hold.peer !== peer) continue;
     // An address does not leave its machine: a copy of the file does not show a later start there.
     const stopped = hold.phase === "Stopped" && hold.holder.machine === self.machine;

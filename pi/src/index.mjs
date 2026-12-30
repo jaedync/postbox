@@ -1581,8 +1581,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     const reclaimed = holder && (free || peersBeforeRegister === null)
       ? reclaimLastAddress(sm, sessionFile, released, hold)
       : null;
-    const lastPeer = holder ? reclaimed?.peer : released;
-    if (automatic && lastPeer) client.setPeer(lastPeer);
+    if (reclaimed) client.setPeer(reclaimed.peer);
+    else if (holder) hold(client.peer); // At once: a lost claim keeps the address from its owner.
+    else if (automatic && released) client.setPeer(released);
 
     const currentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     const peerReplay = decidePeerReplay({
@@ -1625,7 +1626,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
 
     if (closed) return;
-    if (holder && nonEmptyString(client.peer) && client.peer !== reclaimed?.peer) hold(client.peer);
+    if (holder && client.peer !== currentPeer) hold(client.peer);
     exportParentPeerEnv();
     sessionStarted = true;
 
@@ -1653,41 +1654,38 @@ export default function registerPostboxExtension(pi, options = {}) {
     )];
     stopWatcher();
     watcherIdToKey.clear();
-    // Resume the event stream where this session left it, so events sent while away replay.
-    let resumeAt = maxSeq(cursor ? Number(cursor) : null, reclaimed?.since ?? null);
-    if (reclaimed && initialCursor !== null && resumeAt > Number(initialCursor)) {
-      // The hub has a new journal. Its events use the old numbers again, and all of them are unread.
-      persist("reset", { head: 0 });
-      resumeAt = reclaimed.since = 0;
-    }
+    // The stream has the events of every thread, so it starts at the head of the hub. Each
+    // subscription replays its own events from the position that this session saved.
+    const cursorSeq = cursor ? Number(cursor) : null;
     watcher = client.createWatcher({
-      initialCursor: resumeAt === null ? initialCursor : String(resumeAt),
+      initialCursor,
+      lastSeen: Math.max(
+        cursorSeq ?? 0, reclaimed?.since ?? 0, ...ledger.delivered, ...ledger.skipped, ...ledger.pending.keys(),
+      ),
       selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
     });
-    const bindWatcher = () => {
-      watcher.on("replay_error", reportError);
-      watcher.on("cursor_reset", (head) => {
-        if (persist("reset", { head })) {
-          transitionVolatile(volatile, ledger, { op: "reset" });
-          flushForum();
-        }
-      });
-      watcher.on("wake", (ev, cursor) => {
-        if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id, ev.seq, eventSeconds(ev));
-        if (typeof options.onWake === "function") {
-          options.onWake(ev, cursor);
-        }
-      });
-      watcher.on("reply", (ev, sub) => {
-        handleReply(ev, sub);
-      });
-      watcher.on("ask_failed", (ev) => {
-        if (selfIdentities.some((id) => askerMatchesPrincipal(ev?.asker, id))) {
-          handleReply(ev, null);
-        }
-      });
-    };
-    bindWatcher();
+    watcher.on("replay_error", reportError);
+    watcher.on("cursor_reset", (head) => {
+      lastCtx?.ui?.notify?.("The Postbox hub has a new or restored database. Messages to this session can be missing.", "warning");
+      if (persist("reset", { head })) {
+        transitionVolatile(volatile, ledger, { op: "reset" });
+        flushForum();
+      }
+    });
+    watcher.on("wake", (ev, cursor) => {
+      if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id, ev.seq, eventSeconds(ev));
+      if (typeof options.onWake === "function") {
+        options.onWake(ev, cursor);
+      }
+    });
+    watcher.on("reply", (ev, sub) => {
+      handleReply(ev, sub);
+    });
+    watcher.on("ask_failed", (ev) => {
+      if (selfIdentities.some((id) => askerMatchesPrincipal(ev?.asker, id))) {
+        handleReply(ev, null);
+      }
+    });
     const autoPeerTarget = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     if (typeof watcher.subscribe === "function") {
       // An old peer name may now belong to another session. Do not subscribe to it again.
@@ -1698,18 +1696,11 @@ export default function registerPostboxExtension(pi, options = {}) {
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
       if (closed) return;
       let peerSince = initialCursor === null ? head : Number(initialCursor);
-      if (peerReplay === "replay") {
-        const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
-        peerSince = maxSeq(prev?.lastSeq ?? null, resumeAt);
-      } else if (reclaimed) {
+      if (reclaimed) {
         peerSince = reclaimed.since;
-      } else if (cursor !== null && head === null && initialCursor === null) {
-        // Without a trusted release or a current head, fail closed: no stream replay.
-        stopWatcher();
-        watcher = client.createWatcher({
-          selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
-        });
-        bindWatcher();
+      } else if (peerReplay === "replay") {
+        const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
+        peerSince = maxSeq(prev?.lastSeq ?? null, cursorSeq);
       }
       if (autoPeerTarget) {
         const rec = {
@@ -1722,9 +1713,18 @@ export default function registerPostboxExtension(pi, options = {}) {
           auto: true,
         };
         attachInbox(rec, selfIdentities);
+        // Without a hub at the start, the inbox begins at the head of the first stream.
+        if (peerSince === null) {
+          watcher.on("state", (state) => {
+            const inbox = ledger.active.get(rec.key);
+            if (state.kind === "Live" && state.cursor && inbox?.since === null) {
+              persist("add", { ...rec, target: inbox.target, since: Number(state.cursor) });
+            }
+          });
+        }
       }
       for (const rec of ledger.active.values()) {
-        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq });
+        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq ?? cursorSeq });
       }
       for (const spec of pendingSubscriptions.splice(0)) {
         spec.since ??= head;
@@ -1856,7 +1856,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       releasedAt = Math.floor(nowMs() / 1000);
     }
 
-    if (wasStarted) {
+    // A start that did not finish has a hold too, and this process can live on.
+    if (wasStarted || holder) {
       persist("cursor", {
         cursor: lastCursor,
         ...(releasedAt !== null ? { releasedAt } : {}),

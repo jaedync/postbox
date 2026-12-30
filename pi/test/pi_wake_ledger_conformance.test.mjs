@@ -52,7 +52,7 @@ function observe(h) {
   return data;
 }
 
-// pi/src/index.mjs:1487-1510,1694-1696. A restart uses new runtime objects and the same branch.
+// pi/src/index.mjs:1487-1510,1692-1694. A restart uses new runtime objects and the same branch.
 async function wakeFixture(fixture, tick) {
   let h = await session(register);
   const isForum = fixture === "Topic" || fixture === "Busy";

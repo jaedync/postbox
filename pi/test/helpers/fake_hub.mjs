@@ -15,7 +15,8 @@ export async function startFakeHub() {
     if (q.get("thread_id")) return ev.thread_id === q.get("thread_id");
     if (q.get("ask_id")) return ev.ask_id === q.get("ask_id");
     if (q.get("peer")) return (ev.kind === "peer_message" && ev.to === q.get("peer")) ||
-      (ev.kind === "thread_reply" && ev.via === "human" && ev.notify_peer === q.get("peer"));
+      (ev.kind === "thread_reply" && ev.via === "human" && ev.notify_peer === q.get("peer")) ||
+      (ev.kind === "thread_state_changed" && q.get("replies_only") === null);
     return true;
   };
   const head = () => (journal.length ? journal[journal.length - 1].seq : 0);

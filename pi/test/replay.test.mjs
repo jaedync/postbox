@@ -199,6 +199,25 @@ test("restart from a header reset resumes at the new head instead of looping", (
   assert.equal(watcher.state.kind, "Live");
 });
 
+test("a hub with a lower head than the caller knows is another journal, and the stream still starts at the head", (t) => {
+  for (const [lastSeen, head, expected] of [[5, 3, [3]], [5, 5, []], [undefined, 0, []]]) {
+    const { watcher, requests } = mockStreams(t, { lastSeen });
+    const resets = [];
+    watcher.on("cursor_reset", (seq) => resets.push(seq));
+    watcher.start();
+    for (const i of [0, 1]) {
+      requests[i].res.headers["x-postbox-cursor"] = String(head);
+      requests[i].open();
+      requests[i].res.emit("close");
+      t.mock.timers.tick(5);
+    }
+    assert.deepEqual(resets, expected, "only the first connect compares");
+    assert.deepEqual(requests.slice(0, 2).map((req) => req.lastId), [undefined, String(head)]);
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+  }
+});
+
 test("stopping during the Connecting notification cancels the pending open", (t) => {
   const { watcher, requests } = mockStreams(t);
   watcher.once("state", () => watcher.stop());

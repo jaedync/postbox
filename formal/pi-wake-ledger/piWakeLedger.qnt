@@ -69,7 +69,7 @@ module piWakeLedger {
     count: if (full) MAX_PENDING - 1 else 0, head: if (full) MAX_PENDING - 1 else 0,
     spilled: false, debt: 0, lo: 0, hi: 0, rebased: false, checks: 0, first: 0, firstTimeout: false, exact: true
   }
-  // index.mjs:1186-1192,1217-1246,1488-1511,1676-1699; connection.mjs:25-30.
+  // index.mjs:1186-1192,1217-1246,1488-1511,1676-1697; connection.mjs:25-30.
   // Pickup seeds two separate branches, each with an outstanding RPC for one delivery ID.
   action init = {
     nondet f = Set(Topic, Busy, Collision, Compact, Pickup, EscGap, Spill, Pages, Transport, Access, Identity, Ahead, SendRetry).oneOf()
@@ -86,7 +86,7 @@ module piWakeLedger {
     }
   }
   // All actions commit through this boundary. op distinguishes callbacks with identical effects.
-  // client.mjs:1366-1375. Each fixture writes its state before any nested callback.
+  // client.mjs:1370-1379. Each fixture writes its state before any nested callback.
   action record(updated: State, e: Op): bool = all { s' = updated, op' = e }
   val w = s.w
   val c = s.c
@@ -153,7 +153,7 @@ module piWakeLedger {
     forumFirst, w.n == 1, not(w.ready), w.pending.contains(1), w.stage == Rest,
     wake({ ...w, fault: PromiseFault, ready: true, held: [1], timer: true, triggers: [1] }, AsyncRefused),
   }
-  // index.mjs:412-434,566-576,1626-1632. The hub rebases the active cursor to zero.
+  // index.mjs:412-434,566-576,1627-1633. The hub rebases the active cursor to zero.
   action reset = all {
     w.n == 1, w.epoch == 0, not(forumFirst) or w.ready,
     val retry = w.ready and w.overlay == Absent and members(w.held).contains(1)
@@ -234,7 +234,7 @@ module piWakeLedger {
     val y = dispatch(x, startRun, false)
     all { Set(Finished, Stopped).contains(w.stage), wake({ ...y, unread: false, more: false }, Settle) }
   }
-  // index.mjs:1488-1511,1650-1697,1235-1262. Replay the branch, not the volatile overlay.
+  // index.mjs:1488-1511,1651-1695,1235-1262. Replay the branch, not the volatile overlay.
   // index.mjs:357-369,1277-1280; forum.mjs:41-44. Only the ID of the superseding post survives reload.
   action reload = {
     val keep = w.resumed
@@ -280,7 +280,7 @@ module piWakeLedger {
   action retry = all {
     c.a == Delay, race({ ...c, a: Calling, calls: c.calls + 1, invalid: false }, Retry),
   }
-  // index.mjs:1189-1192,1496-1497,1651-1654,1695-1697,1767-1799,1829. A reload discards volatile backoff.
+  // index.mjs:1189-1192,1496-1497,1652-1655,1693-1695,1767-1799,1829. A reload discards volatile backoff.
   action rename = all {
     c.calls == 1, Set(Delay, Calling, Committed).contains(c.a),
     race({ ...c, a: Calling, calls: c.calls + 1, renamed: true, recover: true, invalid: false,
@@ -295,7 +295,7 @@ module piWakeLedger {
   action replyOld = all {
     c.old == Answered, race({ ...c, old: Ignored }, ReplyOld),
   }
-  // index.mjs:412-434,566-576,1626-1632. The old owner loses its unfinished batch.
+  // index.mjs:412-434,566-576,1627-1633. The old owner loses its unfinished batch.
   action invalidate = all {
     c.a == Committed, race({ ...c, a: Stale }, Invalidate),
   }
@@ -345,7 +345,7 @@ module piWakeLedger {
   pure def terminal(x: Replay, phase: Phase, lo: int, hi: int): Replay = {
     ...x, phase: phase, after: -1, through: -1, spilled: false, count: 0, lo: lo, hi: hi
   }
-  // client.mjs:872-881,1226-1243. A repeating subscription emits each new sequence once.
+  // client.mjs:872-881,1230-1247. A repeating subscription emits each new sequence once.
   // The contiguous ready interval determines progress independently of the JS subscription.
   action replay(x: Replay, e: Op): bool = {
     val forward = x.hi > r.delivered
@@ -354,11 +354,11 @@ module piWakeLedger {
     val first = if (e == Rebase) 0 else if (r.first == 0) x.lo else r.first
     record({ ...s, r: { ...x, delivered: last, first: first } }, e)
   }
-  // replay.mjs:37-46; client.mjs:1246-1250. The small stream opens at sequence 5.
+  // replay.mjs:37-46; client.mjs:1250-1254. The small stream opens at sequence 5.
   action open = all {
     r.phase == Waiting, replay({ ...r, phase: Replaying, head: SMALL_HEAD, through: SMALL_HEAD }, Open),
   }
-  // replay.mjs:47-57; client.mjs:1216-1224,1226-1243. An overflow transfers the entire prefix to replay.
+  // replay.mjs:47-57; client.mjs:1220-1228,1230-1247. An overflow transfers the entire prefix to replay.
   action frame = {
     val seq = r.head + 1
     val spill = r.count == MAX_PENDING
@@ -367,7 +367,7 @@ module piWakeLedger {
         through: if (spill) seq else r.through, spilled: spill or r.spilled,
         debt: if (r.count == MAX_PENDING) seq else r.debt, lo: 0, hi: 0 }, Frame) }
   }
-  // replay.mjs:77-105; client.mjs:1294-1317,1329-1331. last_seq equals the last match on a full page.
+  // replay.mjs:77-105; client.mjs:1298-1321,1333-1335. last_seq equals the last match on a full page.
   // crates/postbox-server/src/events.rs:2079-2098. Final snapshots can instead report the head.
   action page(single: bool): bool = {
     val span = if (s.fixture == Spill) PAGE_SIZE else if (single) 1 else 3
@@ -398,7 +398,7 @@ module piWakeLedger {
              if (timeout) Timeout else Short),
     }
   }
-  // replay.mjs:87-107; client.mjs:1311-1315. The final page contains the rest of the journal.
+  // replay.mjs:87-107; client.mjs:1315-1319. The final page contains the rest of the journal.
   action finalPage = {
     val hi = if (s.fixture == Spill) JOURNAL else SMALL_HEAD + 2
     all {
@@ -406,19 +406,19 @@ module piWakeLedger {
       replay(terminal({ ...r, debt: 0 }, Live, r.after + 1, hi), Final),
     }
   }
-  // replay.mjs:34-36; client.mjs:1348-1362. Reset aborts the outstanding replay.
+  // replay.mjs:34-36; client.mjs:1352-1366. Reset aborts the outstanding replay.
   action rebase = all {
     s.fixture == Pages, r.phase == Replaying, not(r.rebased),
     replay({ ...initialReplay(false), rebased: true }, Rebase),
   }
-  // replay.mjs:33,47-51; client.mjs:1167-1175. Closing discards buffered events.
+  // replay.mjs:33,47-51; client.mjs:1171-1179. Closing discards buffered events.
   action close = all {
     r.phase != Closed, replay(terminal({ ...r, debt: 0 }, Closed, 0, 0), Close),
   }
   // replay.mjs:33. A frame in a closed reducer cannot re-open it.
   action afterClose = all { r.phase == Closed, replay(r, AfterClose) }
 
-  // connection.mjs:147-155; client.mjs:1366-1384. Record effects with their transition.
+  // connection.mjs:147-155; client.mjs:1370-1388. Record effects with their transition.
   action link(x: Connection, e: Op): bool = record({ ...s, k: x }, e)
   // connection.mjs:157-168. Client transport is HTTP. Cursor zero is the initial string "0".
   action connect = all {
@@ -482,7 +482,7 @@ module piWakeLedger {
 
   // index.mjs:593-612. Read-only inspection lets TLC check terminal states without deadlock.
   action inspect = record(s, Inspect)
-  // index.mjs:1147-1169,1624-1648; client.mjs:1246-1334. Timers, replies and callbacks can interleave.
+  // index.mjs:1147-1169,1625-1649; client.mjs:1250-1338. Timers, replies and callbacks can interleave.
   // AS:785-808,1773-1777,2059-2064; index.mjs:1743-1749,1178-1184.
   // The earlier action may start a complete run while Pi still holds our trigger.
   action priorStart = all {

@@ -209,7 +209,7 @@ The model checks bounded safety only.
 It excludes eventual progress, arbitrary sequence gaps, storage failures, live model providers, and combinations across fixtures.
 It also excludes the address that a session takes again from its session file ([address.mjs](../../pi/src/address.mjs)), after a crash or without an answer from the hub.
 `PeerReplayFailClosed` covers only a start after a clean release that the hub confirms.
-The [event-order test](../../pi/test/keep_address.test.mjs) runs crash, restart, second process, fork, reboot, hub outage and second machine orders against the extension.
+The [event-order test](../../pi/test/keep_address.test.mjs) runs crash, restart, second process, fork, copied file, reboot, hub outage, replaced hub database and second machine orders against the extension.
 Separate Node tests cover `Keep` retries after Esc, promise rejections at `turn_end` and HTTP errors during a spill.
 The Esc fixture uses the aborted `turn_end` callback as the cutoff for fresh posts.
 A wake requires a matching request before completion, because a send attempt alone does not establish completion.

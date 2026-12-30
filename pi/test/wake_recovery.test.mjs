@@ -292,7 +292,7 @@ test("direct peer messages sent while the session was away wake it by default, i
   await hub.close();
 });
 
-test("restart resumes the event stream from the saved cursor for a subscription without since", async () => {
+test("restart replays a subscription without since from the saved cursor, and starts the stream at the head", async () => {
   const hub = await startFakeHub();
   const store = [];
   const a = startInstance(hub, store);
@@ -304,12 +304,13 @@ test("restart resumes the event stream from the saved cursor for a subscription 
   await waitUntil(() => a.ext.getWatcher()?.safeCursor() === "101");
   await a.stop("reload");
   assert.ok(store.some((e) => e.data?.op === "cursor"), "shutdown must persist the stream cursor");
+  store.find((e) => e.data?.target?.thread_id === "thr-9").data.since = null; // The hub was down then.
   hub.emit({ kind: "thread_reply", thread_id: "thr-9", actor: "owner", via: "human", body: "done" });
   const b = startInstance(hub, store);
   await b.start("reload");
   await waitUntil(() => b.messages.length === 1);
   assert.match(b.messages[0], /done/);
-  assert.equal(hub.sseConnects.at(-1), "101");
+  assert.equal(hub.sseConnects.at(-1), "102");
   await b.stop();
   await hub.close();
 });

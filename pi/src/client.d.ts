@@ -302,6 +302,8 @@ export interface PostboxWatcherOptions {
   readonly selfPrincipal?: string | null;
   readonly backoff?: Partial<BackoffConfig>;
   readonly initialCursor?: string | null;
+  /** The last event known from an earlier stream. A lower head at the first connect emits `cursor_reset`. */
+  readonly lastSeen?: number | null;
   readonly filter?: Record<string, unknown> | null;
   readonly since?: number | null;
   /** Reconnect when the SSE stream is silent this long (default 45000 ms; server keepalive is 15 s). */
@@ -449,6 +451,7 @@ export declare class PostboxClient extends EventEmitter {
   createWatcher(opts?: {
     selfPrincipal?: string | null;
     initialCursor?: string | null;
+    lastSeen?: number | null;
     backoff?: Partial<BackoffConfig>;
     filter?: Record<string, unknown> | null;
     since?: number | null;
