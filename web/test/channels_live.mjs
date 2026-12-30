@@ -592,6 +592,26 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   assert.deepEqual(faults.filter((text) => !/network connection|Failed to load resource|Load failed/i.test(text)), []);
 });
 
+test('iPhone 15: a thread that I open after a new file counts as read, so that its next post can send a push', async (t) => {
+  const h = await hub(t);
+  const mira = await h.agent('mira');
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const thread = await mira.post('Old backups', 'The list comes next.', 'atlas');
+  await h.person('POST', `/api/threads/${thread}/read`, {});
+  const file = await mira.run('POST', '/api/artifacts', { title: 'List', kind: 'markdown', body: 'Two old copies.', thread_id: thread, create_thread: false });
+  await new Promise((done) => setTimeout(done, 1100)); // The hub compares whole seconds.
+  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/you');
+  const marks = [];
+  page.on('request', (request) => { if (request.method() === 'POST' && request.url().endsWith(`/threads/${thread}/read`)) marks.push(request); });
+  await page.goto(h.origin + '/channels#/c/atlas/t/' + thread);
+  await assertSoon(() => marks.length === 1, 'the hub hears that I came after the file');
+  await mira.run('POST', '/api/peers/heartbeat', { peer: mira.peer });
+  await page.waitForTimeout(1500);
+  assert.equal(marks.length, 1, 'one time for each file');
+  assert.ok(file);
+  assert.deepEqual(faults, []);
+});
+
 test('iPad Pro 11: the thread of a swarm shows its workers and its step, and my reply goes to their session', async (t) => {
   const h = await hub(t);
   await h.person('POST', '/api/channels', { name: 'atlas' });

@@ -492,12 +492,16 @@ export function startChannels(api) {
   }
 
   const marking = new Set();
+  const markedFiles = new Map(); // thread -> the file that it had at the last read mark of its replies
   function markThread({ id, tab, file }) {
     const thread = store.thread(id);
     if (!thread || marking.has(id)) return;
     const messages = store.messages(thread).value;
+    // The push of a file opens the replies. The mark of the thread tells the hub that I came after that file.
+    const fileNow = thread.artifact_id + '/' + thread.artifact_rev;
+    const newFile = thread.artifact_unread === true && markedFiles.get(id) !== fileNow;
     const reads = tab === 'file' && !file && thread.artifact_unread === true && store.file(thread).value?.artifact_rev === thread.artifact_rev ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
-      : tab === 'replies' && thread.unread_for_human && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => store.patchThread(id, { unread_for_human: false })) : null;
+      : tab === 'replies' && (thread.unread_for_human || newFile) && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => { markedFiles.set(id, fileNow); store.patchThread(id, { unread_for_human: false }); }) : null;
     if (!reads) return;
     marking.add(id);
     reads().then(() => closePostAlerts((alert) => alert.threadId === id)).catch((error) => console.warn('The read mark was not saved:', error?.status ?? error?.name)).finally(() => marking.delete(id));
