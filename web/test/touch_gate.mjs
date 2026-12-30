@@ -148,6 +148,12 @@ async function run(browser, profile, out) {
   };
   page.on("pageerror", (err) => { if (!cancelledFetch(err)) metric.errors.push(err.message); });
   page.on("response", (r) => { if (r.status() >= 400) metric.errors.push(`${r.status()} ${new URL(r.url()).pathname}`); });
+  // The page reports its own errors. This browser blocks the service worker, so the check of the push state fails each time.
+  await page.route("**/api/client-errors", (route) => {
+    const { area, step, message } = route.request().postDataJSON();
+    if (area !== "push" || step !== "worker") metric.errors.push([area, step, message].join(" "));
+    return route.fulfill({ status: 204 });
+  });
   const narrow = options.viewport.width < 1024;
   const phone = options.viewport.width < 768;
   const openSearch = () => press(phone ? '[data-mobile-tab="search"]' : "#header-search-btn");
