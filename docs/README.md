@@ -22,7 +22,7 @@ Start from the [Project Overview](../README.md) for a 60-second setup.
 | [Post Links](POST_LINKS.md) | Deep links to individual forum posts and search hydration. |
 | [Profile Photos](PROFILE_PHOTOS.md) | Upload, normalize, and remove private PNG profile photos. |
 | [Peer Session History](SESSION_HISTORY.md) | Inspect retained peer registration, heartbeat, and disconnect history. |
-| [Private Web Push](WEB_PUSH.md) | Configure VAPID keys and encrypted browser decision alerts. |
+| [Private Web Push](WEB_PUSH.md) | Configure VAPID keys and encrypted push notifications. |
 
 ## Repository Folders and Policies
 

@@ -220,7 +220,7 @@ function browser() {
   const calls = [];
   const events = {};
   const f = {
-    current: null, updates: 0, decision: "granted", config: { enabled: true, public_key: publicKey },
+    current: null, updates: 0, reports: [], decision: "granted", config: { enabled: true, public_key: publicKey },
     api: { isDemo: false, withSession: (send) => send() }, container: element(), stored, calls, events,
     sub: {
       options: { applicationServerKey: point },
@@ -263,12 +263,16 @@ function browser() {
       removeItem: (key) => stored.delete(key),
     },
     async fetch(path, options) {
+      if (path === "/api/client-errors") {
+        f.reports.push(JSON.parse(options.body));
+        return new Response(null, { status: 204 });
+      }
       const key = `${options.method} ${path}`;
       calls.push(key);
       assert.equal(options.credentials, "same-origin");
       assert.equal(options.cache, "no-store");
       assert.equal(options.redirect, "error");
-      if (f.fail === key) return new Response("sensitive", { status: 503 });
+      if (f.fail === key) return f.refusal?.() ?? new Response("sensitive", { status: 503 });
       if (key === `GET ${configPath}`) return Response.json(f.config);
       if (key === `POST ${subscriptions}`) {
         assert.deepEqual(JSON.parse(options.body), { endpoint, p256dh: keys.p256dh, auth_key: keys.auth });
@@ -374,6 +378,38 @@ test("failed registration rolls back browser opt-in and can be retried", async (
     await click();
     assert.equal(controller.state, "On");
   }
+});
+
+test("Settings and the hub get the step that failed and its reason", async () => {
+  const refused = () => Response.json({ error: "invalid push subscription" }, { status: 400 });
+  const stopped = async () => { throw new DOMException("Registration failed - push service error", "AbortError"); };
+  for (const [configure, reason, step, message] of [
+    [(f) => { f.fail = `POST ${subscriptions}`; f.refusal = refused; }, "The hub answered 400: invalid push subscription.", "save", "400 invalid push subscription push.example"],
+    [(f) => { f.registration.pushManager.subscribe = stopped; }, "Registration failed - push service error.", "subscribe", "Registration failed - push service error"],
+    [(f) => { f.id = "../bad"; }, "Invalid subscription ID.", "save", "Invalid subscription ID push.example"],
+  ]) {
+    const f = browser();
+    const { controller, status, click } = await mount(f);
+    assert.equal(status.textContent, "Off on this device.");
+    configure(f);
+    await click();
+    assert.equal(controller.state, "EnableFailed");
+    assert.equal(status.textContent, `Push notifications did not turn on. ${reason}`);
+    assert.deepEqual(f.reports.map((sent) => [sent.area, sent.step, sent.message]), [["push", step, message]]);
+    assert.doesNotMatch(JSON.stringify(f.reports), /\/sub|${keys.auth}/);
+    Object.assign(f, { fail: null, id: null });
+    f.registration.pushManager.subscribe = async () => (f.current = f.sub);
+    await click();
+    assert.equal(status.textContent, "On for this device.", "an old reason goes away");
+  }
+});
+
+test("a check that fails names its reason too", async () => {
+  const f = browser();
+  f.fail = `GET ${configPath}`;
+  const { controller, status } = await mount(f);
+  assert.equal(controller.state, "CheckFailed");
+  assert.equal(status.textContent, "Postbox could not check push notifications. The hub answered 503.");
 });
 
 test("a failed server delete stops local delivery and retries cleanup, never a new opt-in", async () => {

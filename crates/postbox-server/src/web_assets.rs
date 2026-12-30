@@ -63,6 +63,7 @@ const MODULES: &[(&str, &str)] = modules![
     "channel-switcher.js",
     "channel-views.js",
     "channels.js",
+    "client-errors.js",
     "decisions.js",
     "demo-library.js",
     "diff.js",

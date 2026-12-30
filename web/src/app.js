@@ -31,6 +31,7 @@ import { createReceiptTracker } from './forum-receipts.js';
 import { captureReading, finishReading, byTime, readingHistory, resumeAtLatest } from "./forum-reading.js";
 import { isPostAddress, leavesPost, nextPostLink, parsePostHash, permitsRead, postHref, revealPost, validLinkId } from './post-links.js';
 import { createCalmController } from "./calm.js";
+import { reportRefusal, watchErrors } from "./client-errors.js";
 import { animateEnter } from "./motion.js";
 import { enterScreen, trackRows } from "./glide.js";
 import { createPaletteController } from "./palette.js";
@@ -374,12 +375,14 @@ const api = createApiClient({
   demoMode,
   onServerUiVersion: (ver) => uiVersion.observeServerVersion(ver),
   onSessionEnded: () => dispatch({ type: "SYNC_AUTH_REQUIRED" }),
+  onRefusal: reportRefusal,
   clearToken() {
     saveStoredToken("");
     redrawSessionToken();
     dispatch({ type: "NOTICE_INFO", text: "Token refused." });
   },
 });
+if (!demoMode) watchErrors();
 const forumReceipts = demoMode ? null : createReceiptTracker(api);
 const profilePhotos = demoMode ? null : createProfilePhotos(api);
 const keyGuard = createKeyGuard();
@@ -5680,7 +5683,7 @@ function renderSessionToken() {
   return tokenSection;
 }
 
-/** Shows the card for decision alerts above the password while someone is signed in. */
+/** Shows the card for push notifications above the password while someone is signed in. */
 function syncPushSettings() {
   const { section } = passwordSettings;
   const card = section.parentElement.querySelector(":scope > .push-settings");
@@ -5691,7 +5694,7 @@ function syncPushSettings() {
   if (card) return;
   const push = el("section", "settings-card push-settings");
   const controls = el("div", "push-controls");
-  push.append(el("h3", "section-heading", "Decision alerts"), controls);
+  push.append(el("h3", "section-heading", "Push notifications"), controls);
   section.before(push);
   mountPushSettings(controls, { api });
   mountChannelPush(push, { api }).catch((error) => console.warn("The push choices of the channels did not load.", error?.status ?? error?.name));
