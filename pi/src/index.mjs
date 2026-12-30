@@ -7,6 +7,7 @@ import {
   PostboxClient,
   deriveSessionDisplayName,
   extractModelName,
+  isWirePeer,
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
   sanitizeDisplayName,
@@ -175,7 +176,8 @@ export function formatReplySummary(ev) {
         ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, take the thread first: message({ to: ${jsonLine(`take:${thread}`)}, text }). One agent gets it. If nobody can take it, ${names[0]} does the work.`
         : "";
       // The thread and the exact address: a post wakes only the agents that it names.
-      const answer = human || !ev?.actor ? "" : `\nTo answer: message({ to: ${jsonLine([thread, shortPeerName(ev.actor)])}, text })`;
+      const author = shortPeerName(ev?.actor);
+      const answer = human ? "" : `\nTo answer: message({ to: ${jsonLine(isWirePeer(author) ? [thread, author] : thread)}, text })`;
       return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + answer + shared;
     }
     case "ask_replied": {

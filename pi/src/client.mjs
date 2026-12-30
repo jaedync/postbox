@@ -800,7 +800,7 @@ export function normalizeSubscriptionTarget(raw) {
     return Object.freeze({ kind: "human_thread", thread_id, ...(artifact_id && { artifact_id }) });
   }
   if (raw.kind === "thread" && typeof raw.thread_id === "string" && raw.thread_id.trim()) {
-    return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim() });
+    return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim(), ...(raw.posts_only === true && { posts_only: true }) });
   }
   if (raw.kind === "artifact" && typeof raw.artifact_id === "string" && raw.artifact_id.trim()) {
     return Object.freeze({ kind: "artifact", artifact_id: raw.artifact_id.trim() });
@@ -945,7 +945,7 @@ export function matchesSubscriptionTarget(target, ev) {
     case "thread":
       // A direct message can reference a thread, but belongs to the peer inbox.
       return ev.thread_id === target.thread_id &&
-        (ev.kind === "thread_reply" || ev.kind === "form_answered" || ev.kind === "artifact_reviewed");
+        (ev.kind === "thread_reply" || (!target.posts_only && (ev.kind === "form_answered" || ev.kind === "artifact_reviewed")));
     case "artifact":
       return ev.artifact_id === target.artifact_id;
     case "ask":

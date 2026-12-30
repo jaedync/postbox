@@ -147,8 +147,8 @@ export function createMailbox(client, options = {}) {
     const title = titleOf(text);
     const thread = await sendOneTime((key) => client.createThread({ slug: slugOf(title), title, key }));
     directory?.seedThread?.(thread);
-    // Before the first post, so no answer can come before the watch.
-    if (listening()) options.subscribeReply?.({ target: { kind: "thread", thread_id: thread.id }, once: false });
+    // Before the first post, so no answer can come before the watch. The answers to a form go to the agent that asked.
+    if (listening()) options.subscribeReply?.({ target: { kind: "thread", thread_id: thread.id, posts_only: true }, once: false });
     const placed = channel === "general" ? { channel } : await putInChannel(client, thread.id, channel);
     const wake = wakeList(sessions);
     const message = await sendOneTime((key) => client.postMessage(thread.id, { kind: "message", body: text, wake, key }));

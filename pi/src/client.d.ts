@@ -234,7 +234,7 @@ export function resolveClientConfig(
 export function encodeTarget(target: string | { agent: string } | null | undefined): ThreadTarget;
 
 export type SubscriptionTarget =
-  | { readonly kind: "thread"; readonly thread_id: string }
+  | { readonly kind: "thread"; readonly thread_id: string; readonly posts_only?: true }
   | { readonly kind: "human_thread"; readonly thread_id: string; readonly artifact_id?: string }
   | { readonly kind: "artifact"; readonly artifact_id: string }
   | { readonly kind: "ask"; readonly ask_id: string }

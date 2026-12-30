@@ -386,6 +386,8 @@ test("formatReplySummary renders clean human-readable output without raw JSON du
   });
   assert.match(replySummary, /Reply from amber-wren on thread thr-9 \[#12\]:/);
   assert.match(replySummary, /All checks are green\./);
+  assert.match(replySummary, /\nTo answer: message\(\{ to: \["thr-9","pi-review@devbox"\], text \}\)$/);
+  assert.match(formatReplySummary({ seq: 12, kind: "thread_reply", thread_id: "thr-9", actor: "script", via: "agent", body: "x" }), /\nTo answer: message\(\{ to: "thr-9", text \}\)$/, "a script has no address");
   assert.equal(replySummary.includes("agent-server::"), false);
 
   const peerSummary = formatReplySummary({

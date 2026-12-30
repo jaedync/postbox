@@ -72,6 +72,19 @@ test("a second question on a thread has a gate of its own, and each session gets
   assert.deepEqual([answers(ana), answers(ben)], [["declined"], ["approved"]]);
 });
 
+test("the agent that started a topic gets its posts, and not the approval of another agent's form there", async (t) => {
+  const hub = await startHub(t);
+  const [ana, ben] = [await hub.session("ana@desk"), await hub.session("ben@desk")];
+  const { thread } = (await ana.message("#general", "Release 5 is ready.")).details;
+  const { artifact, revision } = (await ben.call("publish", { title: "Go?", to: thread.id, fields: [{ label: "Go?", type: "confirm" }] })).details;
+  assert.equal(artifact.thread_id, thread.id);
+  await hub.owner.httpJson("POST", `/api/artifacts/${artifact.id}/answers`, { expected_rev: 0, artifact_rev: revision.rev, answers: { go: true } });
+  await until("the answer", () => ben.texts().some((text) => text.includes("gate: approved")));
+  await hub.owner.postMessage(thread.id, { kind: "reply", body: "Well done." });
+  await until("the post", () => ana.texts().some((text) => text.includes("Well done.")));
+  assert.equal(ana.texts().some((text) => text.includes("form answered")), false);
+});
+
 test("a question on the thread of a report can get an approval", async (t) => {
   const hub = await startHub(t);
   const session = await hub.session("me@desk");

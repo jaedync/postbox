@@ -93,7 +93,7 @@ test("a channel gets a new thread with a title from the text, and its answers co
   assert.match(thread.slug, /^the-staging-certificate-ends-on-friday-[0-9a-f]{6}$/);
   assert.equal(client.placements[thread.id], "infra");
   assert.equal(told, `Started the thread "The staging certificate ends on Friday" in #infra: https://hub.example/#/thread/${thread.id} An answer comes to you as a message.`);
-  assert.deepEqual(watches, [{ target: { kind: "thread", thread_id: thread.id }, once: false }]);
+  assert.deepEqual(watches, [{ target: { kind: "thread", thread_id: thread.id, posts_only: true }, once: false }]);
   assert.match(await say("infra"), /in #infra/, "a channel needs no mark when no session has its name");
   assert.match(await say("#general"), /in #general/);
 });
