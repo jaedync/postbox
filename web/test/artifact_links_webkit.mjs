@@ -765,10 +765,13 @@ test('a remote Snooze in the same list as a UI update does not reload away from 
   await page.waitForTimeout(1500);
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
   await page.waitForTimeout(1500);
+  assert.ok(await page.locator('.linked-post').isVisible(), 'the post stays open');
+  assert.deepEqual(writes, [], 'no thread is read or trashed before the reader acts');
   await page.keyboard.press('Delete');
   await page.keyboard.press('#');
   await page.waitForTimeout(500);
-  assert.deepEqual(writes.filter(w => w.includes('/threads/' + id + '/')), [], 'the default row is not read or trashed');
+  // Both keys act on the open post. The next row then opens, which reads it.
+  assert.deepEqual([...new Set(writes.filter(w => w.endsWith('/trash')))], ['POST /api/threads/' + a + '/trash'], 'the keys trash only the open thread');
 });
 
 async function holdUpdate(page, { times = 1 } = {}) {
