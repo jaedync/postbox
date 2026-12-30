@@ -1,7 +1,7 @@
 {
   "spec": "agentWakes.qnt",
   "quint": "0.33.1",
-  "syncCommit": "30ff370ca09a75791b510457df99a827560ad971",
+  "syncCommit": "2a1d1853a968757ff32f0095920296d42c079976",
   "covers": [
     {
       "path": "crates/postbox-store/src/agent_wakes.rs",
@@ -178,7 +178,7 @@
     {
       "name": "mutant-watch-shows-all",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1364 shows each reply that the watch gets.",
+      "mirrors": "pi/src/index.mjs:1366 shows each reply that the watch gets.",
       "replace": [
         {
           "from": "val leaves = e.seq.in(had) or ownDeliveryComes(e, posts[e.post].woken, started, had)",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-ignore-start",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:265 leaves out a post that came before the inbox started.",
+      "mirrors": "pi/src/index.mjs:267 leaves out a post that came before the inbox started.",
       "replace": [
         {
           "from": "(mine > start or mine.in(had_))",
@@ -206,7 +206,7 @@
     {
       "name": "mutant-forget-had",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:265 forgets the posts that it had before the restart.",
+      "mirrors": "pi/src/index.mjs:267 forgets the posts that it had before the restart.",
       "replace": [
         {
           "from": "(mine > start or mine.in(had_))",
@@ -220,7 +220,7 @@
     {
       "name": "mutant-wrong-place",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:264 counts the reply of an agent as the first delivery.",
+      "mirrors": "pi/src/index.mjs:266 counts the reply of an agent as the first delivery.",
       "replace": [
         {
           "from": "val mine = e.seq + place(ME) - place(e.to)",
@@ -234,7 +234,7 @@
     {
       "name": "mutant-inbox-only",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:259 leaves each reply that names other agents to the inbox.",
+      "mirrors": "pi/src/index.mjs:261 leaves each reply that names other agents to the inbox.",
       "replace": [
         {
           "from": "has(peers, ME) and e.to != ME and",
