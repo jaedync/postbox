@@ -121,6 +121,7 @@ function createCard(item, { age, hrefOf }) {
   const node = el('a', 'card');
   const view = el('div', 'card-view');
   view.setAttribute('aria-hidden', 'true');
+  view.dataset.layoutOk = 'the start of a file';
   const title = el('span', 'card-title'), dot = el('span', 'unread-dot'), meta = el('span', 'card-meta'), by = el('span', 'card-by'), when = el('span', 'card-age');
   meta.append(by, when);
   dot.setAttribute('aria-label', 'Unread');

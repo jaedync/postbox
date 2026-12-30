@@ -777,8 +777,9 @@ export function startChannels(api) {
   /** A link can name one reply. The pane opens its fold, shows it and marks it. */
   function showPost() {
     if (ui.goal?.tag !== 'Post') return;
-    const node = dom['pane-list'].querySelector(`[data-message="${CSS.escape(ui.goal.id)}"]`);
-    if (!node && !store.messages(store.thread(view.pane.id) ?? {}).value) return; // The replies are on their way.
+    const { value: messages } = store.messages(store.thread(view.pane.id) ?? {});
+    const node = dom['pane-list'].querySelector(`[data-message="${CSS.escape(ui.goal.id)}"]`) ?? (messages?.[0]?.id === ui.goal.id ? dom['pane-list'].querySelector('.post') : null);
+    if (!node && !messages) return; // The replies are on their way.
     ui.goal = null;
     paneToEnd = false;
     if (!node) return;
