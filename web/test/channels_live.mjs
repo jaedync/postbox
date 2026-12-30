@@ -101,7 +101,8 @@ async function open(t, h, profile, path = '/channels') {
   page.setDefaultTimeout(12_000);
   const faults = [];
   // WebKit reports the second one for each request that a change of page stops. All requests go to the origin of the page.
-  const noise = ['interactive-widget', 'due to access control checks'];
+  // The third one is a script of Playwright 1.63 (`serviceWorkers: 'block'`) in the sandboxed frame of a file.
+  const noise = ['interactive-widget', 'due to access control checks', 'Service Worker is disabled because the context is sandboxed'];
   const fault = (text) => { if (!noise.some((part) => text.includes(part))) faults.push(text); };
   page.on('pageerror', (error) => fault(String(error)));
   page.on('console', (message) => { if (message.type() === 'error') fault(message.text()); });
@@ -639,7 +640,7 @@ test('iPhone 15: a thread that I open after a new file counts as read, so that i
   const thread = await mira.post('Old backups', 'The list comes next.', 'atlas');
   await h.person('POST', `/api/threads/${thread}/read`, {});
   const file = await mira.run('POST', '/api/artifacts', { title: 'List', kind: 'markdown', body: 'Two old copies.', thread_id: thread, create_thread: false });
-  await new Promise((done) => setTimeout(done, 1100)); // The hub compares whole seconds.
+  await assertSoon(() => Date.now() / 1000 >= file.artifact.created_at + 1, 'the hub compares whole seconds');
   const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/you');
   const marks = [];
   page.on('request', (request) => { if (request.method() === 'POST' && request.url().endsWith(`/threads/${thread}/read`)) marks.push(request); });
@@ -648,7 +649,6 @@ test('iPhone 15: a thread that I open after a new file counts as read, so that i
   await mira.run('POST', '/api/peers/heartbeat', { peer: mira.peer });
   await page.waitForTimeout(1500);
   assert.equal(marks.length, 1, 'one time for each file');
-  assert.ok(file);
   // A thread that `postbox_publish` made has no messages.
   const { artifact } = await mira.run('POST', '/api/artifacts', { title: 'Photos', kind: 'markdown', body: 'Three photos.', create_thread: true });
   await h.person('PUT', `/api/threads/${artifact.thread_id}/channel`, { channel: 'atlas' });
