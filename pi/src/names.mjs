@@ -123,16 +123,17 @@ function distance(wanted, name) {
 /**
  * The texts of the candidates that are nearest to a wrong name, nearest first.
  * @param {string} raw
- * @param {Array<{ names: Array<string | null>, text: string }>} candidates
+ * @param {Array<{ names: Array<string | null>, text: string | ((nearest: string) => string) }>} candidates
  */
 export function nearNames(raw, candidates, limit = NEAR_LIMIT) {
   const wanted = lower(raw.trim().replace(/^[@#]/, "")).replace(/(.)@.*$/, "$1").slice(0, 80);
   return candidates
-    .map(({ names, text }) => ({ text, far: Math.min(...names.filter(Boolean).map((name) => distance(wanted, lower(name).slice(0, 80)))) }))
+    .map(({ names, text }) => names.filter(Boolean).map((name) => ({ text, name, far: distance(wanted, lower(name).slice(0, 80)) }))
+      .reduce((best, one) => (one.far < best.far ? one : best), { far: Infinity }))
     .filter(({ far }) => far < Infinity)
     .sort((a, b) => a.far - b.far)
     .slice(0, limit)
-    .map(({ text }) => text);
+    .map(({ text, name }) => (typeof text === "function" ? text(name) : text));
 }
 
 const ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;

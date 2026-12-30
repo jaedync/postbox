@@ -29,6 +29,7 @@ test("a wrong name sends nothing and gives the names that are near it", async ()
     return true;
   });
   await assert.rejects(say("zzqqxx"), /Nothing has a name near it\. Sessions: dev-2 \(mira, .*\. Channels: #general #infra #postbox\./);
+  await assert.rejects(say("pi-infra-0009"), /Near it: dev-2 \(mira, online, infra, op\), address pi-infra-0002@op/, "a name in the address, which the line does not show");
   await assert.rejects(say("#infre"), /Postbox has no channel "#infre"\. Near it: #infra\./);
   await assert.rejects(say("mira"), /2 sessions have the name "mira"\. Use the first word of one: dev-2 \(mira, .*; dev-5 \(mira, /);
   await assert.rejects(say("scou", "x", { extra: ["scout"] }), /Near it: scout\./);

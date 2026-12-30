@@ -56,7 +56,7 @@ export function createPlaces(client, me = {}) {
     const sessionNames = kinds === "Channel" ? [] : [...live, ...peers.filter((s) => s.status === "offline")];
     const candidates = [
       ...extra.map((name) => ({ names: [name], text: name })),
-      ...sessionNames.map((s) => ({ names: [s.name, s.handle, s.label], text: sessionLine(s) })),
+      ...sessionNames.map((s) => ({ names: [s.handle, s.label, s.name], text: (nearest) => `${sessionLine(s)}${nearest === s.name && s.handle ? `, address ${s.address}` : ""}` })),
       ...["general", ...names].map((name) => ({ names: [name], text: `#${name}` })),
       ...topics.map((t) => ({ names: [t.slug, t.title], text: `"${threadTitle(t)}" (thread ${t.id})` })),
     ];
