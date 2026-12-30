@@ -620,7 +620,7 @@ for (const delay of [0, 16000]) test(`a notification click during the sign-in re
   await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password);
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
@@ -647,7 +647,7 @@ test('Back during the sign-in reload opens the older link, not a later click', a
   await page.locator('#password-input').fill(password);
   await notify(page, b);
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
@@ -671,7 +671,7 @@ test('a held link stops an automatic UI reload instead of losing the hold', asyn
     await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
   });
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
@@ -716,7 +716,7 @@ test('an automatic UI update waits at an opened link; a filter click during a la
   });
   const documents = [];
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     documents.push(route.request().url());
     held.resolve();
@@ -781,7 +781,7 @@ async function holdUpdate(page, { times = 1 } = {}) {
   });
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
   const documents = [];
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     documents.push(route.request().url());
     held.resolve();
@@ -862,7 +862,7 @@ test('Retry after the router started keeps a notification that arrives during it
   await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.route(url => url.origin !== origin, route => route.abort());
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
@@ -916,7 +916,7 @@ test('a failed automatic reload lets a later update try again', async t => {
     await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
   });
   const documents = [];
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     documents.push(Date.now());
     if (documents.length === 1) return route.fulfill({ status: 204, body: '' });
@@ -970,7 +970,7 @@ test('a page between the app and a reload of it does not take the saved state of
   await page.waitForTimeout(1500);
   const writes = recordWrites(page);
   let served = 0;
-  await page.route(url => url.pathname === '/' && url.searchParams.get('artifact') === missingId, async route => {
+  await page.route(url => url.pathname === '/mail' && url.searchParams.get('artifact') === missingId, async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     // A temporary error page that tries again by itself: the next load is a reload.
     if (served++ === 0) {
@@ -1020,7 +1020,7 @@ test('an automatic update from the previous release keeps a notification that ar
   const { origin, password, id, api, upgrade } = await fixture(t, { bin: previousBinary });
   await signIn(page, origin, password);
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
@@ -1594,7 +1594,7 @@ test('a history move during an automatic UI reload opens the newer address', asy
     await route.fulfill({ response, headers: { ...response.headers(), 'x-postbox-ui-version': 'ffffffffffffffff' } });
   });
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/', async route => {
+  await page.route(url => url.pathname === '/mail', async route => {
     if (!route.request().isNavigationRequest()) return route.continue();
     held.resolve();
     await gate.promise;
