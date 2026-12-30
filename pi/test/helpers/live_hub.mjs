@@ -37,7 +37,15 @@ export async function startHub(t) {
   let child = null;
   const start = async () => {
     child = spawn(BIN, ["--data-dir", dir, "serve", "--mode", "hub", "--addr", `127.0.0.1:${port}`], { stdio: "ignore" });
-    await until("the hub is ready", () => child.exitCode === null && fetch(`${baseUrl}/healthz`).then((res) => res.ok, () => false), 30_000);
+    await until("the hub is ready", async () => {
+      if (child.exitCode !== null) throw new Error(`the hub ended with code ${child.exitCode}`);
+      try {
+        return (await fetch(`${baseUrl}/healthz`)).ok;
+      } catch (err) {
+        if (err.cause?.code !== "ECONNREFUSED") throw err;
+        return false; // It does not listen yet.
+      }
+    }, 30_000);
   };
   const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;

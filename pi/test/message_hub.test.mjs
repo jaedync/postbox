@@ -8,7 +8,7 @@ import { startHub, until } from "./helpers/live_hub.mjs";
 /** The destination that a question names for its answer. */
 const answerTo = (text) => /message\(\{ to: "(ask:[^"]+)", text \}\)/.exec(text)?.[1];
 const question = (session, words) => until(`the question "${words}"`, () => session.texts().find((text) => text.includes(words)));
-const settled = (promise) => promise.then(({ reply }) => reply, () => null);
+const settled = (promise) => promise.then(({ reply }) => reply, (err) => `no answer: ${err.code}`);
 
 test("an address with the same letters and another case is another session", async (t) => {
   const hub = await startHub(t);
@@ -29,7 +29,7 @@ test("an answer goes to the question that it names, and to no other one", async 
   await question(session, "what project?");
   await question(session, "what color?");
   assert.equal((await session.message(answerTo(port), "8080")).text, "The agent that asked has your answer.");
-  assert.deepEqual(await Promise.all(asks), ["8080", null, null]);
+  assert.deepEqual(await Promise.all(asks), ["8080", "no answer: timeout", "no answer: timeout"]);
   assert.deepEqual([await mac.inbox(), await desk.inbox()], [[], []], "an answer is no message as well");
   const late = await session.message(answerTo(port), "8081");
   assert.equal(late.error, true);
@@ -68,7 +68,9 @@ test("a second question on a thread has a gate of its own, and each session gets
   assert.equal(await decide(first, false), "declined");
   const answers = (session) => session.texts().filter((text) => text.includes("form answered")).map((text) => /gate: (\w+)/.exec(text)[1]);
   await until("both answers", () => answers(ana).length && answers(ben).length);
-  await new Promise((done) => setTimeout(done, 200));
+  // The hub sends its events in order, so what follows here came after each answer.
+  for (const { details } of [first, second]) await hub.owner.postMessage(details.artifact.thread_id, { kind: "reply", body: "That is all." });
+  await until("the last post", () => [ana, ben].every((session) => session.texts().some((text) => text.includes("That is all."))));
   assert.deepEqual([answers(ana), answers(ben)], [["declined"], ["approved"]]);
 });
 
@@ -136,9 +138,7 @@ test("an address that the hub knows gets its message also when the session is no
   await hub.peer("bob@mac");
   const session = await hub.session("me@desk");
   await hub.restart();
-  const bob = await until("bob is not listed", async () => (await session.client.listPeers().catch(() => null))?.every((peer) => peer.address !== "bob@mac"));
-  assert.ok(bob);
   const sent = await until("the session is back", async () => { const result = await session.message("bob@mac", "are you there?"); return !result.error && result; });
-  assert.match(sent.text, /^Sent to bob@mac/);
+  assert.match(sent.text, /^Sent to bob@mac \(not on the list/);
   assert.deepEqual(await (await hub.peer("bob@mac")).inbox(), ["are you there?"]);
 });
