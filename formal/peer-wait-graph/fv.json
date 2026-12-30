@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1755-1763 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1766-1774 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",

@@ -61,7 +61,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
-      "what": "require_federation_forward_caller (:63-92)"
+      "what": "require_federation_forward_caller (:63-97)"
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
@@ -179,7 +179,7 @@
     {
       "name": "mutant-pb-b02-all-stream-leak",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:380-436 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:408-464 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
       "replace": [
         {
           "from": "val filterIsolatesAll = true",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2821 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2949 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -207,7 +207,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:326-335 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:236-245 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",
@@ -221,7 +221,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:712 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:952 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",
@@ -249,7 +249,7 @@
     {
       "name": "mutant-pb-b01-agent-forward-spoof",
       "base": "faithful",
-      "mirrors": "PB-B01: federation/validation.rs:61-90 allowing TokenScope::Agent to call POST /api/federation/forward",
+      "mirrors": "PB-B01: federation/validation.rs:63-95 allowing TokenScope::Agent to call POST /api/federation/forward",
       "replace": [
         {
           "from": "val allowAgentRelay = false",
@@ -263,7 +263,7 @@
     {
       "name": "mutant-pb-b01-cross-machine-relay-spoof",
       "base": "faithful",
-      "mirrors": "PB-B01: federation/forward.rs:394-428 omitting relay bound-machine check (m2 relay spoofing m1)",
+      "mirrors": "PB-B01: federation/forward.rs:396-430 omitting relay bound-machine check (m2 relay spoofing m1)",
       "replace": [
         {
           "from": "val checkRelayMachineBinding = true",
