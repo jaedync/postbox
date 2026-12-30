@@ -203,6 +203,45 @@ for (const reverse of [true, false]) {
   });
 }
 
+const several = (seq, to, changes = {}) => reply(seq, {
+  notify_peer: to, delivery_id: `00000000-0000-4000-8000-0000000000${10 + seq}`, message_id: "one",
+  notified: ["other@desk", peer], ...(to === peer && { rerouted: true }), ...changes,
+});
+
+for (const [order, seqs] of [["the copy for another agent", [1, 2]], ["its own delivery", [2, 1]]]) {
+  test(`an agent that also watches the thread gets a post to several agents one time, ${order} first`, async t => {
+    const tick = clock(t);
+    const a = await open(t);
+    a.ext.subscribeReply({ target: topic, once: true });
+    const events = { 1: several(1, "other@desk"), 2: several(2, peer) };
+    for (const seq of seqs) a.receive(events[seq]);
+    tick(5000);
+    await drain();
+    assert.equal(a.queue.length, 1);
+    assert.equal(a.queue[0].details.seq, 2);
+    assert.deepEqual(a.calls.map((call) => call.ids), [[events[2].delivery_id]]);
+    assert.equal([...a.ledger().active.keys()].filter((key) => !key.startsWith("auto-")).length, 0, "the watch for one reply is over");
+  });
+}
+
+test("a watcher that does not get a delivery of its own still hears of a post to several agents", async t => {
+  const a = await open(t);
+  a.ext.subscribeReply({ target: topic });
+  a.receive(several(1, "other@desk", { notified: ["other@desk", "third@desk"] }));
+  await drain();
+  assert.equal(a.queue.length, 1);
+});
+
+test("an agent reads who else has the post, and only the names", () => {
+  const text = formatReplySummary(several(2, peer, { body: "Who has time?" }));
+  assert.match(text, /Who has time\?/);
+  assert.match(text, /2 agents have this post: other, worker\./);
+  assert.match(text, /postbox_claim/);
+  assert.doesNotMatch(formatReplySummary(reply(3)), /agents have this post/);
+  assert.doesNotMatch(formatReplySummary(several(2, peer, { via: "agent" })), /postbox_claim/);
+  assert.doesNotMatch(formatReplySummary(several(2, peer, { notified: "all" })), /postbox_claim/);
+});
+
 test("a historical reply before registration still reaches a standalone thread watch immediately", async t => {
   const tick = clock(t);
   const a = await open(t, [], peer, 5);

@@ -1,6 +1,6 @@
 //! Channels over the threads of today:
 //! - `GET /api/channels`: the channels, the channel of each thread, and what each agent reports as its work
-//! - `POST /api/channels`, `PATCH /api/channels/{name}`: a person makes, names a lead for, or archives a channel
+//! - `POST /api/channels`, `PATCH /api/channels/{name}`: a person makes, describes or archives a channel
 //! - `PUT /api/threads/{id}/channel`: put a thread in a channel. An agent does it one time, and a person moves it
 //! - `PUT /api/channels/{name}/view`: how far this reader is in a channel, and a mute
 //! - `PUT /api/me/work`: an agent reports that it works or is idle, with one line about the work

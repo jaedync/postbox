@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   homesOf, talkOf,
   ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  isPosted, onlyNames, openingOf, receiptOf, recipientFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
+  isPosted, onlyNames, openingOf, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -11,7 +11,7 @@ const owner = { handle: 'owner', via: 'human' };
 const bot = (handle) => ({ handle, via: 'agent' });
 const thread = (id, more = {}) => ({ id, title: id, created_at: NOW - 100, updated_at: NOW - 100, message_count: 1, contributors: [bot('builder')], record: { state: { phase: 'waiting_agent' } }, ...more });
 const form = (id, more = {}) => thread(id, { artifact_id: 'a-' + id, artifact_kind: 'form', message_count: 0, record: { state: { phase: 'inbox' }, approval: { pending: true } }, ...more });
-const directory = (placements = {}, more = {}) => ({ channels: [{ name: 'infra', purpose: '', state: 'open', created_at: NOW }, { name: 'postbox', purpose: 'The hub', lead: 'builder', state: 'open', created_at: NOW }], placements, work: [], views: [], ...more });
+const directory = (placements = {}, more = {}) => ({ channels: [{ name: 'infra', purpose: '', state: 'open', created_at: NOW }, { name: 'postbox', purpose: 'The hub', state: 'open', created_at: NOW }], placements, work: [], views: [], ...more });
 
 test('only a thing that the reader must answer has the level Needs', () => {
   const level = (item, seenAt = NOW) => attentionOf(item, owner, seenAt);
@@ -210,44 +210,44 @@ test('talk goes to the channel of the end with fewer partners, so one coordinato
 
 const agents = ['builder', 'reviewer', 'late'].map((handle) => ({ handle, address: handle + '@m', listening: handle !== 'late' }));
 
-test('one agent gets a post: the named one, the worker, the one that asked, the newest writer, the lead', () => {
-  const to = (more) => { const found = recipientFor({ agents, ...more }); return [found.tag, found.handle]; };
-  assert.deepEqual(to({ text: 'Hi @reviewer', lead: 'builder' }), ['Agent', 'reviewer']);
-  assert.deepEqual(to({ text: 'Hi @late', lead: 'builder' }), ['Away', 'late']);
-  assert.deepEqual(to({ thread: thread('t', { owner_handle: 'reviewer' }) }), ['Agent', 'reviewer']);
-  assert.deepEqual(to({ thread: form('f', { artifact_author: bot('reviewer') }) }), ['Agent', 'reviewer'], 'the agent that waits for the answer');
-  assert.deepEqual(to({ thread: thread('f', { artifact_id: 'a', artifact_author: bot('reviewer') }) }), ['Agent', 'builder'], 'after the answer, the agent that wrote last');
-  assert.deepEqual(to({ thread: thread('t', { contributors: [bot('late'), bot('reviewer')] }) }), ['Agent', 'reviewer']);
-  assert.deepEqual(to({ lead: 'builder' }), ['Agent', 'builder']);
-  assert.deepEqual(to({ lead: 'builder', chosen: 'nobody' }), ['Nobody', undefined]);
-  assert.deepEqual(to({}), ['Nobody', undefined]);
+test('a post goes to the agents that it names, to the agents of its thread, or to all agents of its channel', () => {
+  const near = agents.map((agent) => ({ ...agent, channel: 'postbox' }));
+  const far = { handle: 'far', address: 'far@m', listening: true, channel: 'infra' };
+  const to = (more) => { const found = recipientsFor({ agents: [...near, far], home: 'postbox', ...more }); return [found.tag, (found.agents ?? []).map((agent) => agent.handle).join() || found.handles?.join()]; };
+  assert.deepEqual(to({}), ['Agents', 'builder,reviewer'], 'all that listen here, and no agent of another channel');
+  assert.deepEqual(to({ text: 'Hi @reviewer' }), ['Agents', 'reviewer']);
+  assert.deepEqual(to({ text: '@far and @reviewer, and @far again' }), ['Agents', 'far,reviewer']);
+  assert.deepEqual(to({ text: 'Hi @late' }), ['Away', 'late']);
+  assert.deepEqual(to({ text: '@late or @reviewer' }), ['Agents', 'reviewer']);
+  assert.deepEqual(to({ chosen: 'reviewer' }), ['Agents', 'reviewer']);
+  assert.deepEqual(to({ chosen: 'late' }), ['Away', 'late']);
+  assert.deepEqual(to({ chosen: 'nobody' }), ['Nobody', undefined]);
+  assert.deepEqual(to({ chosen: 'nobody', text: 'Hi @reviewer' }), ['Agents', 'reviewer']);
+  assert.deepEqual(to({ home: 'empty' }), ['Nobody', undefined]);
+  const reply = (more) => to({ home: null, thread: thread('t', more) });
+  assert.deepEqual(reply({ contributors: [owner, bot('reviewer'), bot('late'), bot('builder')] }), ['Agents', 'reviewer,builder']);
+  assert.deepEqual(reply({ owner_handle: 'far', contributors: [bot('builder')] }), ['Agents', 'far,builder']);
+  assert.deepEqual(reply({ contributors: [owner], artifact_author: bot('builder') }), ['Agents', 'builder']);
+  assert.deepEqual(reply({ contributors: [bot('late')] }), ['Away', 'late'], 'a reply does not wake a channel that has no part in the thread');
+  assert.deepEqual(reply({ contributors: [owner] }), ['Nobody', undefined]);
+  assert.equal(recipientsFor({ agents, text: '@builder' }).agents[0].address, 'builder@m');
 });
 
-test('without a default agent, a post goes to the agent that wrote last in the channel', () => {
-  const home = [{ handle: 'old', postedAt: 5 }, { handle: 'new', postedAt: 9 }, { handle: 'far', postedAt: 20, channel: 'infra' }, { handle: 'off', postedAt: 30, listening: false }]
-    .map((agent) => ({ address: agent.handle + '@m', channel: 'postbox', listening: true, ...agent }));
-  assert.equal(recipientFor({ agents: home, home: 'postbox' }).handle, 'new');
-  assert.equal(recipientFor({ agents: home, home: 'postbox', lead: 'old' }).handle, 'old');
-  assert.deepEqual(recipientFor({ agents: home, home: 'empty' }), { tag: 'Nobody', why: 'none' });
-  assert.deepEqual(recipientFor({ agents: home, home: 'postbox', chosen: 'nobody' }), { tag: 'Nobody', why: 'chosen' });
-});
-
-test('only the newest writer of a thread in the channel counts as the agent that wrote last', () => {
-  const peers = ['alpha', 'mira', 'otto'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
-  const place = directory({ t: 'postbox', far: 'infra' }, { work: [{ handle: 'alpha', channel: 'postbox', state: 'idle', at: NOW }] });
-  const threads = [thread('t', { updated_at: NOW - 50, contributors: [owner, bot('otto'), bot('mira')], artifact_author: bot('mira') }), thread('far', { updated_at: NOW, contributors: [bot('alpha')] })];
-  const rows = agentRows({ peers, directory: place, threads, now: NOW });
-  assert.equal(recipientFor({ agents: rows, home: 'postbox' }).handle, 'otto');
-});
-
-test('my answer to an older question does not make its agent the one that wrote last', () => {
-  const peers = ['alpha', 'zeta'].map((handle) => ({ handle, address: handle + '@m', status: 'online', forum_listening: true, last_seen_at: NOW }));
-  const threads = [
-    thread('old', { created_at: NOW - 900, updated_at: NOW - 5, contributors: [owner, bot('alpha')], artifact_author: bot('alpha') }),
-    thread('new', { created_at: NOW - 300, updated_at: NOW - 300, contributors: [bot('zeta')], artifact_author: bot('zeta') }),
-  ];
-  const rows = agentRows({ peers, directory: directory({ old: 'postbox', new: 'postbox' }), threads, now: NOW });
-  assert.equal(recipientFor({ agents: rows, home: 'postbox' }).handle, 'zeta');
+test('the receipt of a post to several agents counts them', () => {
+  const notice = (name, status, at = NOW) => ({ notify_peer: name + '@m', status, requested_at: at, picked_up_at: status === 'picked_up' ? at + 2 : null });
+  const read = (notices, now = NOW + 5) => { const found = receiptOfPost(notices, (address) => address.split('@')[0], now); return found && [found.tag, found.text]; };
+  const has = (name) => notice(name, 'picked_up');
+  const waits = (name) => notice(name, 'waiting');
+  assert.equal(read([]), null);
+  assert.deepEqual(read([waits('a')]), ['Sent', 'Sent to a']);
+  assert.deepEqual(read([waits('a')], NOW + 60), ['Late', 'a does not have it yet']);
+  assert.deepEqual(read([has('a')]), ['Has', 'a has it']);
+  assert.deepEqual(read([waits('a'), waits('b'), waits('c')]), ['Sent', 'Sent to 3 agents']);
+  assert.deepEqual(read([waits('a'), waits('b')], NOW + 60), ['Late', 'No agent has it yet']);
+  assert.deepEqual(read([has('a'), waits('b'), waits('c')], NOW + 60), ['Has', '1 of 3 agents has it']);
+  assert.deepEqual(read([has('a'), has('b'), waits('c')]), ['Has', '2 of 3 agents have it']);
+  assert.deepEqual(read([has('a'), has('b')]), ['Has', 'Both agents have it']);
+  assert.deepEqual(read([has('a'), has('b'), has('c')]), ['Has', 'All 3 agents have it']);
 });
 
 test('a thread without a text and without a file is a post that did not finish', () => {

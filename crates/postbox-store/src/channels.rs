@@ -9,14 +9,12 @@ use crate::{Store, StoreError};
 pub const GENERAL: &str = "general";
 pub const MAX_CHANNEL_NAME: usize = 40;
 pub const MAX_CHANNEL_PURPOSE: usize = 200;
-const MAX_CHANNEL_LEAD: usize = 80;
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS channels (
             name TEXT PRIMARY KEY NOT NULL,
             purpose TEXT NOT NULL DEFAULT '',
-            lead TEXT,
             state TEXT NOT NULL CHECK (state IN ('open','archived')),
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
@@ -84,8 +82,6 @@ impl ChannelState {
 pub struct Channel {
     pub name: String,
     pub purpose: String,
-    /// The agent that gets a post that names nobody.
-    pub lead: Option<String>,
     pub state: ChannelState,
     pub created_at: u64,
     pub updated_at: u64,
@@ -97,12 +93,11 @@ pub struct Placement {
     pub channel: String,
 }
 
-/// `None` keeps a value. An empty lead removes the lead.
+/// `None` keeps a value.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelChange {
     pub purpose: Option<String>,
-    pub lead: Option<String>,
     pub state: Option<ChannelState>,
 }
 
@@ -154,14 +149,13 @@ fn channel_of(row: &Row<'_>) -> rusqlite::Result<Channel> {
     Ok(Channel {
         name: row.get(0)?,
         purpose: row.get(1)?,
-        lead: row.get(2)?,
-        state: ChannelState::parse(&row.get::<_, String>(3)?)?,
-        created_at: row.get::<_, i64>(4)? as u64,
-        updated_at: row.get::<_, i64>(5)? as u64,
+        state: ChannelState::parse(&row.get::<_, String>(2)?)?,
+        created_at: row.get::<_, i64>(3)? as u64,
+        updated_at: row.get::<_, i64>(4)? as u64,
     })
 }
 
-const COLUMNS: &str = "name, purpose, lead, state, created_at, updated_at";
+const COLUMNS: &str = "name, purpose, state, created_at, updated_at";
 
 impl Store {
     pub fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
@@ -203,10 +197,6 @@ impl Store {
             Some(text) => clean_line(text, MAX_CHANNEL_PURPOSE, "a channel purpose")?,
             None => current.purpose,
         };
-        let lead = match &change.lead {
-            Some(text) => Some(clean_line(text, MAX_CHANNEL_LEAD, "a channel lead")?).filter(|lead| !lead.is_empty()),
-            None => current.lead,
-        };
         let state = match change.state {
             Some(ChannelState::Archived) => transition_channel(current.state, ChannelEvent::Archive),
             Some(ChannelState::Open) => transition_channel(current.state, ChannelEvent::Reopen),
@@ -214,8 +204,8 @@ impl Store {
         }
         .ok_or_else(|| StoreError::ChannelArchived(name.clone()))?;
         tx.execute(
-            "UPDATE channels SET purpose = ?2, lead = ?3, state = ?4, updated_at = ?5 WHERE name = ?1",
-            params![name, purpose, lead, state.as_str(), now as i64],
+            "UPDATE channels SET purpose = ?2, state = ?3, updated_at = ?4 WHERE name = ?1",
+            params![name, purpose, state.as_str(), now as i64],
         )?;
         tx.commit()?;
         self.get_channel(&name)
@@ -360,13 +350,14 @@ mod tests {
     #[test]
     fn a_change_keeps_the_values_that_it_does_not_name() {
         let mut store = store_with(&["a"]);
-        let lead = ChannelChange { lead: Some("builder".into()), ..Default::default() };
-        store.change_channel("a", &lead, 11).unwrap();
         let purpose = ChannelChange { purpose: Some("The hub".into()), ..Default::default() };
-        let channel = store.change_channel("a", &purpose, 12).unwrap();
-        assert_eq!((channel.lead.as_deref(), channel.purpose.as_str()), (Some("builder"), "The hub"));
-        let none = ChannelChange { lead: Some(" ".into()), ..Default::default() };
-        assert_eq!(store.change_channel("a", &none, 13).unwrap().lead, None);
+        store.change_channel("a", &purpose, 11).unwrap();
+        let archive = ChannelChange { state: Some(ChannelState::Archived), ..Default::default() };
+        let channel = store.change_channel("a", &archive, 12).unwrap();
+        assert_eq!((channel.state, channel.purpose.as_str()), (ChannelState::Archived, "The hub"));
+        let none = ChannelChange { purpose: Some(" ".into()), ..Default::default() };
+        let channel = store.change_channel("a", &none, 13).unwrap();
+        assert_eq!((channel.state, channel.purpose.as_str()), (ChannelState::Archived, ""));
         let long = ChannelChange { purpose: Some("two\nlines".into()), ..Default::default() };
         assert!(matches!(store.change_channel("a", &long, 14), Err(StoreError::InvalidInput(_))));
     }

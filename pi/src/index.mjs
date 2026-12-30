@@ -166,7 +166,11 @@ export function formatReplySummary(ev) {
       return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
     case "thread_reply": {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
-      return nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header;
+      const names = notifiedPeers(ev).map((peer) => label(shortPeerName(peer).split("@")[0]));
+      const shared = names.length > 1
+        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, call postbox_claim first: the agent that gets the thread does the work.`
+        : "";
+      return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + shared;
     }
     case "ask_replied": {
       const reply = typeof ev?.reply === "string" ? ev.reply : "";
@@ -230,6 +234,17 @@ function forumInbox(active, event) {
   if (!inbox?.auto || inbox.target.kind !== "peer") return null;
   if (event.delivery_id === undefined && inbox.since !== null && event.seq <= inbox.since) return null;
   return matchesSubscriptionTarget(inbox.target, event) ? inbox : null;
+}
+
+/** The agents of a post to several agents. Each one gets its own delivery, so its event names all of them. */
+function notifiedPeers(event) {
+  return event?.via === "human" && Array.isArray(event.notified) ? event.notified.filter((peer) => nonEmptyString(peer)) : [];
+}
+
+/** A watch of a thread also sees the delivery of another agent. The delivery for this inbox brings the same post. */
+function ownDeliveryComes(active, event) {
+  return event.kind === "thread_reply" && notifiedPeers(event).some((peer) =>
+    peer !== event.notify_peer && !!forumInbox(active, { ...event, notify_peer: peer }));
 }
 
 function rememberSeq(cache, seq) {
@@ -1268,7 +1283,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (rec?.auto && ev.kind !== "thread_state_changed" && seq <= rec.lastSeq) return;
     if (sub?.once) watcherIdToKey.delete(sub.id);
     options.onReply?.(ev, sub);
-    if (ledger.delivered.has(seq) || ledger.skipped.has(seq)) {
+    if (ledger.delivered.has(seq) || ledger.skipped.has(seq) || (!rec?.auto && ownDeliveryComes(ledger.active, ev))) {
       if (key) persist("consume", { key, seq });
       return;
     }

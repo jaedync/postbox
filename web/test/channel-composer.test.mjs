@@ -23,7 +23,11 @@ test('agents of this channel that listen come first', () => {
 });
 
 test('the composer says who gets the text', () => {
-  assert.deepEqual(recipientText({ tag: 'Agent', handle: 'builder' }), { lead: 'To', name: 'builder' });
+  const to = (...handles) => recipientText({ tag: 'Agents', agents: handles.map((handle) => ({ handle })) });
+  assert.deepEqual(to('builder'), { lead: 'To', name: 'builder' });
+  assert.deepEqual(to('builder', 'mira'), { lead: 'To', name: 'builder, mira' });
+  assert.deepEqual(to('builder', 'mira', 'otto'), { lead: 'To', name: '3 agents' });
+  assert.deepEqual(recipientText({ tag: 'Away', handles: ['mira', 'otto'] }), { lead: 'Not listening:', name: 'mira, otto' });
   assert.deepEqual(recipientText({ tag: 'Nobody', why: 'chosen' }), { lead: 'To nobody', name: null });
   assert.deepEqual(recipientText({ tag: 'Nobody', why: 'none' }), { lead: 'No agent gets this', name: null });
 });

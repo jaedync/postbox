@@ -2352,10 +2352,11 @@ export function createApiClient({
       const body = lastReadMessageId ? { last_read_message_id: lastReadMessageId } : {};
       return requestCommand(`/api/threads/${encodeURIComponent(threadId)}/read`, "POST", body);
     },
-    async postMessage(threadId, body, kind = "comment", notifyPeer) {
+    async postMessage(threadId, body, kind = "comment", notify) {
+      const to = [notify ?? []].flat(); // One address, or a list of them.
       return requestJson(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
         method: "POST",
-        body: JSON.stringify({ kind, body, notify_peer: notifyPeer }),
+        body: JSON.stringify({ kind, body, ...(to.length > 1 ? { notify_peers: to } : { notify_peer: to[0] }) }),
       });
     },
     async reviewHunk(artifactId, hunkId, action, artifactRev) {

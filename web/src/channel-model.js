@@ -66,7 +66,7 @@ const lastAt = (thread) => Math.max(thread.updated_at ?? 0, thread.created_at ??
 export function channelRows({ directory, threads, viewer, now, agents = [] }) {
   const muted = new Set(directory.views.filter((view) => view.muted).map((view) => view.channel));
   const rows = new Map(directory.channels.map((channel) => [channel.name, { ...channel, needs: 0, news: false, at: 0, last: null, working: 0 }]));
-  if (!rows.has(GENERAL)) rows.set(GENERAL, { name: GENERAL, purpose: '', lead: null, state: 'open', needs: 0, news: false, at: 0, last: null, working: 0 });
+  if (!rows.has(GENERAL)) rows.set(GENERAL, { name: GENERAL, purpose: '', state: 'open', needs: 0, news: false, at: 0, last: null, working: 0 });
   for (const thread of threads) {
     const row = rows.get(channelOf(thread, directory));
     if (!row) continue;
@@ -346,19 +346,6 @@ export function talkOf(items, homes, name) {
   return items.filter((item) => homeOf(item) === name);
 }
 
-/**
- * When each agent wrote last in its channel. A thread has one time, so it counts only for its newest agent. When a
- * person wrote after that agent, the time of the agent is not known, and the start of the thread stands for it.
- */
-function postTimes(threads, homes, directory) {
-  const times = new Map();
-  for (const thread of threads) {
-    const writer = (thread.contributors ?? []).find(isAgent) ?? thread.artifact_author;
-    if (isAgent(writer) && homes.get(writer.handle) === channelOf(thread, directory)) times.set(writer.handle, Math.max(times.get(writer.handle) ?? 0, !thread.contributors?.length || isAgent(thread.contributors[0]) ? lastAt(thread) : thread.created_at));
-  }
-  return times;
-}
-
 /** Where a tap on an agent goes: the thread that it works on, or else its newest one. */
 export function threadOfAgent(handle, threads) {
   const works = threads.filter((thread) => thread.owner_handle === handle && thread.record?.state?.phase === 'working');
@@ -372,7 +359,6 @@ const STATE_ORDER = { Working: 0, Silent: 1, Idle: 2, Offline: 3 };
 export function agentRows({ peers, directory, threads, now }) {
   const works = new Map(directory.work.map((work) => [work.handle, work]));
   const homes = homesOf({ directory, threads: threads.filter((thread) => now - lastAt(thread) <= RECENT_MEMBER_SECS) });
-  const posted = postTimes(threads, homes, directory);
   const rows = new Map();
   for (const peer of peers) {
     if (!peer.handle || peer.status === 'offline') continue;
@@ -383,40 +369,35 @@ export function agentRows({ peers, directory, threads, now }) {
     rows.set(peer.handle, {
       handle: peer.handle, via: 'agent', address: peer.address, listening: peer.forum_listening === true && peer.status === 'online',
       state, note: work?.note ?? null, steps: work?.steps ?? null, since: work?.since ?? peer.last_activity_at ?? null, seen: peer.last_seen_at ?? 0,
-      signAt: seenAt(peer, work) || null, channel: homes.get(peer.handle) ?? null, postedAt: posted.get(peer.handle) ?? 0, model: peer.model ?? null, harness: peer.harness ?? null,
+      signAt: seenAt(peer, work) || null, channel: homes.get(peer.handle) ?? null, model: peer.model ?? null, harness: peer.harness ?? null,
     });
   }
   return [...rows.values()].sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.handle.localeCompare(b.handle));
 }
 
+/** The hub takes this many agents for one post. */
+const MAX_WOKEN = 64;
+
 /**
- * Who gets a new post. One agent wakes, never all of them. A name in the text wins. In a thread comes the agent
- * that holds the work, then the one that asked, then the newest writer. In a channel comes its lead, and without a
- * lead the agent of the channel that posted last. `home` is the name of that channel.
+ * Who gets a new post. Names in the text win, then the choice of the reader. A reply goes to the agents of its thread,
+ * and a new post goes to all agents of its channel, `home`. Only an agent that listens can get it.
  */
-export function recipientFor({ text = '', agents, thread = null, lead = null, home = null, chosen = null }) {
+export function recipientsFor({ text = '', agents, thread = null, home = null, chosen = null }) {
   const byName = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent]));
-  const pick = (handle, why) => {
-    const agent = handle && byName.get(String(handle).toLowerCase());
-    return agent?.listening ? { tag: 'Agent', handle: agent.handle, address: agent.address, why } : null;
+  const pick = (names, why) => {
+    const known = [...new Set(names.filter(Boolean).map((name) => String(name).toLowerCase()))].map((name) => byName.get(name)).filter(Boolean);
+    const awake = known.filter((agent) => agent.listening).slice(0, MAX_WOKEN);
+    if (awake.length) return { tag: 'Agents', agents: awake.map(({ handle, address }) => ({ handle, address })), why };
+    return known.length ? { tag: 'Away', handles: known.map((agent) => agent.handle), why } : null;
   };
-  for (const name of mentionsIn(text)) {
-    if (!byName.has(name)) continue;
-    return pick(name, 'named') ?? { tag: 'Away', handle: byName.get(name).handle, why: 'named' };
-  }
+  const named = pick(mentionsIn(text), 'named');
+  if (named) return named;
   if (chosen === 'nobody') return { tag: 'Nobody', why: 'chosen' };
-  if (chosen) return pick(chosen, 'chosen') ?? { tag: 'Away', handle: chosen, why: 'chosen' };
-  if (thread) {
-    const writers = (thread.contributors ?? []).filter(isAgent).map((person) => person.handle);
-    const asker = [thread.artifact_author?.handle, 'posted it'];
-    const order = [[thread.owner_handle, 'works on it'], ...(isRequest(thread) ? [asker] : []), ...writers.map((handle) => [handle, 'wrote last']), asker];
-    for (const [handle, why] of order) {
-      const found = pick(handle, why);
-      if (found) return found;
-    }
-  }
-  const [near] = home && !thread ? agents.filter((agent) => agent.listening && agent.channel === home).sort((a, b) => (b.postedAt ?? 0) - (a.postedAt ?? 0)) : [];
-  return pick(lead, 'the default agent of the channel') ?? pick(near?.handle, 'wrote last in the channel') ?? { tag: 'Nobody', why: 'none' };
+  if (chosen) return pick([chosen], 'chosen') ?? { tag: 'Away', handles: [chosen], why: 'chosen' };
+  const near = thread
+    ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)]
+    : agents.filter((agent) => home && agent.listening && agent.channel === home).map((agent) => agent.handle);
+  return pick(near, thread ? 'thread' : 'channel') ?? { tag: 'Nobody', why: 'none' };
 }
 
 /** A name wakes an agent, and with no other words the agent has nothing to do. */
@@ -431,6 +412,18 @@ export function receiptOf({ stage, handle, at, now }) {
   if (stage === 'picked_up') return { tag: 'Has', text: handle + ' has it' };
   if (stage === 'sent' && now - at > LATE_SECS) return { tag: 'Late', text: handle + ' does not have it yet' };
   return stage === 'sent' || stage === 'delivered' ? { tag: 'Sent', text: 'Sent to ' + handle } : null;
+}
+
+/** The receipt of one post, with a notice for each agent that it went to. */
+export function receiptOfPost(notices, nameOf, now) {
+  if (!notices.length) return null;
+  const has = notices.filter((notice) => notice.status === 'picked_up').length;
+  const all = notices.length;
+  const at = notices[0].requested_at;
+  if (all === 1) return receiptOf({ stage: has ? 'picked_up' : 'sent', handle: nameOf(notices[0].notify_peer), at, now });
+  if (!has) return now - at > LATE_SECS ? { tag: 'Late', text: 'No agent has it yet' } : { tag: 'Sent', text: `Sent to ${all} agents` };
+  if (has === all) return { tag: 'Has', text: all === 2 ? 'Both agents have it' : `All ${all} agents have it` };
+  return { tag: 'Has', text: `${has} of ${all} agents ${has === 1 ? 'has' : 'have'} it` };
 }
 
 function score(query, text) {

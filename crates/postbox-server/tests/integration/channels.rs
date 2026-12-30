@@ -75,15 +75,15 @@ async fn a_person_makes_a_channel_and_an_agent_places_its_thread() {
 }
 
 #[tokio::test]
-async fn a_person_names_the_lead_and_archives_a_channel() {
+async fn a_person_describes_and_archives_a_channel() {
     let hub = hub();
     hub.call("POST", "/api/channels", &hub.human, json!({"name": "infra"})).await;
-    let (status, _) = hub.call("PATCH", "/api/channels/infra", &hub.agent, json!({"lead": "me"})).await;
+    let (status, _) = hub.call("PATCH", "/api/channels/infra", &hub.agent, json!({"purpose": "Mine"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, changed) = hub.call("PATCH", "/api/channels/infra", &hub.human, json!({"lead": "builder"})).await;
-    assert_eq!((status, &changed["lead"]), (StatusCode::OK, &json!("builder")));
+    let (status, changed) = hub.call("PATCH", "/api/channels/infra", &hub.human, json!({"purpose": "The network"})).await;
+    assert_eq!((status, &changed["purpose"]), (StatusCode::OK, &json!("The network")));
     let (_, archived) = hub.call("PATCH", "/api/channels/infra", &hub.human, json!({"state": "archived"})).await;
-    assert_eq!((&archived["state"], &archived["lead"]), (&json!("archived"), &json!("builder")));
+    assert_eq!((&archived["state"], &archived["purpose"]), (&json!("archived"), &json!("The network")));
     let (_, thread) = hub.call("POST", "/api/threads", &hub.agent, json!({"slug": "t", "title": "T"})).await;
     let place = format!("/api/threads/{}/channel", thread["id"].as_str().unwrap());
     let (status, _) = hub.call("PUT", &place, &hub.agent, json!({"channel": "infra"})).await;

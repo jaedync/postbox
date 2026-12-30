@@ -3,7 +3,7 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, receiptOf, replyCount, repliesOf, splitPost, talkSummary,
+  ago, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
@@ -371,11 +371,14 @@ export function wakeText(at, now) {
 
 /** The delivery of the newest post of the reader. A receipt says that the agent has it, not that it is done. */
 function receiptLine(ctx, thread, message) {
-  const notice = ctx.store.messages(thread).notices.find((entry) => entry.message_id === message?.id);
-  if (!notice) return null;
-  const agent = ctx.agents.find((entry) => entry.address === notice.notify_peer)?.handle ?? notice.notify_peer.split('@')[0];
-  const receipt = receiptOf({ stage: notice.status === 'picked_up' ? 'picked_up' : 'sent', handle: agent, at: notice.requested_at, now: ctx.now() });
-  return receiptNode(receipt.tag === 'Has' ? { ...receipt, text: `${receipt.text} · ${clockTime(notice.picked_up_at)}` } : receipt);
+  const notices = ctx.store.messages(thread).notices.filter((entry) => entry.message_id === message?.id);
+  const nameOf = (address) => ctx.agents.find((agent) => agent.address === address)?.handle ?? address.split('@')[0];
+  const receipt = receiptOfPost(notices, nameOf, ctx.now());
+  if (!receipt) return null;
+  const at = Math.max(...notices.map((notice) => notice.picked_up_at ?? 0));
+  const node = receiptNode(receipt.tag === 'Has' ? { ...receipt, text: `${receipt.text} · ${clockTime(at)}` } : receipt);
+  if (notices.length > 1) node.title = notices.map((notice) => `${nameOf(notice.notify_peer)}: ${notice.status === 'picked_up' ? 'has it' : 'waits'}`).join('\n');
+  return node;
 }
 
 function stateTag(ctx, thread) {

@@ -36,6 +36,15 @@ test('stale lists cannot replace a newer attempt or return after the user change
   assert.deepEqual(receiptState(state,{type:'open',id:'different'}).records,[]);
 });
 
+test('a post to several agents is not missed when one of them has it, and it moves only to an agent without it', () => {
+  const at = (peer, picked) => ({ ...row(1, peer, picked), delivery_id: 'd-' + peer });
+  assert.equal(receiptView(loaded([at('lead@desk'), at('proof@desk', true)]), live, 500, 'm1').tag, 'PickedUp');
+  const third = { handle: 'third', address: 'third@desk' };
+  const missed = receiptView(loaded([at('lead@desk'), at('proof@desk')]), [...live, third], 500);
+  assert.deepEqual([missed.tag, missed.to, missed.backup.address], ['Missed', 'lead@desk', 'third@desk']);
+  assert.equal(receiptView(loaded([at('lead@desk'), at('proof@desk')]), live, 500).backup, undefined);
+});
+
 test('one newly picked up post cannot hide an older missed request', () => {
   const records = [row(3,'proof@desk',true),row(2,'lead@desk',true),row(1)];
   const view=receiptView(loaded(records),live,300);

@@ -27,9 +27,11 @@ export function receiptState(state, event) {
 export function receiptView(state, listeners, now, lastMessage) {
   if (state.tag !== 'Ready') return {tag:state.tag};
   if (!state.records.length) return {tag:'Empty'};
-  const waiting = state.records.filter(r=>r.status === 'waiting');
+  // A post can go to several agents. When one of them has it, nobody missed it.
+  const picked = new Set(state.records.filter(r=>r.status === 'picked_up').map(r=>r.message_id));
+  const waiting = state.records.filter(r=>r.status === 'waiting' && !picked.has(r.message_id));
   if (!waiting.length) {
-    const latest = state.records.find(r => r.message_id === lastMessage);
+    const latest = state.records.find(r => r.message_id === lastMessage && r.status === 'picked_up');
     return latest ? {tag:'PickedUp',to:latest.notify_peer} : {tag:'Empty'};
   }
   const offline = row => !listeners.some(p=>p.address === row.notify_peer);
@@ -41,8 +43,10 @@ export function receiptView(state, listeners, now, lastMessage) {
     return {tag:'Waiting',to:oldest.notify_peer,until,count};
   }
   const to = (lost ?? oldest).notify_peer;
-  const ids = waiting.filter(r=>r.notify_peer === to).slice(0,MAX_REROUTE).map(r=>r.delivery_id);
-  return {tag:'Missed', to, ids, backup:listeners.find(p=>p.address !== to)};
+  const missed = waiting.filter(r=>r.notify_peer === to).slice(0,MAX_REROUTE);
+  const posts = new Set(missed.map(r=>r.message_id));
+  const have = new Set(state.records.filter(r=>posts.has(r.message_id)).map(r=>r.notify_peer));
+  return {tag:'Missed', to, ids:missed.map(r=>r.delivery_id), backup:listeners.find(p=>!have.has(p.address))};
 }
 
 function validate(records, id) {

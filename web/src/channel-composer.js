@@ -1,6 +1,6 @@
 // The box at the bottom of a conversation. It always says which agent gets the text, before the reader sends it.
 
-import { onlyNames, recipientFor } from './channel-model.js';
+import { onlyNames, recipientsFor } from './channel-model.js';
 import { ART, button, face } from './channel-parts.js';
 import { openMenu } from './overlay.js';
 import { el, icon } from './viewers.js';
@@ -29,21 +29,21 @@ export function matchingAgents(agents, query, near = () => false) {
 
 export function recipientText(to) {
   switch (to.tag) {
-    case 'Agent': return { lead: 'To', name: to.handle };
-    case 'Away': return { lead: 'Not listening:', name: to.handle };
+    case 'Agents': return { lead: 'To', name: to.agents.length > 2 ? to.agents.length + ' agents' : to.agents.map((agent) => agent.handle).join(', ') };
+    case 'Away': return { lead: 'Not listening:', name: to.handles.join(', ') };
     default: return { lead: to.why === 'none' ? 'No agent gets this' : 'To nobody', name: null };
   }
 }
 
 /**
- * `context()` gives { agents, thread, lead, home, near }. `drafts` keeps the text, the choice and an unfinished post for
+ * `context()` gives { agents, thread, home, near }. `drafts` keeps the text, the choice and an unfinished post for
  * each conversation, so a switch of channel loses nothing.
  */
 export function createComposer({ id, placeholder, drafts, context, send, onError }) {
   const draft = drafts.get(id) ?? { text: '', chosen: null, thread: null };
   drafts.set(id, draft);
   let state = 'Editing';
-  let to = { tag: 'Nobody', why: 'none' }; // The agent that the box shows. The post goes to it, also when newer data names another one.
+  let to = { tag: 'Nobody', why: 'none' }; // The agents that the box shows. The post goes to them, also when newer data names others.
   let names = { items: [], at: 0, start: 0 };
 
   const input = el('textarea', 'composer-input');
@@ -58,7 +58,7 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   const submit = button('btn btn-primary composer-send', 'Send', () => void run(), icon(...ART.send));
   const node = el('div', 'composer', list, el('div', 'composer-box', input, el('div', 'composer-foot', target, submit)));
 
-  const recipient = () => recipientFor({ text: input.value, chosen: draft.chosen, ...context() });
+  const recipient = () => recipientsFor({ text: input.value, chosen: draft.chosen, ...context() });
 
   function grow() {
     if (!input.offsetParent) return; // A box out of view has no height to measure.
@@ -69,17 +69,23 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   function sync() {
     if (state !== 'Sending') to = recipient();
     const { lead, name } = recipientText(to);
-    target.replaceChildren(...[to.tag === 'Agent' ? face({ handle: to.handle, via: 'agent' }, 18) : icon(...ART.bell), el('span', 'goes-lead', lead), name ? el('strong', null, name) : null].filter(Boolean));
+    const people = to.tag === 'Agents' ? el('span', 'faces', ...to.agents.slice(0, 3).map(({ handle }) => face({ handle, via: 'agent' }, 18))) : icon(...ART.bell);
+    target.replaceChildren(...[people, el('span', 'goes-lead', lead), name ? el('strong', null, name) : null].filter(Boolean));
     target.dataset.to = to.why === 'none' ? 'None' : to.tag;
-    target.title = to.tag === 'Agent' ? `${to.handle}: ${to.why}` : to.tag === 'Away' ? 'It can read the post later. Choose an agent that listens to get an answer now.' : 'The post stays in the channel. Name an agent with @ to wake it.';
+    target.title = to.tag === 'Agents' ? to.agents.map((agent) => agent.handle).join(', ') : to.tag === 'Away' ? 'It can read the post later. Choose an agent that listens to get an answer now.' : 'The post stays in the channel. Name an agent with @ to wake it.';
     submit.disabled = state === 'Sending' || onlyNames(input.value);
     node.classList.toggle('is-sending', state === 'Sending');
   }
 
   function chooseTarget() {
     const { agents, near } = context();
-    const items = matchingAgents(agents.filter((agent) => agent.listening), '', near).map((agent) => ({ label: agent.handle, note: agent.state === 'Working' ? 'works' : '', checked: recipient().handle === agent.handle, icon: face(agent, 22), run: () => choose(agent.handle) }));
-    openMenu(target, [items, [{ label: 'Nobody', icon: icon(...ART.bell), checked: recipient().tag === 'Nobody', run: () => choose('nobody') }]], { label: 'Who gets this', align: 'start' });
+    const now = recipient();
+    const one = now.tag === 'Agents' && now.agents.length === 1 ? now.agents[0].handle : null;
+    const all = recipientsFor({ ...context(), chosen: null });
+    const items = matchingAgents(agents.filter((agent) => agent.listening), '', near).map((agent) => ({ label: agent.handle, note: agent.state === 'Working' ? 'works' : '', checked: one === agent.handle, icon: face(agent, 22), run: () => choose(agent.handle) }));
+    const several = all.tag === 'Agents' && all.agents.length > 1
+      ? [[{ label: `All ${all.agents.length} agents`, note: all.why === 'thread' ? 'in this thread' : 'in this channel', icon: icon(...ART.people), checked: now.tag === 'Agents' && !one, run: () => choose(null) }]] : [];
+    openMenu(target, [...several, items, [{ label: 'Nobody', icon: icon(...ART.bell), checked: now.tag === 'Nobody', run: () => choose('nobody') }]], { label: 'Who gets this', align: 'start' });
   }
 
   function choose(handle) {

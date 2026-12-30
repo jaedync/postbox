@@ -76,11 +76,13 @@ export function startChannels(api) {
   }
 
   async function deliver(threadId, text, to) {
+    const woken = to.tag === 'Agents' ? to.agents : [];
     try {
-      await api.postMessage(threadId, text, 'comment', to.tag === 'Agent' ? to.address : undefined);
+      await api.postMessage(threadId, text, 'comment', woken.map((agent) => agent.address));
     } catch (error) {
-      if (error?.status !== 409 || to.tag !== 'Agent') throw error;
-      throw Object.assign(new Error(`${to.handle} stopped listening. Choose another agent, or wake nobody.`), { shown: true });
+      if (error?.status !== 409 || !woken.length) throw error;
+      const who = woken.length === 1 ? woken[0].handle : 'All of these agents';
+      throw Object.assign(new Error(`${who} stopped listening. Choose another agent, or wake nobody.`), { shown: true });
     }
     stampSeen(threadId);
     store.refresh(['threads']);
@@ -223,7 +225,7 @@ export function startChannels(api) {
     const row = place.tag === 'Channel' ? ctx.channels.find((entry) => entry.name === place.name) : null;
     const members = place.tag === 'Channel' ? ctx.agents.filter((agent) => agent.channel === place.name) : [];
     const working = members.filter((agent) => agent.state === 'Working').length;
-    const sig = JSON.stringify([place, row?.purpose, row?.lead, row?.muted, members.length, working, view.pane.tag]);
+    const sig = JSON.stringify([place, row?.purpose, row?.muted, members.length, working, view.pane.tag]);
     reconcile(dom.head, [{ key: 'head', sig }], () => {
       if (!row && place.tag !== 'Channel') return el('div', 'head-row', el('h1', 'head-title', { You: 'For you', Channels: 'Channels', Agents: 'Agents', Search: 'Search' }[place.tag]),
         ...(place.tag === 'Channels' ? [iconButton('New channel', ART.plus, (_, node) => newChannel(node))] : []));
@@ -231,20 +233,16 @@ export function startChannels(api) {
       const people = button('btn btn-quiet head-people' + (view.pane.tag === 'Members' ? ' is-active' : ''), `${members.length} agents, ${working} at work`, () => pane('Members'), icon(...ART.people), working || members.length ? el('span', null, working ? working + ' at work' : String(members.length)) : null);
       return el('div', 'head-row', iconButton('Back', ART.back, back, 'phone-only'),
         el('div', 'head-text', el('h1', 'head-title', el('span', 'head-hash', '#'), place.name), row?.purpose ? el('p', 'head-purpose', row.purpose) : null),
-        people, iconButton('Files', ART.folder, () => pane('Files'), view.pane.tag === 'Files' ? 'is-active' : ''), iconButton('Channel options', ART.more, (_, node) => channelMenu(node, row, members)));
+        people, iconButton('Files', ART.folder, () => pane('Files'), view.pane.tag === 'Files' ? 'is-active' : ''), iconButton('Channel options', ART.more, (_, node) => channelMenu(node, row)));
     });
   }
 
-  function channelMenu(anchor, row, members) {
+  function channelMenu(anchor, row) {
     if (!row) return;
     const change = (run, failure) => attempt(async () => { await run(); store.refresh(['directory']); }, failure);
-    const saved = ctx.data.directory.channels.some((channel) => channel.name === row.name);
-    const leads = saved ? members.filter((agent) => agent.listening || agent.handle === row.lead) : [];
     openMenu(anchor, [
       [{ label: row.muted ? 'Unmute' : 'Mute', icon: icon(...ART.bell), run: () => change(() => api.changeChannelView(row.name, { muted: !row.muted }), 'The mute was not saved. Try again.') },
         { label: 'Mark as read', icon: icon(...ART.check), run: () => markSeen(row.name) }],
-      ...(leads.length ? [el('p', 'menu-title', 'Default agent'), [...leads.slice(0, 8).map((agent) => ({ label: agent.handle, checked: agent.handle === row.lead, run: () => change(() => api.changeChannel(row.name, { lead: agent.handle }), 'The default agent was not saved. Try again.') })),
-        { label: 'The newest one', checked: !row.lead, run: () => change(() => api.changeChannel(row.name, { lead: '' }), 'The default agent was not saved. Try again.') }]] : []),
     ], { label: 'Channel options' });
   }
 
@@ -313,7 +311,7 @@ export function startChannels(api) {
     shown.loaded = whole;
     drawNews(place.name);
     drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
-      context: () => ({ agents: ctx.agents, lead: ctx.channels.find((row) => row.name === place.name)?.lead ?? null, home: place.name, near: (agent) => agent.channel === place.name }),
+      context: () => ({ agents: ctx.agents, home: place.name, near: (agent) => agent.channel === place.name }),
       send: async (text, to, draft) => {
         await sendPost(api, draft, { title: titleFrom(text), channel: place.name, deliver: (id) => deliver(id, text, to) });
         if (shown.key === 'Channel:' + place.name) shown.pinned = true; // The reader can be in another channel by now.
@@ -532,7 +530,7 @@ export function startChannels(api) {
       if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
       else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), lead: ctx.channels.find((row) => row.name === channelOf(thread, ctx.data.directory))?.lead ?? null, near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => {
+      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => {
         await deliver(thread.id, text, to);
         // From the end, the pane follows to the new reply. The reader can be in another thread by now.
         if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;

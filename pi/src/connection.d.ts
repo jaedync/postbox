@@ -32,6 +32,8 @@ export interface WakeableEvent {
   readonly to?: string;
   readonly thread_id?: string | null;
   readonly notify_peer?: string;
+  /** All agents that the post went to. Each of them has its own delivery. */
+  readonly notified?: readonly string[];
   readonly message_id?: string;
   readonly delivery_id?: string;
   readonly rerouted?: boolean;

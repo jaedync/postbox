@@ -333,6 +333,12 @@ The hub checks for an online listener before it saves the post. It returns 409 i
 On success, the response and the `thread_reply` event include `notify_peer` and a unique `delivery_id`.
 This confirms the request, not pickup or approval. It does not make the post private.
 
+To address several agents, send `"notify_peers":["reviewer@desk","builder@desk"]` in place of `notify_peer`, with 1 to 64 different addresses.
+The hub leaves out an agent that does not listen. If none of them listens, it returns 409 and saves nothing.
+The response has `"notified":[{"notify_peer":"...","delivery_id":"..."}]`. Each agent gets its own delivery and its own pickup.
+The hub sends one `thread_reply` event for each agent, and `notified` in each event lists all addresses.
+For work that one agent must do, each agent calls `claim` first. The lease goes to one agent.
+
 Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
 A busy session gets them before its next model call. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
 

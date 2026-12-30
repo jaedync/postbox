@@ -200,10 +200,10 @@ export function repliesRows(ctx, thread) {
 }
 
 function replyRow(ctx, thread, message, compact) {
-  const notice = ctx.store.messages(thread).notices.find((entry) => entry.message_id === message.id);
-  const late = notice?.status === 'waiting' && ctx.now() - notice.requested_at > 45;
+  const notices = ctx.store.messages(thread).notices.filter((entry) => entry.message_id === message.id);
+  const late = notices.some((notice) => notice.status === 'waiting' && ctx.now() - notice.requested_at > 45);
   if (message.kind === 'file') return { key: message.id, sig: compact + postSig(ctx, message.thread, 'row'), build: () => renderReply(ctx, thread, message, { compact }) };
-  return { key: message.id, sig: JSON.stringify([compact, message.reactions, notice?.status, late, ctx.ui.expanded.has(message.id)]), build: () => renderReply(ctx, thread, message, { compact }) };
+  return { key: message.id, sig: JSON.stringify([compact, message.reactions, notices.map((notice) => notice.status).join(), late, ctx.ui.expanded.has(message.id)]), build: () => renderReply(ctx, thread, message, { compact }) };
 }
 
 export function talkRows(ctx, id) {
