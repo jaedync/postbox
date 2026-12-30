@@ -32,7 +32,7 @@ use super::types::{
 use super::validation::{
     ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
     normalize_peer_ref, principal_matches_peer, principal_matches_recorded_owner,
-    principal_owns_peer, read_store, require_relay_principal_with, resolve_effective_principal_key,
+    principal_owns_peer, require_relay_principal_with, resolve_effective_principal_key,
     resolve_peer_effective_key, validate_correlation_id, validate_identifier, validate_reply_endpoint,
     validate_text_body,
 };
@@ -188,40 +188,6 @@ fn resolve_peer_with_routes(
         });
     }
     Ok(resolved)
-}
-
-/// What to tell the sender when no session has this name: a message to it waits for a session that may never come.
-fn nobody_note(state: &AppState, to: &str) -> Result<Option<String>, (StatusCode, String)> {
-    // The peer list forgets a session after a while and at a restart, but the session still owns its name.
-    let has_owner = read_store(state, |store| {
-        Ok(store.has_active_agent_principal(to, now_secs())?
-            || if to.contains('@') {
-                store.lookup_peer_owner(to)?.is_some()
-            } else {
-                !store.list_peer_owners_by_short_name(to)?.is_empty()
-            })
-    })?;
-    if has_owner {
-        return Ok(None);
-    }
-    let name = to.split('@').next().unwrap_or_default().to_ascii_lowercase();
-    let prefix = format!("{name}-"); // An address often ends with a random part.
-    let mut near: Vec<(usize, String)> = lock_inner(state)?
-        .peers
-        .keys()
-        .filter_map(|address| {
-            let peer = address.split('@').next()?.to_ascii_lowercase();
-            let distance = strsim::osa_distance(&name, &peer);
-            (distance <= 2 || peer.starts_with(&prefix)).then(|| (distance, address.clone()))
-        })
-        .collect();
-    near.sort_unstable();
-    let near: Vec<String> = near.into_iter().take(3).map(|(_, address)| address).collect();
-    let mut note = format!("No session has the name `{to}`. The message waits in case one takes it.");
-    if !near.is_empty() {
-        note.push_str(&format!(" Names near it: {}.", near.join(", ")));
-    }
-    Ok(Some(note))
 }
 
 fn ambiguous_peer_err(raw: &str, cands: &[super::types::PeerAddress]) -> (StatusCode, String) {
@@ -532,7 +498,7 @@ pub(crate) async fn execute_peer_send(
         None => Uuid::now_v7().to_string(),
     };
 
-    let mut note = None;
+    let mut is_listed = true;
     let (canonical_to, remote_target) = match resolve_peer_with_routes(state, &raw_to)? {
         ResolvedPeer::Ambiguous(cands) => return Err(ambiguous_peer_err(&raw_to, &cands)),
         ResolvedPeer::Remote {
@@ -548,7 +514,7 @@ pub(crate) async fn execute_peer_send(
         ),
         ResolvedPeer::Local(address) => (address.canonical(), None),
         ResolvedPeer::Unknown(norm) => {
-            note = nobody_note(state, &norm)?;
+            is_listed = false;
             (norm, None)
         }
     };
@@ -628,6 +594,7 @@ pub(crate) async fn execute_peer_send(
         deliveries: Vec::new(),
         at,
     });
+    let note = if is_listed { None } else { super::unlisted_name::note_for_sender(state, &canonical_to) };
     Ok(PeerSendOutcome {
         status: if note.is_some() { "queued" } else { "delivered" },
         note,

@@ -254,7 +254,7 @@ async fn unix_socket_local_rpc_under_10ms_and_ask_reply() {
 
     let to_nobody = RpcRequest::Send { from: "coord".into(), to: "nobody".into(), text: "hi".into(), thread_id: None };
     let resp = unix_rpc_call(&sock, &to_nobody).await.unwrap();
-    assert!(matches!(resp, RpcResponse::Ok { note: Some(ref note), .. } if note.starts_with("No session has the name `nobody`")));
+    assert!(matches!(resp, RpcResponse::Ok { note: Some(ref note), .. } if note.starts_with("No session is registered with this name now.")));
 
     // Full pi-intercom parity: concurrent ask -> poll -> reply round-trip.
     let sock_ask = sock.clone();

@@ -111,7 +111,7 @@ async fn a_send_to_a_name_that_nobody_has_says_so_and_still_waits_for_it() {
     let (status, sent) = send("c").await;
     assert_eq!((status, &sent["status"]), (StatusCode::OK, &json!("queued")));
     let note = sent["note"].as_str().unwrap();
-    assert!(note.starts_with("No session has the name `c`."), "{note}");
+    assert!(note.starts_with("No session is registered with this name now."), "{note}");
     let (_, sent) = send("b-123").await;
     assert!(sent["note"].as_str().unwrap().contains("b-1234@node"), "{sent}");
 
@@ -124,6 +124,12 @@ async fn a_send_to_a_name_that_nobody_has_says_so_and_still_waits_for_it() {
 
     let (_, inbox) = h.call("GET", "/api/peers/inbox/c", &h.human, Value::Null).await;
     assert_eq!(inbox[0]["text"], "c");
+
+    // A name that is too long to be one is not compared with each session, and does not come back in the note.
+    let long = "b".repeat(5000);
+    let (status, sent) = h.call("POST", "/api/peers/send", &h.a, json!({"from":"a", "to":long, "text":"hi"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sent["note"].as_str().unwrap().len() < 200);
 }
 
 #[test]

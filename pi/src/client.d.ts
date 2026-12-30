@@ -29,6 +29,8 @@ export interface RpcOkResponse {
   readonly reply?: string;
   readonly peers?: PeerInfo[];
   readonly messages?: PeerMessage[];
+  /** When no session is registered with the name that a message went to. */
+  readonly note?: string;
 }
 
 export type ThreadTarget = "any" | { readonly agent: string };
