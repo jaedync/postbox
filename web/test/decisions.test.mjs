@@ -368,44 +368,107 @@ test('a reply waits through a sign-in, and a consent does not', async () => {
   assert.equal(mount().value, '');
 });
 
-test('a reply on its way comes back only when its thread does not have it', async () => {
-  const { bindReply, forgetStash } = await import('../src/decisions.js');
-  const kept = new Map([['postbox.channel_boxes.v1', '{}']]);
+// One tab with Mail and the channels, and a hub that can lose a request or its answer.
+async function mailTab() {
+  const { bindReply, settleReplies } = await import('../src/decisions.js');
+  const kept = new Map();
   const storage = { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: key => kept.delete(key) };
+  const ana = { handle: 'ana' };
+  const posts = [];
+  let answer = null;
+  let box = null;
   const mount = () => {
     const handlers = {};
     const input = { value: '', addEventListener(name, fn) { handlers[name] = fn; } };
-    bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-1', send: () => new Promise(() => {}) });
-    return { input, type(text) { input.value = text; handlers.input(); }, send() { void handlers.submit({ preventDefault() {} }); } };
+    const send = text => {
+      if (answer !== 'request lost' && answer !== 'refused') posts.push({ via: 'human', author_handle: 'ana', body: text, created_at: Date.now() / 1000 });
+      return { fine: async () => {}, refused: async () => { throw Object.assign(new Error('Gone'), { status: 409 }); }, 'never answers': () => new Promise(() => {}) }[answer]?.() ?? Promise.reject(new TypeError('Load failed'));
+    };
+    bindReply({ addEventListener(name, fn) { handlers[name] = fn; } }, input, {}, { threadId: 't-1', send, onError() {} });
+    box = { input, handlers };
   };
-  const seconds = Date.now() / 1000;
-  const mine = (body, created_at = seconds) => ({ via: 'human', author_handle: 'ana', body, created_at });
+  dropDrafts();
+  mount();
+  return {
+    kept, storage, posts,
+    text: () => box.input.value,
+    type(text) { box.input.value = text; box.handlers.input(); },
+    async send(how) { answer = how; void box.handlers.submit({ preventDefault() {} }); await new Promise(done => setImmediate(done)); },
+    /** The reader opens the channels, and then Mail again. */
+    around() {
+      for (let page = 0; page < 2; page += 1) {
+        stashDrafts(ana, storage);
+        dropDrafts();
+        unstashDrafts(storage);
+        returnDrafts(writer => writer.handle === 'ana');
+        assert.equal(kept.size, 0);
+      }
+      mount();
+    },
+    hears(messages = posts) { settleReplies([{ id: 't-1', messages }], 'ana'); },
+  };
+}
+
+test('a reply without an answer stays in its box until its topic shows it', async () => {
   const cases = [
-    [async () => ({ viewer_handle: 'ana', messages: [mine('Delete the old one')] }), '', 'the hub has it'],
-    [async () => ({ viewer_handle: 'ana', messages: [mine('Delete the old one', seconds - 3600)] }), 'Delete the old one', 'the same words of an hour ago'],
-    [async () => ({ viewer_handle: 'ana', messages: [{ ...mine('Delete the old one'), author_handle: 'ben' }] }), 'Delete the old one', 'the words of another person'],
-    [async () => { throw new TypeError('Load failed'); }, 'Delete the old one', 'nobody can tell'],
+    ['never answers', 'the page left before the answer'],
+    ['answer lost', 'the browser stopped the request before the page left'],
   ];
-  for (const [timeline, back, why] of cases) {
-    dropDrafts();
-    const first = mount();
-    first.type('Delete the old one');
-    first.send();
-    stashDrafts({ handle: 'ana' }, storage);
-    dropDrafts();
-    unstashDrafts(storage);
-    let late = 0;
-    assert.equal(returnDrafts(() => true, { timeline, onLate: () => { late += 1; } }), true);
-    assert.equal(mount().input.value, '', 'the page asks the hub first');
-    await new Promise(done => setTimeout(done));
-    assert.deepEqual([mount().input.value, late], [back, back ? 1 : 0], why);
+  for (const [how, why] of cases) {
+    const tab = await mailTab();
+    tab.type('Delete the old one');
+    await tab.send(how);
+    tab.around();
+    assert.equal(tab.text(), 'Delete the old one', why);
+    assert.equal(hasDrafts(), true, 'a new release waits for this text');
+    tab.around();
+    const [mine] = tab.posts;
+    tab.hears([{ ...mine, created_at: mine.created_at - 3600 }, { ...mine, author_handle: 'ben' }, { ...mine, via: 'agent' }]);
+    assert.equal(tab.text(), 'Delete the old one', 'old words, or the words of another one');
+    tab.hears();
+    assert.deepEqual([tab.text(), hasDrafts()], ['', false], why);
+  }
+  const tab = await mailTab();
+  tab.type('Yes');
+  await tab.send('answer lost');
+  tab.type('Yes, and the new one');
+  tab.around();
+  tab.hears();
+  assert.equal(tab.text(), 'Yes, and the new one', 'an edit makes it a new text');
+  dropDrafts();
+});
+
+test('no order of sends, page changes and lost answers loses a reply or shows a sent one as unsent', async () => {
+  let seed = 7;
+  const pick = list => list[(seed = (seed * 1103515245 + 12345) % 2147483648) % list.length];
+  for (let run = 0; run < 300; run += 1) {
+    const tab = await mailTab();
+    let wrote = '';
+    const steps = [];
+    for (let step = 0; step < 12; step += 1) {
+      const move = pick(['type', 'send', 'around', 'hears', 'type', 'send', 'around']);
+      if (move === 'type') { wrote = 'Text ' + step; tab.type(wrote); steps.push(wrote); }
+      else if (move === 'send') { const how = pick(['fine', 'refused', 'request lost', 'answer lost', 'never answers']); await tab.send(how); steps.push(how); }
+      else { tab[move](); steps.push(move); }
+      const came = tab.posts.some(post => post.body === wrote);
+      if (!came) assert.equal(tab.text(), wrote, 'run ' + run + ': ' + steps.join(', '));
+    }
+    tab.around();
+    tab.hears();
+    assert.equal(tab.text(), tab.posts.some(post => post.body === wrote) ? '' : wrote, 'run ' + run + ': ' + steps.join(', '));
   }
   dropDrafts();
-  mount().type('A secret half post');
-  stashDrafts({ handle: 'ana' }, storage);
-  assert.equal(kept.size, 2);
-  forgetStash(storage);
-  assert.equal(kept.size, 0, 'a sign-out leaves no text of Mail or the channels in the tab');
+});
+
+test('a sign-out leaves no text of Mail or the channels in the tab', async () => {
+  const { forgetStash } = await import('../src/decisions.js');
+  const tab = await mailTab();
+  tab.kept.set('postbox.channel_boxes.v1', '{}');
+  tab.type('A secret half post');
+  stashDrafts({ handle: 'ana' }, tab.storage);
+  assert.equal(tab.kept.size, 2);
+  forgetStash(tab.storage);
+  assert.equal(tab.kept.size, 0);
   dropDrafts();
 });
 

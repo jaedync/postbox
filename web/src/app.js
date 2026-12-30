@@ -91,7 +91,7 @@ import { initPush, mountPushSettings } from "./push.js";
 import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
-import { bindReply, canReplyToThread, deliveryFor, dropDrafts, forgetStash, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, stashDrafts, supersededLoad, unstashDrafts, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, forgetStash, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, settleReplies, stashDrafts, supersededLoad, unstashDrafts, workStatus } from "./decisions.js";
 import { createKeyGuard, createScrollRest, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -490,8 +490,10 @@ function inTab(run) {
 }
 /** The texts of the page before are back, when the reader is their writer. */
 function takeDrafts() {
-  const late = () => { clearEditors(); render(); };
-  if (returnDrafts(writer => !viewerChanged(writer, state.viewer), { timeline: api.getThreadTimeline, onLate: late })) clearEditors();
+  if (!returnDrafts(writer => !viewerChanged(writer, state.viewer))) return false;
+  settleReplies(state.threads, state.viewer?.handle);
+  clearEditors();
+  return true;
 }
 let textsMoved = false;
 inTab(unstashDrafts);
@@ -503,9 +505,10 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
   // The browser kept this page, and the texts went on to the next one. That page can have changed or sent them.
-  if (textsMoved) { dropDrafts(); clearEditors(); }
+  const old = textsMoved && hasDrafts();
+  if (old) { dropDrafts(); clearEditors(); }
   inTab(unstashDrafts);
-  takeDrafts();
+  if (takeDrafts() || old) render();
   hiddenAt = 0;
   saveNavigationState();
   if (!window.postboxReloadPending) return;
@@ -1555,6 +1558,7 @@ function dispatch(action) {
     clearEditors();
   }
   if (action.type === 'VIEWER_LOADED') takeDrafts();
+  if (state.threads !== prev.threads) settleReplies(state.threads, state.viewer?.handle);
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);

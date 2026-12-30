@@ -478,8 +478,7 @@ test('iPhone 15: text that I did not send stays, in Mail and in the channels, wh
   await page.goto(h.origin + '/#/settings');
   assert.ok(await page.evaluate(() => sessionStorage.getItem('postbox.channel_boxes.v1')?.includes('Half a post')));
   await page.getByRole('button', { name: 'Sign out' }).tap();
-  await page.locator('input[type=password]').first().waitFor();
-  assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage).filter((key) => /drafts|boxes/.test(key))), []);
+  await assertSoon(() => page.evaluate(() => !Object.keys(sessionStorage).some((key) => /drafts|boxes/.test(key))), 'the texts are gone');
 });
 
 test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I leave before the answer', async (t) => {
@@ -513,6 +512,47 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
   await leave('And the one before');
   await assertSoon(async () => (await box.inputValue()) === 'And the one before', 'a reply that the hub does not have comes back');
   assert.deepEqual(await bodies(), ['Delete it']);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a page that the browser kept takes only the texts of now, and a quiet Mail page stays as it was', async (t) => {
+  const h = await hub(t);
+  const mira = await h.agent('mira');
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  /** The reader leaves the page and comes back to it. `meanwhile` changes the texts that the tab keeps. */
+  const back = (meanwhile) => page.evaluate((key) => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    if (key) sessionStorage.removeItem(key);
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  }, meanwhile);
+  const reply = page.locator('.forum-composer textarea');
+  await reply.waitFor();
+  await reply.evaluate((node) => { node.dataset.before = 'yes'; });
+  await back();
+  await page.waitForTimeout(300);
+  assert.equal(await reply.getAttribute('data-before'), 'yes', 'without a text, Mail draws nothing again');
+  await reply.fill('Half a reply');
+  await back();
+  await assertSoon(async () => (await reply.inputValue()) === 'Half a reply', 'the text is still there');
+  await back('postbox.drafts.v1');
+  await assertSoon(async () => (await reply.inputValue()) === '', 'the next page sent it');
+  await reply.fill('One more');
+  await assertSoon(async () => !(await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).isDisabled()), 'the new box works');
+
+  await page.goto(h.origin + '/channels#/c/atlas');
+  const box = page.locator('#dock .composer-input');
+  await box.fill('Half a post');
+  const loads = () => page.evaluate(() => performance.timeOrigin);
+  for (const [gone, text] of [[undefined, 'Half a post'], ['postbox.channel_boxes.v1', '']]) {
+    const before = await loads();
+    await back(gone).catch((error) => { if (!/navigation|destroyed/i.test(error.message)) throw error; });
+    await assertSoon(async () => (await loads().catch(() => before)) !== before, 'the channels load again');
+    await box.waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(await box.inputValue(), text);
+  }
   assert.deepEqual(faults, []);
 });
 

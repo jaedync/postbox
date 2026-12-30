@@ -542,7 +542,7 @@ export function startChannels(api) {
       const here = () => store.thread(thread.id) ?? thread;
       drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, known: ctx.known, thread: here(), notified: store.messages(here()).notices.map((entry) => entry.notify_peer), near: (agent) => (here().contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to, draft) => {
         const { value, current } = store.messages(here());
-        await sendText(api, draft, { id: thread.id, text, known: current ? value.map((message) => message.id) : null, deliver: (id) => post(id, text, to) });
+        await sendText(api, draft, { id: thread.id, text, known: current && store.get().link === 'Live' ? value.map((message) => message.id) : null, deliver: (id) => post(id, text, to) });
         posted(thread.id);
         // From the end, the pane follows to the new reply. The reader can be in another thread by now.
         if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
@@ -607,19 +607,26 @@ export function startChannels(api) {
 
   // ---------------------------------------------------------------- texts that wait, and a new release
 
-  let mine = false; // The texts of the page before belong to the reader of this one.
+  // Who has the texts: Before (the last page left them in the tab), Here (this page), Moved (the next page has them now).
+  let texts = 'Before';
   /** The tab can refuse its storage. The texts then live only as long as the page. */
-  const inTab = (run) => { try { run(sessionStorage); } catch (error) { console.warn('The unsent texts did not move:', error?.name); } };
+  const inTab = (run) => { try { run(sessionStorage); return true; } catch (error) { console.warn('The unsent texts did not move:', error?.name); return false; } };
   function takeDrafts() {
-    if (mine) return;
-    mine = true;
+    if (texts !== 'Before') return;
+    texts = 'Here';
     const isWriter = (writer) => !viewerChanged(writer, store.get().me);
     inTab((storage) => { unstashDrafts(storage); unstashBoxes(ui.drafts, isWriter, storage); });
-    returnDrafts(isWriter, { timeline: api.getThreadTimeline });
+    returnDrafts(isWriter);
   }
-  addEventListener('pagehide', () => inTab((storage) => { if (mine) { stashDrafts(store.get().me, storage); stashBoxes(ui.drafts, store.get().me, storage); } }));
+  addEventListener('pagehide', () => {
+    if (texts === 'Here' && inTab((storage) => { stashDrafts(store.get().me, storage); stashBoxes(ui.drafts, store.get().me, storage); })) texts = 'Moved';
+  });
   // The browser kept this page. The reader, the texts and the lists can be others now.
-  addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
+  addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    if (texts === 'Here') store.resume(); // The tab refused its storage, so only this page has the texts.
+    else location.reload();
+  });
 
   let touched = Date.now();
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove']) addEventListener(type, () => { touched = Date.now(); }, { passive: true, capture: true });

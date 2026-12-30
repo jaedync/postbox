@@ -30,12 +30,9 @@ function withoutConsent(draft) {
 /** No answer came, or a server on the way was in trouble. The hub can still have the text. */
 export const noAnswer = error => error?.status === undefined || error.status >= 500;
 
-/** A reply on its way, or one that got no answer: nobody knows yet whether the hub has it. */
-const isOpen = state => (state.tag === 'Sending' ? !state.edited : state.error !== undefined && noAnswer(state.error));
-
-/** The form answers and replies of `owner`, or else the ones that wait already. An open reply has the time of its send. */
+/** The form answers and replies of `owner`, or else the ones that wait already. A reply without an answer has the time of its send. */
 function waitingFor(owner) {
-  const texts = [...replies].map(([id, { state, sentAt }]) => [id, state.text, isOpen(state) ? sentAt : null]).filter(([, text]) => text.trim());
+  const texts = [...replies].map(([id, { state }]) => [id, state.text, state.edited ? null : state.sentAt ?? null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
@@ -70,28 +67,36 @@ export function unstashDrafts(storage) {
   if (forms) held = { owner, drafts: new Map(forms.map(([id, draft]) => [id, { ...draft, fields: new Map(draft.fields) }])), texts };
 }
 
-/** The clocks of the device and the hub can differ. */
-const CLOCK_SLACK_MS = 120_000;
-const arrived = ({ messages = [], viewer_handle: me }, text, sentAt) => messages.some(message =>
-  message.via === 'human' && (!me || message.author_handle === me) && message.body.trim() === text.trim() && message.created_at * 1000 > sentAt - CLOCK_SLACK_MS);
-
-/**
- * Someone signed in. Returns true when that is the writer, and the form answers are back. A reply that was on its way
- * comes back only when its thread does not have it, or when nobody can tell: `onLate` then draws its editor again.
- */
-export function returnDrafts(isWriter, { timeline = null, onLate = () => {} } = {}) {
+/** Someone signed in. Returns true when that is the writer, and the form answers and replies are back. */
+export function returnDrafts(isWriter) {
   if (!held) return false;
   const waiting = held;
   held = null;
   if (!isWriter(waiting.owner)) return false;
   for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
-  const session = replies;
-  const put = (id, text) => { if (session === replies && !session.has(id)) session.set(id, { state: { tag: 'Editing', text } }); };
   for (const [id, text, sentAt] of waiting.texts) {
-    if (!timeline || typeof sentAt !== 'number') put(id, text);
-    else timeline(id).then(thread => arrived(thread, text, sentAt), () => false).then(came => { if (!came) { put(id, text); onLate(); } });
+    if (!replies.has(id)) replies.set(id, { state: { tag: 'Editing', text, ...(typeof sentAt === 'number' && { sentAt }) } });
   }
   return true;
+}
+
+/** The clocks of the device and the hub can differ. */
+const CLOCK_SLACK_MS = 120_000;
+
+/**
+ * A reply without an answer stays in its box, because nobody knows whether the hub has it. The messages of its topic
+ * can show that it came. `me` is the handle of the reader.
+ */
+export function settleReplies(threads, me) {
+  for (const [id, draft] of replies) {
+    const { tag, sentAt, text } = draft.state;
+    if (tag !== 'Editing' || sentAt === undefined) continue;
+    const came = threads.find(thread => thread.id === id)?.messages?.some(message =>
+      message.via === 'human' && message.author_handle === me && message.body.trim() === text.trim() && message.created_at * 1000 > sentAt - CLOCK_SLACK_MS);
+    if (!came) continue;
+    if (draft.sync) draft.sync({ type: 'came' });
+    else replies.delete(id);
+  }
 }
 
 /**
@@ -176,12 +181,15 @@ export function transitionReply(state, event) {
       return sending ? { ...state, text: event.value, edited: true } : { tag: 'Editing', text: event.value };
     case 'submit':
       if (sending || !state.text.trim()) return state;
-      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor };
+      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor, sentAt: state.sentAt ?? event.at, again: state.sentAt !== undefined };
     case 'saved':
     case 'failed':
       if (!sending) return state;
-      if (event.type === 'failed') return {tag:'Editing',text:state.text,error:event.error};
-      return { tag: 'Editing', text: state.edited ? state.text : '' };
+      if (event.type === 'saved') return { tag: 'Editing', text: state.edited ? state.text : '' };
+      // A second try can get a refusal while the hub has the text of the first one.
+      return { tag: 'Editing', text: state.text, error: event.error, ...(!state.edited && (state.again || noAnswer(event.error)) && { sentAt: state.sentAt }) };
+    case 'came':
+      return sending || state.sentAt === undefined ? state : { tag: 'Editing', text: '' };
     default:
       return state;
   }
@@ -204,8 +212,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     event.preventDefault();
     if (session !== replies || draft.state.tag !== 'Editing' || !input.value?.trim()) return;
     if (input.value !== draft.state.text) sync({ type: 'input', value: input.value });
-    draft.sentAt = Date.now();
-    sync({ type: 'submit', editor });
+    sync({ type: 'submit', editor, at: Date.now() });
     try {
       await send(draft.state.text.trim());
     } catch (error) {
@@ -228,6 +235,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     if (!event.repeat) void submit(event);
   });
   form.addEventListener('submit', submit);
+  draft.sync = sync;
   sync({ type: 'mount', editor });
   if (draft.state.error) onRestoreError?.(draft.state.error);
 }
