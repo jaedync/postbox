@@ -4,7 +4,7 @@
 import { createApiClient } from './api.js';
 import { OPEN, answeredView, askKey, transitionAsk } from './ask-state.js';
 import { createAttention } from './attention.js';
-import { createChannelData, sendPost, sendText } from './channel-data.js';
+import { createChannelData, sendPost, sendText, untilAnswer } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
 import { GENERAL, ago, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
@@ -37,6 +37,7 @@ const MAX_FRESH = 200;
 /** A new release loads the page again only when the reader did nothing for this time. */
 const REST_MS = 60_000;
 const FILL_MS = 1200;
+const QUIET_TRIES = 3;
 const PUSHES = Object.freeze([['all', 'Push all posts', ART.reply], ['questions', 'Push only questions', ART.form], ['none', 'Push nothing', ART.close]]);
 const PHONE = matchMedia('(max-width: 767.98px)');
 
@@ -90,6 +91,7 @@ export function startChannels(api) {
   let view = link ? START : viewOf(location.hash);
   let queued = false;
   let noticeTimer = null;
+  let awayNotice = false; // The notice on the page says that the hub does not answer.
 
   const store = createChannelData(api, { onChange: draw, onFiles: () => libraryRest(), onError: (error, text) => { console.warn('Refresh failed:', error?.status ?? error?.name); notice(text, true); } });
 
@@ -107,6 +109,7 @@ export function startChannels(api) {
 
   function notice(text, isError = false, action = null) {
     clearTimeout(noticeTimer);
+    awayNotice = false;
     dom.notice.replaceChildren(el('span', 'notice-text', text), ...(action ? [button('notice-action', action.label, () => { dom.notice.hidden = true; action.run(); })] : []));
     dom.notice.className = 'notice-bar' + (isError ? ' is-error' : '');
     dom.notice.hidden = false;
@@ -211,7 +214,7 @@ export function startChannels(api) {
 
   function open(next, { replace = false } = {}) {
     const hash = hashOf({ pane: { tag: 'None' }, ...next });
-    if (hash === hashOf(view)) return;
+    if (hash === hashOf(view) && !link) return;
     closeOverlay();
     history[replace ? 'replaceState' : 'pushState']({ from: replace ? history.state?.from ?? null : hashOf(view) }, '', hash);
     arrive();
@@ -224,15 +227,19 @@ export function startChannels(api) {
     draw();
   }
 
-  /** A link from outside names a thread or an artifact. It opens at the place where the reader finds that thing. */
+  /**
+   * A link from outside names a thread or an artifact. It opens at the place where the reader finds that thing. The
+   * address keeps the link until the hub answers.
+   */
   async function follow(target) {
-    const next = await attempt(() => placeOf(target), 'The link did not open. Try again.');
+    const found = await attempt(async () => ({ place: await untilAnswer(() => placeOf(target), { goesOn: () => link === target, onWait: hubIsAway }) }), 'The link did not open. Try again.');
     if (link !== target) return; // The reader went on, or a newer link came.
+    if (found) hubIsBack();
     link = null;
-    view = next ?? START;
+    view = found?.place ?? START;
     ctx.view = view;
     history.replaceState(history.state, '', location.pathname + hashOf(view));
-    if (next === null) notice(target.tag === 'Thread' ? 'This thread is in the trash or does not exist.' : 'This file is in the trash or does not exist.', true);
+    if (found && !found.place) notice(target.tag === 'Thread' ? 'This thread is in the trash or does not exist.' : 'This file is in the trash or does not exist.', true);
     draw();
   }
 
@@ -316,6 +323,16 @@ export function startChannels(api) {
     if (start.tag === 'Filling') clearTimeout(start.timer);
     start = { tag: 'Shown' };
     dispatchEvent(new Event('postbox-ready'));
+  }
+  /** A hub that restarts is back after a moment, so the page says something only when it takes longer. */
+  function hubIsAway(tries) {
+    if (tries < QUIET_TRIES) return;
+    appear();
+    notice('The hub did not answer. The page tries again.', true);
+    awayNotice = true;
+  }
+  function hubIsBack() {
+    if (awayNotice) dom.notice.hidden = true;
   }
   const isFilled = (thread) => { const { value, error } = thread.artifact_kind === 'form' ? store.file(thread) : store.messages(thread); return Boolean(value ?? error); };
   function fill() {
@@ -881,7 +898,7 @@ export function startChannels(api) {
   if (globalThis.visualViewport) { visualViewport.addEventListener('resize', () => { fit(); scrollTo(0, 0); }); fit(); }
 
   const push = initPush({ api });
-  const ready = store.start().then(() => { void photos.refresh(store.get().me); draw(); }, (error) => {
+  const ready = store.start({ onWait: hubIsAway }).then(() => { hubIsBack(); void photos.refresh(store.get().me); draw(); }, (error) => {
     appear();
     if (error?.sessionEnded || error?.status === 401) { goToSignIn(); return; }
     dom['flow-list'].replaceChildren(el('div', 'empty', el('h2', null, 'The hub did not answer'), button('btn btn-secondary', 'Try again', () => location.reload())));

@@ -1,15 +1,35 @@
 // The data of the channel page: what the hub said last, and one refresh at a time for each part of it.
 
 import { normalizeActivityPayload } from './agents-view.js';
-import { normalizeArtifact } from './api.js';
+import { isTransientError, normalizeArtifact } from './api.js';
 import { GENERAL, MAX_FILES, newestFileOf, withQuestion } from './channel-model.js';
 import { noAnswer } from './decisions.js';
 
 const SETTLE_MS = 120;
 const RETRY_MS = 4000;
 const MAX_RETRY_MS = 60_000;
+const FIRST_WAIT_MS = 500;
+const MAX_WAIT_MS = 2000;
 const PARTS = Object.freeze(['threads', 'directory', 'peers', 'talk']);
 const TALK_KINDS = new Set(['send', 'ask', 'reply', 'peer_send', 'peer_ask', 'peer_reply']);
+
+/**
+ * Runs `load` until the hub answers, because a hub that restarts gives no answer for some seconds. `onWait` gets the
+ * number of tries before each wait. A refusal is an answer and throws. The result is null after `goesOn` says no.
+ */
+export async function untilAnswer(load, { goesOn = () => true, onWait = () => {}, firstMs = FIRST_WAIT_MS } = {}) {
+  for (let tries = 1; goesOn(); tries++) {
+    try {
+      return await load();
+    } catch (error) {
+      if (!isTransientError(error)) throw error;
+      if (!goesOn()) break;
+      onWait(tries);
+      await new Promise((done) => setTimeout(done, Math.min(firstMs * 2 ** (tries - 1), MAX_WAIT_MS)));
+    }
+  }
+  return null;
+}
 
 /** Which parts one event can change. An unknown event reloads everything. */
 export function partsOf(type, threadId = null) {
@@ -235,8 +255,8 @@ export function createChannelData(api, { onChange, onError, onFiles = null, retr
   return {
     get: () => data,
     loadFile,
-    async start() {
-      const [me] = await Promise.all([api.getMe(), ...PARTS.map((part) => loaders[part]())]);
+    async start({ onWait } = {}) {
+      const [me] = await untilAnswer(() => Promise.all([api.getMe(), ...PARTS.map((part) => loaders[part]())]), { onWait });
       data.me = me;
       move('loaded');
       onChange('data');

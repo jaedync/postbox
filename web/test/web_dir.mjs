@@ -19,9 +19,10 @@ export async function webFromDisk(context) {
   await context.route(/\/(?:styles|agents|channels)\.css(?:\?|$)/, file('text/css'));
   await context.route(/\/first-paint\.js(?:\?|$)/, file('text/javascript'));
   const script = readFileSync(join(folder, 'first-paint.js'), 'utf8');
-  /** The page of the folder with the parts that the hub writes into it. */
-  const pageOf = (path, served) => PAGES[path] && readFileSync(join(folder, PAGES[path]), 'utf8')
+  /** The page of the folder with the parts that the hub writes into it. A stranger gets the sign-in page at each address. */
+  const pageOf = (path, served) => PAGES[path] && !served.includes('signin-form') && readFileSync(join(folder, PAGES[path]), 'utf8')
     .replace('<script src="./first-paint.js"></script>', () => `<script>${script}</script>`)
+    .replace('<html ', served.includes('data-session="none"') ? '<html data-session="none" ' : '<html ')
     .replace('__POSTBOX_UI_VERSION__', VERSION.exec(served)?.[1] ?? '');
   const isDocument = (url) => /^\/(?:$|mail$|index\.html$|login$|landing\.html$|[at]\/)/.test(url.pathname);
   await context.route(isDocument, async (route) => {
@@ -34,7 +35,7 @@ export async function webFromDisk(context) {
     const headers = response.headers();
     const policy = headers['content-security-policy']?.replace(hashOf(served), hashOf(script));
     return route.fulfill({
-      response, body: pageOf(new URL(request.url()).pathname, html) ?? html.replace(served, () => script),
+      response, body: pageOf(new URL(request.url()).pathname, html) || html.replace(served, () => script),
       headers: policy ? { ...headers, 'content-security-policy': policy } : headers,
     });
   });
