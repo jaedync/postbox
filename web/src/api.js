@@ -103,6 +103,7 @@ const SSE_EVENT_NAMES = [
   "federation_peer_ask",
   "federation_peer_reply",
   "channel_updated",
+  "work_updated",
   // The hub lost events for this stream. Lists must be reloaded.
   "resync",
 ];

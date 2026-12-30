@@ -12,6 +12,8 @@ const OPENING_SECS = 5;
 const FOLD_FROM = 5;
 const FOLD_TAIL = 2;
 const TITLE_CHARS = 80;
+/** The hub gives this many files of a thread, the newest ones. */
+export const MAX_FILES = 200;
 
 export const isAgent = (person) => person?.via === 'agent';
 const isPerson = (person) => person?.via === 'human';
@@ -26,19 +28,23 @@ export function takesPart(thread) {
 }
 
 /**
- * A question for the reader: a form that nobody answered, or an approval. Mail counts it only in the Inbox and only
- * as the newest file of its thread. In a channel it waits until the reader answers it.
+ * A question for the reader: a form that nobody answered, or a question in words. Mail counts it only in the Inbox and
+ * only as the newest file of its thread. In a channel it waits until the reader answers it. A reply answers words.
  */
 export function asksMe(thread) {
   const phase = thread.record?.state?.phase;
   if (phase === 'settled' || phase === 'snoozed') return false;
-  return thread.record?.approval?.pending === true || thread.delivery?.stage === 'waiting_human';
+  if (thread.delivery?.stage === 'waiting_human') return true;
+  return thread.record?.approval?.pending === true && !isPerson(thread.contributors?.[0]);
 }
 
-/** The mark of the reader in a channel. A channel without a mark is new since the day that it was made. */
+/**
+ * The mark of the reader in a channel. A channel is new since the day that it was made, also when its reader only
+ * muted it. The general channel has no such day, and it starts with the first of the other channels.
+ */
 export function seenAtOf(name, directory) {
-  return directory.views.find((view) => view.channel === name)?.seen_at ??
-    directory.channels.find((channel) => channel.name === name)?.created_at ?? 0;
+  const made = directory.channels.filter((channel) => name === GENERAL || channel.name === name).map((channel) => channel.created_at ?? 0);
+  return Math.max(directory.views.find((view) => view.channel === name)?.seen_at ?? 0, made.length ? Math.min(...made) : 0);
 }
 
 /**
@@ -150,7 +156,7 @@ export function withQuestion(thread, files = null) {
   const { delivery, record, title } = thread;
   if (delivery?.stage !== 'waiting_human' || !delivery.artifact_id || delivery.artifact_id === thread.artifact_id) return thread;
   const file = files?.find((entry) => entry.id === delivery.artifact_id);
-  if (files && !file) return { ...thread, delivery: null }; // Its form is gone, so nothing waits.
+  if (files && !file && files.length < MAX_FILES) return { ...thread, delivery: null }; // Its form is gone, so nothing waits.
   const seen = file ? withFile(thread, file) : { ...thread, artifact_id: delivery.artifact_id, artifact_kind: 'form', artifact_rev: null, artifact_server_rev: delivery.server_rev, artifact_author: null, artifact_view: null, artifact_unread: false };
   return { ...seen, title, delivery, record, newest_file: versionOf(thread) };
 }
@@ -194,8 +200,9 @@ export function lastWordOf(thread) {
 
 export function titleFrom(text) {
   const line = String(text).trim().split('\n')[0].trim();
-  if (line.length <= TITLE_CHARS) return line;
-  const cut = line.slice(0, TITLE_CHARS - 1);
+  const chars = [...line]; // An emoji is one of them, and half of one is not text.
+  if (chars.length <= TITLE_CHARS) return line;
+  const cut = chars.slice(0, TITLE_CHARS - 1).join('');
   const space = cut.lastIndexOf(' ');
   return (space > TITLE_CHARS / 2 ? cut.slice(0, space) : cut) + '…';
 }
@@ -405,24 +412,30 @@ export function agentRows({ peers, directory, threads, now }) {
 /** The hub takes this many agents for one post. */
 const MAX_WOKEN = 64;
 
+/** All agents that ever wrote here, with the ones that are offline: the name in small letters, and the name. */
+export const knownAgents = (peers, homes) => new Map([...peers.map((peer) => peer.handle), ...homes.keys()].filter(Boolean).map((handle) => [handle.toLowerCase(), handle]));
+
 /**
- * Who gets a new post. Names in the text win, then the choice of the reader. A reply goes to the agents of its thread,
- * and a new post goes to all agents of its channel, `home`. Only an agent that listens can get it.
+ * Who gets a new post. Names in the text win, then the choice of the reader. A reply goes to the agents of its thread:
+ * the ones that wrote, or before that the ones that got the post (`notified`). A new post goes to all agents of its
+ * channel, `home`. Only an agent that listens can get it. A post for an agent that is gone goes to no other agent.
  */
-export function recipientsFor({ text = '', agents, thread = null, home = null, chosen = null }) {
+export function recipientsFor({ text = '', agents, known = new Map(), thread = null, notified = [], home = null, chosen = null }) {
   const byName = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent]));
   const pick = (names, why) => {
-    const known = [...new Set(names.filter(Boolean).map((name) => String(name).toLowerCase()))].map((name) => byName.get(name)).filter(Boolean);
-    const awake = known.filter((agent) => agent.listening).slice(0, MAX_WOKEN);
+    const wanted = [...new Set(names.filter(Boolean).map((name) => String(name).toLowerCase()))];
+    const awake = wanted.map((name) => byName.get(name)).filter((agent) => agent?.listening).slice(0, MAX_WOKEN);
     if (awake.length) return { tag: 'Agents', agents: awake.map(({ handle, address }) => ({ handle, address })), why };
-    return known.length ? { tag: 'Away', handles: known.map((agent) => agent.handle), why } : null;
+    const away = wanted.map((name) => byName.get(name)?.handle ?? known.get(name)).filter(Boolean);
+    return away.length ? { tag: 'Away', handles: away, why } : null;
   };
   const named = pick(mentionsIn(text), 'named');
   if (named) return named;
   if (chosen === 'nobody') return { tag: 'Nobody', why: 'chosen' };
   if (chosen) return pick([chosen], 'chosen') ?? { tag: 'Away', handles: [chosen], why: 'chosen' };
+  const wrote = thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
   const near = thread
-    ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)]
+    ? wrote.length ? wrote : agents.filter((agent) => notified.includes(agent.address)).map((agent) => agent.handle)
     : agents.filter((agent) => home && agent.listening && agent.channel === home).map((agent) => agent.handle);
   return pick(near, thread ? 'thread' : 'channel') ?? { tag: 'Nobody', why: 'none' };
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createInitialState, reduce, visibleThreads, isRequest, nextRequest } from "../src/state.js";
 import { normalizeArtifact } from "../src/api.js";
 import { validateFormSubmission } from "../src/renderers.js";
-import { answerRows, draftFor, saveDraft, dropDrafts, hasDrafts, holdDrafts, returnDrafts } from "../src/decisions.js";
+import { answerRows, draftFor, saveDraft, dropDrafts, hasDrafts, holdDrafts, returnDrafts, stashDrafts, unstashDrafts } from "../src/decisions.js";
 
 const thread = (n, pending = n >= 32) => ({
   id: 't-' + n, updated_at: 1000 - n,
@@ -195,6 +195,34 @@ test('answers wait through a sign-in for the same person and for nobody else', (
   holdDrafts('ana');
   dropDrafts();
   assert.equal(returnDrafts(() => true), false, 'a sign-out forgets the answers');
+});
+
+test('answers go to the next page of the tab, without a consent and only for their writer', () => {
+  const kept = new Map();
+  const storage = { getItem: key => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: key => kept.delete(key) };
+  const form = { id: 'moved', artifact_rev: 1, server_rev: 0, fields: [{ id: 'why', kind: 'text' }, { id: 'ok', kind: 'confirm' }] };
+  const isAna = owner => owner.handle === 'ana';
+  const leave = () => { dropDrafts(); saveDraft(form, { why: 'typed', ok: true }, 'More'); stashDrafts({ handle: 'ana' }, storage); dropDrafts(); };
+  leave();
+  unstashDrafts(storage);
+  assert.equal(kept.size, 0, 'only one page has the answers');
+  assert.deepEqual(draftFor(form).values, {}, 'the reader is not known yet');
+  assert.equal(returnDrafts(isAna), true);
+  assert.deepEqual([draftFor(form).values, draftFor(form).feedback], [{ why: 'typed' }, 'More']);
+  assert.deepEqual(draftFor({ ...form, artifact_rev: 2 }).values, { why: 'typed' }, 'a new version of the form still knows its questions');
+  leave();
+  unstashDrafts(storage);
+  stashDrafts(null, storage);
+  assert.equal(kept.size, 1, 'a page without a sign-in gives them on');
+  dropDrafts();
+  unstashDrafts(storage);
+  assert.equal(returnDrafts(owner => owner.handle === 'ben'), false);
+  assert.equal(hasDrafts(), false);
+  leave();
+  stashDrafts({ handle: 'ana' }, storage);
+  assert.equal(kept.size, 0, 'a page without drafts leaves nothing behind');
+  unstashDrafts(storage);
+  assert.equal(returnDrafts(() => true), false);
 });
 
 test('free feedback stays separate from a named answer in drafts, edits and history', () => {
