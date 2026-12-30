@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "e78716e3643dc2003c89c39668d5a2ba1e24942e",
+  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -25,11 +25,11 @@
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
-      "what": "Resolve server mode and LAN policy at startup (:450-471)"
+      "what": "Resolve server mode and LAN policy at startup (:457-478)"
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",
-      "what": "may_open_workspace (:193-196)"
+      "what": "may_open_workspace (:209-212)"
     },
     {
       "path": "crates/postbox-store/src/auth_settings.rs",
@@ -37,7 +37,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "notify_token_revoked (:898-905), is_token_active_by_id (:1360-1374), revoke_token, revoke_token_by_secret (:1483-1622)"
+      "what": "notify_token_revoked (:909-916), is_token_active_by_id (:1371-1385), revoke_token, revoke_token_by_secret (:1494-1633)"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -49,11 +49,11 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:236-246), resolve_auth_or_ticket_async (:352-379)"
+      "what": "on_token_revoked_ids wiring (:237-247), resolve_auth_or_ticket_async (:353-380)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:408-464), check_target_access (:2728-2860), replay_handler (:2865-3008), evaluate_stream_lease (:3013-3033), wait_handler (:3082-3332), sse_events_handler (:3350-3557)"
+      "what": "JournalFilter::allows_visibility (:408-464), check_target_access (:2735-2867), replay_handler (:2872-3015), evaluate_stream_lease (:3020-3040), wait_handler (:3089-3339), sse_events_handler (:3359-3566)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2949 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2956 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -207,7 +207,7 @@
     {
       "name": "mutant-pb-b04-revocation-keeps-tickets",
       "base": "faithful",
-      "mirrors": "PB-B04: lib.rs:236-245 omitting event_tickets purge on token revocation",
+      "mirrors": "PB-B04: lib.rs:237-246 omitting event_tickets purge on token revocation",
       "replace": [
         {
           "from": "    val purgeTicketsOnRevoke = true\n    all {\n      hasConfiguredPassword' = hasConfiguredPassword,",

@@ -24,7 +24,7 @@
     "sameSecondReask",
     "revisionClearsApproval"
   ],
-  "syncCommit": "e78716e3643dc2003c89c39668d5a2ba1e24942e",
+  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
@@ -44,7 +44,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "527-575,927-1000,1730-1863,2104-2108,2134-2290: thread creation, commands, transactions and views"
+      "what": "536-584,938-1011,1741-1874,2115-2119,2145-2301: thread creation, commands, transactions and views"
     },
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -60,7 +60,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "760-790,1045-1235: status mapping and claim pickup"
+      "what": "772-806,1061-1251: status mapping and claim pickup"
     },
     {
       "path": "crates/postbox-server/src/trash_api.rs",
@@ -72,7 +72,7 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "2032-2148: answer transaction"
+      "what": "2039-2155: answer transaction"
     }
   ],
   "checks": [

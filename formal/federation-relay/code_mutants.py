@@ -38,7 +38,7 @@ MUTANTS = (
     ("omit-receipt", FED / "relay.rs", 530, "ActivityKind::Send", "ActivityKind::Ask"),
     ("drain-ended", FED / "peers.rs", 386, "|| open(&m.correlation_id)", "|| true"),
     ("late-cursor", FED / "relay.rs", 937, "event_seq,", "event_seq: state.event_journal.head_seq(),"),
-    ("head-reset", SERVER / "lib.rs", 215, "Ok(seq) => seq", "Ok(_) => 0"),
+    ("head-reset", SERVER / "lib.rs", 216, "Ok(seq) => seq", "Ok(_) => 0"),
     ("overwrite-terminal", SERVER / "liveness.rs", 567, "return None;", "rec.lifecycle = AskLifecycle::Replied { reply: text, at }; return None;"),
     ("late-status", FED / "relay.rs", 1245, "NOT_FOUND", "CONFLICT"),
     ("late-deadline", SERVER / "liveness.rs", 749, "now >=", "now >"),

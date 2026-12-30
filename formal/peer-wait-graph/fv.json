@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "e78716e3643dc2003c89c39668d5a2ba1e24942e",
+  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -43,11 +43,11 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "121-123,546-563,1358-1506,1548-1601,2362-2464: ask filters and reply events"
+      "what": "121-123,553-570,1365-1513,1555-1608,2369-2471: ask filters and reply events"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "98-128,378-389: AppState and handle lookup"
+      "what": "99-129,379-390: AppState and handle lookup"
     },
     {
       "path": "crates/postbox-store/src/forum.rs",
