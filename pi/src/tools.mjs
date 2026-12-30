@@ -611,7 +611,7 @@ export function createPostboxTools(client, options = {}) {
       client,
       async (p) => {
         const resp = await client.send({ to: p.to, text: p.text, from: p.from, threadId: p.thread_id });
-        return okResult(`Sent message ${resp.message_id ?? ""} to ${p.to}.`, resp);
+        return okResult(resp.note ?? `Sent message ${resp.message_id ?? ""} to ${p.to}.`, resp);
       },
     ),
 

@@ -274,6 +274,13 @@ test("the first watch on a published form starts at its publication", async () =
   assert.deepEqual(since.splice(0), [["artifact", 7], ["artifact", null]]);
 });
 
+test("postbox_send says when no session has the name", async () => {
+  const note = "No session has the name `miraa`. The message waits in case one takes it. Names near it: mira@desk.";
+  const client = { ...createStubClient(), send: async () => ({ status: "queued", message_id: "m-1", note }) };
+  const send = createPostboxTools(client).find((t) => t.name === "postbox_send");
+  assert.equal((await send.execute("c1", { to: "miraa", text: "hello" })).content[0].text, note);
+});
+
 test("tools dispatch validated requests to PostboxClient", async () => {
   const client = createStubClient();
   const tools = new Map(createPostboxTools(client).map((t) => [t.name, t]));
