@@ -1,5 +1,6 @@
 //! Single-binary Postbox CLI and daemon (`postbox`).
 
+mod channels;
 mod client;
 mod commands;
 mod doctor;
@@ -20,6 +21,7 @@ use postbox_server::lan_access::LanPolicy;
 use postbox_server::{now_secs, router, unix_rpc_call, AppState, ServerMode};
 use postbox_store::Store;
 
+use crate::channels::{ChannelsCmd, run_channels_cmd};
 use crate::client::{
     api_json, api_json_response, enforce_private_open_sqlite_permissions,
     enforce_private_sqlite_permissions, ensure_private_dir, parse_api_json_response,
@@ -159,6 +161,11 @@ enum Cmd {
     Password {
         #[command(subcommand)]
         action: PasswordCmd,
+    },
+    /// Give the threads of an existing hub their channels.
+    Channels {
+        #[command(subcommand)]
+        action: ChannelsCmd,
     },
     /// List threads as JSON or run a thread command.
     ///
@@ -572,6 +579,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         }
+        Cmd::Channels { action } => run_channels_cmd(&action, &data_dir)?,
         Cmd::Thread { list, action } => {
             // A blanket conflict with subcommands would also reject global flags here.
             if list.phase.is_some() && action.is_some() {

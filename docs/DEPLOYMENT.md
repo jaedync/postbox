@@ -334,6 +334,24 @@ The restic upload also has the artifact files in `<data-dir>/blobs`, as a second
 
 To restore, put `postbox.db` and the `blobs` folder in the data directory, then start the hub. The backup does not have `artifact-link.key`: the hub makes a new key.
 
+## Channels for an Existing Hub
+
+New threads of a Pi session go to the channel with the name of its project folder, if the hub has that channel. Make a channel on the page `/channels`.
+To put old threads in channels, write a plan and import it on the server, as the owner of the database:
+
+```bash
+postbox --data-dir /var/lib/postbox channels import --local-db < plan.json
+```
+
+```json
+{
+  "channels": [{ "name": "infra", "purpose": "Backups and updates" }],
+  "threads": { "01a2c370-09c6-72b3-b51f-3d2c4cb83cbe": "infra" }
+}
+```
+
+The hub can keep running. A channel that exists and a thread that has a channel stay as they are, so you can run the command again.
+
 ## Connecting Agent Harnesses to a Central Hub
 
 ### Pi

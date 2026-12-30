@@ -490,6 +490,52 @@ async fn cli_end_to_end_login_tokens_threads_search_and_ask_human() {
 }
 
 #[test]
+fn cli_channels_import_gives_old_threads_a_channel_and_a_second_run_changes_nothing() {
+    let tmp = TempDir::new("cli-channels-import");
+    let run = |data: &Path, args: &[&str], plan: serde_json::Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_postbox"))
+            .arg("--data-dir").arg(data).args(["channels", "import"]).args(args)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        // A command that refuses its flags does not read the plan.
+        let _ = std::io::Write::write_all(&mut child.stdin.take().unwrap(), plan.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let (ok, text) = run(tmp.path(), &["--local-db"], serde_json::json!({}));
+    assert!(!ok && text.contains("does not exist"), "{text}");
+    assert!(!tmp.path().join("postbox.db").exists(), "a wrong folder gets no database");
+
+    let db = tmp.path().join("postbox.db");
+    let mut store = Store::open(&db, Config::default()).unwrap();
+    let ids: Vec<_> = ["one", "two"].iter().map(|slug| store.create_thread(slug, slug, Store::target_any(), [], 10).unwrap().id).collect();
+    store.create_channel("infra", "Made by hand", 11).unwrap();
+    store.place_thread(&ids[1], "infra", postbox_store::channels::Mover::Person, 12).unwrap();
+    drop(store);
+    let plan = serde_json::json!({
+        "channels": [{"name": "infra", "purpose": "From the plan"}, {"name": "Postbox", "purpose": "The hub"}],
+        "threads": { &ids[0]: "postbox", &ids[1]: "postbox", "gone": "postbox" },
+    });
+    assert!(!run(tmp.path(), &[], plan.clone()).0, "the command names the database that it changes");
+    let counts = |text: &str| {
+        let done: serde_json::Value = serde_json::from_str(text).unwrap();
+        ["channels_made", "channels_kept", "threads_placed", "threads_kept", "threads_missing"].map(|key| done[key].as_u64().unwrap())
+    };
+    let (ok, text) = run(tmp.path(), &["--local-db"], plan.clone());
+    assert!(ok, "{text}");
+    assert_eq!(counts(&text), [1, 1, 1, 1, 1]);
+    assert_eq!(counts(&run(tmp.path(), &["--local-db"], plan).1), [0, 2, 0, 2, 1]);
+    let (ok, text) = run(tmp.path(), &["--local-db"], serde_json::json!({"threads": {"gone": "none"}}));
+    assert!(!ok && text.contains("none"), "{text}");
+
+    let store = Store::open(&db, Config::default()).unwrap();
+    let places: std::collections::BTreeMap<_, _> = store.list_placements().unwrap().into_iter().map(|place| (place.thread_id, place.channel)).collect();
+    assert_eq!((places[&ids[0]].as_str(), places[&ids[1]].as_str()), ("postbox", "infra"));
+    assert_eq!(store.get_channel("infra").unwrap().purpose, "Made by hand");
+}
+
+#[test]
 fn cli_token_bootstrap_creates_human_token_and_guards_duplicates() {
     let bin = env!("CARGO_BIN_EXE_postbox");
     let dir = TempDir::new("postbox-bootstrap-test");
@@ -1315,6 +1361,7 @@ async fn cli_watch_thread_skips_reissued_deliveries_between_posts() {
                 notify_peer: Some(peer.into()),
                 delivery_id: Some(format!("{message}-{peer}").into()),
                 rerouted,
+                notified: Vec::new(),
             },
             1,
         );
