@@ -1150,7 +1150,9 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const work = createWorkReporter(client, { onError: reportError });
-  const stopEventPosts = pi.events?.on?.(POST_EVENT, createEventPosts(client, { cwd: () => lastCtx?.cwd, onError: reportError }));
+  // A run without a session on the screen has no context yet, and its folder is the one of the program.
+  const eventPosts = createEventPosts(client, { cwd: () => lastCtx?.cwd ?? process.cwd(), onError: reportError });
+  const stopEventPosts = pi.events?.on?.(POST_EVENT, eventPosts.post);
   pi.on("agent_start", (_event, ctx) => {
     if (sessionStarted) work.start(ctx);
     // A prior deferred action can run to completion before Pi invokes our trigger.
@@ -1763,6 +1765,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         : (watcher && typeof watcher.cursor === "string" ? watcher.cursor : null);
     pendingSubscriptions.length = 0;
     watcherIdToKey.clear();
+    await eventPosts.close(); // Before the disconnect, so the hub still knows who posts.
     stopWatcher();
 
     const isHttpHub = usesHttpPresence(client);

@@ -1,6 +1,7 @@
 import { formatArtifactRead, formatThreadPage, readArtifact, readThread } from "./attachments.mjs";
 import { channelNameFrom, placeThread, projectChannel, wakeResult } from "./channels.mjs";
 import { encodeTarget } from "./client.mjs";
+import { sendOneTime } from "./retry.mjs";
 import { toolRenderers } from "./tool_rows.mjs";
 
 const VALID_SUB_MODES = new Set(["wake", "digest", "silent"]);
@@ -710,19 +711,20 @@ export function createPostboxTools(client, options = {}) {
       client,
       async (p, ctx) => {
         if (p.mode === "append") {
-          const msg = await client.postMessage(p.thread_id, { kind: p.kind, body: p.body, wake: p.wake });
+          const msg = await sendOneTime((key) => client.postMessage(p.thread_id, { kind: p.kind, body: p.body, wake: p.wake, key }));
           return okResult(`Posted message ${msg.id} to thread ${p.thread_id}.${wakeResult(p.wake, msg)}`, { message: msg });
         }
-        const thread = await client.createThread({
+        const thread = await sendOneTime((key) => client.createThread({
           slug: p.slug,
           title: p.title,
           target: p.target,
           subscribers: p.subscribers,
-        });
+          key,
+        }));
         directory?.seedThread?.(thread);
         let message = null;
         if (p.body) {
-          message = await client.postMessage(thread.id, { kind: p.kind, body: p.body, wake: p.wake });
+          message = await sendOneTime((key) => client.postMessage(thread.id, { kind: p.kind, body: p.body, wake: p.wake, key }));
         }
         const placed = await place(thread.id, p.channel, ctx);
         return okResult(`Created thread ${thread.id} (${thread.slug})${placed}.${wakeResult(p.wake, message)}`, { thread, message });

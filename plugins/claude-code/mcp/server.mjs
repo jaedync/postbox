@@ -1318,6 +1318,12 @@ function formatFormAnswerLines(answers) {
   return entries.map(([field]) => `- ${field}: (empty)`);
 }
 
+const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+
+/** The words of an agent have a mark on each line, so that none looks like a line of Postbox or of the owner. */
+const quoted = (text) => text.split(LINE_BREAK).map((line) => `> ${line}`).join("\n");
+const inLine = (text) => (LINE_BREAK.test(text) ? `\n${quoted(text)}\n` : text);
+
 /**
  * Format a clean, human-readable summary for a matched Postbox event without raw JSON dumps.
  * @param {Record<string, unknown>} ev
@@ -1356,7 +1362,8 @@ export function formatEventSummary(ev) {
       const threadId = nonEmptyText(ev?.thread_id) ?? "?";
       const body = typeof ev?.body === "string" ? ev.body.trim() : "";
       const header = `Reply from ${sender} on thread ${threadId} [#${seq}]`;
-      return body.length > 0 ? `${header}:\n${body}` : header;
+      if (!body) return header;
+      return `${header}:\n${ev.via === "human" ? body : quoted(body)}`;
     }
     case "peer_message": {
       const sender = formatPeerSender(ev);
@@ -1364,7 +1371,7 @@ export function formatEventSummary(ev) {
       const meta = [];
       if (nonEmptyText(ev?.thread_id)) meta.push(`thread: ${ev.thread_id}`);
       meta.push(`#${seq}`);
-      const firstLine = `Message from ${sender}: ${text} [${meta.join(", ")}]`;
+      const firstLine = `Message from ${sender}: ${inLine(text)} [${meta.join(", ")}]`;
       const askId = nonEmptyText(ev?.ask_id);
       if (askId) {
         return `${firstLine}\nReply with postbox_reply(ask_id: "${askId}")`;
@@ -1375,7 +1382,7 @@ export function formatEventSummary(ev) {
       const sender = formatPeerSender(ev);
       const askId = nonEmptyText(ev?.ask_id) ?? "?";
       const reply = typeof ev?.reply === "string" ? ev.reply.trim() : "";
-      return `Ask ${askId} replied by ${sender} [#${seq}]: ${reply}`;
+      return `Ask ${askId} replied by ${sender} [#${seq}]: ${inLine(reply)}`;
     }
     case "ask_failed": {
       const askId = nonEmptyText(ev?.ask_id) ?? "?";
@@ -1396,7 +1403,7 @@ export function formatEventSummary(ev) {
       const threadPart = nonEmptyText(ev?.thread_id) ? `, thread: ${ev.thread_id}` : "";
       const summary = typeof ev?.summary === "string" ? ev.summary.trim() : "";
       const header = `Artifact ${aid} ${action} by ${trustLabel} [#${seq}${threadPart}]`;
-      return summary.length > 0 ? `${header}: ${summary}` : header;
+      return summary.length > 0 ? `${header}: ${via === "human" ? summary : inLine(summary)}` : header;
     }
     default:
       return `[Postbox event #${seq}] ${kind}`;
@@ -1479,7 +1486,9 @@ async function confirmPost(conn, event, displayName, signal) {
 }
 
 /** The command that waits for the posts to this session, for a background task. */
-function listenCommand(peer) {
+function listenCommand(peer, session) {
+  // A session inside another one shares its address, and the posts belong to the outer one.
+  if (session?.deduplicated) return null;
   return typeof peer === "string" && /^[a-zA-Z0-9._@-]+$/.test(peer) ? `postbox watch --peer ${peer} --once` : null;
 }
 
@@ -1560,6 +1569,18 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       signal: validated.signal,
       ...opts,
     });
+  /** The hub makes one thread or post for each key. So a lost answer is no reason for the agent to do the work again. */
+  const postOneTime = async (routePath, body) => {
+    const send = () => req({ method: "POST", routePath, body });
+    body = { ...body, key: randomUUID() };
+    try {
+      return await send();
+    } catch (err) {
+      if (!isTransientWaitError(err)) throw err;
+    }
+    await delay(backoffDelayMs(1), undefined, { signal: validated.signal });
+    return send();
+  };
   const hub = { httpJson: async (method, routePath, body) => (await req({ method, routePath, body })).data };
   /** A thread without a channel is in general, where nobody looks for the work of this project. */
   const place = async (threadId) => putInChannel(hub, threadId, validated.channel ?? (await projectChannel(cwd)));
@@ -1602,7 +1623,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         health: health.body ?? { status: health.ok ? "ok" : "unreachable" },
         peer,
         display_name: displayName,
-        ...(listenCommand(peer) ? { listen_command: listenCommand(peer) } : {}),
+        ...(listenCommand(peer, session) ? { listen_command: listenCommand(peer, session) } : {}),
         model,
         harness,
         ...(peersError ? { peers_error: peersError } : {}),
@@ -1864,8 +1885,9 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           ...result,
         });
       }
+      const seq = result?.last_seq ?? 0;
       return toolJson({
-        summary: `No matching Postbox event arrived before timeout (last_seq: ${result?.last_seq ?? 0}).`,
+        summary: `No matching Postbox event arrived before timeout (last_seq: ${seq}). Start the next watch with since: ${seq}, so that it also brings the events of the time between.`,
         ...result,
       });
     }
@@ -1926,11 +1948,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
 
     case "postbox_post": {
       if (validated.thread_id) {
-        const resp = await req({
-          method: "POST",
-          routePath: `/api/threads/${encodeURIComponent(validated.thread_id)}/messages`,
-          body: { kind: validated.kind, body: validated.body, wake: validated.wake },
-        });
+        const resp = await postOneTime(`/api/threads/${encodeURIComponent(validated.thread_id)}/messages`, { kind: validated.kind, body: validated.body, wake: validated.wake });
         return toolJson({
           ...resp.data,
           ...(validated.wake ? { summary: `Posted.${wakeResult(validated.wake, resp.data)}` } : {}),
@@ -1945,20 +1963,12 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           .replace(/^-|-$/g, "")
           .slice(0, 48) ||
         "thread";
-      const created = await req({
-        method: "POST",
-        routePath: "/api/threads",
-        body: { slug, title: validated.title },
-      });
+      const created = await postOneTime("/api/threads", { slug, title: validated.title });
       const tid = created.data?.id;
       const placed = await place(tid);
       let firstMessage = null;
       if (tid && validated.body) {
-        const msgResp = await req({
-          method: "POST",
-          routePath: `/api/threads/${encodeURIComponent(tid)}/messages`,
-          body: { kind: validated.kind, body: validated.body, wake: validated.wake },
-        });
+        const msgResp = await postOneTime(`/api/threads/${encodeURIComponent(tid)}/messages`, { kind: validated.kind, body: validated.body, wake: validated.wake });
         firstMessage = msgResp.data;
       }
       return toolJson({
@@ -2048,7 +2058,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         method: "GET",
         routePath: "/api/me",
       });
-      return toolJson({ ...resp.data, ...(listenCommand(peer) ? { peer, listen_command: listenCommand(peer) } : {}) });
+      return toolJson({ ...resp.data, ...(listenCommand(peer, session) ? { peer, listen_command: listenCommand(peer, session) } : {}) });
     }
 
     case "postbox_react": {

@@ -2294,14 +2294,16 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
-   * @param {{ slug: string, title: string, subscribers?: [string, string][], target?: string | { agent: string } }} body
+   * A second request with the same `key` makes no second thread, and its answer is the first one.
+   * @param {{ slug: string, title: string, subscribers?: [string, string][], target?: string | { agent: string }, key?: string }} body
    */
-  async createThread({ slug, title, subscribers = [], target = "any" }) {
+  async createThread({ slug, title, subscribers = [], target = "any", key }) {
     return this.httpJson("POST", "/api/threads", {
       slug,
       title,
       subscribers,
       target: encodeTarget(target),
+      ...(key !== undefined && { key }),
     });
   }
 
