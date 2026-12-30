@@ -9,6 +9,7 @@ import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js'
 import { GENERAL, ago, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { reportError, reportRefusal, watchErrors } from './client-errors.js';
+import { watchLayout } from './layout-faults.js';
 import { ART, button, face, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { START, hashOf, linkOf, parentOf, viewOf } from './channel-route.js';
 import { createSettings } from './channel-settings.js';
@@ -884,12 +885,15 @@ export function startChannels(api) {
     if (error?.sessionEnded || error?.status === 401) { goToSignIn(); return; }
     dom['flow-list'].replaceChildren(el('div', 'empty', el('h2', null, 'The hub did not answer'), button('btn btn-secondary', 'Try again', () => location.reload())));
   });
-  return { ctx, open, ready, draw, version };
+  /** The view without the name of a channel or a thread. */
+  const viewName = () => [view.place.tag, view.pane.tag, view.pane.tab].filter((part) => part && part !== 'None').join(' ');
+  return { ctx, open, ready, draw, version, viewName };
 }
 
 applyTheme();
 if (!globalThis.postboxChannelsManual) {
   watchErrors();
   globalThis.postboxChannels = startChannels(createApiClient({ onRefusal: reportRefusal, onServerUiVersion: (found) => globalThis.postboxChannels?.version.observeServerVersion(found) }));
+  watchLayout({ viewOf: globalThis.postboxChannels.viewName });
 }
 export { applyTheme, channelRow };

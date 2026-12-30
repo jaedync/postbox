@@ -90,6 +90,16 @@ export async function assertSoon(check, message) {
   assert.fail(message);
 }
 
+/** No text that a box cuts, nothing on another thing, nothing outside the screen (web/src/layout-faults.js). */
+export async function layoutOk(page, name) {
+  await page.waitForFunction(() => !document.getAnimations().some((move) => move.playState === 'running' && Number.isFinite(move.effect.getComputedTiming().endTime)));
+  const faults = await page.evaluate(async () => {
+    const { describeFault, layoutFaults } = await import('/src/layout-faults.js');
+    return layoutFaults().map((fault) => describeFault(fault)).map(({ kind, path, detail }) => [kind, path, detail].join(' ; '));
+  });
+  assert.deepEqual(faults, [], name);
+}
+
 export async function open(t, h, profile, path = '/') {
   const context = await browser.newContext({ ...pw.devices[profile], serviceWorkers: 'block' });
   t.after(() => context.close());

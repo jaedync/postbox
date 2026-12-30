@@ -4,12 +4,15 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { assertSoon, hub, open } from './live_hub.mjs';
+import { assertSoon, hub, layoutOk, open } from './live_hub.mjs';
 
 // A picture of the painting itself needs PAINTING=<file>.
 const { SHOTS, PAINTING } = process.env;
 const PAPER = '<svg xmlns="http://www.w3.org/2000/svg" width="1585" height="1100"><rect width="1585" height="1100" fill="#cdd8d3"/></svg>';
-const shot = (page, name) => (SHOTS ? page.screenshot({ path: join(SHOTS, name + '.png') }) : null);
+async function shot(page, name) {
+  if (SHOTS) await page.screenshot({ path: join(SHOTS, name + '.png') });
+  await layoutOk(page, name);
+}
 const field = (id, label, options) => ({ id, type: 'choice', label, required: true, options });
 const card = (page, title) => page.locator('.flow-list > .ask').filter({ has: page.locator('.ask-title', { hasText: title }) });
 const cards = (page) => page.locator('.flow-list > .ask');
@@ -68,7 +71,6 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     const art = await calm.locator('img').boundingBox();
     const room = await page.locator('#flow').boundingBox();
     assert.ok(art.y >= room.y && art.y + art.height <= room.y + room.height, 'the whole painting is in view');
-    await page.waitForTimeout(SHOTS ? 1800 : 0);
     await shot(page, profile + ' painting');
     assert.equal(await page.locator('.tab-bar .count, #side-you .count').count(), 0);
     assert.deepEqual(faults, []);
@@ -156,7 +158,8 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     const made = [];
     for (const title of ['First report', 'Second report', 'Third report']) {
       made.push(await mira.run('POST', '/api/artifacts', { title, kind: 'markdown', create_thread: title !== 'Second report', body: `# ${title}\n\nThe text of ${title.toLowerCase()}.` }));
-      await new Promise((done) => setTimeout(done, 1100));
+      const second = Math.floor(Date.now() / 1000); // The hub sorts by the second.
+      await assertSoon(() => Math.floor(Date.now() / 1000) > second, 'the next second');
     }
     await (profile === 'iPhone 15' ? page.locator('.tab-bar') : page.locator('.side')).getByRole('link', { name: 'Artifacts' }).tap();
     await assertSoon(async () => (await page.locator('.library .card').count()) === 4, 'four artifacts');

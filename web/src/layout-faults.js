@@ -139,10 +139,16 @@ export function layoutFaults(doc = document) {
 
   /** The things of a row have their middles on one line. */
   function level(row, parts) {
-    for (const [n, a] of parts.entries()) for (const b of parts.slice(n + 1)) {
-      const shared = Math.min(a.ink.bottom, b.ink.bottom) - Math.max(a.ink.top, b.ink.top);
-      if (shared < Math.min(high(a.ink), high(b.ink)) / 3) continue; // Another line of the row.
-      if (Math.abs(middle(a.ink) - middle(b.ink)) > LEVEL) add('uneven', b.child, b.ink, a.ink, a.child);
+    const isBeside = (a, b) => a !== b && Math.min(a.ink.bottom, b.ink.bottom) - Math.max(a.ink.top, b.ink.top) >= Math.min(high(a.ink), high(b.ink)) / 3; // And not on another line of the row.
+    const isOff = (a, b) => Math.abs(middle(a.ink) - middle(b.ink)) > LEVEL;
+    const odd = parts.filter((part) => {
+      const beside = parts.filter((other) => isBeside(part, other));
+      return beside.length && beside.filter((other) => isOff(part, other)).length > (beside.length - 1) / 2;
+    });
+    // Of two things that do not agree, only the last one goes into the report.
+    for (const part of odd.length === parts.length ? odd.slice(-1) : odd) {
+      const other = parts.find((one) => isBeside(part, one) && isOff(part, one));
+      add('uneven', part.child, part.ink, other.ink, other.child);
     }
   }
 

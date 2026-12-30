@@ -4,6 +4,7 @@ import { loadStoredToken } from "./api.js";
 
 const REPORTS = "/api/client-errors";
 const MAX_REPORTS = 20;
+const MAX_LAYOUT_REPORTS = 12;
 const MAX_TEXT = 300;
 const MAX_FRAMES = 4;
 const MAX_STACK = 4000;
@@ -53,13 +54,25 @@ const isFault = (area, error) => (area === "push" || error?.name !== "AbortError
 
 /** Sends one error. Each kind goes once for a page. It never throws, because its callers handle an error already. */
 export async function reportError(area, step, error, { detail = "", env = globalThis } = {}) {
-  if (!isFault(area, error) || !env.fetch) return;
+  if (!isFault(area, error)) return;
   const { name, message, source } = describeError(error);
   const report = { area, step, name, message: [message, detail].filter(Boolean).join(" "), source };
-  const key = JSON.stringify(report);
-  const sent = reported.get(env) ?? new Set();
-  if (sent.has(key) || sent.size >= MAX_REPORTS) return;
-  reported.set(env, sent.add(key));
+  await send(report, JSON.stringify(report), MAX_REPORTS, env);
+}
+
+/** Sends one fault of the layout (layout-faults.js). The rectangles differ each time, so they are not part of its key. */
+export async function reportLayout({ view, kind, path, detail }, env = globalThis) {
+  await send({ area: "layout", step: view, name: kind, message: detail, source: path }, ["layout", view, kind, path].join(" "), MAX_LAYOUT_REPORTS, env);
+}
+
+/** `limit` is for one page, and for the errors and the layout on their own. */
+async function send(report, key, limit, env) {
+  if (!env.fetch) return;
+  const all = reported.get(env) ?? {};
+  const sent = (all[limit] ??= new Set());
+  reported.set(env, all);
+  if (sent.has(key) || sent.size >= limit) return;
+  sent.add(key);
   try {
     // Not through the API client: a report must not ask for a sign-in or end the session of the page.
     const token = loadStoredToken();
