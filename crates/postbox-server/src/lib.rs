@@ -1370,6 +1370,9 @@ async fn post_message(
                 };
                 let mut kinds = Vec::with_capacity(2);
                 let notified = wakes.deliver(store, &msg, at, &mut kinds).map_err(map_store_err)?;
+                if let Some(change) = store.answer_in_words(&tid, &effective_c, at).map_err(map_store_err)? {
+                    kinds.push(events::ResponseEventKind::thread_changed(&tid, &msg.author, &change));
+                }
                 if let Some(ref delivery) = delivery_update {
                     kinds.push(events::ResponseEventKind::DeliveryUpdated {
                         thread_id: tid.clone(),

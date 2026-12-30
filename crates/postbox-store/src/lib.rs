@@ -1817,6 +1817,58 @@ impl Store {
         Self::commit_command(tx, cfg, thread_id, current, cmd, actor, now)
     }
 
+    /// The post of a person answers a question in words. As with the answer of a form, that is not consent, and the
+    /// thread goes back to the agents. A form that still waits keeps its question. Returns the new state, or None
+    /// when no question in words waits.
+    pub fn answer_in_words(
+        &mut self,
+        thread_id: &str,
+        person: &Principal,
+        now: u64,
+    ) -> Result<Option<TransitionOutcome>, StoreError> {
+        let cfg = self.cfg;
+        let tx = self.begin_write()?;
+        let outcome = Self::answer_in_words_on_tx(&tx, cfg, thread_id, person, now)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn answer_in_words_on_tx(
+        tx: &Connection,
+        cfg: Config,
+        thread_id: &str,
+        person: &Principal,
+        now: u64,
+    ) -> Result<Option<TransitionOutcome>, StoreError> {
+        if !matches!(person, Principal::Human { .. }) {
+            return Ok(None);
+        }
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT state_json FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let raw = raw.ok_or_else(|| StoreError::ThreadNotFound(thread_id.to_string()))?;
+        let mut current: ThreadRecord = serde_json::from_str(&raw)?;
+        if !current.approval.pending || delivery::form_waits(tx, thread_id)? {
+            return Ok(None);
+        }
+        if now > current.clock {
+            current = apply(&current, &Command::Tick { now }, cfg)?.next;
+        }
+        let answer = Command::HumanAnswer { principal: person.clone() };
+        let answered = Self::write_command(tx, cfg, thread_id, current, &answer, person, now)?;
+        let back = Command::HumanHandoff { principal: person.clone(), next_target: Target::Any };
+        match Self::write_command(tx, cfg, thread_id, answered.next.clone(), &back, person, now) {
+            Ok(outcome) => Ok(Some(outcome)),
+            // An agent works in the thread already.
+            Err(StoreError::Transition(TransitionError::InvalidState)) => Ok(Some(answered)),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Only a matching withdrawal can change a hidden parent. Do not tick a
     /// hidden lease or expose the thread through the normal command path.
     pub fn revoke_trashed_form_approval(
@@ -1854,10 +1906,24 @@ impl Store {
         actor: &Principal,
         now: u64,
     ) -> Result<TransitionOutcome, StoreError> {
+        let outcome = Self::write_command(&tx, cfg, thread_id, current, cmd, actor, now)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn write_command(
+        tx: &Connection,
+        cfg: Config,
+        thread_id: &str,
+        current: ThreadRecord,
+        cmd: &Command,
+        actor: &Principal,
+        now: u64,
+    ) -> Result<TransitionOutcome, StoreError> {
         let outcome = apply(&current, cmd, cfg)?;
         if matches!(cmd, Command::AgentAskHuman { .. }) {
             // A new gate gets a new decision scope (old answers cannot decide it).
-            delivery::open_approval_scope(&tx, thread_id)?;
+            delivery::open_approval_scope(tx, thread_id)?;
         }
         let next_json = serde_json::to_string(&outcome.next)?;
         let next_phase = phase_label(&outcome.next.state);
@@ -1880,7 +1946,6 @@ impl Store {
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,?3,?4,'command',?5)",
             params![now as i64, thread_id, actor.via_label(), actor_id, detail],
         )?;
-        tx.commit()?;
         Ok(outcome)
     }
 
