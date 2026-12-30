@@ -55,11 +55,11 @@ async function app(t, size, address = '#/library', { clock = false } = {}) {
   await webFromDisk(page.context());
   const asked = [];
   page.on('request', (request) => { const url = new URL(request.url()); if (url.pathname === '/api/library') asked.push(url.search); });
-  await page.goto(hub.origin);
+  await page.goto(hub.origin + '/mail');
   await page.locator('#password-input').fill(password);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.locator('#password-input').waitFor({ state: 'detached' });
-  if (address) await page.goto(`${hub.origin}/${address}`);
+  if (address) await page.goto(`${hub.origin}/mail${address}`);
   await page.locator('html:not([data-startup]), html[data-startup=ready]').waitFor();
   const card = (name) => page.locator('.card', { hasText: name }).first();
   return {

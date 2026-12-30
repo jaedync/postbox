@@ -76,7 +76,7 @@ async function hub(t) {
 }
 
 async function signIn(page, origin, password) {
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   try {
     await page.locator("#password-input").fill(password);
   } catch {
@@ -217,7 +217,7 @@ async function controlledPage(t, h, fakeSource = false) {
 test('a zero-post report and its revision remain unread until opened or marked read', async t => {
   const h = await hub(t);
   const page = await controlledPage(t, h);
-  await page.goto(h.origin + '/#/mail/artifacts');
+  await page.goto(h.origin + '/mail#/mail/artifacts');
   await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
   const { artifact } = await h.report('First result');
   const badge = page.locator('#mobile-tab-artifacts-badge');
@@ -253,7 +253,7 @@ test('the first stream reconciles requests made after the initial list read', as
   await page.route('**/api/events?**', route => held.resolve(route), { times: 1 });
   let lists = 0;
   page.on('request', req => { if (new URL(req.url()).pathname === '/api/threads') lists++; });
-  await page.goto(h.origin);
+  await page.goto(h.origin + '/mail');
   await page.locator('html[data-startup="ready"]').waitFor();
   const stream = await held.promise;
   await h.request();
@@ -268,7 +268,7 @@ test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in
   const h = await hub(t);
   await h.request();
   const page = await controlledPage(t, h, true);
-  await page.goto(h.origin);
+  await page.goto(h.origin + '/mail');
   await waitForCount(page, 1, 3000);
   await page.waitForFunction(() => window.sources.length === 1);
   const refreshed = page.waitForResponse('**/api/profile-photos');
@@ -298,7 +298,7 @@ test('a list 401 stops pending refreshes and stale frames cannot dismiss sign-in
 test('a successful list refresh cannot make a flapping stream Live', async t => {
   const h = await hub(t);
   const page = await controlledPage(t, h, true);
-  await page.goto(h.origin);
+  await page.goto(h.origin + '/mail');
   await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
   for (let i = 0; i < 3; i++) {
     await page.evaluate(i => {
@@ -327,7 +327,7 @@ test('a list retry during the first dwell heals when a later heartbeat proves th
   const h = await hub(t);
   const page = await controlledPage(t, h, true);
   await page.clock.install();
-  await page.goto(h.origin);
+  await page.goto(h.origin + '/mail');
   const badge = page.locator('#sync-status');
   await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
   await page.evaluate(() => window.sources[0].dispatchEvent(new MessageEvent('heartbeat')));
@@ -346,7 +346,7 @@ test('a list retry during the first dwell heals when a later heartbeat proves th
 test('a restored offline page keeps its connecting stream when HTTP finishes first', async t => {
   const h = await hub(t);
   const page = await controlledPage(t, h, true);
-  await page.goto(h.origin);
+  await page.goto(h.origin + '/mail');
   await page.locator('[data-sync="live"]').first().waitFor({ state: 'attached' });
   await page.locator('html[data-startup="ready"]').waitFor();
   const refreshed = page.waitForResponse('**/api/trash');

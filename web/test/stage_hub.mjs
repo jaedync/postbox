@@ -72,7 +72,7 @@ export async function signedIn(t, profile) {
   const blocked = (error) => /^Service Worker is disabled because the context is sandboxed/.test(error.message);
   page.on('pageerror', (error) => { if (!cancelledFetch(error) && !blocked(error)) errors.push(error.message); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
-  await page.goto(hub.origin);
+  await page.goto(hub.origin + '/mail');
   await page.locator('#password-input').fill(password);
   await page.getByRole('button', { name: 'Sign in' }).tap();
   await page.locator('#password-input').waitFor({ state: 'detached' });

@@ -207,7 +207,7 @@ test('a link that opens before a slow first list does not make that list longer'
   });
   // The page gets the topic itself after 800 ms, because the list takes longer.
   const got = page.waitForResponse((response) => response.url().endsWith(`/api/threads/${thread}`));
-  await page.goto(`${hub.origin}/#/artifact/${id}`);
+  await page.goto(`${hub.origin}/mail#/artifact/${id}`);
   await got;
   await page.waitForTimeout(700);
   slow.go();

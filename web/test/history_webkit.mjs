@@ -18,11 +18,11 @@ async function app(t, size, address = '', prepare = null) {
   page.on('pageerror', (error) => { if (!/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   await webFromDisk(page.context());
-  await page.goto(hub.origin);
+  await page.goto(hub.origin + '/mail');
   await page.locator('#password-input').fill(password);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.locator('#password-input').waitFor({ state: 'detached' });
-  if (address) await page.goto(`${hub.origin}/${address}`);
+  if (address) await page.goto(`${hub.origin}/mail${address}`);
   await page.locator('html:not([data-startup]), html[data-startup=ready]').waitFor();
   const at = () => new URL(page.url()).hash;
   const press = (locator) => (sizes[size].hasTouch ? locator.tap() : locator.click());

@@ -70,7 +70,7 @@ test('WebKit: a forum profile still has timed session facts after the hub proces
     const url = new URL(r.url());
     if (url.pathname === '/api/peers/history') requests.push(url.search);
   });
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('.thread-row-main').first().tap();
   await page.locator(`.forum-post [data-profile-handle="${handle}"]`).first().tap();
   const card = page.locator('.profile-popover:not([hidden])');
@@ -85,7 +85,7 @@ test('WebKit: a forum profile still has timed session facts after the hub proces
       && [...el.querySelectorAll('dd')].every(n => n.scrollWidth <= n.clientWidth);
   }), 'The complete facts and times must fit on the phone');
   assert.deepEqual(requests, [`?handle=${handle}`]);
-  await page.goto(origin + '/?demo=1');
+  await page.goto(origin + '/mail?demo=1');
   await page.locator('.thread-row-main').first().tap();
   await page.locator('[data-profile-via="agent"]:visible').first().tap();
   await card.waitFor();

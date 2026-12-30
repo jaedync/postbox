@@ -106,7 +106,7 @@ async function fixture(t, { bin = binary } = {}) {
 async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }) {
   await page.setViewportSize(viewport);
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
   const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -264,7 +264,7 @@ test('link hold rejects malformed routes on cold load and hash changes', async t
   await api(`/api/threads/${id}/messages`, { kind: 'comment', body: 'Do not read' });
   await signIn(page, origin, password, phone);
   const writes = recordWrites(page);
-  await page.goto(`${origin}/#/thread/${missingId}/`);
+  await page.goto(`${origin}/mail#/thread/${missingId}/`);
   await page.locator('html[data-startup="ready"]').waitFor();
   await page.setViewportSize(desktop);
   await page.locator('.is-split .thread-row').first().waitFor();
@@ -400,7 +400,7 @@ test('Back to an artifact query address starts a link visit', async t => {
   const { origin, password, gallery, id, api, human } = await fixture(t);
   const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
   await signIn(page, origin, password);
-  await page.goto(origin + '/a/' + gallery.id + '#forum-stream');
+  await page.goto(origin + '/mail?artifact=' + gallery.id + '#forum-stream');
   await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
   await page.evaluate(value => { location.hash = value; }, `#/thread/${other}`);
   await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
@@ -495,7 +495,7 @@ test('a notification click on the sign-in page opens its thread after sign-in', 
   const { origin, password, api } = await fixture(t);
   const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password);
   await notify(page, other);
   const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
@@ -510,7 +510,7 @@ test('Back to an artifact query with a Mail filter address opens the artifact, a
   const { origin, password, gallery, id, api, human } = await fixture(t);
   const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
   await signIn(page, origin, password);
-  await page.goto(origin + '/a/' + gallery.id + '#/mail/inbox');
+  await page.goto(origin + '/mail?artifact=' + gallery.id + '#/mail/inbox');
   await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
   await page.evaluate(value => { location.hash = value; }, `#/thread/${other}`);
   await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
@@ -617,7 +617,7 @@ for (const delay of [0, 16000]) test(`a notification click during the sign-in re
   const { origin, password, api } = await fixture(t);
   const { id: other } = await api('/api/threads', { slug: 'alternate', title: 'An alternate request' });
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password);
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
   await page.route(url => url.pathname === '/', async route => {
@@ -643,7 +643,7 @@ test('Back during the sign-in reload opens the older link, not a later click', a
   const first = await api('/api/threads/' + a + '/messages', { kind: 'message', body: 'First post.' });
   const post = `#/thread/${a}/post/${first.id ?? first.message?.id}`;
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin + '/' + post);
+  await page.goto(origin + '/mail' + post);
   await page.locator('#password-input').fill(password);
   await notify(page, b);
   const gate = Promise.withResolvers(), held = Promise.withResolvers();
@@ -828,7 +828,7 @@ test('a newer page load in the tab does not take the saved state of an earlier r
   await page.waitForTimeout(500);
   await page.unrouteAll({ behavior: 'ignoreErrors' });
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin + '/a/' + gallery.id);
+  await page.goto(origin + '/mail?artifact=' + gallery.id);
   await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
   await page.waitForTimeout(1000);
   assert.ok(!page.url().includes(a), 'the address does not name the earlier thread: ' + page.url());
@@ -1065,7 +1065,7 @@ test('after a page load the desktop shows its default row unread until the reade
   await page.waitForTimeout(2500);
   assert.equal(await unread(), false, 'after a reload the open thread is still the choice of the reader');
   // A load of the list starts over.
-  await page.goto(origin + '/');
+  await page.goto(origin + '/mail');
   await page.locator('html[data-startup="ready"]').waitFor();
   const before = onRow().length;
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'More news on the gallery request.' });
@@ -1573,7 +1573,7 @@ test('an earlier notification click does not replace a newer link', async t => {
   await signIn(page, origin, password);
   await notify(page, other);
   await page.locator(`.thread-detail[data-thread-id="${other}"]`).waitFor();
-  await page.goto(origin + '/a/' + gallery.id);
+  await page.goto(origin + '/mail?artifact=' + gallery.id);
   await page.locator(`[data-artifact-id="${gallery.id}"] .artifact-gallery`).waitFor();
   await page.waitForTimeout(1000);
   assert.ok(!new URL(page.url()).hash.includes(other), 'the address does not name the earlier thread: ' + page.url());
@@ -1834,7 +1834,7 @@ test('a missing artifact link never reads the default row (desktop split)', asyn
   await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'A reply for the reader.' });
   assert.equal(await unread(), true, 'precondition: the request has an unread reply');
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
   const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -1845,7 +1845,7 @@ test('a missing artifact link never reads the default row (desktop split)', asyn
   const me = Promise.withResolvers();
   page.on('response', res => { if (new URL(res.url()).pathname === '/api/me') me.resolve(); });
   await page.route('**/api/artifacts/01a20000-0000-7000-8000-000000000000*', async route => { await me.promise; await route.continue(); });
-  await page.goto(origin + '/a/01a20000-0000-7000-8000-000000000000');
+  await page.goto(origin + '/mail?artifact=01a20000-0000-7000-8000-000000000000');
   await page.getByText(/not found/i).first().waitFor();
   await page.waitForTimeout(1500);
   // The default row was never shown as opened, so shortcuts must not act on it either.
@@ -1874,7 +1874,7 @@ test('a timeline that arrives after a failed link does not read the default row'
   });
   const writes = [];
   page.on('request', req => { if (req.method() === 'POST' && /\/api\/threads\/.*\/(read|trash)$/.test(req.url())) writes.push(new URL(req.url()).pathname); });
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
   await page.getByRole('button', { name: 'Sign in' }).click();
   await Promise.race([timelineHeld.promise, page.waitForTimeout(8000).then(() => { throw new Error('the default timeline was never requested'); })]);
@@ -1899,7 +1899,7 @@ test('Back after a failed link and a cancelled link keeps the default row unread
   page.setDefaultTimeout(10_000);
   const { origin, password, gallery, form, id, api } = await fixture(t);
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
   const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -1942,7 +1942,7 @@ test('a failed link with the palette open returns to the list', async t => {
   page.setDefaultTimeout(10_000);
   const { origin, password, form } = await fixture(t);
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin);
+  await page.goto(origin + '/mail');
   await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
   const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -1972,7 +1972,7 @@ for (const order of ['older visit finishes last', 'older visit finishes first'])
     page.setDefaultTimeout(10_000);
     const { origin, password, form } = await fixture(t);
     await page.route(url => url.origin !== origin, route => route.abort());
-    await page.goto(origin);
+    await page.goto(origin + '/mail');
     await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
     const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
     await page.getByRole('button', { name: 'Sign in' }).click();
@@ -2028,7 +2028,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
       if (req.method() === 'POST' && req.url().endsWith('/read')) reads.push(req.url());
     });
     await page.route(url => url.origin !== origin, route => route.abort());
-    const link = `${origin}/a/${gallery.id}`;
+    const link = `${origin}/mail?artifact=${gallery.id}`;
     await page.goto(link);
     try {
       await page.locator('#password-input').fill(password);
@@ -2071,7 +2071,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     const list = page.waitForRequest('**/api/threads');
     let refreshed;
     try {
-      await page.goto(origin);
+      await page.goto(origin + '/mail');
       await list;
       await visitGallery();
       await checkGallery(page, gallery);
