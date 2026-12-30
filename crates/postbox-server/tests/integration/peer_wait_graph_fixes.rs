@@ -99,6 +99,39 @@ impl Harness {
     }
 }
 
+#[tokio::test]
+async fn a_send_to_a_name_that_nobody_has_says_so_and_still_waits_for_it() {
+    let h = Harness::new();
+    let send = |to: &str| h.call("POST", "/api/peers/send", &h.a, json!({"from":"a", "to":to, "text":to}));
+    for (op, peer) in [("register", "b-1234@node"), ("register", B), ("disconnect", B)] {
+        let (status, _) = h.call("POST", &format!("/api/peers/{op}"), &h.owner, json!({"peer": peer})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, sent) = send("c").await;
+    assert_eq!((status, &sent["status"]), (StatusCode::OK, &json!("queued")));
+    let note = sent["note"].as_str().unwrap();
+    assert!(note.starts_with("No session is registered with this name now."), "{note}");
+    let (_, sent) = send("b-123").await;
+    assert!(sent["note"].as_str().unwrap().contains("b-1234@node"), "{sent}");
+
+    // A session that is offline, and one that the hub took off its list after a while, still has its name.
+    for peer in ["b", B] {
+        let (_, sent) = send(peer).await;
+        assert_eq!((&sent["status"], sent.get("note")), (&json!("delivered"), None));
+        h.state.sweep_liveness(now_secs() + 600).await;
+    }
+
+    let (_, inbox) = h.call("GET", "/api/peers/inbox/c", &h.human, Value::Null).await;
+    assert_eq!(inbox[0]["text"], "c");
+
+    // A name that is too long to be one is not compared with each session, and does not come back in the note.
+    let long = "b".repeat(5000);
+    let (status, sent) = h.call("POST", "/api/peers/send", &h.a, json!({"from":"a", "to":long, "text":"hi"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sent["note"].as_str().unwrap().len() < 200);
+}
+
 #[test]
 fn f5_record_immediate_failure_never_overwrites_pending_or_leaks_edge() {
     let h = Harness::new();

@@ -312,7 +312,7 @@ pub enum ThreadTargetResolution {
     },
 }
 
-fn read_store<T>(
+pub(super) fn read_store<T>(
     state: &AppState,
     f: impl FnOnce(&postbox_store::Store) -> Result<T, postbox_store::StoreError>,
 ) -> Result<T, (StatusCode, String)> {
@@ -677,9 +677,11 @@ pub(super) fn parse_endpoint_host_port(endpoint: &str) -> Result<(String, u16), 
     Ok((host.to_string(), port))
 }
 
+pub(super) const MAX_IDENTIFIER_LEN: usize = 64;
+
 pub(super) fn validate_identifier(raw: &str, field: &str) -> Result<String, (StatusCode, String)> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if trimmed.is_empty() || trimmed.len() > MAX_IDENTIFIER_LEN {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("{field} must be 1..=64 characters"),

@@ -3244,44 +3244,37 @@ async fn cli_serve_enforces_http_connection_cap_and_header_timeout_without_break
         "503 response must include Retry-After header:\n{third_resp}"
     );
 
+    // The server frees a slot a moment after its client saw the connection end.
+    let get_when_free = |request: String| {
+        let addr = addr.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let mut conn = TcpStream::connect(&addr).await.unwrap();
+                conn.write_all(request.as_bytes()).await.unwrap();
+                let mut resp = String::new();
+                conn.read_to_string(&mut resp).await.unwrap();
+                if !resp.starts_with("HTTP/1.1 503") || tokio::time::Instant::now() >= deadline {
+                    break resp;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+
     // Drop SSE #2 so slot #2 frees, then verify /api/wait (>250ms) survives past header timeout.
     drop(sse_2);
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let wait_resp = loop {
-        let mut wait_conn = TcpStream::connect(&addr).await.unwrap();
-        wait_conn
-            .write_all(
-                format!(
-                    "GET /api/wait?timeout_ms=600 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {agent_tok}\r\nConnection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut resp = String::new();
-        wait_conn.read_to_string(&mut resp).await.unwrap();
-        if resp.starts_with("HTTP/1.1 503") && tokio::time::Instant::now() < wait_deadline {
-            tokio::task::yield_now().await;
-            continue;
-        }
-        break resp;
-    };
+    let wait_resp = get_when_free(format!(
+        "GET /api/wait?timeout_ms=600 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {agent_tok}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
     assert!(
         wait_resp.starts_with("HTTP/1.1 408"),
         "/api/wait must survive past 250ms header timeout and return 408, got:\n{wait_resp}"
     );
 
     // Wait slot is now closed -> a fresh /healthz connection MUST succeed with 200 OK while SSE #1 is still open.
-    let mut after = TcpStream::connect(&addr).await.unwrap();
-    after
-        .write_all(
-            format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut after_resp = String::new();
-    after.read_to_string(&mut after_resp).await.unwrap();
+    let after_resp = get_when_free(format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).await;
     assert!(
         after_resp.starts_with("HTTP/1.1 200"),
         "expected 200 OK once a connection slot freed, got:\n{after_resp}"

@@ -494,6 +494,7 @@ impl AppState {
                 reply: Some("pong".into()),
                 peers: None,
                 messages: None,
+                note: None,
             },
             RpcRequest::Register {
                 id: _,
@@ -520,6 +521,7 @@ impl AppState {
                 reply: None,
                 peers: Some(self.federation.list_rpc_peers(now_secs())),
                 messages: None,
+                note: None,
             },
             RpcRequest::Send {
                 from,
@@ -545,6 +547,7 @@ impl AppState {
                     reply: None,
                     peers: None,
                     messages: None,
+                    note: out.note,
                 },
                 Err((status, message)) => RpcResponse::Err {
                     code: rpc_code_from_status(status, "send_failed").into(),
@@ -573,6 +576,7 @@ impl AppState {
                         reply: None,
                         peers: None,
                         messages: Some(converted),
+                        note: None,
                     }
                 }
                 Err((StatusCode::CONFLICT, message)) => RpcResponse::Err {
@@ -622,6 +626,7 @@ impl AppState {
                     reply: Some(reply),
                     peers: None,
                     messages: None,
+                    note: None,
                 },
                 Ok(federation::PeerAskOutcome::Pending { correlation_id, .. }) => RpcResponse::Ok {
                     event_seq: None,
@@ -629,6 +634,7 @@ impl AppState {
                     reply: None,
                     peers: None,
                     messages: None,
+                    note: None,
                 },
                 Err((status, Json(val))) => {
                     let code = val
@@ -672,6 +678,7 @@ impl AppState {
                     reply: None,
                     peers: None,
                     messages: None,
+                    note: None,
                 },
                 Err((StatusCode::NOT_FOUND, message)) => RpcResponse::Err {
                     code: "ask_not_found".into(),

@@ -16,6 +16,7 @@ mod post_watches;
 mod relay;
 mod state;
 mod types;
+mod unlisted_name;
 mod validation;
 
 #[cfg(test)]

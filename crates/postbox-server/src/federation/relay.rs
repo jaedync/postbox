@@ -47,6 +47,8 @@ pub(crate) struct PeerSendInput {
 
 pub(crate) struct PeerSendOutcome {
     pub(crate) status: &'static str,
+    /// For the sender, when no session has the name.
+    pub(crate) note: Option<String>,
     pub(crate) correlation_id: String,
     pub(crate) to: String,
 }
@@ -496,6 +498,7 @@ pub(crate) async fn execute_peer_send(
         None => Uuid::now_v7().to_string(),
     };
 
+    let mut is_listed = true;
     let (canonical_to, remote_target) = match resolve_peer_with_routes(state, &raw_to)? {
         ResolvedPeer::Ambiguous(cands) => return Err(ambiguous_peer_err(&raw_to, &cands)),
         ResolvedPeer::Remote {
@@ -510,7 +513,10 @@ pub(crate) async fn execute_peer_send(
             }),
         ),
         ResolvedPeer::Local(address) => (address.canonical(), None),
-        ResolvedPeer::Unknown(norm) => (norm, None),
+        ResolvedPeer::Unknown(norm) => {
+            is_listed = false;
+            (norm, None)
+        }
     };
 
     if let Some(target) = remote_target {
@@ -547,6 +553,7 @@ pub(crate) async fn execute_peer_send(
         );
         return Ok(PeerSendOutcome {
             status: "forwarded",
+            note: None,
             correlation_id,
             to: canonical_to,
         });
@@ -587,8 +594,10 @@ pub(crate) async fn execute_peer_send(
         deliveries: Vec::new(),
         at,
     });
+    let note = if is_listed { None } else { super::unlisted_name::note_for_sender(state, &canonical_to) };
     Ok(PeerSendOutcome {
-        status: "delivered",
+        status: if note.is_some() { "queued" } else { "delivered" },
+        note,
         correlation_id,
         to: canonical_to,
     })
@@ -613,11 +622,15 @@ pub(super) async fn peer_send(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({
+    let mut sent = serde_json::json!({
         "status": outcome.status,
         "correlation_id": outcome.correlation_id,
         "to": outcome.to,
-    })))
+    });
+    if let Some(note) = outcome.note {
+        sent["note"] = note.into();
+    }
+    Ok(Json(sent))
 }
 
 pub(crate) async fn execute_peer_ask(
