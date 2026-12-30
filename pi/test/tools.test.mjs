@@ -1130,7 +1130,13 @@ test("Q4: Pi postbox_claim and PostboxClient support lease renewal and claim-409
 
   const actions = [];
   let owner = null;
+  let state = null;
   const server = http.createServer((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(state ? 200 : 500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "thr-1", record: { state }, ...(state?.phase === "working" && { owner_handle: "mira" }) }));
+      return;
+    }
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk.toString("utf8");
@@ -1200,8 +1206,22 @@ test("Q4: Pi postbox_claim and PostboxClient support lease renewal and claim-409
   const bClaim = await toolsB.get("postbox_claim").execute("t4", { thread_id: "thr-1" });
   assert.equal(bClaim.isError, true);
   await assert.rejects(() => clientB.renewThread("thr-1"), /409/);
+  const asked = actions.length;
 
-  assert.deepEqual(actions, [
+  // 6. The refusal says whether another agent has the work, or nobody can have it.
+  for (const [now, text] of [
+    [{ phase: "working", owner: "tok::worker-a@m1" }, /409.*mira has this thread and does the work/],
+    [{ phase: "settled" }, /409.*nobody can claim it: it is settled/],
+    [{ phase: "inbox" }, /nobody can claim it: it is in the inbox of the owner/],
+    [{ phase: "waiting_agent", target: { agent: "x" } }, /waits for another agent/],
+  ]) {
+    state = now;
+    const refused = await toolsB.get("postbox_claim").execute("t5", { thread_id: "thr-1" });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, text);
+  }
+
+  assert.deepEqual(actions.slice(0, asked), [
     { caller: "worker-a@m1", action: "claim" },
     { caller: "worker-a@m1", action: "claim" },
     { caller: "worker-a@m1", action: "renew" },

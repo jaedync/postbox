@@ -92,7 +92,7 @@ async function assertSoon(check, message) {
   assert.fail(message);
 }
 
-async function open(t, h, profile) {
+async function open(t, h, profile, path = '/channels') {
   const context = await browser.newContext({ ...pw.devices[profile], serviceWorkers: 'block' });
   t.after(() => context.close());
   await webFromDisk(context);
@@ -102,7 +102,7 @@ async function open(t, h, profile) {
   const faults = [];
   page.on('pageerror', (error) => faults.push(String(error)));
   page.on('console', (message) => { if (message.type() === 'error' && !message.text().includes('interactive-widget')) faults.push(message.text()); });
-  await page.goto(h.origin + '/channels');
+  await page.goto(h.origin + path);
   return { page, faults };
 }
 
@@ -385,6 +385,130 @@ test('iPhone 15: a post or a version that did not load stays new', async (t) => 
   broken = false;
   await page.getByText('The words of the post').first().waitFor();
   await assertSoon(async () => (await seen()) > 0, 'the channel is seen after its words are there');
+});
+
+test('iPhone 15: a post to an agent that goes offline wakes no other agent, and my correction goes to the ones that got the post', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const [mira, otto] = [await h.agent('mira'), await h.agent('otto'), await h.agent('nils')];
+  for (const agent of [mira, otto]) await agent.work('Ready', undefined, undefined, 'atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const target = page.locator('#dock .goes-to');
+  const send = page.locator('#dock .composer-send');
+  await page.locator('#dock .composer-input').fill('@mira delete the old backups');
+  await target.getByText('mira').waitFor();
+  await mira.run('POST', '/api/peers/disconnect', { peer: mira.peer });
+  await target.getByText('Not listening:').waitFor();
+  await send.tap();
+  await page.locator('.post').getByText('delete the old backups').waitFor();
+  const idOf = async (title) => (await h.person('GET', '/api/threads')).find((entry) => entry.title === title).id;
+  const woken = async (title) => {
+    return (await h.person('GET', `/api/threads/${await idOf(title)}/notifications`)).map((notice) => notice.notify_peer);
+  };
+  assert.deepEqual(await woken('@mira delete the old backups'), []);
+  await page.locator('#dock .composer-input').fill('Check the disk');
+  await target.getByText('otto').waitFor();
+  await send.tap();
+  await page.locator('.post').getByText('Check the disk').waitFor();
+  await page.goto(h.origin + '/channels#/c/atlas/t/' + await idOf('Check the disk'));
+  await page.locator('#pane-dock .goes-to').getByText('otto').waitFor();
+  await page.locator('#pane-dock .composer-input').fill('Also the second one');
+  await page.locator('#pane-dock .composer-send').tap();
+  await page.locator('#pane-list').getByText('Also the second one').waitFor();
+  assert.deepEqual(await woken('Check the disk'), [otto.peer, otto.peer]);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a post and a reply go out one time when the answer of the hub gets lost', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const { page } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  let lose = [];
+  await page.route(/\/api\/threads\/[^/]+\/(messages|timeline)$/, async (route) => {
+    const fault = lose.shift();
+    if (fault === 'answer') await route.fetch(); // The hub has the text, and its answer gets lost.
+    return fault ? route.abort('connectionreset') : route.continue();
+  });
+  const box = page.locator('#dock .composer-input');
+  await box.fill('Restart the backup job');
+  lose = ['answer', 'request'];
+  await page.locator('#dock .composer-send').tap();
+  await page.getByText('The hub did not answer.').waitFor();
+  assert.equal(await box.inputValue(), 'Restart the backup job');
+  await page.locator('#dock .composer-send').tap();
+  await assertSoon(async () => (await box.inputValue()) === '', 'the second try finds the post on the hub');
+  await page.locator('.post').getByText('Restart the backup job').waitFor();
+  const threads = (await h.person('GET', '/api/threads')).filter((thread) => thread.title === 'Restart the backup job');
+  assert.deepEqual(threads.map((thread) => thread.message_count), [1]);
+  await page.goto(h.origin + '/channels#/c/atlas/t/' + threads[0].id + '/replies');
+  await page.reload();
+  const reply = page.locator('#pane-dock .composer-input');
+  await reply.fill('Now');
+  lose = ['answer'];
+  await page.locator('#pane-dock .composer-send').tap();
+  await assertSoon(async () => (await reply.inputValue()) === '', 'the page asks the thread at once');
+  const { messages } = await h.person('GET', `/api/threads/${threads[0].id}/timeline`);
+  assert.deepEqual(messages.map((message) => message.body), ['Restart the backup job', 'Now']);
+});
+
+test('iPhone 15: text that I did not send stays, in Mail and in the channels, when I go from one to the other', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const mira = await h.agent('mira');
+  const { artifact } = await mira.ask('Which index?', 'atlas', [{ id: 'why', type: 'text', label: 'Which one?', required: true }]);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/artifact/' + artifact);
+  const answer = page.locator('textarea').first();
+  await answer.fill('An answer that I did not send yet');
+  await page.goto(h.origin + '/channels#/c/atlas');
+  await page.locator('#dock .composer-input').fill('Half a post');
+  await assertSoon(async () => (await page.locator('.form-card textarea').first().inputValue()) === 'An answer that I did not send yet', 'the answer comes along');
+  await page.goto(h.origin + '/#/artifact/' + artifact);
+  await assertSoon(async () => (await answer.inputValue()) === 'An answer that I did not send yet', 'the answer is back in Mail');
+  await page.goto(h.origin + '/channels#/c/atlas');
+  await assertSoon(async () => (await page.locator('#dock .composer-input').inputValue()) === 'Half a post', 'the post is back in its box');
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a new release waits for my text and for a quiet minute, and then the page loads again', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const box = page.locator('#dock .composer-input');
+  await box.fill('Half a post');
+  let loads = 0;
+  page.on('load', () => { loads += 1; });
+  const minute = async () => {
+    await page.evaluate(() => { const now = Date.now; const step = 61_000; Date.now = () => now() + step; });
+    return page.evaluate(() => globalThis.postboxChannels.version.observeServerVersion('another-release')).catch(() => ({ action: 'reloading' })); // The page can be gone before it answers.
+  };
+  assert.equal((await page.evaluate(() => globalThis.postboxChannels.version.observeServerVersion('another-release'))).reason, 'command_running');
+  assert.equal((await minute()).reason, 'unsaved_draft');
+  await box.fill('');
+  assert.equal((await minute()).action, 'reloading');
+  await assertSoon(() => loads === 1, 'the page loads again');
+  await page.getByRole('heading', { name: '#atlas' }).first().waitFor();
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: the work reports of agents load no list again in Mail and no threads in the channels', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const mira = await h.agent('mira');
+  await mira.ask('Which index?', 'atlas');
+  for (const [path, reads] of [['/', []], ['/channels', ['/api/channels']]]) {
+    const { page, faults } = await open(t, h, 'iPhone 15', path);
+    await page.getByText('Which index?').first().waitFor();
+    await page.waitForTimeout(1500);
+    const asked = new Set();
+    page.on('request', (request) => { if (request.method() === 'GET' && request.url().includes('/api/')) asked.add(new URL(request.url()).pathname); });
+    for (let step = 1; step <= 4; step += 1) {
+      await mira.work('Read the logs', step, 4, 'atlas');
+      await page.waitForTimeout(400);
+    }
+    await page.waitForTimeout(1200);
+    assert.deepEqual([...asked], reads, path);
+    assert.deepEqual(faults, []);
+  }
 });
 
 test('iPhone 15: a slow post goes out one time, also when the reader leaves its channel and comes back', async (t) => {

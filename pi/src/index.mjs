@@ -168,7 +168,7 @@ export function formatReplySummary(ev) {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
       const names = notifiedPeers(ev).map((peer) => label(shortPeerName(peer).split("@")[0]));
       const shared = names.length > 1
-        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, call postbox_claim first: the agent that gets the thread does the work.`
+        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, call postbox_claim first: the agent that gets the thread does the work. If nobody can claim it, ${names[0]} does the work.`
         : "";
       return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + shared;
     }
@@ -241,15 +241,23 @@ function notifiedPeers(event) {
   return Array.isArray(event?.notified) ? event.notified.filter((peer) => nonEmptyString(peer)) : [];
 }
 
-/** A watch of a thread also sees the delivery of another agent. The delivery for this inbox brings the same post. */
-function ownDeliveryComes(active, event) {
+/**
+ * A watch of a thread also sees the delivery of another agent. The delivery for this inbox brings the same post, so the
+ * watch leaves it out. The inbox of a session that starts again begins after the older deliveries: then only the watch
+ * has the post, and it must show it.
+ */
+function ownDeliveryComes(ledger, event) {
   if (event.kind !== "thread_reply") return false;
-  return notifiedPeers(event).some((peer) => {
-    if (peer === event.notify_peer) return false;
-    if (event.via !== "agent") return !!forumInbox(active, { ...event, notify_peer: peer });
-    // The reply of an agent has no delivery. Each woken agent gets one after it, if its inbox starts before that.
-    const inbox = active.get(`auto-peer:${peer}`);
-    return inbox?.auto === true && inbox.target.forum_listening === true && (inbox.since === null || event.seq > inbox.since);
+  const peers = notifiedPeers(event);
+  // The hub numbers the deliveries of one post in the order of the list. The reply of an agent comes before them.
+  const here = peers.indexOf(event.notify_peer);
+  if (here === -1 && (event.via !== "agent" || event.notify_peer !== undefined)) return false;
+  return peers.some((peer, at) => {
+    if (at === here) return false;
+    const inbox = ledger.active.get(`auto-peer:${peer}`);
+    if (inbox?.auto !== true || inbox.target.forum_listening !== true) return false;
+    const seq = event.seq + at - here;
+    return inbox.since === null || seq > inbox.since || ledger.pending.has(seq) || ledger.delivered.has(seq) || ledger.skipped.has(seq);
   });
 }
 
@@ -1289,7 +1297,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (rec?.auto && ev.kind !== "thread_state_changed" && seq <= rec.lastSeq) return;
     if (sub?.once) watcherIdToKey.delete(sub.id);
     options.onReply?.(ev, sub);
-    if (ledger.delivered.has(seq) || ledger.skipped.has(seq) || (!rec?.auto && ownDeliveryComes(ledger.active, ev))) {
+    if (ledger.delivered.has(seq) || ledger.skipped.has(seq) || (!rec?.auto && ownDeliveryComes(ledger, ev))) {
       if (key) persist("consume", { key, seq });
       return;
     }

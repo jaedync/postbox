@@ -1,4 +1,4 @@
-// Drafts live only in this tab. A different user or a different request must never inherit consent.
+// Drafts live only in this tab, in Mail and in the channels. A different user or a different request must never inherit consent.
 const drafts = new Map();
 let replies = new Map();
 let held = null;
@@ -27,13 +27,35 @@ function withoutConsent(draft) {
   return { ...draft, values: Object.fromEntries(Object.entries(draft.values).filter(([id]) => !isConsent(id))) };
 }
 
-/** A session ended. The form answers and replies wait out of reach until `owner` signs in again, who then gives a consent again. */
-export function holdDrafts(owner) {
+/** The form answers and replies of `owner`, or else the ones that wait already. */
+function waitingFor(owner) {
   const texts = [...replies].map(([id, reply]) => [id, reply.state.text]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
-  const waiting = forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
+  return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
+}
+
+/** A session ended. The form answers and replies wait out of reach until `owner` signs in again, who then gives a consent again. */
+export function holdDrafts(owner) {
+  const waiting = waitingFor(owner);
   dropDrafts();
   held = waiting;
+}
+
+const STASH_KEY = 'postbox.drafts.v1';
+
+/** Mail and the channels are two pages. The page that the reader leaves gives the texts to the next page of this tab. */
+export function stashDrafts(owner, storage) {
+  const waiting = waitingFor(owner);
+  if (!waiting) return storage.removeItem(STASH_KEY);
+  const forms = [...waiting.drafts].map(([id, draft]) => [id, { ...draft, fields: [...draft.fields] }]);
+  return storage.setItem(STASH_KEY, JSON.stringify({ owner: waiting.owner, forms, texts: waiting.texts }));
+}
+
+/** The texts of the page before wait until `returnDrafts` knows the reader. */
+export function unstashDrafts(storage) {
+  const { owner, forms, texts } = JSON.parse(storage.getItem(STASH_KEY) ?? '{}');
+  storage.removeItem(STASH_KEY);
+  if (forms) held = { owner, drafts: new Map(forms.map(([id, draft]) => [id, { ...draft, fields: new Map(draft.fields) }])), texts };
 }
 
 /** Someone signed in. Returns true when that is the writer, and the form answers are back. */

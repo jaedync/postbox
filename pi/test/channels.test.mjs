@@ -84,14 +84,17 @@ test("a long session name fits the hub, and a slow start does not come after the
   assert.equal([...seen[0].note].length, 140);
 });
 
-test("a hub without channels gets one request and then none", async () => {
-  const client = fakeClient(() => { throw failure(404); });
-  const work = createWorkReporter(client, { channelOf: async () => null, onError: assert.fail });
-  for (const step of [work.start, work.settle, work.start]) {
-    step({});
-    await settled();
+test("a hub that takes no reports from this session gets one request and then none", async () => {
+  // 404 and 405: a hub without channels. 401 and 403: a session without the token of an agent.
+  for (const status of [404, 405, 401, 403]) {
+    const client = fakeClient(() => { throw failure(status); });
+    const work = createWorkReporter(client, { channelOf: async () => null, onError: assert.fail });
+    for (const step of [work.start, work.settle, work.start]) {
+      step({});
+      await settled();
+    }
+    assert.equal(client.calls.length, 1, String(status));
   }
-  assert.equal(client.calls.length, 1);
 });
 
 test("a report that fails goes to the error handler, and the next one goes out", async () => {

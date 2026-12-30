@@ -2,7 +2,7 @@
 
 import { normalizeActivityPayload } from './agents-view.js';
 import { normalizeArtifact } from './api.js';
-import { GENERAL, newestFileOf, withQuestion } from './channel-model.js';
+import { GENERAL, MAX_FILES, newestFileOf, withQuestion } from './channel-model.js';
 
 const SETTLE_MS = 120;
 const RETRY_MS = 4000;
@@ -14,6 +14,7 @@ const TALK_KINDS = new Set(['send', 'ask', 'reply', 'peer_send', 'peer_ask', 'pe
 export function partsOf(type, threadId = null) {
   switch (type) {
     case 'channel_updated': return ['directory', 'threads'];
+    case 'work_updated': return ['directory'];
     case 'peer_updated': return ['peers', 'directory'];
     case 'peer_message': case 'peer_send': case 'peer_ask': case 'peer_reply': case 'ask_replied': case 'ask_failed': return ['talk'];
     case 'peer_activity': return threadId ? ['peers', 'talk', 'threads'] : ['peers', 'talk']; // With a thread, an agent put a file in it.
@@ -38,27 +39,67 @@ export function transitionLink(link, event) {
   }
 }
 
+/** No answer came, or a server on the way was in trouble. The hub can still have the text. */
+export const noAnswer = (error) => error?.status === undefined || error.status >= 500;
+
+/** True when I wrote this text in the thread, in a message that is not in `known`. */
+const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messages.some((message) =>
+  message.via === 'human' && (!me || message.author_handle === me) && !known.includes(message.id) && message.body.trim() === text.trim());
+
+/**
+ * Sends a text to a thread one time. When the answer gets lost, the messages of the thread say whether the text came,
+ * at once or before the next try. `draft.open` is the text that has no answer yet, also after a new load of the page.
+ */
+export async function sendText(api, draft, { id, text, known = [], deliver }) {
+  const before = draft.open?.id === id && draft.open.text === text ? draft.open : null;
+  const came = async () => holds(await api.getThreadTimeline(id), text, draft.open.known);
+  if (before && await came()) { draft.open = null; return; }
+  draft.open = before ?? { id, text, known };
+  try {
+    await deliver(id);
+  } catch (error) {
+    if (!noAnswer(error)) draft.open = null;
+    if (draft.open === null || !await came().catch(() => false)) throw error; // Without this answer too, the next try asks again.
+  }
+  draft.open = null;
+}
+
+const isGone = (error) => error?.status === 404 || error?.status === 409; // It is gone, or it is in the trash.
+
+/** The thread of an earlier try. `Sent`: it has my text. `Empty`: it waits for a text. `None`: it is gone or in use. */
+async function earlierTry(api, thread, text) {
+  if (!thread) return 'None';
+  const timeline = await api.getThreadTimeline(thread.id).catch((error) => { if (isGone(error)) return null; throw error; });
+  if (!timeline) return 'None';
+  if (holds(timeline, text)) return 'Sent';
+  return timeline.messages?.length ? 'None' : 'Empty';
+}
+
 /**
  * A post in a channel is three writes: the thread, its place and its text. The draft keeps the thread, so a second
  * try goes on with it. Other words need another title, so then the empty thread goes to the trash.
  */
-export async function sendPost(api, draft, { title, channel, deliver }) {
-  if (draft.thread && draft.thread.title !== title) {
-    await api.trashThread(draft.thread.id).catch((error) => { if (error?.status !== 404 && error?.status !== 409) throw error; }); // It is gone, or it is in the trash.
-    draft.thread = null;
-  }
+export async function sendPost(api, draft, { title, text, channel, deliver }) {
+  const { thread } = draft;
+  const earlier = await earlierTry(api, thread, text);
+  if (earlier === 'Empty' && thread.title !== title) await api.trashThread(thread.id).catch((error) => { if (!isGone(error)) throw error; });
+  if (earlier !== 'Empty' || thread.title !== title) Object.assign(draft, { thread: null, open: null });
+  if (earlier === 'Sent') return thread.id;
   draft.thread ??= { id: (await api.createThread({ title })).id, title, placed: channel === GENERAL };
+  const { id } = draft.thread;
   try {
     if (!draft.thread.placed) {
-      await api.placeThread(draft.thread.id, channel);
+      await api.placeThread(id, channel);
       draft.thread.placed = true;
     }
-    await deliver(draft.thread.id);
+    await sendText(api, draft, { id, text, deliver });
   } catch (error) {
-    if (error?.status === 404) draft.thread = null; // The thread or its channel is gone.
+    if (error?.status !== 404) throw error;
+    const { placed } = draft.thread;
+    Object.assign(draft, { thread: null, open: null }); // The thread or its channel is gone.
+    if (!placed) await api.trashThread(id).catch((failure) => console.warn('The empty thread is still there:', failure?.status ?? failure?.name));
     throw error;
   }
-  const { id } = draft.thread;
   draft.thread = null;
   return id;
 }
@@ -166,7 +207,7 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
     return { messages, notices: Array.isArray(notices) ? notices : notices?.notifications ?? [] };
   }
 
-  const filesOf = (thread) => cached(lists, thread.id, newestFileOf(thread), async () => (await api.listArtifacts({ thread_id: thread.id })).artifacts ?? []);
+  const filesOf = (thread) => cached(lists, thread.id, newestFileOf(thread), async () => (await api.listArtifacts({ thread_id: thread.id, limit: MAX_FILES })).artifacts ?? []);
   /** Only a question below a newer file needs the other files of its thread. */
   const asked = (thread) => (withQuestion(thread) === thread ? thread : withQuestion(thread, filesOf(thread).value));
 

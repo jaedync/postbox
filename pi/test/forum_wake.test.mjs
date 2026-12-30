@@ -334,11 +334,53 @@ test("a session that starts after the deliveries still hears of the post through
   assert.equal(a.queue.length, 1);
 });
 
+// The hub lists a session that crashed as listening for some minutes. A post of that time also names it, and its new
+// inbox starts after the post.
+test("after a crash, a watch of the thread brings a post that went to this agent before its inbox started", async t => {
+  const tick = clock(t);
+  // Each place of this agent in the list, each start of its inbox, and each watch first: always one copy.
+  for (const via of ["human", "agent"]) for (const count of [2, 3]) for (let mine = 0; mine < count; mine += 1) for (let head = 0; head <= count + 1; head += 1) for (const inboxFirst of [true, false]) {
+    const order = Array.from({ length: count }, (_, at) => (at === mine ? peer : `other${at}@desk`));
+    const events = via === "agent" ? agentPost(1, "post", order) : order.map((to, at) => several(1 + at, to, { notified: order, body: "<post>", rerouted: at > 0 || undefined }));
+    const a = await open(t, [], peer, head);
+    a.ext.subscribeReply({ target: topic, since: 0 });
+    const [inbox, thread] = ["peer", "thread"].map((kind) => [...a.subscriptions.values()].find((sub) => sub.target.kind === kind).id);
+    const parts = [() => events.slice(head).forEach((ev) => a.receive(ev, false, inbox)), () => events.forEach((ev) => a.receive(ev, false, thread))];
+    for (const part of inboxFirst ? parts : parts.reverse()) part();
+    tick(5_000);
+    await drain();
+    const text = a.queue.map((message) => message.content).join("\n");
+    assert.equal(text.split("<post>").length - 1, 1, JSON.stringify({ via, order, head, inboxFirst }));
+    await a.stop();
+  }
+});
+
+test("a post that this agent had before a restart does not come again through a watch of the thread", async t => {
+  const tick = clock(t);
+  const store = [];
+  const before = await open(t, store);
+  const own = several(2, peer);
+  before.receive(own);
+  tick(5_000);
+  await drain();
+  before.request(...before.queue);
+  before.end();
+  await drain();
+  assert.equal(before.queue.length, 1);
+  await before.stop();
+  const after = await open(t, store, peer, 10);
+  after.ext.subscribeReply({ target: topic, since: 0 });
+  after.receive(several(1, "other@desk"));
+  await drain();
+  assert.equal(after.queue.length, 0);
+});
+
 test("an agent reads who else has the post, and only the names", () => {
   const text = formatReplySummary(several(2, peer, { body: "Who has time?" }));
   assert.match(text, /Who has time\?/);
   assert.match(text, /2 agents have this post: other, worker\./);
   assert.match(text, /postbox_claim/);
+  assert.match(text, /If nobody can claim it, other does the work\./, "one agent does it, also in a finished thread");
   assert.doesNotMatch(formatReplySummary(reply(3)), /agents have this post/);
   assert.match(formatReplySummary(several(2, peer, { via: "agent" })), /2 agents have this post: other, worker\./);
   assert.doesNotMatch(formatReplySummary(several(2, peer, { notified: "all" })), /postbox_claim/);

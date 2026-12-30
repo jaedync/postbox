@@ -3,25 +3,30 @@
 
 import { createApiClient } from './api.js';
 import { createAttention } from './attention.js';
-import { createChannelData, sendPost } from './channel-data.js';
-import { createComposer } from './channel-composer.js';
-import { GENERAL, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
+import { createChannelData, noAnswer, sendPost, sendText } from './channel-data.js';
+import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
+import { GENERAL, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
 import { hashOf, parentOf, viewOf } from './channel-route.js';
 import { createSwitcher } from './channel-switcher.js';
 import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows, youRows } from './channel-views.js';
-import { dropDrafts } from './decisions.js';
+import { dropDrafts, hasDrafts, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
 import { closeOverlay, openMenu, openPanel } from './overlay.js';
 import { DEFAULT_FAMILY, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
 import { isStageArtifact } from './stage.js';
+import { viewerChanged } from './state.js';
 import { createScrollRest } from './tap-guard.js';
+import { createUiVersionController } from './ui-version.js';
 import { el, icon } from './viewers.js';
 
 const PAGE = 40;
 const NEAR_END = 60;
 const SEEN_AFTER_MS = 900;
 const CLOCK_MS = 30_000;
+const MAX_FRESH = 200;
+/** A new release loads the page again only when the reader did nothing for this time. */
+const REST_MS = 60_000;
 const PHONE = matchMedia('(max-width: 767.98px)');
 
 const $ = (id) => document.getElementById(id);
@@ -74,17 +79,20 @@ export function startChannels(api) {
     }
   }
 
-  async function deliver(threadId, text, to) {
+  async function post(threadId, text, to) {
     const woken = to.tag === 'Agents' ? to.agents : [];
     try {
       await api.postMessage(threadId, text, 'comment', woken.map((agent) => agent.address));
     } catch (error) {
       if (error?.status !== 409 || !woken.length) throw error;
       const who = woken.length === 1 ? woken[0].handle : 'All of these agents';
-      throw Object.assign(new Error(`${who} stopped listening. Choose another agent, or wake nobody.`), { shown: true });
+      throw Object.assign(new Error(`${who} stopped listening. Choose another agent, or wake nobody.`), { shown: true, status: 409 });
     }
+  }
+
+  function posted(threadId) {
     stampSeen(threadId);
-    store.refresh(['threads']);
+    store.refresh(['directory', 'threads']);
   }
 
   ctx.act = {
@@ -167,6 +175,7 @@ export function startChannels(api) {
     const now = ctx.now();
     const agents = agentRows({ peers: data.peers, directory: data.directory, threads: data.threads, now });
     Object.assign(ctx, { data, viewer: data.me, threads: data.threads, agents, agentsByName: new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent])), homes: homesOf(data) });
+    ctx.known = knownAgents(data.peers, ctx.homes);
     ctx.channels = channelRows({ directory: data.directory, threads: data.threads, viewer: data.me, now, agents });
   }
 
@@ -174,6 +183,7 @@ export function startChannels(api) {
 
   function drawNow() {
     if (store.get().link === 'SignedOut') { location.assign('/'); return; }
+    if (store.get().me) takeDrafts();
     derive();
     if (view.place.tag === 'You' && !location.hash) history.replaceState(null, '', hashOf(view));
     ui.full &&= view.pane.tag === 'Thread' && view.pane.tab === 'file';
@@ -279,7 +289,7 @@ export function startChannels(api) {
       const seen = seenAtOf(name, ctx.data.directory);
       const fresh = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name && thread.created_at > seen && isAgent(authorOf(thread))).sort((a, b) => a.created_at - b.created_at);
       ui.marks.set(name, fresh[0]?.id ?? null);
-      ui.limits.set(name, Math.max(ui.limits.get(name) ?? PAGE, fresh.length + 5));
+      ui.limits.set(name, Math.max(ui.limits.get(name) ?? PAGE, Math.min(fresh.length + 5, MAX_FRESH)));
     }
     dom['flow-list'].replaceChildren();
     dom['flow-list'].dataset.place = view.place.tag;
@@ -310,11 +320,11 @@ export function startChannels(api) {
     shown.loaded = whole;
     drawNews(place.name);
     drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
-      context: () => ({ agents: ctx.agents, home: place.name, near: (agent) => agent.channel === place.name }),
+      context: () => ({ agents: ctx.agents, known: ctx.known, home: place.name, near: (agent) => agent.channel === place.name }),
       send: async (text, to, draft) => {
-        await sendPost(api, draft, { title: titleFrom(text), channel: place.name, deliver: (id) => deliver(id, text, to) });
+        const id = await sendPost(api, draft, { title: titleFrom(text), text, channel: place.name, deliver: (thread) => post(thread, text, to) });
         if (shown.key === 'Channel:' + place.name) shown.pinned = true; // The reader can be in another channel by now.
-        store.refresh(['directory', 'threads']);
+        posted(id);
       },
     });
   }
@@ -407,7 +417,7 @@ export function startChannels(api) {
   function drawDock(slot, host, id, placeholder, wiring) {
     host.hidden = false;
     if (docks[slot]?.id !== id) {
-      docks[slot] = boxes.get(id) ?? createComposer({ id, placeholder, drafts: ui.drafts, ...wiring, onError: (error) => notice(error?.shown ? error.message : 'The post was not sent. The text is still in the box. Try again.', true) });
+      docks[slot] = boxes.get(id) ?? createComposer({ id, placeholder, drafts: ui.drafts, ...wiring, onError: (error) => notice(error?.shown ? error.message : `${noAnswer(error) ? 'The hub did not answer.' : 'The post was not sent.'} The text is still in the box. Try again.`, true) });
       boxes.set(id, docks[slot]);
       host.replaceChildren(docks[slot].node);
       docks[slot].grow();
@@ -529,8 +539,10 @@ export function startChannels(api) {
       if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
       else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, thread: store.thread(thread.id), near: (agent) => (store.thread(thread.id)?.contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to) => {
-        await deliver(thread.id, text, to);
+      const here = () => store.thread(thread.id) ?? thread;
+      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, known: ctx.known, thread: here(), notified: store.messages(here()).notices.map((entry) => entry.notify_peer), near: (agent) => (here().contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to, draft) => {
+        await sendText(api, draft, { id: thread.id, text, known: (store.messages(here()).value ?? []).map((message) => message.id), deliver: (id) => post(id, text, to) });
+        posted(thread.id);
         // From the end, the pane follows to the new reply. The reader can be in another thread by now.
         if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
       } });
@@ -592,7 +604,26 @@ export function startChannels(api) {
     if (next) open({ place: { tag: 'Channel', name: next } });
   });
 
-  setInterval(draw, CLOCK_MS);
+  // ---------------------------------------------------------------- texts that wait, and a new release
+
+  let mine = false; // The texts of the page before belong to the reader of this one.
+  /** The tab can refuse its storage. The texts then live only as long as the page. */
+  const inTab = (run) => { try { run(sessionStorage); } catch (error) { console.warn('The unsent texts did not move:', error?.name); } };
+  function takeDrafts() {
+    if (mine) return;
+    mine = true;
+    const isWriter = (writer) => !viewerChanged(writer, store.get().me);
+    inTab((storage) => { unstashDrafts(storage); unstashBoxes(ui.drafts, isWriter, storage); });
+    returnDrafts(isWriter);
+  }
+  addEventListener('pagehide', () => inTab((storage) => { if (mine) { stashDrafts(store.get().me, storage); stashBoxes(ui.drafts, store.get().me, storage); } }));
+  addEventListener('pageshow', (event) => { if (event.persisted && mine) { mine = false; draw(); } });
+
+  let touched = Date.now();
+  for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove']) addEventListener(type, () => { touched = Date.now(); }, { passive: true, capture: true });
+  const version = createUiVersionController({ isBusy: () => !document.hidden && Date.now() - touched < REST_MS, hasDraft: () => hasDrafts() || [...ui.drafts.values()].some((draft) => draft.text.trim()) });
+
+  setInterval(() => { version.flushPendingIfIdle(); draw(); }, CLOCK_MS);
   PHONE.addEventListener('change', draw);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { store.resume(); draw(); } });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
@@ -604,9 +635,11 @@ export function startChannels(api) {
     if (error?.sessionEnded || error?.status === 401) { location.assign('/'); return; }
     dom['flow-list'].replaceChildren(el('div', 'empty', el('h2', null, 'The hub did not answer'), button('btn btn-secondary', 'Try again', () => location.reload())));
   });
-  return { ctx, open, ready, draw };
+  return { ctx, open, ready, draw, version };
 }
 
 applyTheme();
-if (!globalThis.postboxChannelsManual) globalThis.postboxChannels = startChannels(createApiClient());
+if (!globalThis.postboxChannelsManual) {
+  globalThis.postboxChannels = startChannels(createApiClient({ onServerUiVersion: (found) => globalThis.postboxChannels?.version.observeServerVersion(found) }));
+}
 export { applyTheme, channelRow };

@@ -91,7 +91,7 @@ import { initPush, mountPushSettings } from "./push.js";
 import { createListRetry, createReadOrder } from "./read-order.js";
 import { createTopicChanges } from "./topic-changes.js";
 import { createAttention } from "./attention.js";
-import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, supersededLoad, workStatus } from "./decisions.js";
+import { bindReply, canReplyToThread, deliveryFor, dropDrafts, hasDrafts, holdDrafts, isStoredEditor, returnDrafts, stashDrafts, supersededLoad, unstashDrafts, workStatus } from "./decisions.js";
 import { createKeyGuard, createScrollRest, guardScrollTaps } from "./tap-guard.js";
 import {
   BUILTIN_THEMES,
@@ -483,12 +483,21 @@ function saveNavigationState({ force = false, leaving = false } = {}) {
 window.postboxRouter = true;
 window.addEventListener('postbox-notice', () => saveNavigationState());
 // The page that replaces this one compares this time with the start of its own load.
+/** The channels are a page of their own. The texts that the reader did not send go there and come back. */
+function inTab(run) {
+  if (demoMode) return;
+  try { run(window.sessionStorage); } catch (err) { console.warn('The unsent texts did not move:', err?.name); }
+}
+inTab(unstashDrafts);
 window.addEventListener('pagehide', () => {
   hiddenAt = Date.now();
   saveNavigationState({ leaving: true });
+  inTab(storage => stashDrafts(state.viewer, storage));
 });
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
+  inTab(unstashDrafts);
+  if (returnDrafts(writer => !viewerChanged(writer, state.viewer))) clearEditors();
   hiddenAt = 0;
   saveNavigationState();
   if (!window.postboxReloadPending) return;
@@ -2795,6 +2804,7 @@ function reconnectEvents() {
       }
     },
     onEvent: (_payload, eventName) => {
+      if (eventName === 'channel_updated' || eventName === 'work_updated') return; // Mail does not show channels.
       if (_payload?.thread_id && (eventName === 'thread_updated' || eventName === 'thread_reply' && _payload.notify_peer)) {
         void forumReceipts?.refresh(_payload.thread_id);
       }

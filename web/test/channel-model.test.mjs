@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   asksMe, withQuestion,
   homesOf, talkOf,
-  ATTENTION, GENERAL, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
+  ATTENTION, GENERAL, MAX_FILES, knownAgents, seenAtOf, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
   isPosted, onlyNames, openingOf, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
@@ -50,6 +50,11 @@ test('a question waits until the reader answers it, also outside the Inbox and b
   assert.deepEqual([post.artifact_id, asksMe(post)], ['ask', true]);
   assert.deepEqual(rows.map((row) => [row.thread.artifact_id, asksMe(row.thread)]), [['report', false]]);
   assert.equal(asksMe(withQuestion(below, [report])), false, 'the form is gone from the hub');
+  assert.equal(asksMe(withQuestion(below, Array(MAX_FILES).fill(report))), true, 'the form can be older than all files that the hub gives');
+  const words = form('w', { artifact_id: null, artifact_kind: null, message_count: 1 });
+  assert.equal(asksMe(words), true, 'a question in words');
+  assert.equal(asksMe({ ...words, contributors: [owner, bot('builder')] }), false, 'my reply is the answer');
+  assert.equal(asksMe({ ...asked, contributors: [owner, bot('builder')] }), true, 'a reply does not answer a form');
   const answered = { ...below, delivery: { ...waits, stage: 'sent' } };
   assert.equal(withQuestion(answered), answered);
   assert.equal(withQuestion(asked), asked);
@@ -59,6 +64,7 @@ test('a channel is bold for news, has a number for requests, and a mute keeps th
   const threads = [form('f'), thread('n', { created_at: NOW - 10 }), thread('q', { unread_for_human: true, message_count: 9 })];
   const views = [{ channel: 'postbox', seen_at: NOW - 50, muted: false }];
   const place = directory({ f: 'postbox', n: 'postbox', q: 'infra' }, { views });
+  for (const channel of place.channels) channel.created_at = channel.name === 'postbox' ? NOW - 500 : NOW;
   const [infra, postbox] = channelRows({ directory: place, threads, viewer: owner, now: NOW });
   assert.deepEqual([infra.name, infra.needs, infra.news], ['infra', 0, false]);
   assert.deepEqual([postbox.name, postbox.needs, postbox.news], ['postbox', 1, true]);
@@ -71,6 +77,15 @@ test('a thread without a channel is in general, and general stays away while it 
   const names = (threads, placements) => channelRows({ directory: directory(placements), threads, viewer: owner, now: NOW }).map((row) => row.name);
   assert.deepEqual(names([thread('t')], {}), [GENERAL, 'infra', 'postbox']);
   assert.deepEqual(names([thread('t')], { t: 'infra' }), ['infra', 'postbox']);
+});
+
+test('a channel is new since its first day, also with an older mark, and general since the first channel', () => {
+  const place = directory({}, { channels: [{ name: 'infra', created_at: 500 }, { name: 'postbox', created_at: 300 }] });
+  const seen = (name, views = []) => seenAtOf(name, { ...place, views });
+  assert.deepEqual([seen('infra'), seen('postbox'), seen(GENERAL)], [500, 300, 300]);
+  assert.equal(seen('infra', [{ channel: 'infra', seen_at: 0, muted: true }]), 500, 'a mute alone makes nothing new');
+  assert.equal(seen('infra', [{ channel: 'infra', seen_at: 900 }]), 900);
+  assert.equal(seenAtOf(GENERAL, directory({}, { channels: [] })), 0);
 });
 
 test('names in a text count once, and an address or a mail is not a name', () => {
@@ -259,6 +274,20 @@ test('a post goes to the agents that it names, to the agents of its thread, or t
   assert.deepEqual(reply({ contributors: [bot('late')] }), ['Away', 'late'], 'a reply does not wake a channel that has no part in the thread');
   assert.deepEqual(reply({ contributors: [owner] }), ['Nobody', undefined]);
   assert.equal(recipientsFor({ agents, text: '@builder' }).agents[0].address, 'builder@m');
+  const known = knownAgents([{ handle: 'Mira' }, { handle: null }], new Map([['old-one', 'infra']]));
+  assert.deepEqual(to({ known, text: '@mira delete the old backups' }), ['Away', 'Mira'], 'a post for an agent that is offline goes to no other agent');
+  assert.deepEqual(to({ known, text: '@old-one are you there?' }), ['Away', 'old-one'], 'the hub forgot its address, and its posts are here');
+  assert.deepEqual(to({ known, text: '@mira and @reviewer' }), ['Agents', 'reviewer']);
+  assert.deepEqual(to({ known, text: 'Hi @nobody-here' }), ['Agents', 'builder,reviewer'], 'this name is no agent');
+  const correct = (more, notified = ['builder@m', 'far@m', 'late@m', 'gone@m']) => to({ home: null, notified, thread: thread('t', more) });
+  assert.deepEqual(correct({ contributors: [owner] }), ['Agents', 'builder,far'], 'before the first answer, my next words go to the agents that got the post');
+  assert.deepEqual(correct({ contributors: [owner, bot('reviewer')] }), ['Agents', 'reviewer'], 'then the thread belongs to the ones that wrote');
+});
+
+test('a long first line is cut between words and never inside an emoji', () => {
+  assert.equal(titleFrom('x'.repeat(80)), 'x'.repeat(80));
+  assert.equal(titleFrom('word '.repeat(30)), 'word '.repeat(15).trim() + '…');
+  assert.equal(titleFrom('x'.repeat(78) + '🚀🚀🚀'), 'x'.repeat(78) + '🚀…');
 });
 
 test('the receipt of a post to several agents counts them', () => {

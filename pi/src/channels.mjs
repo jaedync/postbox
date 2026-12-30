@@ -65,10 +65,13 @@ export async function placeThread(client, threadId, channel) {
   }
 }
 
+/** A hub without channels has no such address. A session without the token of an agent may not report. */
+const NO_REPORTS = new Set([401, 403, 404, 405]);
+
 /**
  * Reports the start and the end of each run, so the owner sees who works.
  *   Idle --agent_start--> Working --agent_settled--> Idle
- *   any --the hub has no such address--> Off
+ *   any --the hub takes no reports from this session--> Off
  */
 export function createWorkReporter(client, { now = Date.now, channelOf = projectChannel, onError }) {
   let state = "Idle";
@@ -91,7 +94,7 @@ export function createWorkReporter(client, { now = Date.now, channelOf = project
     try {
       await client.httpJson("PUT", "/api/me/work", body);
     } catch (err) {
-      if (err?.status === 404 || err?.status === 405) state = "Off";
+      if (NO_REPORTS.has(err?.status)) state = "Off";
       else if (err?.status) onError(err); // Without an answer the hub is away, and the connection line says that already.
     }
   }

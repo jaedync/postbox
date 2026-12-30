@@ -35,12 +35,28 @@ export function recipientText(to) {
   }
 }
 
+const BOXES_KEY = 'postbox.channel_boxes.v1';
+
+/** The page goes away. This tab keeps what the reader wrote in each box, and what a send without an answer needs. */
+export function stashBoxes(drafts, owner, storage) {
+  const boxes = [...drafts].filter(([, draft]) => draft.text.trim() || draft.thread);
+  if (boxes.length && owner) storage.setItem(BOXES_KEY, JSON.stringify({ owner, boxes }));
+  else storage.removeItem(BOXES_KEY);
+}
+
+/** Only the writer gets the texts back, and a box of this page keeps its newer text. */
+export function unstashBoxes(drafts, isWriter, storage) {
+  const { owner, boxes } = JSON.parse(storage.getItem(BOXES_KEY) ?? '{}');
+  storage.removeItem(BOXES_KEY);
+  if (boxes && isWriter(owner)) for (const [id, draft] of boxes) if (!drafts.has(id)) drafts.set(id, draft);
+}
+
 /**
- * `context()` gives { agents, thread, home, near }. `drafts` keeps the text, the choice and an unfinished post for
+ * `context()` gives { agents, known, thread, notified, home, near }. `drafts` keeps the text, the choice and an unfinished post for
  * each conversation, so a switch of channel loses nothing.
  */
 export function createComposer({ id, placeholder, drafts, context, send, onError }) {
-  const draft = drafts.get(id) ?? { text: '', chosen: null, thread: null };
+  const draft = drafts.get(id) ?? { text: '', chosen: null, thread: null, open: null };
   drafts.set(id, draft);
   let state = 'Editing';
   let to = { tag: 'Nobody', why: 'none' }; // The agents that the box shows. The post goes to them, also when newer data names others.

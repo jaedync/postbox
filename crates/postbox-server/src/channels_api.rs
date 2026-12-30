@@ -80,9 +80,26 @@ impl WorkBoard {
         self.0.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))
     }
 
-    fn list(&self, now: u64) -> Result<Vec<Work>, ApiError> {
+    /// The board without the reports that are too old.
+    fn current(&self, now: u64) -> Result<MutexGuard<'_, HashMap<String, Work>>, ApiError> {
         let mut board = self.lock()?;
         board.retain(|_, work| now.saturating_sub(work.at) < REPORT_TTL_SECS);
+        Ok(board)
+    }
+
+    /// Take the report of one agent. Old reports make room first, also when nobody opens the page.
+    fn take(&self, id: String, report: WorkReport, handle: String, now: u64) -> Result<Work, ApiError> {
+        let mut board = self.current(now)?;
+        let work = next_work(board.get(&id), report, handle, now)?;
+        if !board.contains_key(&id) && board.len() >= MAX_REPORTS {
+            return Err((StatusCode::TOO_MANY_REQUESTS, format!("at most {MAX_REPORTS} agents report work")));
+        }
+        board.insert(id, work.clone());
+        Ok(work)
+    }
+
+    fn list(&self, now: u64) -> Result<Vec<Work>, ApiError> {
+        let board = self.current(now)?;
         let mut all: Vec<_> = board.values().cloned().collect();
         all.sort_by(|a, b| a.handle.cmp(&b.handle));
         Ok(all)
@@ -288,16 +305,8 @@ async fn report_work(
     let handle = state.store.lock().map_err(poisoned)?.lookup_handle(&id).map_err(map_store_err)?;
     let handle = handle.ok_or_else(|| (StatusCode::CONFLICT, "register this peer first".to_string()))?;
     let at = now_secs();
-    let work = {
-        let mut reports = board.lock()?;
-        let work = next_work(reports.get(&id), body, handle, at)?;
-        if !reports.contains_key(&id) && reports.len() >= MAX_REPORTS {
-            return Err((StatusCode::TOO_MANY_REQUESTS, format!("at most {MAX_REPORTS} agents report work")));
-        }
-        reports.insert(id, work.clone());
-        work
-    };
-    announce(&state, "channel_updated", None, at);
+    let work = board.take(id, body, handle, at)?;
+    announce(&state, "work_updated", None, at);
     Ok(Json(work))
 }
 
@@ -342,6 +351,19 @@ mod tests {
         }
         let long = WorkReport { note: Some("x".repeat(141)), ..report(WorkState::Working) };
         assert!(next_work(None, long, "a".into(), 1).is_err());
+    }
+
+    #[test]
+    fn the_reports_of_yesterday_make_room_when_nobody_opens_the_page() {
+        let board = WorkBoard::default();
+        let put = |id: usize, now| board.take(format!("a{id}"), report(WorkState::Idle), "a".into(), now);
+        for id in 0..MAX_REPORTS {
+            put(id, 100).unwrap();
+        }
+        assert_eq!(put(MAX_REPORTS, 101).unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        put(0, 101).expect("an agent that is on the board can always report");
+        put(MAX_REPORTS, 100 + REPORT_TTL_SECS).unwrap();
+        assert_eq!(board.list(100 + REPORT_TTL_SECS).unwrap().len(), 2);
     }
 
     #[test]

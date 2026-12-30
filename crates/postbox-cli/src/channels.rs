@@ -9,7 +9,7 @@ use std::path::Path;
 use clap::Subcommand;
 use postbox_core::Config;
 use postbox_server::now_secs;
-use postbox_store::channels::Mover;
+use postbox_store::channels::{ChannelState, Mover, clean_channel_name};
 use postbox_store::{Store, StoreError};
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +57,20 @@ struct Imported {
     threads_missing: usize,
 }
 
+/// Check each name before the first write. A thread keeps its first channel, so a wrong name would stay.
+fn check(store: &Store, plan: &Plan) -> Result<(), Box<dyn std::error::Error>> {
+    let mut channels: BTreeMap<String, ChannelState> = store.list_channels()?.into_iter().map(|channel| (channel.name, channel.state)).collect();
+    for channel in &plan.channels {
+        channels.entry(clean_channel_name(&channel.name)?).or_insert(ChannelState::Open);
+    }
+    for (thread, channel) in &plan.threads {
+        if channels.get(&clean_channel_name(channel)?) != Some(&ChannelState::Open) {
+            return Err(format!("the plan puts thread {thread} in #{channel}, and there is no open channel with this name. Nothing was changed.").into());
+        }
+    }
+    Ok(())
+}
+
 fn import(store: &mut Store, plan: &Plan, now: u64) -> Result<Imported, StoreError> {
     let mut done = Imported::default();
     for channel in &plan.channels {
@@ -97,6 +111,7 @@ pub fn run_channels_cmd(action: &ChannelsCmd, data_dir: &Path) -> Result<(), Box
     }
     enforce_private_sqlite_permissions(&db_path)?;
     let mut store = Store::open(&db_path, Config::default())?;
+    check(&store, &plan)?;
     let done = import(&mut store, &plan, now_secs())?;
     println!("{}", serde_json::to_string_pretty(&done)?);
     Ok(())
