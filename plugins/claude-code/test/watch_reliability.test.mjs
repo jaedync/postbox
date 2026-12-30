@@ -157,10 +157,10 @@ test("a 403 retry uses the reset cursor and the original deadline", async t => {
       return sendJson(res, 408, { timeout: true, cursor_reset: true, last_seq: 10 });
     }
     if (seen.length === 2) {
-      now += 4999;
+      now += 4_000;
       return sendJson(res, 403, {});
     }
-    now += 80;
+    now += 1_080;
     return sendJson(res, 200, { matched: true, event: { seq: 11, kind: "thread_reply" } });
   });
   const port = await listen(server);
@@ -168,7 +168,7 @@ test("a 403 retry uses the reset cursor and the original deadline", async t => {
     ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
   t.after(async () => { await handler.shutdown(); await stop(server); });
   const result = toolData(await callTool(handler, "postbox_watch", { thread_id: "t", since: 99, timeout_ms: 30_000 }));
-  assert.deepEqual(seen, [["99", "25000"], ["10", "5000"], ["10", "1"]]);
+  assert.deepEqual(seen, [["99", "25000"], ["10", "5000"], ["10", "1000"]]);
   assert.equal(result.timeout, true);
   assert.equal(result.last_seq, 10);
 });
