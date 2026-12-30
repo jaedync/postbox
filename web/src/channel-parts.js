@@ -425,7 +425,7 @@ export function postSig(ctx, thread, options) {
   const file = thread.artifact_id ? ctx.store.file(thread) : null;
   const live = liveOf(ctx, thread, detail.value);
   const late = file?.value?.submittedAt && thread.delivery?.stage === 'sent' ? answerReceipt(ctx, thread, file.value)?.tag : null;
-  return JSON.stringify([late, thread.title, thread.updated_at, thread.message_count, thread.record?.state, thread.delivery?.stage, thread.unread_for_human, thread.artifact_rev,
+  return JSON.stringify([late, thread.title, thread.updated_at, thread.message_count, thread.record?.state, thread.question?.id, thread.delivery?.stage, thread.unread_for_human, thread.artifact_rev,
     detail.sig ?? null, file?.sig ?? null, file?.value?.editing ?? null, file?.value?.conflict ?? null, ctx.ui.expanded.has(thread.id), live, live && Math.floor((ctx.now() - live.signAt) / 60),
     replyCount(thread) ? ago(ctx.now() - thread.updated_at) : null, options, ctx.data.directory.placements[thread.id], new Date(ctx.now() * 1000).toDateString()]);
 }

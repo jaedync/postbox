@@ -1,6 +1,7 @@
 // For you: each question for the reader as a whole card, answered here. Then the replies to the reader, and the
 // reminders. When no question waits, the painting of the day has the place.
 import { loadStoredToken } from './api.js';
+import { askKey } from './ask-state.js';
 import { periodOf, seedOf } from './calm-pick.js';
 import { createCalmController } from './calm.js';
 import { ATTENTION, asksInForm, asksMe, authorOf, channelOf, isAgent, postTime, replyCount, takesPart, wordsOf } from './channel-model.js';
@@ -49,7 +50,7 @@ function askCard(ctx, thread) {
     else if (!messages) main.append(el('div', 'post-body is-loading'));
     if (thread.artifact_id && thread.artifact_kind !== 'form') main.append(fileCard(ctx, thread));
     const box = el('section', 'form-card is-box');
-    box.dataset.form = 'words:' + thread.id;
+    box.dataset.form = askKey(thread); // The next question of this thread has another box.
     ctx.answerBox(box, thread);
     main.append(box);
   }

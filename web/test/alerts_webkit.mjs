@@ -96,6 +96,7 @@ test('an alert after the end of the session opens its thread after the sign-in',
   const again = page.waitForRequest((sent) => sent.isNavigationRequest());
   await tapAlert(page, request(first));
   await again;
+  await page.getByText('You are signed out').waitFor(); // The hub of this test knows the cookie, so it sends the app again.
   assert.match(page.url(), new RegExp('#/thread/' + first), 'the address keeps the thread');
   ended = false;
   await page.reload();
@@ -197,7 +198,8 @@ test('the same word answers the next question too, when the first answer had no 
   lose(false);
   await askInWords(mira, first, 'May I delete ALL the backups?');
   await cards(page).getByText('May I delete ALL the backups?').waitFor();
-  assert.equal(await cards(page).locator('textarea').inputValue(), '');
+  // The text of the agent can come before its question. The card of the last question shows it until then.
+  await assertSoon(async () => (await cards(page).locator('textarea').inputValue()) === '', 'the next question has an empty box');
   await page.waitForTimeout(1100); // Not a double tap.
   await cards(page).locator('textarea').fill('Yes');
   await cards(page).locator('.composer-send').tap();
