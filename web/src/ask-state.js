@@ -14,7 +14,7 @@ const FINGER_PX = 40;
 export const OPEN = Object.freeze({ tag: 'Open' });
 
 /** Which question a thread asks now. A new version of the form is another question. News below words is not. */
-export const askKey = (thread) => (asksInForm(thread) ? `f:${thread.artifact_id}:${thread.artifact_rev}` : 'words');
+export const askKey = (thread) => (asksInForm(thread) ? `f:${thread.artifact_id}:${thread.artifact_rev}` : `w:${thread.question?.id ?? ''}`);
 
 /**
  * Open -> Sending -> Sent -> Open.

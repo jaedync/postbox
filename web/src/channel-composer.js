@@ -149,6 +149,8 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
 
   function changed() {
     draft.text = input.value;
+    // The reader took the text back, so the same words later are another post (sendText).
+    if (state !== 'Sending' && !draft.text.trim()) draft.open = null;
     grow();
     sync();
   }

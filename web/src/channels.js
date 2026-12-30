@@ -182,12 +182,27 @@ export function startChannels(api) {
     }
   }
 
+  const ASK_BOX = 'y:';
+  const askBoxOf = (thread) => `${ASK_BOX}${thread.id}:${askKey(thread)}`;
+
+  /** The box of a question goes away with it, and the next question of the thread starts with an empty one. */
+  function dropClosedBoxes() {
+    if (store.get().link === 'Loading') return;
+    const { threads } = store.get();
+    const open = new Set(threads.filter((thread) => thread.record?.approval?.pending).map(askBoxOf));
+    for (const id of [...ui.drafts.keys()].filter((key) => key.startsWith(ASK_BOX) && !open.has(key))) {
+      boxes.delete(id);
+      ui.drafts.delete(id);
+    }
+  }
+
   /** The box of a question in words. The page keeps it, so the text stays when the card comes back. */
   ctx.answerBox = (host, thread) => {
-    const box = boxOf('y:' + thread.id, 'Reply', { context: threadContext(thread.id), send: async (text, to, draft) => {
+    const id = askBoxOf(thread);
+    const box = boxOf(id, 'Reply', { context: threadContext(thread.id), send: async (text, to, draft) => {
       await answering(thread, async () => { await sendReply(thread.id, text, to, draft); return true; });
-      boxes.delete('y:' + thread.id); // The next question of this thread starts with an empty box.
-      ui.drafts.delete('y:' + thread.id);
+      boxes.delete(id);
+      ui.drafts.delete(id);
       notice(`Sent to ${to.tag === 'Agents' ? to.agents.map((agent) => agent.handle).join(', ') : 'the thread'}`, false, { label: 'Open', run: () => ctx.act.showThread(thread) });
     } });
     // The card on the page has the box already, and the reader can write in it now.
@@ -257,7 +272,8 @@ export function startChannels(api) {
     const place = () => placeOf(target).catch((error) => { signedOut = error?.sessionEnded || error?.status === 401; if (signedOut) return null; throw error; });
     const found = await attempt(async () => ({ place: await untilAnswer(place, { goesOn: () => link === target, onWait: hubIsAway }) }), 'The link did not open. Try again.');
     if (link !== target) return; // The reader went on, or a newer link came.
-    if (signedOut) { store.refresh(['threads']); return; } // Its refusal starts the sign-in, and the address keeps the link.
+    // The refusal of this list starts the sign-in, and the address keeps the link. A list that comes tries the link again.
+    if (signedOut) { target.busy = false; store.refresh(['threads']); return; }
     if (found) hubIsBack();
     link = null;
     view = found?.place ?? START;
@@ -338,8 +354,9 @@ export function startChannels(api) {
     const data = { ...store.get(), threads: threads.map((thread) => (ui.asks.has(thread.id) ? answeredView(thread, ui.asks.get(thread.id)) : thread)) };
     ui.askedAt = new Map(threads.filter(asksMe).map((thread) => {
       const [key, old] = [askKey(thread), ui.askedAt.get(thread.id)];
-      return [thread.id, old?.key === key ? old : { key, at: thread.updated_at }];
+      return [thread.id, old?.key === key ? old : { key, at: thread.question?.asked_at ?? thread.updated_at }];
     }));
+    dropClosedBoxes();
     const agents = agentRows({ peers: data.peers, directory: data.directory, threads: data.threads, now });
     Object.assign(ctx, { data, viewer: data.me, threads: data.threads, agents, agentsByName: new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent])), homes: homesOf(data) });
     ctx.known = knownAgents(data.peers, ctx.homes);
@@ -788,7 +805,7 @@ export function startChannels(api) {
     search = mine;
     const wanted = () => search === mine && view.pane.id === id;
     untilAnswer(() => findThread(id), { goesOn: wanted, onWait: hubIsAway }).then(() => { if (wanted()) hubIsBack(); }, (error) => console.warn('The thread did not load:', error?.status ?? error?.name))
-      .finally(() => { mine.tag = 'Gone'; draw(); });
+      .finally(() => { mine.tag = 'Gone'; if (search === mine && !wanted()) search = { id: null, tag: 'Loading' }; draw(); });
     return mine.tag;
   }
 

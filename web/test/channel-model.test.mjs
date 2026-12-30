@@ -4,7 +4,7 @@ import {
   asksMe, withQuestion,
   homesOf, talkOf,
   ATTENTION, GENERAL, MAX_FILES, knownAgents, seenAtOf, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  isPosted, onlyNames, openingOf, postTime, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
+  isPosted, onlyNames, openingOf, postTime, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom, wordsOf,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -368,6 +368,21 @@ test('an archived channel shows again while a question waits in it', () => {
   const names = (threads) => channelRows({ directory: place, threads, viewer: owner, now: NOW }).map((row) => row.name);
   assert.ok(names([form('f')]).includes('postbox'));
   assert.ok(!names([]).includes('postbox'));
+});
+
+test('a question in words shows the text of its agent, and not the news of another one', () => {
+  const said = (author, body, created_at, more) => ({ author, body, created_at, via: 'agent', kind: 'message', ...more });
+  const texts = (messages, question = { id: 7, author: 'mira', asked_at: 100 }) => wordsOf(messages, question).map(({ body }) => body);
+  const start = [said('mira', 'I look.', 50), said('mira', 'May I delete the backups?', 99)];
+  assert.deepEqual(texts(start), ['May I delete the backups?']);
+  assert.deepEqual(texts([...start, said('jon', 'The build is green.', 110)]), ['May I delete the backups?']);
+  const more = [said('mira', '2/5 Look', 111, { kind: 'progress' }), said('mira', 'They are old.', 112), said('mira', 'They use 40 GB.', 113)];
+  assert.deepEqual(texts([...start, ...more]), ['May I delete the backups?', 'They use 40 GB.']);
+  const second = ['I look.', 'May I?', 'It is old.'];
+  assert.deepEqual(texts([said('mira', 'Hello.', 50), ...second.map((body) => said('mira', body, 100))]), second, 'the clock has seconds');
+  assert.deepEqual(texts([said('jon', 'Look at this.', 90)]), ['Look at this.'], 'the agent that asks wrote nothing');
+  assert.deepEqual(texts(start, undefined), ['May I delete the backups?']);
+  assert.deepEqual(texts([]), []);
 });
 
 test('quick switch puts channels first and takes # and @', () => {

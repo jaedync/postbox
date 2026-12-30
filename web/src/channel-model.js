@@ -48,6 +48,22 @@ export function asksInForm(thread, form = null) {
   return thread.delivery?.stage === 'waiting_human' || !(form ? form.submittedAt : thread.delivery);
 }
 
+const isText = ({ via, kind }) => via === 'agent' && !['progress', 'form', 'form_answer', 'file'].includes(kind);
+
+/**
+ * The texts of a question in words: what its agent wrote as it asked, and the newest text that it wrote after it. The
+ * news of another agent is not the question. `question` comes from the hub (questions.rs). Its clock has seconds, so
+ * each text of the second of the question can be the question.
+ */
+export function wordsOf(messages, question) {
+  const texts = messages.filter(isText);
+  const own = texts.filter(({ author }) => author === question?.author);
+  if (!own.length) return texts.slice(-1);
+  const asked = own.filter(({ created_at: at }) => at === question.asked_at);
+  if (!asked.length) asked.push(own.findLast(({ created_at: at }) => at < question.asked_at) ?? own[0]);
+  return [...new Set([...asked, own.at(-1)])];
+}
+
 /**
  * The mark of the reader in a channel. A channel is new since the day that it was made, also when its reader only
  * muted it. The general channel has no such day, and it starts with the first of the other channels.

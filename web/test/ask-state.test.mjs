@@ -31,6 +31,13 @@ test('a question never stays hidden when the hub goes on asking', () => {
   assert.equal(data(send(form()), form(), 9999).tag, 'Sending', 'the request itself has a time limit');
 });
 
+test('the next question in words does not wait for the end of the last one', () => {
+  const words = (id) => ({ ...form(), artifact_id: null, artifact_kind: null, delivery: null, question: { id, author: 'mira', asked_at: 100 } });
+  const sent = transitionAsk(send(words(7)), { type: 'sent', at: 100 });
+  assert.equal(data(sent, words(7), 101), sent, 'the list is from before the answer');
+  assert.equal(data(sent, words(8), 101), OPEN);
+});
+
 test('events that do not belong to a state change nothing', () => {
   assert.equal(transitionAsk(OPEN, { type: 'sent', at: 1 }), OPEN);
   assert.equal(transitionAsk(OPEN, { type: 'failed' }), OPEN);
@@ -46,7 +53,9 @@ test('an answered question counts nowhere, for a form and for words', () => {
     for (const tag of ['Sending', 'Sent']) assert.equal(asksMe(answeredView(thread, { tag })), false);
     assert.equal(asksMe(thread), true, 'the thread itself does not change');
   }
-  assert.equal(askKey(words), askKey({ ...words, message_count: 2 }), 'news of the agent is not another question');
+  const asked = (id) => askKey({ ...words, question: { id, author: 'mira', asked_at: 100 } });
+  assert.equal(askKey({ ...words, message_count: 2, question: { id: 7 } }), asked(7), 'news of the agent is not another question');
+  assert.notEqual(asked(8), asked(7), 'the next question of the thread');
 });
 
 test('the second tap of a double tap on Submit does nothing to the next card', () => {

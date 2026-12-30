@@ -120,6 +120,129 @@ test('a question in words goes away with my reply, and news of the agent does no
   await cards(page).getByText('May I delete the old logs too?').waitFor();
 });
 
+test('the next question in words shows at once, also when no list came between the two', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  await askInWords(mira, first, 'May I delete the cache?');
+  await cards(page).getByText('May I delete the cache?').waitFor();
+  const lists = Promise.withResolvers();
+  await cards(page).locator('textarea').fill('Yes');
+  await page.route('**/api/threads', async (route) => { await lists.promise; await goOn(route); });
+  await cards(page).locator('.composer-send').tap();
+  await assertSoon(async () => !(await h.person('GET', '/api/threads'))[0].record.approval.pending, 'the hub has the answer');
+  await askInWords(mira, first, 'May I delete the logs too?');
+  lists.resolve();
+  await cards(page).getByText('May I delete the logs too?').waitFor({ timeout: 6000 });
+});
+
+test('the box of a question goes away with its question, and it holds no update', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  await askInWords(mira, first, 'May I clean the disk?');
+  await cards(page).getByText('May I clean the disk?').waitFor();
+  await cards(page).locator('textarea').fill('No, keep all');
+  await h.person('POST', `/api/threads/${first}/messages`, { kind: 'comment', body: 'Yes, clean it' }); // From another device.
+  await assertSoon(async () => (await cards(page).count()) === 0, 'the card goes');
+  assert.deepEqual(await page.evaluate(() => [...globalThis.postboxChannels.ctx.ui.drafts.values()].map((draft) => draft.text).filter(Boolean)), []);
+  await askInWords(mira, first, 'Shall I delete the backups?');
+  await cards(page).getByText('Shall I delete the backups?').waitFor();
+  assert.equal(await cards(page).locator('textarea').inputValue(), '');
+});
+
+/** The hub gets a post, and the page gets no answer to it nor to the question whether it came. */
+async function loseAnswers(page) {
+  let down = false;
+  await page.route(/\/api\/threads\/[^/]+\/(messages|timeline)/, async (route) => {
+    if (!down) return goOn(route);
+    if (route.request().method() === 'POST') await route.fetch();
+    return route.abort('connectionfailed');
+  });
+  return (state) => { down = state; };
+}
+const mine = async (h, id) => (await h.person('GET', `/api/threads/${id}/timeline`)).messages.filter(({ via }) => via === 'human').map(({ body }) => body);
+
+test('the same word answers the next question too, when the first answer had no reply', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  const lose = await loseAnswers(page);
+  await askInWords(mira, first, 'May I delete the cache?');
+  await cards(page).getByText('May I delete the cache?').waitFor();
+  await cards(page).locator('textarea').fill('Yes');
+  lose(true);
+  await cards(page).locator('.composer-send').tap();
+  await assertSoon(async () => (await mine(h, first)).length === 1, 'the hub has the first answer');
+  await page.locator('.notice-bar.is-error').waitFor();
+  lose(false);
+  await askInWords(mira, first, 'May I delete ALL the backups?');
+  await cards(page).getByText('May I delete ALL the backups?').waitFor();
+  assert.equal(await cards(page).locator('textarea').inputValue(), '');
+  await page.waitForTimeout(1100); // Not a double tap.
+  await cards(page).locator('textarea').fill('Yes');
+  await cards(page).locator('.composer-send').tap();
+  await assertSoon(async () => (await mine(h, first)).length === 2, 'the hub has the second answer');
+});
+
+test('an empty box in a thread forgets the text that had no reply', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  const lose = await loseAnswers(page);
+  await tapAlert(page, post(first));
+  await page.locator('#pane').getByText('I look at the cache.').waitFor();
+  const [box, send] = [page.locator('#pane-dock textarea'), page.locator('#pane-dock .composer-send')];
+  await box.fill('Yes');
+  lose(true);
+  await send.tap();
+  await page.locator('.notice-bar.is-error').waitFor();
+  lose(false);
+  await page.locator('#pane-list').getByText('Yes', { exact: true }).waitFor(); // The reader sees that it came.
+  await box.fill('');
+  await mira.say(first, 'Done. Shall I also delete the backups?');
+  await page.locator('#pane').getByText('Shall I also delete the backups?').waitFor();
+  await box.fill('Yes');
+  await send.tap();
+  await assertSoon(async () => (await mine(h, first)).length === 2, 'the second text is another post');
+});
+
+test('news of another agent does not take the place of the question on its card', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  await askInWords(mira, first, 'May I delete ALL the backups?');
+  const jon = await h.agent('jon');
+  await jon.say(first, 'FYI: the build is green again.');
+  const card = cards(page).first();
+  await card.locator('.reply-preview').getByText('the build is green').waitFor();
+  assert.equal(await card.locator('.post-name').textContent(), 'mira');
+  // The first text of this thread can be from the second of the question, and then the card has it too.
+  const texts = async () => (await card.locator('.post-body').allTextContents()).filter((text) => text !== 'I look at the cache.');
+  assert.deepEqual(await texts(), ['May I delete ALL the backups?']);
+  await mira.say(first, 'They use 40 GB.');
+  await card.locator('.post-body').getByText('They use 40 GB.').waitFor();
+  assert.deepEqual(await texts(), ['May I delete ALL the backups?', 'They use 40 GB.']);
+});
+
+test('a link asks again after one refusal that the session survives', async (t) => {
+  const { page, first } = await ready(t, 'iPhone 15', '/#/settings');
+  await page.waitForTimeout(800); // The lists of the start are here. A refusal of one of them opens the sign-in.
+  let refused = false;
+  await page.route('**/api/threads', (route) => { if (refused) return goOn(route); refused = true; return route.fulfill({ status: 401, json: {} }); });
+  await page.evaluate(() => { globalThis.samePage = true; });
+  await tapAlert(page, request(first));
+  await page.locator('#pane').getByText('I look at the cache.').waitFor();
+  assert.deepEqual([refused, await page.evaluate(() => globalThis.samePage)], [true, true]);
+});
+
+test('a thread that I left while the hub was away is not gone when I come back', async (t) => {
+  const { page, mira } = await ready(t);
+  let away = true;
+  await page.route(/\/api\/(threads|channels)/, (route) => (away ? route.fulfill({ status: 503, body: '' }) : goOn(route)));
+  const id = await mira.post('Disk is full', 'Look at the disk.', 'infra');
+  const pane = page.locator('#pane-list');
+  await tapAlert(page, post(id));
+  await pane.getByText('Loading').waitFor();
+  await page.locator('#pane-head [aria-label=Back]').tap();
+  await page.waitForTimeout(2500); // The search for the thread ends.
+  await tapAlert(page, post(id));
+  await page.waitForTimeout(400);
+  assert.equal(await pane.textContent(), 'Loading');
+  away = false;
+  await pane.getByText('Look at the disk.').waitFor();
+});
+
 test('news in the thread of a question moves no card', async (t) => {
   const { page, mira, first } = await ready(t);
   await askInWords(mira, first, 'May I delete the cache?');

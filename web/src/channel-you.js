@@ -3,7 +3,7 @@
 import { loadStoredToken } from './api.js';
 import { periodOf, seedOf } from './calm-pick.js';
 import { createCalmController } from './calm.js';
-import { ATTENTION, asksInForm, asksMe, authorOf, channelOf, isAgent, postTime, replyCount, takesPart } from './channel-model.js';
+import { ATTENTION, asksInForm, asksMe, authorOf, channelOf, isAgent, postTime, replyCount, takesPart, wordsOf } from './channel-model.js';
 import { button, fileCard, moreButton, nameOf, postSig, replyBar, textBody, timeNode, wakeText, wholeForm, face } from './channel-parts.js';
 import { hashOf } from './channel-route.js';
 import { levelOf, section, threadRow } from './channel-views.js';
@@ -20,15 +20,13 @@ export function asksOf(ctx) {
   return ctx.threads.filter((thread) => asksMe(thread)).sort((a, b) => at(b) - at(a));
 }
 
-/** The words of a question without a form: the newest text of an agent. */
-const wordsOf = (messages) => messages?.findLast((message) => message.via === 'agent' && !['progress', 'form', 'form_answer', 'file'].includes(message.kind)) ?? null;
-
 function askCard(ctx, thread) {
   const { value: messages } = ctx.store.messages(thread);
   const file = thread.artifact_kind === 'form' ? ctx.store.file(thread).value : null;
   const isForm = asksInForm(thread, file);
   const artifact = isForm ? file : null;
-  const words = isForm ? null : wordsOf(messages);
+  const texts = isForm ? [] : wordsOf(messages ?? [], thread.question);
+  const [words] = texts;
   const author = words ? { handle: words.author_handle, via: words.via } : authorOf(thread, isForm ? null : messages);
   const node = el('article', 'ask');
   node.dataset.thread = thread.id;
@@ -47,7 +45,7 @@ function askCard(ctx, thread) {
     } else card.classList.add('is-loading');
     main.append(card);
   } else {
-    if (words) main.append(...textBody(ctx, words.id, words.body));
+    if (words) main.append(...texts.flatMap((message) => textBody(ctx, message.id, message.body)));
     else if (!messages) main.append(el('div', 'post-body is-loading'));
     if (thread.artifact_id && thread.artifact_kind !== 'form') main.append(fileCard(ctx, thread));
     const box = el('section', 'form-card is-box');
@@ -56,7 +54,8 @@ function askCard(ctx, thread) {
     main.append(box);
   }
   const bar = replyBar(ctx, thread, messages, false);
-  if (bar && isForm) main.append(bar);
+  const newest = messages?.findLast(({ kind }) => kind !== 'progress');
+  if (bar && (isForm || (newest && !texts.includes(newest)))) main.append(bar);
   node.append(main);
   return node;
 }
