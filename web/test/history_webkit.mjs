@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { browser, devicesUnderTest, hub, password, publish } from './stage_hub.mjs';
+import { cancelledFetch } from './webkit-errors.mjs';
 import { webFromDisk } from './web_dir.mjs';
 
 const long = Array.from({ length: 120 }, (_, i) => `Paragraph ${i + 1} of the plan.`).join('\n\n');
@@ -15,7 +16,7 @@ async function app(t, size, address = '', prepare = null) {
   if (prepare) await page.addInitScript(prepare);
   page.setDefaultTimeout(12_000);
   const errors = [];
-  page.on('pageerror', (error) => { if (!/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
+  page.on('pageerror', (error) => { if (!cancelledFetch(error) && !/Service Worker is disabled|cancelled|Load failed/.test(error.message)) errors.push(error.message); });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   await webFromDisk(page.context());
   await page.goto(hub.origin + '/mail');

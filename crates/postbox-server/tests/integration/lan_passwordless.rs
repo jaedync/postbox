@@ -114,7 +114,7 @@ fn state_of(mode: ServerMode) -> Arc<AppState> {
 
 fn is_workspace(reply: &Reply) -> bool {
     reply.status == StatusCode::OK
-        && reply.text.contains("workspace-pane")
+        && reply.text.contains("side-list")
         && !reply.text.contains("signin-form")
 }
 
