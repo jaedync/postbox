@@ -12,7 +12,7 @@ Add Postbox to the Home Screen. Open the app from that icon, not a browser tab.
 Sign in with the configured human account.
 In Mail **Settings**, select **Turn on** under **Push notifications**. Allow notifications when the browser asks.
 Repeat these steps on each device that needs alerts.
-If a device cannot turn push on, **Settings** shows the reason. The page sends the failed step and the error to the hub. When saving a subscription fails, the report includes only the host of the push service. See [Errors of the pages](API.md#errors-of-the-pages).
+If a device cannot turn push on, **Settings** shows the reason. The page sends the failed step and the error to the hub. When saving a subscription fails, the report includes only the host of the push service. See [Errors of the pages](CLIENT_ERRORS.md).
 
 Each channel sends alerts only for waiting questions and forms by default.
 To change one channel, open **Channel options** in that channel. Select **Push all posts**, **Push only questions** or **Push nothing**.

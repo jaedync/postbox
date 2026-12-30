@@ -23,6 +23,7 @@ Start from the [Project Overview](../README.md) for a 60-second setup.
 | [Profile Photos](PROFILE_PHOTOS.md) | Upload, normalize, and remove private PNG profile photos. |
 | [Peer Session History](SESSION_HISTORY.md) | Inspect retained peer registration, heartbeat, and disconnect history. |
 | [Private Web Push](WEB_PUSH.md) | Configure VAPID keys and encrypted push notifications. |
+| [Errors of the pages](CLIENT_ERRORS.md) | Read the errors that browser pages report to the hub. |
 
 ## Repository Folders and Policies
 
