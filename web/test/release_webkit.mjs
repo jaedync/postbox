@@ -12,8 +12,11 @@ const earlier = '0123456789abcdef';
 const upstream = new URL(hub.origin);
 const site = { release: current, asked: [], open: new Set() };
 
+// Each page of the workspace and its first script.
+const PAGES = { '/': 'channels.js', '/mail': 'app.js' };
+
 // The hub behind this server seems to run an earlier release until site.release changes. In the earlier
-// release app.js needs a name from state.js that the current release does not have.
+// release the first script needs a name from state.js that the current release does not have.
 const server = http.createServer((request, response) => {
   const old = site.release === earlier;
   const path = request.url.split('?')[0];
@@ -26,7 +29,7 @@ const server = http.createServer((request, response) => {
     const head = Object.fromEntries(Object.entries(answer.headers).map(([key, value]) => [key, typeof value === 'string' ? rename(value) : value]));
     delete head['content-length'];
     response.writeHead(answer.statusCode, head);
-    if (old && path.endsWith('/src/app.js')) response.write("import { onlyInTheEarlierRelease } from './state.js';\n");
+    if (old && Object.values(PAGES).some((script) => path.endsWith(`/src/${script}`))) response.write("import { onlyInTheEarlierRelease } from './state.js';\n");
     if (old && path.endsWith('/src/state.js')) response.write('export const onlyInTheEarlierRelease = 1;\n');
     if (/^(text|application)\//.test(head['content-type'] ?? '')) {
       answer.setEncoding('utf8');
@@ -56,34 +59,34 @@ function release(version) {
 const started = (page) => page.locator('html[data-startup="ready"]').waitFor({ timeout: 6_000 });
 const version = (page) => page.locator('meta[name="postbox-ui-version"]').getAttribute('content');
 
-async function openTab(t, options) {
+async function openTab(t, path, options) {
   const context = await browser.newContext(options);
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', ({ message }) => { if (/import|export/i.test(message)) errors.push(message); });
   t.after(async () => { await context.close(); assert.deepEqual(errors, []); });
-  await page.goto(origin);
+  await page.goto(origin + path);
   await started(page);
   return page;
 }
 
-test('an open tab moves to a new release by itself', async (t) => {
+for (const path of Object.keys(PAGES)) test(`${path}: an open tab moves to a new release by itself`, async (t) => {
   release(earlier);
-  const page = await openTab(t, { serviceWorkers: 'block' });
+  const page = await openTab(t, path, { serviceWorkers: 'block' });
   assert.equal(await version(page), earlier);
   release(current);
   await page.locator(`meta[name="postbox-ui-version"][content="${current}"]`).waitFor({ state: 'attached', timeout: 15_000 });
   await started(page);
 });
 
-for (const [name, again] of Object.entries({
+for (const path of Object.keys(PAGES)) for (const [name, again] of Object.entries({
   'a reload': (page) => page.reload({ waitUntil: 'commit' }),
-  'the address again': (page) => page.goto(origin, { waitUntil: 'commit' }),
+  'the address again': (page) => page.goto(origin + path, { waitUntil: 'commit' }),
   'the way back': (page) => page.goBack({ waitUntil: 'commit' }),
 })) {
-  test(`the app starts after a new release with ${name}`, async (t) => {
+  test(`${path} starts after a new release with ${name}`, async (t) => {
     release(earlier);
-    const page = await openTab(t, { serviceWorkers: 'block' });
+    const page = await openTab(t, path, { serviceWorkers: 'block' });
     if (name === 'the way back') await page.goto(`${origin}/healthz`);
     release(current);
     await again(page);
@@ -95,19 +98,19 @@ for (const [name, again] of Object.entries({
   });
 }
 
-test('a second start takes the scripts from the cache', async (t) => {
+for (const path of Object.keys(PAGES)) test(`${path}: a second start takes the scripts from the cache`, async (t) => {
   release(current);
-  const page = await openTab(t, { serviceWorkers: 'block' });
+  const page = await openTab(t, path, { serviceWorkers: 'block' });
   site.asked.length = 0;
-  await page.goto(origin);
+  await page.goto(origin + path);
   await started(page);
-  assert.ok(site.asked.includes('/'));
+  assert.ok(site.asked.includes(path));
   assert.deepEqual(site.asked.filter((path) => /\.(js|css|woff2)$/.test(path) && path !== '/sw.js'), []);
 });
 
-test('a service worker that does not answer cannot hold a page', async (t) => {
+for (const path of Object.keys(PAGES)) test(`${path}: a service worker that does not answer cannot hold a page`, async (t) => {
   release(current);
-  const page = await openTab(t);
+  const page = await openTab(t, path);
   await page.evaluate(async () => {
     await navigator.serviceWorker.register('./sw.js');
     await navigator.serviceWorker.ready;

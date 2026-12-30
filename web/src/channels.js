@@ -865,7 +865,7 @@ export function startChannels(api) {
     else location.reload();
   });
 
-  let touched = Date.now();
+  let touched = 0; // An open page that nobody touched is not in use, so it moves to a new release at once.
   for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove']) addEventListener(type, () => { touched = Date.now(); }, { passive: true, capture: true });
   const typed = () => [...document.querySelectorAll('.text-input:not(.artifact-find-input)')].some((field) => field.value !== field.defaultValue && field.value.trim());
   // The page cannot see what the reader types in a frame, so a frame with the focus counts as in use.
