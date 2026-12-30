@@ -543,6 +543,11 @@ fn cli_channels_import_gives_old_threads_a_channel_and_a_second_run_changes_noth
     let wrong = serde_json::json!({"channels": [{"name": "new"}], "threads": {&late: "new", &last: "postbox-web"}});
     let (ok, text) = run(tmp.path(), &["--local-db"], wrong);
     assert!(!ok && text.contains("#postbox-web") && text.contains(&last), "{text}");
+    for (name, purpose, reason) in [("general", String::new(), "#general"), ("late", "p".repeat(201), "at most 200")] {
+        let wrong = serde_json::json!({"channels": [{"name": "new"}, {"name": name, "purpose": purpose}], "threads": {&late: "new"}});
+        let (ok, text) = run(tmp.path(), &["--local-db"], wrong);
+        assert!(!ok && text.contains(reason), "{text}");
+    }
 
     let store = Store::open(&db, Config::default()).unwrap();
     assert!(store.get_channel("new").is_err() && store.list_placements().unwrap().iter().all(|place| place.thread_id != late && place.thread_id != last));
