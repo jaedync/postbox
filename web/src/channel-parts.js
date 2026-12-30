@@ -3,7 +3,7 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, asksMe, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
+  ago, asksMe, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, postTime, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
@@ -129,8 +129,8 @@ export function reconcile(host, rows, build) {
   }
 }
 
-function timeNode(at, cls = 'post-time') {
-  const node = el('time', cls, clockTime(at));
+function timeNode(at, cls = 'post-time', text = clockTime(at)) {
+  const node = el('time', cls, text);
   node.dateTime = new Date(at * 1000).toISOString();
   node.title = new Date(at * 1000).toLocaleString();
   return node;
@@ -412,7 +412,7 @@ export function postSig(ctx, thread, options) {
   const late = file?.value?.submittedAt && thread.delivery?.stage === 'sent' ? answerReceipt(ctx, thread, file.value)?.tag : null;
   return JSON.stringify([late, thread.title, thread.updated_at, thread.message_count, thread.record?.state, thread.delivery?.stage, thread.unread_for_human, thread.artifact_rev,
     detail.sig ?? null, file?.sig ?? null, file?.value?.editing ?? null, file?.value?.conflict ?? null, ctx.ui.expanded.has(thread.id), live, live && Math.floor((ctx.now() - live.signAt) / 60),
-    replyCount(thread) ? ago(ctx.now() - thread.updated_at) : null, options, ctx.data.directory.placements[thread.id]]);
+    replyCount(thread) ? ago(ctx.now() - thread.updated_at) : null, options, ctx.data.directory.placements[thread.id], new Date(ctx.now() * 1000).toDateString()]);
 }
 
 /** The form or the file of a post. Under the words of another writer, the card names the agent that brought it. */
@@ -433,7 +433,7 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   const first = openingOf(thread, messages);
   const node = el('article', 'post' + (compact ? ' is-compact' : '') + (asksMe(thread) ? ' is-request' : '') + (thread.record?.state?.phase === 'settled' ? ' is-done' : ''));
   node.dataset.thread = thread.id;
-  const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at));
+  const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at, 'post-time', showChannel || inPane ? postTime(thread.created_at, ctx.now()) : undefined));
   if (showChannel) head.append(el('span', 'post-place', '#' + channelOf(thread, ctx.data.directory)));
   const tag = showChannel ? null : stateTag(ctx, thread);
   if (tag) head.append(tag);

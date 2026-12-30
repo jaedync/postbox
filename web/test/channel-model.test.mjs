@@ -4,7 +4,7 @@ import {
   asksMe, withQuestion,
   homesOf, talkOf,
   ATTENTION, GENERAL, MAX_FILES, knownAgents, seenAtOf, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  isPosted, onlyNames, openingOf, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
+  isPosted, onlyNames, openingOf, postTime, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -13,6 +13,13 @@ const bot = (handle) => ({ handle, via: 'agent' });
 const thread = (id, more = {}) => ({ id, title: id, created_at: NOW - 100, updated_at: NOW - 100, message_count: 1, contributors: [bot('builder')], record: { state: { phase: 'waiting_agent' } }, ...more });
 const form = (id, more = {}) => thread(id, { artifact_id: 'a-' + id, artifact_kind: 'form', message_count: 0, record: { state: { phase: 'inbox' }, approval: { pending: true } }, ...more });
 const directory = (placements = {}, more = {}) => ({ channels: [{ name: 'infra', purpose: '', state: 'open', created_at: NOW }, { name: 'postbox', purpose: 'The hub', state: 'open', created_at: NOW }], placements, work: [], views: [], ...more });
+
+test('the time of a post has its day when the post is not of today', () => {
+  const at = (...date) => new Date(...date).getTime() / 1000;
+  const now = at(2026, 11, 30, 0, 5);
+  assert.match(postTime(at(2026, 11, 30, 0, 1), now, 'en-US'), /^12:01.AM$/);
+  assert.match(postTime(at(2026, 11, 29, 23, 59), now, 'en-US'), /^Dec 29, 11:59.PM$/);
+});
 
 test('only a thing that the reader must answer has the level Needs', () => {
   const level = (item, seenAt = NOW) => attentionOf(item, owner, seenAt);

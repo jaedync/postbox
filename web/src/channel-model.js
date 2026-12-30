@@ -511,3 +511,6 @@ export function dayLabel(at, now, locale = undefined) {
 }
 
 export const clockTime = (at, locale = undefined) => new Date(at * 1000).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' });
+
+/** The time of a post that has no line with its day above it. */
+export const postTime = (at, now, locale = undefined) => (dayKey(at) === dayKey(now) ? clockTime(at, locale) : new Date(at * 1000).toLocaleString(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
