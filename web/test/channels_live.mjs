@@ -544,6 +544,17 @@ test('iPhone 15: a text that comes back to Mail goes to the agent that listens, 
     const answer = await h.person('GET', '/api/threads/' + thread + '/messages');
     return (answer.messages ?? answer).some((message) => message.body === 'Delete it');
   }, 'the hub has the reply');
+
+  // A choice of the writer goes to the channels and back with the text.
+  await assertSoon(async () => (await box.inputValue()) === '', 'the box is empty again');
+  await box.fill('No hurry');
+  await recipient.selectOption('post');
+  await page.goto(h.origin + '/channels');
+  await page.locator('.tab-bar').waitFor();
+  await page.goto(h.origin + '/#/thread/' + thread);
+  await assertSoon(async () => (await box.inputValue()) === 'No hurry', 'the second text is back');
+  await assertSoon(async () => (await recipient.locator('option', { hasText: 'Notify mira' }).count()) === 1, 'the list of agents is there');
+  assert.equal(await recipient.inputValue(), 'post');
   assert.deepEqual(faults, []);
 });
 

@@ -34,18 +34,25 @@ export function listenersFor(thread, peers) {
 // Before the first roster (listeners: null) nobody knows who listens, so a draft
 // that is in the box already still gets its recipient from that roster.
 export function nextRoute(previous, event) {
-  if (event.type === 'refresh' && event.listeners === null) return previous ?? {tag:'Waiting', listeners:[]};
-  const listeners = event.type === 'refresh' ? event.listeners : previous.listeners;
+  if (event.type === 'refresh' && event.listeners === null) return previous ?? {tag:'Waiting', listeners:null};
+  const listeners = event.type === 'refresh' ? event.listeners : previous?.listeners ?? null;
   if (event.type === 'choose') {
-    if (event.value === 'post') return {tag:'PostOnly', listeners, choice:Symbol()};
-    const target = listeners.find(p => p.address === event.value);
-    return target ? {tag:'Notify',target,listeners,choice:Symbol()} : {tag:'Choose',listeners};
+    if (event.value === 'post') return {tag:'PostOnly', listeners, choice:Symbol(), chosen:true};
+    const target = listeners?.find(p => p.address === event.value);
+    return target ? {tag:'Notify',target,listeners,choice:Symbol(),chosen:true} : {tag:'Choose',listeners};
+  }
+  // A draft comes back with the recipient that its writer saw. A choice on this page is newer.
+  if (event.type === 'restore') {
+    if (previous?.chosen) return previous;
+    if (event.value !== 'post' && !listeners) return {tag:'Waiting', listeners, wanted:event.value};
+    return nextRoute({tag:'Waiting',listeners}, {type:'choose',value:event.value});
   }
   if (event.type === 'saved') {
     if (event.submitted && event.submitted.choice !== previous.choice) return previous;
     return previous.tag === 'PostOnly' ? nextRoute(null, {type:'refresh',listeners}) : previous;
   }
   if (event.type !== 'refresh') throw new Error('Unknown recipient event');
+  if (previous?.wanted) return nextRoute({tag:'Waiting',listeners}, {type:'choose',value:previous.wanted});
   if (event.editing && previous?.tag === 'Choose') return {tag:'Choose',listeners};
   if (previous?.tag === 'PostOnly') return {...previous,listeners};
   const target = previous?.target;
@@ -60,6 +67,9 @@ export function nextRoute(previous, event) {
   return {tag:'Choose',listeners};
 }
 
+/** What a draft takes along to the next page: an address, 'post', or null without a recipient. */
+const recipientOf = route => (route?.tag === 'PostOnly' ? 'post' : route?.target?.address ?? route?.wanted ?? null);
+
 export function destination(route) {
   switch (route?.tag) {
     case 'PostOnly': return undefined;
@@ -70,7 +80,8 @@ export function destination(route) {
 }
 
 function renderRoute(select, status, route) {
-  const {tag, listeners, target} = route;
+  const {tag, target} = route;
+  const listeners = route.listeners ?? [];
   const options = listeners.map(p => {
     const repeated = listeners.some(q => p.handle === q.handle && p.address !== q.address);
     return new Option('Notify ' + (repeated ? p.address : p.handle), p.address);
@@ -82,7 +93,7 @@ function renderRoute(select, status, route) {
   }
   select.replaceChildren(...options, new Option('Post only', 'post'));
   select.value = tag === 'Notify' ? target.address : tag === 'PostOnly' ? 'post' : '';
-  status.textContent = tag === 'Waiting' ? '' : listeners.length ? listeners.length + ' listening' : 'No listener';
+  status.textContent = !route.listeners ? '' : listeners.length ? listeners.length + ' listening' : 'No listener';
 }
 
 export function createForumDelivery() {
@@ -150,5 +161,6 @@ export function createForumDelivery() {
       control.status.textContent = 'Wake requested';
     }
   }
-  return {sync, saved, clear: () => routes.clear(), route: id => routes.get(id)};
+  const restore = (id,value) => { routes.set(id,nextRoute(routes.get(id),{type:'restore',value})); };
+  return {sync, saved, restore, clear: () => routes.clear(), route: id => routes.get(id), recipient: id => recipientOf(routes.get(id))};
 }

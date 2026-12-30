@@ -72,6 +72,27 @@ test('a text that is in the box before the first list of listeners gets the same
   assert.equal(destination(nextRoute(silent, { ...update(all), editing: true })), undefined);
 });
 
+test('a text that comes back keeps the recipient that its writer saw', () => {
+  const back = (value, route = null) => nextRoute(route, { type: 'restore', value });
+  assert.throws(() => destination(back('proof@desk')), /Choose/);
+  assert.equal(destination(nextRoute(back('proof@desk'), { ...update(all), editing: true })), 'proof@desk');
+  assert.equal(nextRoute(back('proof@desk'), { ...update([peer('editor')]), editing: true }).tag, 'Choose', 'another agent does not take its place');
+  assert.equal(destination(nextRoute(back('post'), update(all))), undefined);
+  // The list can come before the text. The page then has a first recipient that nobody chose.
+  const first = nextRoute(null, update(all));
+  assert.equal(destination(back('proof@desk', first)), 'proof@desk');
+  assert.equal(destination(back('post', first)), undefined);
+  assert.equal(destination(back('proof@desk', nextRoute(first, { type: 'choose', value: 'reader@desk' }))), 'reader@desk', 'a choice on this page is newer');
+});
+
+test('a reply that goes out before the first list leaves the next one to that list', () => {
+  const silent = nextRoute(nextRoute(null, { type: 'refresh', listeners: null }), { type: 'choose', value: 'post' });
+  assert.equal(destination(silent), undefined);
+  const sent = nextRoute(silent, { type: 'saved', submitted: silent });
+  assert.equal(sent.tag, 'Waiting');
+  assert.equal(destination(nextRoute(sent, { ...update(all), editing: true })), 'editor@desk');
+});
+
 test('an expired recipient cannot silently change if a different handle takes the address', () => {
   const old = nextRoute(null,update(all));
   const changed = nextRoute(old,update([{...peer('proof'),address:'editor@desk'}]));

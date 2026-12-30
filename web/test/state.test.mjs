@@ -271,6 +271,14 @@ test('a new sign-in cannot reuse the last confirmed viewer while the profile loa
   assert.equal(reduce(reopened, { type: 'VIEWER_LOADED', viewer: reader }).viewer, reader);
 });
 
+test('the page knows if the list of agents loaded in this session', () => {
+  const start = createInitialState();
+  assert.equal(start.peersLoaded, false);
+  const loaded = reduce(start, { type: 'PEERS_LOADED', peers: [] });
+  assert.equal(loaded.peersLoaded, true, 'an empty list is an answer too');
+  assert.equal(reduce(loaded, { type: 'SYNC_AUTH_REQUIRED' }).peersLoaded, false);
+});
+
 test('a session that ends leaves no password status for the next reader', () => {
   const start = createInitialState();
   const open = reduce(start, { type: 'PASSWORD_STATUS_UPDATED', passwordSource: 'none', passwordlessLan: true });

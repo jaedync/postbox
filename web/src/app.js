@@ -490,7 +490,7 @@ function inTab(run) {
 }
 /** The texts of the page before are back, when the reader is their writer. */
 function takeDrafts() {
-  if (!returnDrafts(writer => !viewerChanged(writer, state.viewer))) return false;
+  if (!returnDrafts(writer => !viewerChanged(writer, state.viewer), forumDelivery?.restore)) return false;
   settleReplies(state.threads, state.viewer?.handle);
   clearEditors();
   return true;
@@ -500,13 +500,13 @@ inTab(unstashDrafts);
 window.addEventListener('pagehide', () => {
   hiddenAt = Date.now();
   saveNavigationState({ leaving: true });
-  textsMoved = inTab(storage => stashDrafts(state.viewer, storage));
+  textsMoved = inTab(storage => stashDrafts(state.viewer, storage, forumDelivery?.recipient));
 });
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
   // The browser kept this page, and the texts went on to the next one. That page can have changed or sent them.
   const old = textsMoved && hasDrafts();
-  if (old) { dropDrafts(); clearEditors(); }
+  if (old) { dropDrafts(); forumDelivery?.clear(); clearEditors(); }
   inTab(unstashDrafts);
   if (takeDrafts() || old) render();
   hiddenAt = 0;
@@ -1545,7 +1545,7 @@ function dispatch(action) {
     library?.destroy();
     library = null;
     profilePhotos?.clear();
-    if (action.type === 'SYNC_AUTH_REQUIRED' && !action.signedOut) holdDrafts(prev.viewer);
+    if (action.type === 'SYNC_AUTH_REQUIRED' && !action.signedOut) holdDrafts(prev.viewer, forumDelivery?.recipient);
     else {
       dropDrafts();
       if (action.type === 'SYNC_AUTH_REQUIRED') inTab(forgetStash);
