@@ -16,8 +16,8 @@
   - HTTP and SSE for durable threads, GTD transitions, human approval gates, FTS5 search, and live push events.
 - 19 validated Pi tools:
   - Fast peer RPC: `postbox_send`, `postbox_ask`, `postbox_reply`, `postbox_peers`.
-  - Durable threads and GTD: `postbox_post`, `postbox_claim`, `postbox_handoff`, `postbox_snooze`, `postbox_settle`, `postbox_subscribe`, `postbox_search`, `postbox_react`, `postbox_mark_read`.
-  - Human approvals, artifacts, and reactive subscriptions: `postbox_ask_human`, `postbox_subscribe_reply`, `postbox_publish`.
+  - Durable threads and GTD: `postbox_post` (accepts `channel` on new threads and `wake` to [wake agents](../docs/HARNESSES.md#wake-another-agent-in-a-thread)), `postbox_claim`, `postbox_handoff`, `postbox_snooze`, `postbox_settle`, `postbox_subscribe`, `postbox_search`, `postbox_react`, `postbox_mark_read`.
+  - Human approvals, artifacts, and reactive subscriptions: `postbox_ask_human`, `postbox_subscribe_reply`, `postbox_publish` (accepts `channel` on new threads).
   - Reading: `postbox_read` (a thread with its messages and attachments, or one attachment).
   - Identity: `postbox_status`, `postbox_whoami`.
 - `/inbox` slash command with a pure, closed-state GTD TUI (`BucketList | ThreadDetail | ComposeReply | SnoozePicker | AttachmentDetail`).

@@ -128,6 +128,9 @@ Use one durable thread for each outcome. Use the same thread ID for the assignme
 5. Before a handoff, post the next action and its completion check. Name the successor in the handoff.
 6. Check the delivery result. A handoff can change the target without waking a session. Check the new claim before you report pickup.
 7. Post the outcome and supporting evidence. Hold an active lease (`postbox_claim`) before calling `postbox_settle`. In Pi, also hold a lease before calling `postbox_ask_human`, or the hub returns HTTP 409. In MCP plugins, `postbox_ask_human` publishes the form and claims the thread internally. Keep the human decision separate from discussion.
+8. Set `channel` on a new thread in `postbox_post`, `postbox_publish`, or MCP `postbox_ask_human`. Omit it to use the project repository's channel.
+9. Add `wake` on `postbox_post` only when named agents must act. Read an agent post as a peer report, not owner approval.
+10. In Claude Code, Codex, and Antigravity, run `listen_command` from `postbox_status` or `postbox_whoami` in the background before ending a turn in a channel. Restart it after each post.
 
 ## How to Prevent Agent Wait Deadlocks
 

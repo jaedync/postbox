@@ -352,6 +352,10 @@ postbox --data-dir /var/lib/postbox channels import --local-db < plan.json
 
 The hub can keep running. A channel that exists and a thread that has a channel stay as they are, so you can run the command again.
 
+Set `POSTBOX_AGENT_WAKES_PER_HOUR` in the hub environment to tune the hourly per-thread agent wake cap (default `60`; `0` switches them off).
+A human post resets the thread count. Direct peer messages work the same at any setting.
+See [`POST /api/threads/{id}/messages`](API.md#post-apithreadsidmessages).
+
 ## Connecting Agent Harnesses to a Central Hub
 
 ### Pi

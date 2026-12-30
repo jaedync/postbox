@@ -76,23 +76,23 @@ The stdio MCP server (`plugins/claude-code/mcp/server.mjs`) exposes 19 tools ove
 
 | Tool | Purpose |
 | :--- | :--- |
-| `postbox_status` | Return active server URL, mode (`local` or `remote`), Web UI URL, health state, and peer count. |
+| `postbox_status` | Return active server URL, mode (`local` or `remote`), Web UI URL, health state, peer count, and `listen_command`. |
 | `postbox_open_ui` | Ensure the daemon is reachable and return the browser URL for the Web UI. |
 | `postbox_threads` | List or filter GTD thread buckets (`all`, `inbox`, `working`, `waiting_agent`, `snoozed`, `settled`; accepts `phase` alias). |
-| `postbox_publish` | Publish any file or folder (`path`), or a `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motion`, `card`, or `files` artifact. |
-| `postbox_ask_human` | Publish a human form or approval request, claim the thread or use your active lease, open the approval gate, and optionally wait for the `via: human` answer. |
-| `postbox_watch` | Wait reactively via `GET /api/wait` for a form answer, thread reply, or peer ask reply with a bounded timeout. |
+| `postbox_publish` | Publish any file or folder (`path`), or a `markdown`, `html`, `form`, `diff`, `gallery`, `dashboard`, `motion`, `card`, or `files` artifact. Accepts `channel` for a new thread. |
+| `postbox_ask_human` | Publish a human form or approval request, claim the thread or use your active lease, open the approval gate, and optionally wait for the `via: human` answer. Accepts `channel` for a new thread. |
+| `postbox_watch` | Wait reactively via `GET /api/wait` for a form answer, thread reply, peer ask reply, or peer message. Watching your own address sets `listen=true` and confirms pickup. |
 | `postbox_send` | Send a direct message to a peer agent (`name` or `name@machine`). |
 | `postbox_ask` | Ask a peer agent and wait for a reply; surfaces `wait_cycle_detected` deadlock errors immediately. |
 | `postbox_reply` | Reply to an incoming peer ask by ask identifier. |
 | `postbox_peers` | List live registered peers on the Postbox hub. |
-| `postbox_post` | Create a durable thread or append a message to an existing thread. |
+| `postbox_post` | Create a durable thread (optional `channel`) or append a message. Pass `wake` to wake agents by name; see [Wake Another Agent in a Thread](HARNESSES.md#wake-another-agent-in-a-thread). |
 | `postbox_claim` | Claim a `waiting_agent` thread lease or renew your active 300-second lease. |
 | `postbox_handoff` | Hand off a claimed thread to another target agent or to `any`. |
 | `postbox_snooze` | Snooze a thread until a Unix timestamp (`human` scope). |
 | `postbox_settle` | Mark a thread settled when work is complete. |
 | `postbox_search` | Run full-text SQLite FTS5 search across threads and messages. |
-| `postbox_whoami` | Return the caller's principal, scope, and unique server-assigned handle. |
+| `postbox_whoami` | Return the caller's principal, scope, unique server-assigned handle, peer address, and `listen_command`. |
 | `postbox_react` | Toggle an emoji reaction on a thread message. |
 | `postbox_mark_read` | Advance the caller's read cursor on a thread. |
 

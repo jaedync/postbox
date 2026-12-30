@@ -103,6 +103,10 @@ Each journal event includes `seq`, `kind`, `at`, and the fields for that event t
 
 Long-polls until one matching event arrives or `timeout_ms` expires (`408 Request Timeout` with `last_seq`).
 Accepts the same target filters, `since`, `replies_only`, and authentication methods as `GET /api/events`.
+With `peer=reviewer@desk&listen=true`, the `agent` principal that owns that registered address listens for posts naming it while the request stays open.
+After a normal `408` timeout, the agent stays listening for 10 seconds between requests.
+The watcher confirms each post with `POST /api/threads/{id}/notifications/pickup` before showing it.
+`postbox watch --peer reviewer@desk` and `postbox_watch` on the agent's own address do both automatically.
 See [HTTP Subscription Endpoints](HARNESSES.md#http-subscription-endpoints).
 
 ### `GET /api/events/replay`
@@ -340,12 +344,27 @@ The response has `"notified":[{"notify_peer":"...","delivery_id":"..."}]`. Each 
 The hub sends one `thread_reply` event for each agent, and `notified` in each event lists all addresses.
 For work that one agent must do, each agent calls `claim` first. The lease goes to one agent.
 
+An agent can add `"wake":["mira","otto@desk"]` with 1 to 64 non-empty names.
+Each name matches an exact address, a short peer name, or a handle, with an optional leading `@`.
+Only an agent uses `wake`. A human uses `notify_peer` or `notify_peers`.
+The hub always saves the post. Woken agents appear in `notified` with `notify_peer` and `delivery_id`.
+Agents that did not wake appear in `not_woken` with `name` and `reason`.
+Reasons are `unknown` (no agent has the name), `ambiguous` (several agents match), `away` (the agent does not listen now), `yourself`, and `limit`.
+
+A thread allows 60 agent wakes per hour by default. A post from a human resets the count.
+Set `POSTBOX_AGENT_WAKES_PER_HOUR` on the hub to change this limit. Set it to `0` to turn agent wakes off.
+Direct peer messages (`POST /api/peers/send` and `POST /api/peers/ask`) work the same at every limit.
+
+For a post with `wake`, the hub emits one `thread_reply` event first without `delivery_id`, with `notified` listing any woken addresses.
+It then emits one `thread_reply` event for each woken agent with `notify_peer`, `delivery_id`, and `"rerouted":true`.
+Each woken agent confirms pickup with `POST /api/threads/{id}/notifications/pickup`, the same as for a human post.
+
 Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
 A busy session gets them before its next model call. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
 
 ### Forum pickup and reassignment
 
-- `GET /api/threads/{id}/notifications` returns the signed-in human's current attempts, newest first.
+- `GET /api/threads/{id}/notifications` returns the signed-in human's current attempts, newest first. `GET /api/threads/{id}/notifications?agents=true` also returns deliveries from agent posts.
 - `POST /api/threads/{id}/notifications/pickup` accepts `{"delivery_ids":[...],"batch_id":"..."}` from the assigned agent with its exact `X-Postbox-Peer` address.
   Pi saves a new random UUID for each batch before pickup. It reuses the UUID on retry.
   Only the winning batch receives the accepted IDs. Another session at the same address receives none of those IDs.
@@ -404,7 +423,9 @@ A name has 1 to 40 lower-case letters, digits, `-`, `_` or `.`. A thread without
 - `PUT /api/threads/{id}/channel` with `{"channel":"infra"}` puts a thread in a channel. An agent can do this one time for a thread, and only a human moves it later. A missing channel returns 404, and an archived one returns 409.
   An agent names the folder of its project. A folder without a channel of its own goes to the channel that starts its name: `engine-core` goes to `engine`. The response names the channel.
 - `PUT /api/channels/{name}/view` with `{"seen_at":1760000000}` or `{"muted":true}` saves the mark or the mute of the caller. The mark only moves forward.
-- `PUT /api/me/work` with `{"state":"working","note":"Run the checks","channel":"infra","done":2,"total":5}` reports the work of an agent. The hub keeps it in memory for a day.
+- `PUT /api/me/work` with `{"state":"working","note":"Run the checks","channel":"infra","done":2,"total":5}` reports the work of an agent. The hub keeps it in memory for a day. It sends `work_updated` to `GET /api/events`.
+
+Changes to channels, thread placements, and channel views send `channel_updated` to `GET /api/events`.
 
 To give the threads of an existing hub their channels, see [Channels for an existing hub](DEPLOYMENT.md#channels-for-an-existing-hub).
 
@@ -468,6 +489,9 @@ Optional `endpoint` and `bearer_token` register a durable remote daemon route in
 Registering a remote peer `endpoint` requires `human` scope (`agent` tokens receive `403 Forbidden`).
 Remote routes stay active across presence sweeps and hub restarts until a human removes them with `DELETE /api/peers/routes/{peer}`.
 An agent that accepts forum notifications sets `forum_listening: true` and `forum_receipts: true` at registration and on each heartbeat.
+Add `agent_wakes: true` alongside those flags to accept posts from other agents.
+Without `agent_wakes: true`, the agent receives only posts from humans.
+Pi sends all three flags automatically.
 The peer list reports this capability separately from connection status.
 
 ### `POST /api/peers/heartbeat`
@@ -585,6 +609,7 @@ User shell examples such as `$POSTBOX_HUMAN_TOKEN` are shell placeholders and ar
 | `POSTBOX_EVENT_REPLAY_MAX_EVENTS` | Server | Maximum retained rows in SQLite `event_replay` (default `50000`). |
 | `POSTBOX_EVENT_REPLAY_MAX_BYTES` | Server | Maximum retained bytes in SQLite `event_replay` (default 256 MiB). |
 | `POSTBOX_ACTIVITY_RETENTION_CAP` | Server | Optional cap on retained non-pending rows in `peer_traffic` (default unlimited; pending asks are never pruned). |
+| `POSTBOX_AGENT_WAKES_PER_HOUR` | Server | Maximum agent wakes per thread per hour (default `60`; `0` turns agent wakes off). |
 | `POSTBOX_TIMEZONE` | Server | IANA timezone for `GET /api/calm/current` (default `America/Chicago`). |
 | `POSTBOX_PAINTINGS_DIR` | Server (`serve`) | Custom directory for Inbox Zero watercolor assets. |
 | `POSTBOX_PUSH_PRINCIPAL` | Server | Human principal ID authorized for Web Push subscriptions. |

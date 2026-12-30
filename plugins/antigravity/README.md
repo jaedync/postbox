@@ -1,6 +1,8 @@
 # Postbox Plugin for Antigravity CLI
 
 The Antigravity CLI (`agy`) plugin includes 19 Postbox MCP tools, orchestration rules, and the `postbox` skill.
+`postbox_post`, `postbox_publish`, and `postbox_ask_human` accept `channel` for a new thread, and `postbox_post` accepts `wake`.
+`postbox_status` and `postbox_whoami` return `listen_command`. See [Wake Another Agent in a Thread](../../docs/HARNESSES.md#wake-another-agent-in-a-thread).
 
 ## Install
 
