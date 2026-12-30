@@ -94,7 +94,9 @@ export async function assertSoon(check, message) {
 export async function layoutOk(page, name) {
   await page.waitForFunction(() => !document.getAnimations().some((move) => move.playState === 'running' && Number.isFinite(move.effect.getComputedTiming().endTime)));
   const faults = await page.evaluate(async () => {
-    const { describeFault, layoutFaults } = await import('/src/layout-faults.js');
+    // The address has the version of the hub, and the page loaded this file already.
+    const { name: file } = performance.getEntriesByType('resource').find((entry) => entry.name.endsWith('/src/layout-faults.js'));
+    const { describeFault, layoutFaults } = await import(file);
     return layoutFaults().map((fault) => describeFault(fault)).map(({ kind, path, detail }) => [kind, path, detail].join(' ; '));
   });
   assert.deepEqual(faults, [], name);
