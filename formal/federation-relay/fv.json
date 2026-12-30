@@ -30,7 +30,7 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "fbdd55bffbd54341ea55b17401c2584aac5e2b65",
+  "syncCommit": "c5fc04f7aeed554dd125dbc502d58c2714e863cf",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
