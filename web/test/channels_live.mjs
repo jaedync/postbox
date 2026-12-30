@@ -349,8 +349,10 @@ test('iPhone 15: a post and a reply go out one time when the answer of the hub g
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const { page } = await open(t, h, 'iPhone 15', '/#/c/atlas');
   let lose = [];
+  const faults = [];
   await page.route(/\/api\/threads\/[^/]+\/(messages|timeline)$/, async (route) => {
-    const fault = lose.shift();
+    if (route.request().method() === 'POST') faults.push(...lose.splice(0)); // Not in a load of the page before my text.
+    const fault = faults.shift();
     if (fault === 'answer') await route.fetch(); // The hub has the text, and its answer gets lost.
     return fault ? route.abort('connectionreset') : route.continue();
   });
