@@ -1275,7 +1275,7 @@ export function renderFormArtifact(artifact, options = {}) {
   if (artifact.description) {
     const brief = makeEl("div", "form-description form-brief");
     brief.append(renderMarkdownFragment(artifact.description));
-    if (artifact.description.length > 360 && !artifact.fields.some(field => (field.type ?? field.kind) === "confirm")) {
+    if (!options.openBackground && artifact.description.length > 360 && !artifact.fields.some(field => (field.type ?? field.kind) === "confirm")) {
       const context = makeEl("details", "form-background");
       context.append(makeEl("summary", null, "Read background"), brief);
       root.append(context);

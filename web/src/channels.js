@@ -1,23 +1,29 @@
-// The channel page: Postbox as a chat with channels. It shows the same threads, forms and files as Mail, and
+// Postbox: For you, the channels, and the list of artifacts. It shows the same threads, forms and files as Mail, and
 // it writes through the same API. The address holds the state (channel-route.js), and one draw follows each change.
 
 import { createApiClient } from './api.js';
+import { OPEN, answeredView, askKey, transitionAsk } from './ask-state.js';
 import { createAttention } from './attention.js';
 import { createChannelData, sendPost, sendText } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
-import { GENERAL, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
+import { GENERAL, ago, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { reportError, reportRefusal, watchErrors } from './client-errors.js';
-import { ART, button, iconButton, kindOf, reconcile } from './channel-parts.js';
-import { hashOf, parentOf, viewOf } from './channel-route.js';
+import { ART, button, face, iconButton, kindOf, reconcile } from './channel-parts.js';
+import { START, hashOf, linkOf, parentOf, viewOf } from './channel-route.js';
+import { createSettings } from './channel-settings.js';
 import { createSwitcher } from './channel-switcher.js';
-import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows, youRows } from './channel-views.js';
+import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows } from './channel-views.js';
+import { createPainting, sentText, youRows } from './channel-you.js';
 import { dropDrafts, hasDrafts, noAnswer, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
+import { createLibrary } from './library.js';
+import { moveRows } from './list-motion.js';
 import { closeOverlay, openMenu, openPanel } from './overlay.js';
-import { DEFAULT_FAMILY, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
+import { createProfilePhotos } from './profile-photos.js';
+import { DEFAULT_FAMILY, THEME_PAIRS, applyThemeTokens, loadCustomTheme, resolveActiveTheme } from './themes.js';
 import { isStageArtifact } from './stage.js';
 import { viewerChanged } from './state.js';
-import { closePostAlerts, deviceGetsPush } from './push.js';
+import { closePostAlerts, deviceGetsPush, initPush } from './push.js';
 import { createScrollRest } from './tap-guard.js';
 import { createUiVersionController, hasUnsavedFormDraft } from './ui-version.js';
 import { el, icon } from './viewers.js';
@@ -33,23 +39,57 @@ const PUSHES = Object.freeze([['all', 'Push all posts', ART.reply], ['questions'
 const PHONE = matchMedia('(max-width: 767.98px)');
 
 const $ = (id) => document.getElementById(id);
-const dom = Object.fromEntries(['shell', 'side-you', 'side-agents', 'side-list', 'side-link', 'side-add', 'side-search', 'head', 'news-bar', 'flow', 'flow-list', 'dock', 'pane', 'pane-head', 'pane-body', 'pane-list', 'pane-dock', 'tabs', 'notice'].map((id) => [id, $(id)]));
+const dom = Object.fromEntries(['shell', 'side-you', 'side-artifacts', 'side-me', 'side-list', 'side-link', 'side-add', 'side-search', 'head', 'news-bar', 'flow', 'flow-list', 'dock', 'pane', 'pane-head', 'pane-body', 'pane-list', 'pane-dock', 'tabs', 'notice'].map((id) => [id, $(id)]));
+
+const savedTheme = (key) => { try { return localStorage.getItem(key)?.trim() || null; } catch { return null; } };
+const resolvedTheme = () => resolveActiveTheme({ mode: savedTheme('postbox_theme') ?? 'system', presetId: savedTheme('postbox_theme_preset') ?? DEFAULT_FAMILY, customScheme: loadCustomTheme(), systemPrefersDark: matchMedia('(prefers-color-scheme: dark)').matches });
 
 function applyTheme() {
-  const read = (key) => { try { return localStorage.getItem(key)?.trim() || null; } catch { return null; } };
-  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-  const theme = resolveActiveTheme({ mode: read('postbox_theme') ?? 'system', presetId: read('postbox_theme_preset') ?? DEFAULT_FAMILY, customScheme: loadCustomTheme(), systemPrefersDark: dark });
-  applyThemeTokens(document.documentElement, theme.compiled);
+  const { compiled } = resolvedTheme();
+  applyThemeTokens(document.documentElement, compiled);
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = compiled['--bg'];
+}
+
+/** The colors of this device. Mail reads the same choice. */
+const theme = {
+  read() {
+    const { mode, presetId } = resolvedTheme();
+    const family = Object.keys(THEME_PAIRS).find((key) => Object.values(THEME_PAIRS[key]).includes(presetId)) ?? null;
+    return { mode, family, dark: document.documentElement.style.colorScheme === 'dark' };
+  },
+  choose({ mode, family }) {
+    try {
+      if (mode) localStorage.setItem('postbox_theme', mode);
+      if (family) localStorage.setItem('postbox_theme_preset', family);
+    } catch (error) {
+      console.warn('This browser did not save the colors:', error?.name);
+    }
+    applyTheme();
+  },
+};
+
+const SIGN_IN_KEY = 'postbox.sign_in_at';
+/** The hub shows its sign-in page to a browser without a session. When that did not help, Mail has a sign-in form. */
+function goToSignIn() {
+  let last = 0;
+  try { last = Number(sessionStorage.getItem(SIGN_IN_KEY)); sessionStorage.setItem(SIGN_IN_KEY, String(Date.now())); } catch { last = Date.now(); }
+  if (Date.now() - last > 20_000) { location.reload(); return; }
+  const link = el('a', 'btn btn-primary', 'Sign in');
+  link.href = '/mail';
+  dom['flow-list'].replaceChildren(el('div', 'empty', el('h2', null, 'You are signed out'), link));
 }
 
 export function startChannels(api) {
-  const ui = { expanded: new Set(), quietOpen: false, full: false, limits: new Map(), scroll: new Map(), drafts: new Map(), marks: new Map() };
+  const ui = { asks: new Map(), kind: null, goal: null, expanded: new Set(), quietOpen: false, full: false, limits: new Map(), scroll: new Map(), drafts: new Map(), marks: new Map() };
   const attention = createAttention();
-  let view = viewOf(location.hash);
+  const photos = createProfilePhotos(api);
+  const painting = createPainting(api);
+  let link = linkOf(location.hash, location.search);
+  let view = link ? START : viewOf(location.hash);
   let queued = false;
   let noticeTimer = null;
 
-  const store = createChannelData(api, { onChange: draw, onError: (error, text) => { console.warn('Refresh failed:', error?.status ?? error?.name); notice(text, true); } });
+  const store = createChannelData(api, { onChange: draw, onArtifact: () => libraryRest(), onError: (error, text) => { console.warn('Refresh failed:', error?.status ?? error?.name); notice(text, true); } });
 
   // ---------------------------------------------------------------- context for the views
 
@@ -63,12 +103,12 @@ export function startChannels(api) {
     openThread: (thread, tab) => open({ place: ctx.view.place, pane: { tag: 'Thread', id: thread.id, tab, ...(tab === 'file' && (thread.newest_file || store.thread(thread.id)?.artifact_id !== thread.artifact_id) ? { file: thread.artifact_id } : {}) } }),
   };
 
-  function notice(text, isError = false) {
+  function notice(text, isError = false, action = null) {
     clearTimeout(noticeTimer);
-    dom.notice.replaceChildren(el('span', 'notice-text', text));
+    dom.notice.replaceChildren(el('span', 'notice-text', text), ...(action ? [button('notice-action', action.label, () => { dom.notice.hidden = true; action.run(); })] : []));
     dom.notice.className = 'notice-bar' + (isError ? ' is-error' : '');
     dom.notice.hidden = false;
-    noticeTimer = setTimeout(() => { dom.notice.hidden = true; }, isError ? 6000 : 2600);
+    noticeTimer = setTimeout(() => { dom.notice.hidden = true; }, isError || action ? 6000 : 2600);
   }
 
   /** Runs one action. A failure says what to do and changes nothing on the page. */
@@ -99,6 +139,39 @@ export function startChannels(api) {
     store.refresh(['directory', 'threads']);
   }
 
+  /** Moves a question to its next state (ask-state.js). The page shows the threads as if the hub has each answer. */
+  function moveAsk(id, event) {
+    const next = transitionAsk(ui.asks.get(id) ?? OPEN, event);
+    if (next === OPEN) ui.asks.delete(id); else ui.asks.set(id, next);
+  }
+
+  /** The question goes off the page at once. When the hub does not take the answer, it comes back with its text. */
+  async function answering(thread, send) {
+    moveAsk(thread.id, { type: 'send', key: askKey(store.thread(thread.id) ?? thread) });
+    draw();
+    let taken = false;
+    try {
+      taken = await send();
+      return taken;
+    } finally {
+      moveAsk(thread.id, taken ? { type: 'sent', at: ctx.now() } : { type: 'failed' });
+      draw();
+    }
+  }
+
+  /** The box of a question in words. The page keeps it, so the text stays when the card comes back. */
+  ctx.answerBox = (host, thread) => {
+    const box = boxOf('y:' + thread.id, 'Reply', { context: threadContext(thread.id), send: async (text, to, draft) => {
+      await answering(thread, async () => { await sendReply(thread.id, text, to, draft); return true; });
+      boxes.delete('y:' + thread.id); // The next question of this thread starts with an empty box.
+      ui.drafts.delete('y:' + thread.id);
+      notice(`Sent to ${to.tag === 'Agents' ? to.agents.map((agent) => agent.handle).join(', ') : 'the thread'}`, false, { label: 'Open', run: () => ctx.act.showThread(thread) });
+    } });
+    // The card on the page has the box already, and the reader can write in it now.
+    if (!dom['flow-list'].contains(box.node)) { host.append(box.node); requestAnimationFrame(box.grow); }
+    box.sync();
+  };
+
   ctx.act = {
     react: (thread, message, emoji) => attempt(async () => { await api.toggleReaction(thread.id, message.id, emoji); store.touch(thread.id); }, 'The reaction was not saved. Try again.'),
     snooze: (thread, wakeAt) => attempt(async () => { await api.sendCommand(thread.id, 'snooze', { wakeAt }); store.refresh(['threads']); const day = dayLabel(wakeAt, ctx.now()); notice(`Reminder set for ${day === 'Today' ? '' : new Date(wakeAt * 1000).toLocaleDateString(undefined, { weekday: 'long' }) + ', '}${clockTime(wakeAt)}.`); }, 'The reminder was not set. Try again.'),
@@ -115,14 +188,19 @@ export function startChannels(api) {
     },
     showThread: (thread) => open({ place: { tag: 'Channel', name: channelOf(thread, ctx.data.directory) }, pane: { tag: 'Thread', id: thread.id, tab: 'replies' } }),
     async answer(thread, artifact, payload) {
-      const result = await attempt(() => api.submitArtifactAnswers(artifact.id, payload), 'Your answer was not sent. It is still in the form. Try again.');
+      const here = view.place.tag === 'You' && view.pane.tag === 'None';
+      let result = null;
+      await answering(thread, async () => {
+        result = await attempt(() => api.submitArtifactAnswers(artifact.id, payload), 'Your answer was not sent. It is still in the form. Try again.');
+        return Boolean(result && !result.conflict);
+      });
       if (!result) return;
       if (result.conflict) { store.putFile({ ...artifact, conflict: { server_rev: result.server_rev } }); return; }
       dropDrafts(artifact.id);
       store.putFile({ ...artifact, server_rev: result.server_rev, submittedAt: result.answer?.created_at ?? ctx.now(), answers: { ...(result.answer?.answers ?? payload.answers) },
         feedback: result.answer?.feedback ?? '', unanswered: result.answer?.unanswered ?? [], editing: false, reloaded: false, conflict: null });
       store.patchThread(thread.id, { ...result.thread, delivery: result.delivery ?? result.thread?.delivery ?? { stage: 'sent', artifact_id: artifact.id } });
-      if (view.place.tag === 'You') notice(isAgent(thread.artifact_author) ? 'Sent to ' + thread.artifact_author.handle + '.' : 'Sent.'); // The form leaves this list.
+      if (here) notice(sentText(thread), false, { label: 'Change', run: () => { store.putFile({ ...store.file(thread).value, editing: true }); ctx.openThread(thread, 'file'); } });
       store.refresh(['threads']);
     },
   };
@@ -138,9 +216,47 @@ export function startChannels(api) {
   }
 
   function arrive() {
-    view = viewOf(location.hash);
+    link = linkOf(location.hash);
+    if (!link) view = viewOf(location.hash);
     ctx.view = view;
     draw();
+  }
+
+  /** A link from outside names a thread or an artifact. It opens at the place where the reader finds that thing. */
+  async function follow(target) {
+    const next = await attempt(() => placeOf(target), 'The link did not open. Try again.');
+    if (link !== target) return; // The reader went on, or a newer link came.
+    link = null;
+    view = next ?? START;
+    ctx.view = view;
+    history.replaceState(history.state, '', location.pathname + hashOf(view));
+    if (next === null) notice(target.tag === 'Thread' ? 'This thread is in the trash or does not exist.' : 'This file is in the trash or does not exist.', true);
+    draw();
+  }
+
+  async function placeOf(target) {
+    const gone = (error) => { if (error?.status === 404 || error?.status === 409) return null; throw error; };
+    let { id } = target;
+    let file = null;
+    if (target.tag === 'Artifact') {
+      const raw = await api.getArtifact(id).catch(gone);
+      if (!raw) return null;
+      file = id;
+      id = raw.artifact?.thread_id ?? raw.thread_id ?? null;
+      if (!id) return { place: { tag: 'Artifacts' }, pane: { tag: 'Artifact', id: file } };
+    }
+    // A push can come before the list has its thread.
+    if (!store.thread(id)) {
+      const found = await api.getThread(id).catch(gone);
+      if (found) await store.reload(['threads', 'directory']);
+    }
+    const thread = store.thread(id);
+    if (!thread) return null;
+    const asks = asksMe(thread) && !target.post && (!file || file === thread.artifact_id);
+    if (asks) { ui.goal = { tag: 'Ask', id }; return START; }
+    if (target.post) ui.goal = { tag: 'Post', id: target.post };
+    const tab = file || (!target.post && thread.artifact_id && !replyCount(thread)) ? 'file' : 'replies';
+    return { place: { tag: 'Channel', name: channelOf(thread, store.get().directory) }, pane: { tag: 'Thread', id, tab, ...(file && file !== thread.artifact_id ? { file } : {}) } };
   }
 
   /** Back goes to the screen that the reader came from. A page that opened from a link has none, so there it closes. */
@@ -157,6 +273,7 @@ export function startChannels(api) {
   }
 
   addEventListener('popstate', arrive);
+  addEventListener('postbox-reopen', arrive); // A push for the address that is open now.
   document.addEventListener('click', (event) => {
     const anchor = event.target.closest?.('a[href^="#/"]');
     if (!anchor || event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
@@ -175,8 +292,13 @@ export function startChannels(api) {
   }
 
   function derive() {
-    const data = { ...store.get(), threads: store.threads().filter(isPosted) };
     const now = ctx.now();
+    const threads = store.threads().filter(isPosted);
+    for (const id of [...ui.asks.keys()]) {
+      const thread = threads.find((entry) => entry.id === id);
+      moveAsk(id, { type: 'data', asks: Boolean(thread) && asksMe(thread), key: thread ? askKey(thread) : null, now });
+    }
+    const data = { ...store.get(), threads: threads.map((thread) => (ui.asks.has(thread.id) ? answeredView(thread) : thread)) };
     const agents = agentRows({ peers: data.peers, directory: data.directory, threads: data.threads, now });
     Object.assign(ctx, { data, viewer: data.me, threads: data.threads, agents, agentsByName: new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent])), homes: homesOf(data) });
     ctx.known = knownAgents(data.peers, ctx.homes);
@@ -186,10 +308,11 @@ export function startChannels(api) {
   const docks = { main: null, pane: null };
 
   function drawNow() {
-    if (store.get().link === 'SignedOut') { location.assign('/'); return; }
+    if (store.get().link === 'SignedOut') { if (!leaving) { leaving = true; goToSignIn(); } return; }
     if (store.get().me) takeDrafts();
     derive();
-    if (view.place.tag === 'You' && !location.hash) history.replaceState(null, '', hashOf(view));
+    if (link && store.get().link !== 'Loading') { if (!link.busy) { link.busy = true; void follow(link); } }
+    else if (!link && view.place.tag === 'You' && !location.hash) history.replaceState(null, '', hashOf(view));
     ui.full &&= view.pane.tag === 'Thread' && view.pane.tab === 'file';
     dom.shell.toggleAttribute('data-full', ui.full);
     dom.shell.dataset.place = view.place.tag;
@@ -201,20 +324,19 @@ export function startChannels(api) {
     drawTabs();
     if (store.get().link !== 'Loading') attention.update(ctx.channels.reduce((sum, row) => sum + row.needs, 0));
     armSeen();
+    void push?.reconcile(new Set(ctx.threads.filter((thread) => !asksMe(thread)).map((thread) => thread.id)));
   }
 
+  let leaving = false;
   const needs = () => ctx.channels.reduce((sum, row) => sum + row.needs, 0);
 
   function drawSide() {
     const total = needs();
-    const working = ctx.agents.filter((agent) => agent.state === 'Working').length;
-    const paint = (node, here, value, cls) => {
-      node.classList.toggle('is-here', here);
-      node.querySelector('.count, .side-work')?.remove();
-      if (value) node.append(el('span', cls, String(value)));
-    };
-    paint(dom['side-you'], view.place.tag === 'You', total, 'count');
-    paint(dom['side-agents'], view.place.tag === 'Agents', working, 'side-work');
+    for (const [id, tag] of [['side-you', 'You'], ['side-artifacts', 'Artifacts'], ['side-me', 'Settings']]) dom[id].classList.toggle('is-here', view.place.tag === tag);
+    dom['side-you'].querySelector('.count')?.remove();
+    if (total) dom['side-you'].append(el('span', 'count', String(total)));
+    const { viewer } = ctx;
+    if (viewer) reconcile(dom['side-me'], [{ key: 'me', sig: viewer.handle }], () => el('span', 'side-person', face(viewer, 24), el('span', 'side-name', viewer.handle)));
     reconcile(dom['side-list'], sideRows(ctx), (row) => row.build());
     const late = store.get().link === 'Late';
     dom['side-link'].hidden = !late;
@@ -238,13 +360,15 @@ export function startChannels(api) {
     const row = place.tag === 'Channel' ? ctx.channels.find((entry) => entry.name === place.name) : null;
     const members = place.tag === 'Channel' ? ctx.agents.filter((agent) => agent.channel === place.name) : [];
     const working = members.filter((agent) => agent.state === 'Working').length;
-    const sig = JSON.stringify([place, row?.purpose, row?.muted, row?.push, members.length, working, view.pane.tag]);
+    const sig = JSON.stringify([place, row?.purpose, row?.muted, row?.push, members.length, working, view.pane.tag, ctx.viewer?.handle]);
     reconcile(dom.head, [{ key: 'head', sig }], () => {
-      if (!row && place.tag !== 'Channel') return el('div', 'head-row', el('h1', 'head-title', { You: 'For you', Channels: 'Channels', Agents: 'Agents', Search: 'Search' }[place.tag]),
-        ...(place.tag === 'Channels' ? [iconButton('New channel', ART.plus, (_, node) => newChannel(node))] : []));
+      if (!row && place.tag !== 'Channel') return el('div', 'head-row', place.tag === 'Settings' ? iconButton('Back', ART.back, back, 'head-back phone-only') : null,
+        el('h1', 'head-title', { You: 'For you', Channels: 'Channels', Artifacts: 'Artifacts', Settings: 'Settings', Agents: 'Agents', Search: 'Search' }[place.tag]),
+        place.tag === 'Channels' ? iconButton('New channel', ART.plus, (_, node) => newChannel(node)) : null,
+        ctx.viewer && place.tag !== 'Settings' ? button('btn btn-quiet icon-btn head-me phone-only', 'Settings', () => open({ place: { tag: 'Settings' } }), face(ctx.viewer, 28)) : null);
       const pane = (tag) => open(view.pane.tag === tag ? parentOf(view) : { place, pane: { tag } });
       const people = button('btn btn-quiet head-people' + (view.pane.tag === 'Members' ? ' is-active' : ''), `${members.length} agents, ${working} at work`, () => pane('Members'), icon(...ART.people), working || members.length ? el('span', null, working ? working + ' at work' : String(members.length)) : null);
-      return el('div', 'head-row', iconButton('Back', ART.back, back, 'phone-only'),
+      return el('div', 'head-row', iconButton('Back', ART.back, back, 'head-back phone-only'),
         el('div', 'head-text', el('h1', 'head-title', el('span', 'head-hash', '#'), place.name), row?.purpose ? el('p', 'head-purpose', row.purpose) : null),
         people, iconButton('Files', ART.folder, () => pane('Files'), view.pane.tag === 'Files' ? 'is-active' : ''), iconButton('Channel options', ART.more, (_, node) => channelMenu(node, row)));
     });
@@ -266,7 +390,7 @@ export function startChannels(api) {
 
   async function choosePush(name, push) {
     if (!await attempt(() => changeView(name, { push }), 'The choice was not saved. Try again.')) return;
-    if (push !== 'none' && !deviceGetsPush()) notice('This device gets no push. Turn it on in the Settings of Mail.');
+    if (push !== 'none' && !deviceGetsPush()) notice('Push notifications are off on this device', false, { label: 'Turn on', run: () => open({ place: { tag: 'Settings' } }) });
   }
 
   function newChannel(anchor) {
@@ -314,9 +438,19 @@ export function startChannels(api) {
     enterFlow(scrollKey());
     const list = dom['flow-list'];
     const { place } = view;
-    if (place.tag === 'Search') { dom.dock.hidden = true; dom['news-bar'].hidden = true; if (!list.firstElementChild) list.append(switcher.page()); return; }
+    const page = { Search: () => switcher.page(), Settings: () => settings.open(), Artifacts: () => library.node }[place.tag];
+    if (page) {
+      dom.dock.hidden = true;
+      dom['news-bar'].hidden = true;
+      const fresh = !list.firstElementChild;
+      if (fresh) list.append(page());
+      if (place.tag === 'Artifacts') library.show(ui.kind, new Set(ctx.threads.filter((thread) => thread.artifact_unread === true).map((thread) => thread.id)), fresh);
+      if (shown.opening) { dom.flow.scrollTop = shown.back ?? 0; shown.opening = false; }
+      return;
+    }
+    if (place.tag === 'You') { drawYou(list); return; }
     if (place.tag !== 'Channel') {
-      const rows = { You: () => youRows(ctx), Agents: () => agentListRows(ctx, ctx.agents), Channels: () => sideRows(ctx, { detail: true }) }[place.tag]();
+      const rows = { Agents: () => agentListRows(ctx, ctx.agents), Channels: () => sideRows(ctx, { detail: true }) }[place.tag]();
       if (!rows.length) rows.push({ key: 'none', sig: '', build: () => el('div', 'empty', el('h2', null, place.tag === 'Agents' ? 'No agent is online' : 'No channels yet')) });
       reconcile(list, rows, (row) => row.build());
       if (shown.opening) { dom.flow.scrollTop = shown.back ?? 0; shown.opening = false; }
@@ -341,6 +475,41 @@ export function startChannels(api) {
         posted(id);
       },
     });
+  }
+
+  /** The cards of the questions. A card that the reader answered goes, and the next one comes up to its place. */
+  function drawYou(list) {
+    dom.dock.hidden = true;
+    dom['news-bar'].hidden = true;
+    const change = () => reconcile(list, youRows(ctx, painting), (row) => row.build());
+    if (shown.opening) {
+      change();
+      dom.flow.scrollTop = shown.back ?? 0;
+      shown.opening = false;
+    } else {
+      // The card with the focus keeps its place when another card comes, and so does the first card in view.
+      const top = dom.flow.getBoundingClientRect().top;
+      const cards = [...list.children];
+      const used = cards.find((node) => node.contains(document.activeElement)) ?? (dom.flow.scrollTop > 8 ? cards.find((node) => node.getBoundingClientRect().bottom > top + 40) : null);
+      moveRows(dom.flow, list, change, { hold: used?.dataset.key ?? null });
+    }
+    if (ui.goal?.tag !== 'Ask') return;
+    const card = postNode(ui.goal.id);
+    ui.goal = null;
+    if (card) dom.flow.scrollTop += card.getBoundingClientRect().top - dom.flow.getBoundingClientRect().top - 12;
+  }
+
+  const settings = createSettings(api, { photos, theme, notice, leave: () => location.reload() });
+  const library = createLibrary({
+    load: api.listLibrary, pane: dom.flow, age: (at) => ago(Math.max(0, ctx.now() - at)),
+    onType: (kind) => { ui.kind = kind; dom.flow.scrollTop = 0; draw(); },
+    hrefOf: (item) => hashOf({ place: { tag: 'Artifacts' }, pane: item.thread_id ? { tag: 'Thread', id: item.thread_id, tab: 'file', file: item.id } : { tag: 'Artifact', id: item.id } }),
+  });
+  /** Many files can change at once, and one request then gets them all. */
+  let libraryTimer = null;
+  function libraryRest() {
+    clearTimeout(libraryTimer);
+    libraryTimer = setTimeout(() => { if (view.place.tag === 'Artifacts') void library.refresh(); }, 600);
   }
 
   /** New content must not move what the reader reads. At the end, the newest post stays in view. */
@@ -428,11 +597,27 @@ export function startChannels(api) {
 
   /** One box for each conversation. It lives as long as the page, so a post that is on its way knows its box. */
   const boxes = new Map();
+  function boxOf(id, placeholder, wiring) {
+    if (!boxes.has(id)) boxes.set(id, createComposer({ id, placeholder, drafts: ui.drafts, ...wiring, onError: (error) => notice(error?.shown ? error.message : `${noAnswer(error) ? 'The hub did not answer.' : 'The post was not sent.'} The text is still in the box. Try again.`, true) }));
+    return boxes.get(id);
+  }
+
+  /** The agents of a thread, for a box that replies in it. */
+  const threadContext = (id) => () => {
+    const thread = store.thread(id);
+    return { agents: ctx.agents, known: ctx.known, thread, notified: thread ? store.messages(thread).notices.map((entry) => entry.notify_peer) : [], near: (agent) => (thread?.contributors ?? []).some((person) => person.handle === agent.handle) };
+  };
+
+  async function sendReply(id, text, to, draft) {
+    const { value, current } = store.messages(store.thread(id));
+    await sendText(api, draft, { id, text, known: current && store.get().link === 'Live' ? value.map((message) => message.id) : null, deliver: (thread) => post(thread, text, to) });
+    posted(id);
+  }
+
   function drawDock(slot, host, id, placeholder, wiring) {
     host.hidden = false;
     if (docks[slot]?.id !== id) {
-      docks[slot] = boxes.get(id) ?? createComposer({ id, placeholder, drafts: ui.drafts, ...wiring, onError: (error) => notice(error?.shown ? error.message : `${noAnswer(error) ? 'The hub did not answer.' : 'The post was not sent.'} The text is still in the box. Try again.`, true) });
-      boxes.set(id, docks[slot]);
+      docks[slot] = boxOf(id, placeholder, wiring);
       host.replaceChildren(docks[slot].node);
       docks[slot].grow();
     }
@@ -526,7 +711,10 @@ export function startChannels(api) {
    * here (yet), so the pane never shows another file in its place.
    */
   function threadOf(pane) {
+    if (pane.tag === 'Artifact') return { tag: 'Here', thread: store.alone(pane.id) };
     const thread = pane.tag === 'Thread' ? store.thread(pane.id) : null;
+    // The list of artifacts also has the files of threads that the list of threads does not have.
+    if (!thread && pane.file && store.get().link !== 'Loading') return { tag: 'Here', thread: store.alone(pane.file) };
     if (!thread) return { tag: store.get().link === 'Loading' ? 'Loading' : 'Gone', thread: null };
     if (!pane.file || pane.file === thread.artifact_id) return { tag: 'Here', thread };
     const files = store.files(thread).value;
@@ -540,35 +728,45 @@ export function startChannels(api) {
     if (pane.tag === 'None') { paneKey = null; filePane.close(); dom['pane-list'].replaceChildren(); dom['pane-dock'].hidden = true; docks.pane = null; return; }
     const key = JSON.stringify([pane.tag, pane.id, pane.tab, pane.file, place.name]);
     const fresh = key !== paneKey;
-    const { tag, thread } = pane.tag === 'Thread' ? threadOf(pane) : { tag: 'Here', thread: null };
+    const { tag, thread } = ['Thread', 'Artifact'].includes(pane.tag) ? threadOf(pane) : { tag: 'Here', thread: null };
     const atEnd = !fresh && dom['pane-body'].scrollHeight - dom['pane-body'].scrollTop - dom['pane-body'].clientHeight < NEAR_END;
     if (fresh) { paneKey = key; filePane.close(); dom['pane-list'].replaceChildren(); dom['pane-body'].scrollTop = 0; }
     drawPaneHead(thread);
-    dom['pane-dock'].hidden = !(thread && pane.tab === 'replies');
+    dom['pane-dock'].hidden = !(thread?.id && pane.tab === 'replies');
     if (tag !== 'Here') {
       const text = tag === 'Loading' ? 'Loading' : thread ? 'This file is not in the thread.' : 'This thread is in the trash or does not exist.';
       reconcile(dom['pane-list'], [{ key: 'gone', sig: text }], () => el('p', 'pane-note', text));
       return;
     }
-    if (pane.tag === 'Thread' && pane.tab === 'file' && thread.artifact_id) { filePane.draw(dom['pane-list'], thread); return; }
+    if (thread?.alone || (pane.tag === 'Thread' && pane.tab === 'file' && thread.artifact_id)) { filePane.draw(dom['pane-list'], thread); return; }
     const rows = { Thread: () => repliesRows(ctx, thread), Talk: () => talkRows(ctx, pane.id), Files: () => fileRows(ctx, place.name), Members: () => memberRows(place.name) }[pane.tag]();
     const newest = dom['pane-list'].lastElementChild?.dataset.key;
     reconcile(dom['pane-list'], rows, (row) => row.build());
     if (thread) {
       const count = replyCount(thread, ctx.store.messages(thread).value);
-      if (fresh) paneToEnd = count > 3 || thread.unread_for_human === true;
+      showPost();
+      if (fresh && !ui.goal) paneToEnd = count > 3 || thread.unread_for_human === true;
       if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
       else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      const here = () => store.thread(thread.id) ?? thread;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: () => ({ agents: ctx.agents, known: ctx.known, thread: here(), notified: store.messages(here()).notices.map((entry) => entry.notify_peer), near: (agent) => (here().contributors ?? []).some((person) => person.handle === agent.handle) }), send: async (text, to, draft) => {
-        const { value, current } = store.messages(here());
-        await sendText(api, draft, { id: thread.id, text, known: current && store.get().link === 'Live' ? value.map((message) => message.id) : null, deliver: (id) => post(id, text, to) });
-        posted(thread.id);
+      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: threadContext(thread.id), send: async (text, to, draft) => {
+        await sendReply(thread.id, text, to, draft);
         // From the end, the pane follows to the new reply. The reader can be in another thread by now.
         if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
       } });
     }
+  }
+
+  /** A link can name one reply. The pane opens its fold, shows it and marks it. */
+  function showPost() {
+    if (ui.goal?.tag !== 'Post') return;
+    const node = dom['pane-list'].querySelector(`[data-message="${CSS.escape(ui.goal.id)}"]`);
+    if (!node && !store.messages(store.thread(view.pane.id) ?? {}).value) return; // The replies are on their way.
+    ui.goal = null;
+    paneToEnd = false;
+    if (!node) return;
+    node.classList.add('is-target');
+    node.scrollIntoView({ block: 'center' });
   }
 
   /** The newest reply comes into view. When it is taller than the pane, its first line does. */
@@ -592,15 +790,15 @@ export function startChannels(api) {
     const staged = Boolean(file) && isStageArtifact(store.file(thread).value ?? { kind: thread.artifact_kind });
     const sig = JSON.stringify([pane, count, label, thread?.title, ui.full, staged, thread && channelOf(thread, ctx.data.directory)]);
     reconcile(dom['pane-head'], [{ key: 'pane-head', sig }], () => {
-      const title = { Members: 'Agents', Files: 'Files', Talk: 'Between agents', Thread: 'Thread' }[pane.tag];
+      const title = { Members: 'Agents', Files: 'Files', Talk: 'Between agents', Thread: 'Thread', Artifact: label }[pane.tag];
       const tab = (name, text) => {
         const node = button('tab', text, () => open({ place, pane: { ...pane, tab: name, ...(name === 'file' ? {} : { file: undefined }) } }, { replace: true }));
         node.setAttribute('aria-pressed', String(pane.tab === name));
         return node;
       };
-      const channel = thread ? channelOf(thread, ctx.data.directory) : place.name;
-      const middle = file ? el('div', 'tabs', tab('file', label), tab('replies', count ? `Replies ${count}` : 'Reply')) : el('h2', 'pane-title', title, channel ? el('span', 'pane-place phone-only', '#' + channel) : null);
-      const wide = file && pane.tab === 'file' ? iconButton(ui.full ? 'Leave full screen' : 'Full screen', ART.full, () => filePane.full(), staged ? '' : 'wide-only' + (ui.full ? ' is-active' : '')) : null;
+      const channel = thread ? thread.id && channelOf(thread, ctx.data.directory) : place.name;
+      const middle = file && thread.id ? el('div', 'tabs', tab('file', label), tab('replies', count ? `Replies ${count}` : 'Reply')) : el('h2', 'pane-title', title, channel ? el('span', 'pane-place phone-only', '#' + channel) : null);
+      const wide = file && (thread.alone || pane.tab === 'file') ? iconButton(ui.full ? 'Leave full screen' : 'Full screen', ART.full, () => filePane.full(), staged ? '' : 'wide-only' + (ui.full ? ' is-active' : '')) : null;
       return el('div', 'head-row', iconButton('Back', ART.back, back, 'phone-only'), middle, el('span', 'head-space'), wide, iconButton('Close', ART.close, up, 'wide-only'));
     });
   }
@@ -658,14 +856,15 @@ export function startChannels(api) {
 
   setInterval(() => { version.flushPendingIfIdle(); draw(); }, CLOCK_MS);
   PHONE.addEventListener('change', draw);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { store.resume(); draw(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { store.resume(); void photos.refresh(store.get().me); draw(); } });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   // The keyboard of a phone covers the page and does not change its height.
   const fit = () => document.documentElement.style.setProperty('--page-h', visualViewport.height + 'px');
   if (globalThis.visualViewport) { visualViewport.addEventListener('resize', () => { fit(); scrollTo(0, 0); }); fit(); }
 
-  const ready = store.start().then(draw, (error) => {
-    if (error?.sessionEnded || error?.status === 401) { location.assign('/'); return; }
+  const push = initPush({ api });
+  const ready = store.start().then(() => { void photos.refresh(store.get().me); draw(); }, (error) => {
+    if (error?.sessionEnded || error?.status === 401) { goToSignIn(); return; }
     dom['flow-list'].replaceChildren(el('div', 'empty', el('h2', null, 'The hub did not answer'), button('btn btn-secondary', 'Try again', () => location.reload())));
   });
   return { ctx, open, ready, draw, version };

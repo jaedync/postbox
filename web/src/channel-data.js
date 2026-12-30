@@ -107,7 +107,18 @@ export async function sendPost(api, draft, { title, text, channel, deliver }) {
   return id;
 }
 
-export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }) {
+/** A file without a thread, in the shape of a thread, so each view of a file can show it. */
+export function aloneAsThread(id, artifact, version) {
+  const { title = '', kind = null, view = null, author_handle: handle, artifact_rev: rev = 1 } = artifact ?? {};
+  return {
+    id: null, alone: version, title, artifact_id: id, artifact_kind: kind, artifact_view: view, artifact_rev: rev, message_count: 0,
+    artifact_author: handle || artifact?.author ? { handle: handle ?? artifact.author, via: artifact.via ?? 'agent' } : null,
+    created_at: artifact?.created_at ?? 0, updated_at: artifact?.updated_at ?? artifact?.created_at ?? 0, contributors: [], record: null, delivery: null,
+  };
+}
+
+/** `onArtifact` runs when a file changed at the hub. */
+export function createChannelData(api, { onChange, onError, onArtifact = null, retryMs = RETRY_MS }) {
   const data = {
     link: 'Loading', me: null, threads: [], peers: [], talk: [],
     directory: { channels: [], placements: {}, work: [], views: [] },
@@ -242,7 +253,8 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
         onAuthRequired: () => move('refused'),
         onEvent: (event, type) => {
           const id = event?.thread_id;
-          if (id) stamps.set(id, (stamps.get(id) ?? 0) + 1); // A reaction changes no count and no time.
+          for (const changed of [id, event?.artifact_id]) if (changed) stamps.set(changed, (stamps.get(changed) ?? 0) + 1); // A reaction changes no count and no time.
+          if (event?.artifact_id) onArtifact?.(event.artifact_id);
           refresh(partsOf(type, id));
         },
       });
@@ -250,6 +262,11 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
     stop: () => stop?.(),
     resume: () => { stop?.checkLiveness?.(); retryNow(); refresh(); },
     refresh,
+    /** Loads these parts now, for a link to something that the page does not have yet. */
+    async reload(parts) {
+      await Promise.all(parts.map((part) => loaders[part]()));
+      onChange('data');
+    },
     threads: () => data.threads.map(asked),
     thread(id) {
       const thread = data.threads.find((entry) => entry.id === id);
@@ -266,8 +283,14 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
       return filesOf(thread);
     },
     file(thread) {
+      if (thread.alone) return cached(files, thread.artifact_id, thread.alone, () => loadFile(thread.artifact_id));
       const sig = [thread.artifact_rev, thread.artifact_server_rev, thread.delivery?.stage === 'waiting_human'].join(':');
       return cached(files, thread.artifact_id, sig, () => loadFile(thread.artifact_id));
+    },
+    /** A file that has no thread. Its value is null until it loads. */
+    alone(id) {
+      const version = 'alone:' + (stamps.get(id) ?? 0);
+      return aloneAsThread(id, cached(files, id, version, () => loadFile(id)).value, version);
     },
     /** The page changed a form before the hub did: an edit, a conflict or an answer that it just sent. */
     putFile(artifact, sig) {

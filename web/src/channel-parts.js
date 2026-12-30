@@ -129,7 +129,7 @@ export function reconcile(host, rows, build) {
   }
 }
 
-function timeNode(at, cls = 'post-time', text = clockTime(at)) {
+export function timeNode(at, cls = 'post-time', text = clockTime(at)) {
   const node = el('time', cls, text);
   node.dateTime = new Date(at * 1000).toISOString();
   node.title = new Date(at * 1000).toLocaleString();
@@ -207,8 +207,10 @@ function openPostMenu(ctx, anchor, thread, message, { reply }) {
   ], { label: 'Post actions' });
 }
 
+export const moreButton = (ctx, thread, message = null, { reply = true } = {}) => iconButton('More', ART.more, (_, node) => openPostMenu(ctx, node, thread, message, { reply }), 'post-tool');
+
 function tools(ctx, thread, message, { reply }) {
-  const more = iconButton('More', ART.more, (_, node) => openPostMenu(ctx, node, thread, message, { reply }), 'post-tool');
+  const more = moreButton(ctx, thread, message, { reply });
   const react = message ? iconButton('React', ART.smile, (_, node) => openMenu(node, [reactionRow(ctx, thread, message)], { label: 'React' }), 'post-tool is-hover') : null;
   const answer = reply ? iconButton('Reply', ART.reply, () => ctx.openThread(thread, 'replies'), 'post-tool is-hover') : null;
   return el('div', 'post-tools', react, answer, more);
@@ -263,10 +265,19 @@ function fitsInline(artifact) {
   return artifact.fields.length <= INLINE_FIELDS && options <= INLINE_OPTIONS && !media;
 }
 
+/** A long background shows its first lines, and the reader opens the rest in its place. */
+function cutBrief(root) {
+  const brief = root.querySelector('.form-brief');
+  if (!brief || (brief.textContent.length <= LONG_CHARS && brief.children.length < LONG_LINES)) return;
+  brief.classList.add('is-cut');
+  brief.after(button('post-more', 'Show more', (_, node) => { node.textContent = brief.classList.toggle('is-cut') ? 'Show more' : 'Show less'; }));
+}
+
 /** The form itself, the same one as in Mail. Its answer goes out as the person who is signed in. */
-export function wholeForm(ctx, thread, artifact) {
+export function wholeForm(ctx, thread, artifact, { whole = false } = {}) {
   const put = (next) => ctx.store.putFile(next);
-  return renderFormArtifact(artifact, {
+  const root = renderFormArtifact(artifact, {
+    openBackground: whole,
     delivery: thread.delivery ?? null,
     requester: isAgent(thread.artifact_author) ? thread.artifact_author.handle : null,
     onEdit: () => put({ ...artifact, editing: true }),
@@ -274,6 +285,10 @@ export function wholeForm(ctx, thread, artifact) {
     onReload: () => ctx.store.reloadFile(artifact.id),
     onSubmit: (payload) => ctx.act.answer(thread, artifact, payload),
   });
+  if (whole) cutBrief(root);
+  const note = root.querySelector('.form-feedback textarea');
+  if (note) { Object.assign(note, { placeholder: 'Add a note', rows: 1 }); note.setAttribute('aria-label', 'Add a note'); }
+  return root;
 }
 
 /** What became of the answer: the agent took it, or it did not yet. A thread that is done needs no receipt. */
@@ -298,7 +313,7 @@ function answerLine(ctx, thread, artifact) {
   return receipt ? el('div', 'answer', line, receiptNode(receipt)) : line;
 }
 
-export function formCard(ctx, thread, { inPane = false, short = false } = {}) {
+export function formCard(ctx, thread, { inPane = false } = {}) {
   const { value: artifact } = ctx.store.file(thread);
   if (!artifact) return el('div', 'form-card is-loading');
   // A form that nobody answered stays open, also when its thread does not wait for the reader.
@@ -307,7 +322,7 @@ export function formCard(ctx, thread, { inPane = false, short = false } = {}) {
   if (!waits) return button('doc-card', `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), el('span', 'file-tile', icon(...ART.form)), el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', 'Questions · closed')));
   const card = el('section', 'form-card');
   card.setAttribute('aria-label', thread.title);
-  if (inPane || short || !fitsInline(artifact)) {
+  if (inPane || !fitsInline(artifact)) {
     const started = Object.keys(draftFor(artifact).values).length > 0;
     const count = artifact.fields.length;
     const lead = stripMarkdownPreview(artifact.description ?? '').slice(0, 600) || artifact.fields.slice(0, 2).map((field) => field.label).join(' · ');
@@ -388,7 +403,7 @@ function stateTag(ctx, thread) {
   return null;
 }
 
-function replyBar(ctx, thread, messages, unread) {
+export function replyBar(ctx, thread, messages, unread) {
   const count = replyCount(thread, messages);
   if (!count) return null;
   const replies = repliesOf(thread, messages ?? []).filter((message) => message.kind !== 'progress');
@@ -416,26 +431,25 @@ export function postSig(ctx, thread, options) {
 }
 
 /** The form or the file of a post. Under the words of another writer, the card names the agent that brought it. */
-function attachment(ctx, thread, { inPane, short = false, under }) {
+function attachment(ctx, thread, { inPane, under }) {
   const isForm = thread.artifact_kind === 'form';
   const sender = thread.artifact_author;
   const from = under && sender?.handle && sender.handle !== under.handle
     ? [el('p', 'post-from', face(sender, 20), el('strong', null, sender.handle), isForm ? 'asks' : 'added a file')] : [];
   if (!isForm) return [...from, fileCard(ctx, thread)];
   const title = under ? ctx.store.file(thread).value?.title : thread.title;
-  return [...from, ...(title ? [el('h3', 'post-title', title)] : []), formCard(ctx, thread, { inPane, short })];
+  return [...from, ...(title ? [el('h3', 'post-title', title)] : []), formCard(ctx, thread, { inPane })];
 }
 
-/** One post of a channel. `inPane` is the same post at the top of its thread, and `short` is one of many questions in a list. */
-export function renderPost(ctx, thread, { compact = false, showChannel = false, inPane = false, unread = false, short = false } = {}) {
+/** One post of a channel. `inPane` is the same post at the top of its thread. */
+export function renderPost(ctx, thread, { compact = false, inPane = false, unread = false } = {}) {
   const { value: messages } = ctx.store.messages(thread);
   const author = authorOf(thread, messages);
   const first = openingOf(thread, messages);
   const node = el('article', 'post' + (compact ? ' is-compact' : '') + (asksMe(thread) ? ' is-request' : '') + (thread.record?.state?.phase === 'settled' ? ' is-done' : ''));
   node.dataset.thread = thread.id;
-  const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at, 'post-time', showChannel || inPane ? postTime(thread.created_at, ctx.now()) : undefined));
-  if (showChannel) head.append(el('span', 'post-place', '#' + channelOf(thread, ctx.data.directory)));
-  const tag = showChannel ? null : stateTag(ctx, thread);
+  const head = el('header', 'post-head', el('span', 'post-name', nameOf(ctx, author)), timeNode(thread.created_at, 'post-time', inPane ? postTime(thread.created_at, ctx.now()) : undefined));
+  const tag = stateTag(ctx, thread);
   if (tag) head.append(tag);
   const main = el('div', 'post-main', head);
   if (first || !thread.artifact_id) {
@@ -445,12 +459,12 @@ export function renderPost(ctx, thread, { compact = false, showChannel = false, 
   }
   const receipt = first && receiptLine(ctx, thread, first);
   if (receipt) main.append(receipt);
-  if (thread.artifact_id) main.append(...attachment(ctx, thread, { inPane, short, under: first && author }));
+  if (thread.artifact_id) main.append(...attachment(ctx, thread, { inPane, under: first && author }));
   const reactions = pills(ctx, thread, first);
   if (reactions) main.append(reactions);
   const live = liveOf(ctx, thread, messages);
   if (live && !(inPane && live.said)) main.append(liveLine(ctx, live)); // In its thread, a step stands under the newest reply.
-  const bar = inPane || short ? null : replyBar(ctx, thread, messages, unread);
+  const bar = inPane ? null : replyBar(ctx, thread, messages, unread);
   if (bar) main.append(bar);
   node.append(el('div', 'post-gutter', face(author, 36)), main, tools(ctx, thread, first, { reply: !inPane }));
   return node;

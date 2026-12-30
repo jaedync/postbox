@@ -2,10 +2,10 @@
 // ones of Mail, so nothing about a file or a form is new here.
 
 import { authorOf, ago } from './channel-model.js';
-import { ART, button, kindOf, reconcile, wholeForm } from './channel-parts.js';
+import { button, kindOf, reconcile, wholeForm } from './channel-parts.js';
 import { renderCardArtifact, renderDashboardArtifact, renderDiffArtifact, renderGalleryArtifact, renderMarkdownArtifact, renderMotionArtifact } from './renderers.js';
 import { createStage, isStageArtifact } from './stage.js';
-import { el, icon } from './viewers.js';
+import { el } from './viewers.js';
 
 export function createFilePane(ctx, api) {
   let stage = null; // { id, stage }
@@ -32,7 +32,7 @@ export function createFilePane(ctx, api) {
       case 'dashboard': return renderDashboardArtifact(artifact);
       case 'card': return renderCardArtifact(artifact);
       case 'motion': return renderMotionArtifact(artifact);
-      default: return el('p', 'pane-note', 'Open this file in Mail.');
+      default: return el('p', 'pane-note', 'This page cannot show this kind of file.');
     }
   }
 
@@ -61,9 +61,7 @@ export function createFilePane(ctx, api) {
       const staged = isStageArtifact(artifact);
       reconcile(host, [{ key: 'title', sig: facts + artifact.title }, { key: 'file-' + artifact.id, sig: staged ? String(artifact.artifact_rev) : sig }], (row) => {
         if (row.key === 'title') {
-          const mail = el('a', 'mail-link', icon(...ART.link), 'Open in Mail');
-          mail.href = '/#/thread/' + encodeURIComponent(thread.id);
-          return el('header', 'file-head' + (staged ? ' is-stage' : ''), el('h2', null, artifact.title || thread.title), el('p', 'file-facts', facts, ' · ', mail));
+          return el('header', 'file-head' + (staged ? ' is-stage' : ''), el('h2', null, artifact.title || thread.title), el('p', 'file-facts', facts));
         }
         close();
         return el('div', 'file-body is-' + artifact.kind, content(thread, artifact));
