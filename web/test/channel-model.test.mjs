@@ -60,7 +60,8 @@ test('a question waits until the reader answers it, also outside the Inbox and b
   assert.equal(asksMe(withQuestion(below, Array(MAX_FILES).fill(report))), true, 'the form can be older than all files that the hub gives');
   const words = form('w', { artifact_id: null, artifact_kind: null, message_count: 1 });
   assert.equal(asksMe(words), true, 'a question in words');
-  assert.equal(asksMe({ ...words, contributors: [owner, bot('builder')] }), false, 'my reply is the answer');
+  assert.equal(asksMe({ ...words, contributors: [owner, bot('builder')] }), true, 'the hub says when an answer came, also after a changed form');
+  assert.equal(asksMe({ ...words, record: { ...words.record, approval: { pending: false } } }), false, 'the hub took my reply as the answer');
   assert.equal(asksMe({ ...asked, contributors: [owner, bot('builder')] }), true, 'a reply does not answer a form');
   const answered = { ...below, delivery: { ...waits, stage: 'sent' } };
   assert.equal(withQuestion(answered), answered);

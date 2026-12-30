@@ -64,12 +64,14 @@ self.addEventListener("push", (event) => {
   event.waitUntil(Promise.all([alert, updateAppBadge(payload?.count)]));
 });
 
-// A page that was open before Postbox became one app can still have the address /channels.
+// A page that was open before Postbox became one app can still have the address /channels. A page that opened from the
+// link of an artifact keeps ?artifact= as its address here.
 async function appWindows() {
   const windows = await self.clients.matchAll({ type: "window" });
   return windows.filter((client) => {
     const url = new URL(client.url);
-    return url.origin === self.location.origin && ["/", "/channels"].includes(url.pathname) && !url.search;
+    return url.origin === self.location.origin && ["/", "/channels"].includes(url.pathname) &&
+      [...url.searchParams.keys()].every((key) => key === "artifact");
   });
 }
 

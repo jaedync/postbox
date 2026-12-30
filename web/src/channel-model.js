@@ -29,13 +29,14 @@ export function takesPart(thread) {
 
 /**
  * A question for the reader: a form that nobody answered, or a question in words. Mail counts it only in the Inbox and
- * only as the newest file of its thread. In a channel it waits until the reader answers it. A reply answers words.
+ * only as the newest file of its thread. In a channel it waits until the reader answers it. The hub closes a question
+ * in words when a person writes in the thread, so later news of the agent does not bring it back.
  */
 export function asksMe(thread) {
   const phase = thread.record?.state?.phase;
   if (phase === 'settled' || phase === 'snoozed') return false;
   if (thread.delivery?.stage === 'waiting_human') return true;
-  return thread.record?.approval?.pending === true && !isPerson(thread.contributors?.[0]);
+  return thread.record?.approval?.pending === true;
 }
 
 /**

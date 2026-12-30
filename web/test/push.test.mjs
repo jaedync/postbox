@@ -56,6 +56,22 @@ test("push displays only fixed copy and collapses retries, not different request
   }
 });
 
+test("a tap on an alert uses each page of the app, also one that opened from the link of an artifact", async () => {
+  const seen = [];
+  const page = (path) => ({ url: origin + path, postMessage: (data) => seen.push([path, data.threadId]), focus: async () => {} });
+  const tap = (w) => w.send("notificationclick", { notification: { close() {}, data: { threadId: "t-1" } } });
+  for (const path of ["/", "/#/you", "/channels", "/?artifact=a-1", "/?artifact=a-1#/artifacts"]) {
+    const w = worker([page(path)]);
+    await tap(w);
+    assert.deepEqual([seen.splice(0), w.opened], [[[path, "t-1"]], []], path);
+  }
+  for (const path of ["/mail", "/a/a-1/", "/?demo=1", "/?artifact=a-1&demo=1"]) {
+    const w = worker([page(path)]);
+    await tap(w);
+    assert.deepEqual([seen.splice(0), w.opened], [[], [origin + "/#/thread/t-1"]], path);
+  }
+});
+
 test("push updates the badge only for integer counts in range, on either Badging API", async () => {
   for (const host of ["registration", "navigator"]) {
     const w = worker();

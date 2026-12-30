@@ -1,0 +1,160 @@
+// cargo build --bin postbox && node --test web/test/alerts_webkit.mjs
+// A tap on an alert opens its thread or its question, whatever the page does at that time. The service worker sends
+// the same messages to an open page (sw.js openAlert, push.test.mjs).
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { assertSoon, hub, open } from './live_hub.mjs';
+
+const cards = (page) => page.locator('.flow-list > .ask');
+const isApp = (url) => url.pathname === '/';
+const tapAlert = (page, data) => page.evaluate((message) => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { origin: location.origin, data: message })), data);
+/** The page can start its load again, and then the first request is gone. */
+const goOn = (route) => route.fallback().catch((error) => { if (!/closed|already handled|intercepted|aborted/i.test(error.message)) throw error; });
+const request = (id) => ({ type: 'postbox:open-thread', threadId: id });
+const post = (id) => ({ type: 'postbox:open-post', threadId: id, channel: 'infra' });
+
+async function ready(t, profile = 'iPhone 15', path = '/') {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'infra', purpose: 'The hub and its machines' });
+  const mira = await h.agent('mira');
+  const first = await mira.post('Cache plan', 'I look at the cache.', 'infra');
+  const { page } = await open(t, h, profile, path);
+  await page.locator('html[data-startup=ready]').waitFor();
+  await page.waitForFunction(() => globalThis.postboxChannels.ctx.threads.length === 1);
+  return { h, mira, first, page };
+}
+
+async function askInWords(mira, id, words) {
+  for (const step of [() => mira.run('POST', `/api/threads/${id}/command`, { action: 'claim' }), () => mira.say(id, words), () => mira.run('POST', `/api/threads/${id}/command`, { action: 'ask_human' })]) await step();
+}
+
+test('the alert of a post that the list does not have yet waits for it, and never says that it is gone', async (t) => {
+  const { page, mira } = await ready(t);
+  const list = Promise.withResolvers();
+  await page.route('**/api/threads', async (route) => { await list.promise; await goOn(route); });
+  await page.evaluate(() => {
+    globalThis.said = new Set();
+    new MutationObserver(() => said.add(document.querySelector('#pane-list').textContent)).observe(document.querySelector('#pane'), { childList: true, subtree: true, characterData: true });
+  });
+  const id = await mira.post('Disk is full', 'Look at the disk.', 'infra');
+  await tapAlert(page, post(id));
+  await page.locator('#pane').getByText('Loading').waitFor();
+  await page.waitForTimeout(800); // The hub has the thread, and the list still does not come.
+  list.resolve();
+  await page.locator('#pane').getByText('Look at the disk.').waitFor();
+  assert.deepEqual((await page.evaluate(() => [...said])).filter((text) => /in the trash/.test(text)), []);
+  await tapAlert(page, post('00000000-0000-7000-8000-000000000000'));
+  await page.locator('#pane').getByText('in the trash or does not exist').waitFor();
+});
+
+test('the alert of a question opens its card when the list of the page is older', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  // The page comes back from the background, and its list is from before the question.
+  const old = await (await page.request.get(h.origin + '/api/threads')).text();
+  let stale = true;
+  await page.route('**/api/threads', (route) => (stale ? route.fulfill({ body: old, contentType: 'application/json' }) : route.fallback()));
+  await askInWords(mira, first, 'May I delete the cache?');
+  await page.waitForTimeout(600); // The event of the question came, and the page still has the old list.
+  assert.equal(await cards(page).count(), 0);
+  stale = false;
+  await tapAlert(page, request(first));
+  await cards(page).getByText('May I delete the cache?').waitFor();
+  assert.match(page.url(), /#\/you$/);
+});
+
+test('an alert closes the search that is open above its thread', async (t) => {
+  const { page, first } = await ready(t, 'iPad Pro 11', '/#/c/infra');
+  for (const alert of [request, post]) {
+    await page.locator('#side-search').tap();
+    await page.locator('dialog.switch-dialog').waitFor();
+    await tapAlert(page, alert(first));
+    await page.locator('#pane').getByText('I look at the cache.').waitFor();
+    assert.equal(await page.locator('dialog, .overlay').count(), 0);
+    await page.goBack();
+  }
+});
+
+for (const wait of [0, 150]) {
+  test(`an alert ${wait} ms after the start of an update opens its thread in the new page`, async (t) => {
+    const { page, first } = await ready(t);
+    const [asked, tapped] = [Promise.withResolvers(), Promise.withResolvers()];
+    await page.route(isApp, async (route) => { asked.resolve(); await tapped.promise; await goOn(route); });
+    await page.evaluate(() => { setTimeout(() => globalThis.postboxChannels.version.reloadNow(), 0); });
+    await asked.promise;
+    await page.waitForTimeout(wait);
+    await tapAlert(page, request(first));
+    tapped.resolve();
+    await page.locator('#pane').getByText('I look at the cache.').waitFor();
+    assert.match(page.url(), new RegExp(first));
+  });
+}
+
+test('an alert after the end of the session opens its thread after the sign-in', async (t) => {
+  const { page, first } = await ready(t);
+  let ended = true;
+  await page.route('**/api/**', (route) => (ended ? route.fulfill({ status: 401, json: {} }) : route.fallback()));
+  const again = page.waitForRequest((sent) => sent.isNavigationRequest());
+  await tapAlert(page, request(first));
+  await again;
+  assert.match(page.url(), new RegExp('#/thread/' + first), 'the address keeps the thread');
+  ended = false;
+  await page.reload();
+  await page.locator('#pane').getByText('I look at the cache.').waitFor();
+});
+
+test('a question in words goes away with my reply, and news of the agent does not bring it back', async (t) => {
+  const { page, mira, first } = await ready(t);
+  await askInWords(mira, first, 'May I delete the cache?');
+  await cards(page).getByText('May I delete the cache?').waitFor();
+  await cards(page).locator('textarea').fill('Yes');
+  await cards(page).locator('.composer-send').tap();
+  await assertSoon(async () => (await cards(page).count()) === 0, 'the card goes');
+  for (const [text, kind] of [['1/3 Delete the cache', 'progress'], ['Thanks. The cache is gone.', 'message']]) {
+    await mira.say(first, text, kind);
+    await page.waitForFunction((text) => globalThis.postboxChannels.ctx.threads[0].message_count >= text, kind === 'progress' ? 4 : 5);
+    await page.waitForTimeout(300);
+    assert.equal(await cards(page).count(), 0, kind);
+    assert.equal(await page.locator('.tab-bar .count').count(), 0, kind);
+  }
+  await askInWords(mira, first, 'May I delete the old logs too?');
+  await cards(page).getByText('May I delete the old logs too?').waitFor();
+});
+
+test('news in the thread of a question moves no card', async (t) => {
+  const { page, mira, first } = await ready(t);
+  await askInWords(mira, first, 'May I delete the cache?');
+  await page.waitForTimeout(1100); // The hub compares seconds.
+  const second = await mira.post('Old logs', 'I look at the logs.', 'infra');
+  await askInWords(mira, second, 'May I delete the logs?');
+  const order = () => page.locator('.flow-list > .ask .ask-title').allTextContents();
+  await assertSoon(async () => (await cards(page).count()) === 2, 'both questions');
+  const before = await order();
+  await page.waitForTimeout(1100);
+  await mira.say(first, '2/5 Look at the disk', 'progress');
+  await mira.say(first, 'The disk is fine.');
+  await cards(page).getByText('The disk is fine.').waitFor();
+  assert.deepEqual(await order(), before);
+});
+
+test('two cards that I filled first go out one after the other, but not with one double tap', async (t) => {
+  const { h, page, mira } = await ready(t);
+  const asks = [];
+  for (const title of ['One', 'Two', 'Three']) asks.push(await mira.ask(title, 'infra'));
+  await assertSoon(async () => (await cards(page).locator('.choice-item').count()) === 6, 'three questions');
+  for (const at of [0, 1, 2]) await cards(page).nth(at).getByText('Yes', { exact: true }).tap();
+  const submit = () => cards(page).first().locator('.form-actions [type=submit]');
+  await submit().scrollIntoViewIfNeeded(); // The third tap can move the list.
+  const { x, y, width, height } = await submit().boundingBox();
+  const tap = () => page.touchscreen.tap(x + width / 2, y + height / 2);
+  const answered = async () => (await Promise.all(asks.map(({ artifact }) => h.person('GET', `/api/artifacts/${artifact}/answers`)))).filter(({ answers }) => answers.length).length;
+  await tap();
+  await page.waitForTimeout(150);
+  await tap();
+  await assertSoon(async () => (await answered()) === 1, 'the first answer');
+  await page.waitForTimeout(700);
+  assert.equal(await answered(), 1, 'a double tap sends one answer');
+  assert.deepEqual(await cards(page).locator('.choice-item:has(input:checked)').allTextContents().then((all) => all.map((text) => text.trim())), ['Yes', 'Yes'], 'the second tap changes no choice of the next card');
+  await submit().tap();
+  await assertSoon(async () => (await answered()) === 2, 'the second answer');
+  await page.waitForTimeout(100);
+});

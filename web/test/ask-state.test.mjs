@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OPEN, answeredView, askKey, transitionAsk } from '../src/ask-state.js';
+import { OPEN, answeredView, askKey, isSecondTap, transitionAsk } from '../src/ask-state.js';
 import { asksInForm, asksMe } from '../src/channel-model.js';
 
 const form = (rev = 1, stage = 'waiting_human') => ({ id: 't', artifact_id: 'a', artifact_kind: 'form', artifact_rev: rev, message_count: 1, delivery: { stage }, record: { state: { phase: 'inbox' }, approval: { pending: true } }, contributors: [{ handle: 'mira', via: 'agent' }] });
@@ -46,7 +46,22 @@ test('an answered question counts nowhere, for a form and for words', () => {
     for (const tag of ['Sending', 'Sent']) assert.equal(asksMe(answeredView(thread, { tag })), false);
     assert.equal(asksMe(thread), true, 'the thread itself does not change');
   }
-  assert.notEqual(askKey(words), askKey({ ...words, message_count: 2 }));
+  assert.equal(askKey(words), askKey({ ...words, message_count: 2 }), 'news of the agent is not another question');
+});
+
+test('the second tap of a double tap on Submit does nothing to the next card', () => {
+  const answer = { at: 5000, x: 200, y: 330 };
+  const tap = (ms, more) => isSecondTap(answer, { at: 5000 + ms, x: 205, y: 326, sends: false, touched: 0, ...more });
+  assert.equal(tap(200), true, 'a choice of the next card under the same finger');
+  assert.equal(tap(200, { sends: true }), true);
+  assert.equal(tap(200, { y: 500 }), false, 'a tap at another place means that place');
+  assert.equal(tap(700), false, 'a later tap on a choice means it');
+  assert.equal(tap(700, { sends: true }), true, 'a card that nobody touched does not go out so soon');
+  assert.equal(tap(1100, { sends: true }), false);
+  assert.equal(tap(700, { sends: true, touched: 4000 }), false, 'a card that the reader filled before');
+  assert.equal(tap(300, { sends: true, touched: 4000 }), true);
+  assert.equal(tap(300, { sends: true, y: 500, touched: 5100 }), false, 'the reader touched this card after the answer');
+  assert.equal(isSecondTap(null, { at: 5100, x: 0, y: 0, sends: true, touched: 0 }), false, 'no answer yet');
 });
 
 test('a thread asks in its form only while nobody answered that form', () => {

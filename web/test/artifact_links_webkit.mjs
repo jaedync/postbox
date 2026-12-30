@@ -978,7 +978,7 @@ test('a page between the app and a reload of it does not take the saved state of
     }
     return route.continue();
   });
-  await page.evaluate(href => { location.assign(href); }, '/?artifact=' + missingId);
+  await page.evaluate(href => { location.assign(href); }, '/mail?artifact=' + missingId);
   await page.waitForFunction(() => document.documentElement.dataset.startup === 'ready' &&
     performance.getEntriesByType('navigation')[0]?.type === 'reload', null, { timeout: 20_000 });
   assert.equal(served, 2, 'the error page loaded the app again');

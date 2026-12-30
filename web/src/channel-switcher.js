@@ -87,6 +87,7 @@ export function createSwitcher(ctx, api, { go }) {
 
   return {
     page: () => build(() => {}).node,
+    close: () => document.querySelector('dialog.switch-dialog')?.close(),
     open() {
       if (document.querySelector('dialog.switch-dialog')) return;
       const dialog = el('dialog', 'switch-dialog');

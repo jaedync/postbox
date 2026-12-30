@@ -2,7 +2,7 @@
 // it writes through the same API. The address holds the state (channel-route.js), and one draw follows each change.
 
 import { createApiClient } from './api.js';
-import { OPEN, answeredView, askKey, transitionAsk } from './ask-state.js';
+import { OPEN, answeredView, askKey, isSecondTap, transitionAsk } from './ask-state.js';
 import { createAttention } from './attention.js';
 import { createChannelData, sendPost, sendText, untilAnswer } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
@@ -38,9 +38,6 @@ const MAX_FRESH = 200;
 const REST_MS = 60_000;
 const FILL_MS = 1200;
 const QUIET_TRIES = 3;
-/** A second tap on Submit comes in this time, and then the next card can be under the finger. */
-const DOUBLE_TAP_MS = 1000;
-const noAnswerYet = () => ({ at: 0, touched: null });
 const PUSHES = Object.freeze([['all', 'Push all posts', ART.reply], ['questions', 'Push only questions', ART.form], ['none', 'Push nothing', ART.close]]);
 const PHONE = matchMedia('(max-width: 767.98px)');
 
@@ -153,22 +150,25 @@ export function startChannels(api) {
     if (next === OPEN) ui.asks.delete(id); else ui.asks.set(id, next);
   }
 
-  let lastAnswer = noAnswerYet();
-  /** The second tap of a double tap must not answer the next question. A reader who touches that card first means it. */
+  let lastAnswer = null; // Its time and the place of its tap (isSecondTap).
+  let place = { x: 0, y: 0 };
+  const touchedAt = new Map();
   for (const type of ['click', 'input']) dom['flow-list'].addEventListener(type, (event) => {
-    const card = event.target.closest('.ask');
-    if (!card) return;
-    if (!event.target.closest('.form-actions, .composer-send')) lastAnswer.touched = card.dataset.thread;
-    else if (Date.now() - lastAnswer.at < DOUBLE_TAP_MS && lastAnswer.touched !== card.dataset.thread) {
+    const id = event.target.closest('.ask')?.dataset.thread;
+    if (!id) return;
+    const sends = Boolean(event.target.closest('.form-actions, .composer-send'));
+    const tap = { at: Date.now(), x: event.clientX ?? 0, y: event.clientY ?? 0, sends, touched: touchedAt.get(id) ?? 0 };
+    if (type === 'click' && isSecondTap(lastAnswer, tap)) {
       event.preventDefault();
       event.stopPropagation();
-    }
+    } else if (sends) place = { x: tap.x, y: tap.y };
+    else touchedAt.set(id, tap.at);
   }, true);
 
   /** The question goes off the page at once. When the hub does not take the answer, it comes back with its text. */
   async function answering(thread, send) {
     moveAsk(thread.id, { type: 'send', key: askKey(store.thread(thread.id) ?? thread) });
-    lastAnswer = { at: Date.now(), touched: null };
+    lastAnswer = { at: Date.now(), ...place };
     draw();
     let taken = false;
     try {
@@ -176,7 +176,8 @@ export function startChannels(api) {
       return taken;
     } finally {
       moveAsk(thread.id, taken ? { type: 'sent', at: ctx.now() } : { type: 'failed' });
-      if (!taken) lastAnswer = noAnswerYet(); // The same card is back, and the reader can send it again.
+      if (taken) touchedAt.delete(thread.id); // The next question of this thread is a new card.
+      else lastAnswer = null; // The same card is back, and the reader can send it again.
       draw();
     }
   }
@@ -239,6 +240,8 @@ export function startChannels(api) {
   }
 
   function arrive() {
+    closeOverlay();
+    switcher.close(); // An alert can open its thread while the reader searches.
     link = linkOf(location.hash);
     if (!link) view = viewOf(location.hash);
     ctx.view = view;
@@ -250,8 +253,11 @@ export function startChannels(api) {
    * address keeps the link until the hub answers.
    */
   async function follow(target) {
-    const found = await attempt(async () => ({ place: await untilAnswer(() => placeOf(target), { goesOn: () => link === target, onWait: hubIsAway }) }), 'The link did not open. Try again.');
+    let signedOut = false;
+    const place = () => placeOf(target).catch((error) => { signedOut = error?.sessionEnded || error?.status === 401; if (signedOut) return null; throw error; });
+    const found = await attempt(async () => ({ place: await untilAnswer(place, { goesOn: () => link === target, onWait: hubIsAway }) }), 'The link did not open. Try again.');
     if (link !== target) return; // The reader went on, or a newer link came.
+    if (signedOut) { store.refresh(['threads']); return; } // Its refusal starts the sign-in, and the address keeps the link.
     if (found) hubIsBack();
     link = null;
     view = found?.place ?? START;
@@ -261,8 +267,15 @@ export function startChannels(api) {
     draw();
   }
 
+  const gone = (error) => { if (error?.status === 404 || error?.status === 409) return null; throw error; };
+
+  /** Asks the hub for a thread that the list does not have. A push can come before the list has its thread. */
+  async function findThread(id) {
+    if (!store.thread(id) && await api.getThread(id).catch(gone)) await store.reload(['threads', 'directory']);
+    return store.thread(id);
+  }
+
   async function placeOf(target) {
-    const gone = (error) => { if (error?.status === 404 || error?.status === 409) return null; throw error; };
     let { id } = target;
     let file = null;
     if (target.tag === 'Artifact') {
@@ -272,12 +285,9 @@ export function startChannels(api) {
       id = raw.artifact?.thread_id ?? raw.thread_id ?? null;
       if (!id) return { place: { tag: 'Artifacts' }, pane: { tag: 'Artifact', id: file } };
     }
-    // A push can come before the list has its thread.
-    if (!store.thread(id)) {
-      const found = await api.getThread(id).catch(gone);
-      if (found) await store.reload(['threads', 'directory']);
-    }
-    const thread = store.thread(id);
+    // The list can be older than the alert of a question, and then its thread does not ask yet.
+    if (!target.post && !file && store.thread(id) && !asksMe(store.thread(id))) await store.reload(['threads']);
+    const thread = await findThread(id);
     if (!thread) return null;
     const asks = asksMe(thread) && !target.post && (!file || file === thread.artifact_id);
     if (asks) { ui.goal = { tag: 'Ask', id }; return START; }
@@ -769,6 +779,18 @@ export function startChannels(api) {
   const filePane = createFilePane(ctx, api);
   let paneKey = null;
   let paneToEnd = false; // The pane waits for the replies, and then it shows the newest one.
+  /** The thread that the address names and the list does not have. Loading: the hub looks for it. Gone: it has none. */
+  let search = { id: null, tag: 'Loading' };
+
+  function searchFor(id) {
+    if (search.id === id) return search.tag;
+    const mine = { id, tag: 'Loading' };
+    search = mine;
+    const wanted = () => search === mine && view.pane.id === id;
+    untilAnswer(() => findThread(id), { goesOn: wanted, onWait: hubIsAway }).then(() => { if (wanted()) hubIsBack(); }, (error) => console.warn('The thread did not load:', error?.status ?? error?.name))
+      .finally(() => { mine.tag = 'Gone'; draw(); });
+    return mine.tag;
+  }
 
   /**
    * The thread of the pane, seen with the file that the address names. `Loading` and `Gone` say that this file is not
@@ -779,7 +801,8 @@ export function startChannels(api) {
     const thread = pane.tag === 'Thread' ? store.thread(pane.id) : null;
     // The list of artifacts also has the files of threads that the list of threads does not have.
     if (!thread && pane.file && store.get().link !== 'Loading') return { tag: 'Here', thread: store.alone(pane.file) };
-    if (!thread) return { tag: store.get().link === 'Loading' ? 'Loading' : 'Gone', thread: null };
+    if (!thread) return { tag: store.get().link === 'Loading' ? 'Loading' : searchFor(pane.id), thread: null };
+    search = { id: null, tag: 'Loading' };
     if (!pane.file || pane.file === thread.artifact_id) return { tag: 'Here', thread };
     const files = store.files(thread).value;
     const file = files?.find((entry) => entry.id === pane.file);
@@ -903,6 +926,9 @@ export function startChannels(api) {
     inTab((storage) => { unstashDrafts(storage); unstashBoxes(ui.drafts, isWriter, storage); });
     returnDrafts(isWriter);
   }
+  // A reload asks for the address that the page had at its start. The next page takes the one that it had at its end
+  // (first-paint.js), so a tap on an alert in between is not lost.
+  addEventListener('pagehide', () => version.saveNavigation({ href: location.href, held: false, notice: globalThis.postboxNoticeAt, hidden: Date.now() }));
   addEventListener('pagehide', () => {
     if (texts === 'Here' && inTab((storage) => { stashDrafts(store.get().me, storage); stashBoxes(ui.drafts, store.get().me, storage); })) texts = 'Moved';
   });
