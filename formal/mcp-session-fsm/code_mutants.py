@@ -54,6 +54,7 @@ CHANGES = [
     ("lose-local-token", "daemon.mjs:1557", "token,", "token: null,"),
 ]
 # Exit 42 only for an observed mismatch, never for syntax or setup errors.
+STORES_TASK = "session.registerTask = { registrationGen, promise };"
 RUN = """
 import { replay, races } from './formal/mcp-session-fsm/replay.mjs';
 try { await replay(); await races(); }
@@ -105,9 +106,10 @@ def mutate(work, change, *, kill=True):
     lines[index] = lines[index].replace(old, new)
     if name == "sync-finally":
         # The IIFE can finish its catch/finally before registerTask is installed.
-        if lines[2354].strip() != "});":
-            raise ValueError("Review async closure at server.mjs:2474")
-        lines[2354] = lines[2354].replace("});", "})();")
+        stored = next((at for at in range(index, len(lines)) if lines[at].strip() == STORES_TASK), 0)
+        if lines[stored - 1].strip() != "});":
+            raise ValueError(f"Review the async closure of {location}")
+        lines[stored - 1] = lines[stored - 1].replace("});", "})();")
     try:
         path.write_text("".join(lines), encoding="utf-8")
         verify(work, name, kill=kill)
