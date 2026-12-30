@@ -62,7 +62,7 @@ export const RETIRED_TOOLS: Readonly<Record<string, string>>;
 
 export function validateToolParams(toolName: ToolName, params: unknown): Record<string, unknown>;
 export function createMessageTool(mailbox: Mailbox, options?: { readonly directory?: unknown; readonly name?: string }): PiToolDefinition;
-export function createRetiredTools(): PiToolDefinition[];
+export function createRetiredTools(mailbox: Mailbox, options?: { readonly directory?: unknown }): PiToolDefinition[];
 export function createPostboxTools(
   client: PostboxClient,
   options?: CreatePostboxToolsOptions,

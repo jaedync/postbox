@@ -72,7 +72,6 @@ export function validateToolParams(toolName, params) {
 
 /** What the tools of earlier versions became. Notes, checklists and other agents still name them. */
 export const RETIRED_TOOLS = Object.freeze({
-  postbox_send: "message({ to, text })",
   postbox_ask: "message({ to, text }). The answer comes to you as a message, so go on or end your turn",
   postbox_reply: "message({ to, text }), with the name of the agent that asked",
   postbox_post: 'message({ to, text }): "to" is a thread, or a "#channel" for a new thread',
@@ -201,20 +200,27 @@ export function createMessageTool(mailbox, options = {}) {
   return options.name ? { ...tool, name: options.name } : tool;
 }
 
-/** One answer for each tool of an earlier version. `deferred`: a script can call it, and no prompt lists it. */
-export function createRetiredTools() {
-  return Object.entries(RETIRED_TOOLS).map(([name, now]) => {
+/** `deferred`: a script can call it, and no prompt lists it. */
+const unlisted = (tool) => ({ ...tool, exposure: "deferred", defaultActive: false });
+
+/**
+ * One answer for each tool of an earlier version. `postbox_send` has the parameters of `message`, and programs make it
+ * their only way to send, so it still sends.
+ * @param {ReturnType<typeof createMailbox>} mailbox
+ * @param {{ directory?: any }} [options]
+ */
+export function createRetiredTools(mailbox, options = {}) {
+  const pointers = Object.entries(RETIRED_TOOLS).map(([name, now]) => {
     const text = now.startsWith("not ") ? `${name} is ${now}.` : `${name} is now ${now}.`;
-    return {
+    return unlisted({
       name,
       label: name,
       description: text,
-      exposure: "deferred",
-      defaultActive: false,
       parameters: { type: "object", properties: {}, additionalProperties: true },
       execute: async () => errorResult(Object.assign(new Error(text), { code: "retired_tool" })),
-    };
+    });
   });
+  return [unlisted(createMessageTool(mailbox, { ...options, name: "postbox_send" })), ...pointers];
 }
 
 /**

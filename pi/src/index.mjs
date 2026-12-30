@@ -1515,7 +1515,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   const toolOptions = { subscribeReply, directory, listening: () => sessionStarted };
   const mailbox = createMailbox(client, toolOptions);
   const messageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name }), mailbox);
-  for (const tool of [...createPostboxTools(client, { ...toolOptions, mailbox }), ...createRetiredTools()]) {
+  for (const tool of [...createPostboxTools(client, { ...toolOptions, mailbox }), ...createRetiredTools(mailbox, toolOptions)]) {
     if (tool.name !== "message") pi.registerTool(tool);
   }
   if (typeof pi.registerMessageRenderer === "function") {

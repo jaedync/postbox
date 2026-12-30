@@ -94,21 +94,30 @@ function createStubClient() {
 test("the prompt gets three tools, and a tool of an earlier version answers with the one to use now", async () => {
   const tools = [];
   const hooks = new Map();
-  registerPostboxExtension({ registerTool: (tool) => tools.push(tool), registerCommand() {}, on: (event, hook) => hooks.set(event, hook) }, { client: createStubClient() });
+  const client = createStubClient();
+  registerPostboxExtension({ registerTool: (tool) => tools.push(tool), registerCommand() {}, on: (event, hook) => hooks.set(event, hook) }, { client });
   await hooks.get("session_start")({}, { mode: "print" });
   const inPrompt = tools.filter((tool) => tool.exposure !== "deferred");
   assert.deepEqual(inPrompt.map((tool) => tool.name).sort(), ["message", "postbox_read", "publish"]);
   const size = JSON.stringify(inPrompt.map(({ name, description, parameters }) => ({ name, description, parameters }))).length;
   assert.ok(size < 4_000, `the text of the tools is in each prompt: ${size} characters`);
 
-  const retired = tools.filter((tool) => tool.exposure === "deferred");
-  assert.equal(retired.length, 18);
+  const earlier = tools.filter((tool) => tool.exposure === "deferred");
+  assert.ok(earlier.every((tool) => tool.defaultActive === false));
+  const retired = earlier.filter((tool) => tool.name !== "postbox_send");
+  assert.equal(retired.length, 17);
   for (const tool of retired) {
     const result = await tool.execute("c", { to: "mira", text: "x" });
     assert.equal(result.isError, true, tool.name);
     assert.match(result.content[0].text, new RegExp(`^${tool.name} is (now|not )`));
   }
   assert.match(RETIRED_TOOLS.postbox_ask_human, /^publish\(/);
+
+  // Programs make postbox_send their only way to send, and its parameters did not change.
+  const send = earlier.find((tool) => tool.name === "postbox_send");
+  const sent = await send.execute("c", { to: "peer-1", text: "x" });
+  assert.notEqual(sent.isError, true, sent.content[0].text);
+  assert.deepEqual(client.calls.filter(([name]) => name === "send").map(([, args]) => [args.to, args.text]), [["peer-1@local", "x"]]);
 });
 
 test("the parameters: one clear reason for each refusal", async () => {
