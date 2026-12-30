@@ -1,7 +1,7 @@
 //! Write addressed replies and their replay envelopes before notifying any subscriber.
 use std::sync::Arc;
 
-use postbox_store::notifications::{ForumNotification, NotificationRequest, Recipient};
+use postbox_store::notifications::{ForumNotification, NotificationRequest};
 use postbox_store::{StoreError, StoredMessage};
 
 use super::{EventJournal, JournalStorage, MAX_REPLAY_BYTES, ResponseEventKind, SequencedEvent};
@@ -11,6 +11,7 @@ impl ResponseEventKind {
         msg: &StoredMessage,
         receipt: Option<&ForumNotification>,
         rerouted: bool,
+        notified: &[Box<str>],
     ) -> Self {
         Self::ThreadReply {
             thread_id: msg.thread_id.clone(),
@@ -23,6 +24,7 @@ impl ResponseEventKind {
             notify_peer: receipt.map(|n| Box::from(n.notify_peer.as_str())),
             delivery_id: receipt.map(|n| Box::from(n.delivery_id.as_str())),
             rerouted,
+            notified: notified.to_vec(),
         }
     }
 }
@@ -37,7 +39,6 @@ impl EventJournal {
         &self,
         thread: &str,
         sender: &str,
-        recipient: Recipient<'_>,
         request: NotificationRequest<'_>,
         at: u64,
     ) -> Result<Publication, StoreError> {
@@ -52,14 +53,7 @@ impl EventJournal {
         };
         let mut store = store.lock().expect("store mutex poisoned");
         let rerouted = matches!(request, NotificationRequest::Reroute { .. });
-        let batch = store.prepare_notifications(
-            thread,
-            sender,
-            recipient,
-            request,
-            at,
-            MAX_REPLAY_BYTES,
-        )?;
+        let batch = store.prepare_notifications(thread, sender, request, at, MAX_REPLAY_BYTES)?;
         let persisted_head = batch.persisted_event_seq()?;
         let first_seq = self
             .inner
@@ -67,6 +61,14 @@ impl EventJournal {
             .expect("journal mutex poisoned")
             .next_seq
             .max(persisted_head.saturating_add(1));
+        // Each agent of a post to several agents learns who else has it.
+        let notified: Vec<Box<str>> = match batch.replies() {
+            all @ [_, _, ..] if !rerouted => all
+                .iter()
+                .map(|(_, n)| Box::from(n.notify_peer.as_str()))
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut events = Vec::with_capacity(batch.replies().len());
         let mut replay = Vec::with_capacity(batch.replies().len());
         let mut bytes = 0;
@@ -74,7 +76,13 @@ impl EventJournal {
             let event = SequencedEvent {
                 seq: first_seq + i as u64,
                 at,
-                event: ResponseEventKind::thread_reply(msg, Some(receipt), rerouted),
+                // Only the first event is a new reply. The others are more deliveries of it, as after a reroute.
+                event: ResponseEventKind::thread_reply(
+                    msg,
+                    Some(receipt),
+                    rerouted || (i > 0 && !notified.is_empty()),
+                    &notified,
+                ),
             };
             let json = serde_json::to_string(&event)?;
             bytes += json.len();

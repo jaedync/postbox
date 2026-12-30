@@ -5,23 +5,55 @@ use serde::Serialize;
 
 use crate::{Store, StoreError, StoredMessage};
 
+/// One row for each agent that gets a post.
+const TABLE: &str = "(
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    delivery_id TEXT UNIQUE NOT NULL,
+    notify_peer TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    picked_up_at INTEGER CHECK (picked_up_at >= requested_at),
+    PRIMARY KEY(message_id, notify_peer)
+)";
+
+/// An older hub had one row for each post. SQLite cannot change a primary key, so the rows move to a new table. The
+/// foreign keys are off for that time: with them, the drop of the old table deletes the pickup results too.
+fn migrate_one_row_per_post(conn: &Connection) -> Result<(), StoreError> {
+    const KEYS: &str = "SELECT COUNT(*) FROM pragma_table_info('forum_notifications') WHERE pk > 0";
+    let old = || conn.query_row(KEYS, [], |row| Ok(row.get::<_, i64>(0)? == 1));
+    if !old()? {
+        return Ok(());
+    }
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let moved = (|| -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        // Another process can have moved the rows while this one waited for the lock.
+        if old()? {
+            tx.execute_batch(&format!(
+                "CREATE TABLE forum_notifications_new {TABLE};
+                 INSERT INTO forum_notifications_new(rowid, message_id, delivery_id, notify_peer, recipient_id, requested_at, picked_up_at)
+                    SELECT rowid, message_id, delivery_id, notify_peer, recipient_id, requested_at, picked_up_at FROM forum_notifications;
+                 DROP TABLE forum_notifications;
+                 ALTER TABLE forum_notifications_new RENAME TO forum_notifications;"
+            ))?;
+        }
+        Ok(tx.commit()?)
+    })();
+    conn.pragma_update(None, "foreign_keys", true)?;
+    moved
+}
+
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS forum_notifications (
-            message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-            delivery_id TEXT UNIQUE NOT NULL,
-            notify_peer TEXT NOT NULL,
-            recipient_id TEXT NOT NULL,
-            requested_at INTEGER NOT NULL,
-            picked_up_at INTEGER CHECK (picked_up_at >= requested_at)
-        );
+    migrate_one_row_per_post(conn)?;
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS forum_notifications {TABLE};
         CREATE TABLE IF NOT EXISTS forum_pickup_results (
             delivery_id TEXT NOT NULL REFERENCES forum_notifications(delivery_id) ON DELETE CASCADE,
             batch_id TEXT NOT NULL,
             accepted INTEGER NOT NULL CHECK(accepted IN (0,1)),
             PRIMARY KEY(delivery_id, batch_id)
-        );",
-    )?;
+        );"
+    ))?;
     Ok(())
 }
 
@@ -71,8 +103,15 @@ pub struct Recipient<'a> {
 }
 
 pub enum NotificationRequest<'a> {
-    Post { kind: &'a str, body: &'a str },
-    Reroute { delivery_ids: &'a [String] },
+    Post {
+        kind: &'a str,
+        body: &'a str,
+        recipients: &'a [Recipient<'a>],
+    },
+    Reroute {
+        delivery_ids: &'a [String],
+        recipient: Recipient<'a>,
+    },
 }
 
 pub struct NotificationBatch<'a> {
@@ -262,7 +301,6 @@ impl Store {
         &mut self,
         thread: &str,
         sender: &str,
-        recipient: Recipient<'_>,
         request: NotificationRequest<'_>,
         now: u64,
         max_bytes: usize,
@@ -270,24 +308,40 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let messages = match request {
-            NotificationRequest::Post { kind, body } => {
+        let deliveries = match request {
+            NotificationRequest::Post {
+                kind,
+                body,
+                recipients,
+            } => {
                 let principal = Principal::Human { id: sender.into() };
-                vec![Self::append_message_on_tx(
-                    &tx, thread, &principal, kind, body, now,
-                )?]
+                let msg = Self::append_message_on_tx(&tx, thread, &principal, kind, body, now)?;
+                recipients
+                    .iter()
+                    .map(|recipient| (msg.clone(), *recipient))
+                    .collect::<Vec<_>>()
             }
-            NotificationRequest::Reroute { delivery_ids } => {
-                take_waiting(&tx, thread, sender, delivery_ids, max_bytes)?
+            NotificationRequest::Reroute {
+                delivery_ids,
+                recipient,
+            } => {
+                let messages = take_waiting(&tx, thread, sender, delivery_ids, max_bytes)?;
+                messages.into_iter().map(|msg| (msg, recipient)).collect()
             }
         };
-        let mut replies = Vec::with_capacity(messages.len());
+        let mut replies = Vec::with_capacity(deliveries.len());
         {
             let mut insert = tx.prepare(
                 "INSERT INTO forum_notifications(message_id,delivery_id,notify_peer,recipient_id,requested_at)
                  VALUES(?1,?2,?3,?4,?5)",
             )?;
-            for msg in messages {
+            let mut has = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM forum_notifications WHERE message_id=?1 AND notify_peer=?2)",
+            )?;
+            for (msg, recipient) in deliveries {
+                if has.query_row(params![msg.id, recipient.address], |row| row.get(0))? {
+                    return Err(StoreError::StaleNotification);
+                }
                 let delivery_id = uuid::Builder::from_random_bytes(rand::random())
                     .into_uuid()
                     .to_string();

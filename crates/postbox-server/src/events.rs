@@ -529,6 +529,9 @@ pub enum ResponseEventKind {
         delivery_id: Option<Box<str>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rerouted: bool,
+        /// All agents that get the post, when it goes to several.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notified: Vec<Box<str>>,
     },
     ThreadStateChanged {
         thread_id: String,
@@ -3202,7 +3205,7 @@ mod tests {
         let old_reply = state.event_journal.publish(ResponseEventKind::ThreadReply {
             thread_id: tid.clone(), message_id: "m".into(), actor: "writer".into(),
             actor_handle: None, via: "agent".into(), body: "old".into(), message_kind: "note".into(),
-            notify_peer: None, delivery_id: None, rerouted: false,
+            notify_peer: None, delivery_id: None, rerouted: false, notified: Vec::new(),
         }, 2);
         let old_review = state.event_journal.publish(ResponseEventKind::ArtifactReviewed {
             artifact_id: aid.clone(), thread_id: None, actor: "owner".into(), via: "human".into(),
@@ -3930,6 +3933,7 @@ mod tests {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
+                notified: Vec::new(),
             },
             13,
         );
@@ -4042,6 +4046,7 @@ mod tests {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
+                notified: Vec::new(),
             },
             now,
         );
@@ -4212,6 +4217,7 @@ mod tests {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
+                notified: Vec::new(),
             },
             now,
         );

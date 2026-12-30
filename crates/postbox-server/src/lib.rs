@@ -716,6 +716,8 @@ struct MessageBody {
     body: String,
     #[serde(default, deserialize_with = "deserialize_notify_peer")]
     notify_peer: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_notify_peers")]
+    notify_peers: Option<Vec<String>>,
 }
 
 // Only omission means a normal post. Never silently downgrade a null recipient.
@@ -723,6 +725,12 @@ fn deserialize_notify_peer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_notify_peers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -734,6 +742,9 @@ struct PostedMessage {
     notify_peer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_id: Option<String>,
+    /// The agents that get a post to several agents, with the delivery of each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notified: Vec<notifications::Notified>,
 }
 
 #[derive(Deserialize)]
@@ -1244,29 +1255,9 @@ async fn post_message(
     if matches!(principal, Principal::Public) {
         return Err((StatusCode::UNAUTHORIZED, "token required".into()));
     }
-    if let Some(address) = &body.notify_peer {
-        use postbox_store::notifications::{NotificationRequest, Recipient};
-        let Principal::Human { id: sender } = &principal else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "only humans may notify a forum peer".into(),
-            ));
-        };
-        let _order = state.reply_order.lock().await;
-        let at = now_secs();
-        let owner = federation::require_forum_listener(&state, address, at)?;
-        let recipient = Recipient { address, principal: &owner };
-        let request = NotificationRequest::Post { kind: &body.kind, body: &body.body };
-        let mut publication = state.event_journal
-            .publish_notifications(&id, sender, recipient, request, at)
-            .map_err(map_store_err)?;
-        let (message, receipt) = publication.replies.pop().expect("one notification per new post");
-        return Ok((StatusCode::CREATED, Json(PostedMessage {
-            message,
-            event_seq: publication.first_seq,
-            notify_peer: Some(receipt.notify_peer),
-            delivery_id: Some(receipt.delivery_id),
-        })));
+    if let Some(to) = notifications::Addressed::parse(body.notify_peer, body.notify_peers)? {
+        let posted = notifications::post_addressed(&state, &principal, &id, &body.kind, &body.body, to).await?;
+        return Ok((StatusCode::CREATED, Json(posted)));
     }
     let effective = forum_api::effective_message_principal(&principal, &headers);
     let preferred_name = extract_preferred_name(&headers, None);
@@ -1307,7 +1298,7 @@ async fn post_message(
                     None
                 };
                 let mut kinds = Vec::with_capacity(2);
-                kinds.push(events::ResponseEventKind::thread_reply(&msg, None, false));
+                kinds.push(events::ResponseEventKind::thread_reply(&msg, None, false, &[]));
                 if let Some(ref delivery) = delivery_update {
                     kinds.push(events::ResponseEventKind::DeliveryUpdated {
                         thread_id: tid.clone(),
@@ -1353,6 +1344,7 @@ async fn post_message(
             event_seq: ev_seq,
             notify_peer: None,
             delivery_id: None,
+            notified: Vec::new(),
         }),
     ))
 }

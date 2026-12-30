@@ -20,6 +20,7 @@ mod ism_hub_wave1;
 mod lan_passwordless;
 mod library;
 mod liveness_deadlock;
+mod notify_all;
 mod pb1_auth_inbox_device_limits;
 mod pb2_scanner_and_locks;
 mod pb5_unix_socket;

@@ -423,13 +423,13 @@ fn pb_aud_09_handle_references_protect_routes_ownership_notifications_and_legacy
         .prepare_notifications(
             &tid,
             "owner",
-            Recipient {
-                address: "notif-peer@host",
-                principal: notif_pid,
-            },
             NotificationRequest::Post {
                 kind: "comment",
                 body: "wake up",
+                recipients: &[Recipient {
+                    address: "notif-peer@host",
+                    principal: notif_pid,
+                }],
             },
             105,
             64 * 1024,

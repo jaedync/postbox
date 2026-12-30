@@ -58,6 +58,7 @@ async fn b21_batched_replay_pages_without_peer_activity_sse_chatter() {
                 notify_peer: None,
                 delivery_id: None,
                 rerouted: false,
+                notified: Vec::new(),
             },
             1000 + i,
         );

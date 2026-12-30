@@ -31,6 +31,109 @@ struct Reroute {
     notify_peer: String,
 }
 
+/// A person can wake this many agents with one post.
+const MAX_NOTIFIED: usize = 64;
+
+/// Whom a post names. One agent must listen, or the post fails. Of several, those that do not listen are left out.
+pub(crate) enum Addressed {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Addressed {
+    pub(crate) fn parse(
+        one: Option<String>,
+        several: Option<Vec<String>>,
+    ) -> Result<Option<Self>, ApiError> {
+        let bad = |text: &str| Err((StatusCode::BAD_REQUEST, text.to_string()));
+        match (one, several) {
+            (None, None) => Ok(None),
+            (Some(peer), None) => Ok(Some(Self::One(peer))),
+            (Some(_), Some(_)) => bad("send notify_peer or notify_peers, not both"),
+            (None, Some(peers)) => {
+                if !(1..=MAX_NOTIFIED).contains(&peers.len()) {
+                    return bad("notify_peers needs 1 to 64 addresses");
+                }
+                if peers.iter().collect::<HashSet<_>>().len() != peers.len() {
+                    return bad("notify_peers has an address twice");
+                }
+                Ok(Some(Self::Several(peers)))
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Notified {
+    notify_peer: String,
+    delivery_id: String,
+}
+
+pub(crate) async fn post_addressed(
+    state: &AppState,
+    principal: &Principal,
+    thread: &str,
+    kind: &str,
+    body: &str,
+    to: Addressed,
+) -> Result<crate::PostedMessage, ApiError> {
+    let Principal::Human { id: sender } = principal else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only humans may notify a forum peer".into(),
+        ));
+    };
+    let _order = state.reply_order.lock().await;
+    let at = now_secs();
+    let (addresses, several) = match to {
+        Addressed::One(peer) => (vec![peer], false),
+        Addressed::Several(peers) => (peers, true),
+    };
+    let mut listeners = Vec::with_capacity(addresses.len());
+    let mut away = None;
+    for address in &addresses {
+        match federation::require_forum_listener(state, address, at) {
+            Ok(owner) => listeners.push((address, owner)),
+            Err(error) if several && error.0 == StatusCode::CONFLICT => away = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    if let (true, Some(error)) = (listeners.is_empty(), away) {
+        return Err(error);
+    }
+    let recipients: Vec<_> = listeners
+        .iter()
+        .map(|(address, principal)| Recipient { address, principal })
+        .collect();
+    let request = NotificationRequest::Post {
+        kind,
+        body,
+        recipients: &recipients,
+    };
+    let publication = state
+        .event_journal
+        .publish_notifications(thread, sender, request, at)
+        .map_err(map_store_err)?;
+    let mut message = None;
+    let mut notified = Vec::with_capacity(publication.replies.len());
+    for (saved, receipt) in publication.replies {
+        message.get_or_insert(saved);
+        notified.push(Notified {
+            notify_peer: receipt.notify_peer,
+            delivery_id: receipt.delivery_id,
+        });
+    }
+    let one = if several { None } else { notified.pop() };
+    let (notify_peer, delivery_id) = one.map(|n| (n.notify_peer, n.delivery_id)).unzip();
+    Ok(crate::PostedMessage {
+        message: message.expect("a post has at least one recipient"),
+        event_seq: publication.first_seq,
+        notify_peer,
+        delivery_id,
+        notified,
+    })
+}
+
 #[derive(Serialize)]
 struct PickedUp {
     accepted: Vec<String>,
@@ -179,10 +282,11 @@ async fn reroute(
     };
     let request = NotificationRequest::Reroute {
         delivery_ids: &body.delivery_ids,
+        recipient,
     };
     let publication = state
         .event_journal
-        .publish_notifications(&id, &sender, recipient, request, at)
+        .publish_notifications(&id, &sender, request, at)
         .map_err(map_store_err)?;
     changed(&state, id, at);
     Ok(Json(

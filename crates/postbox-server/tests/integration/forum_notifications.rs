@@ -11,15 +11,15 @@ use uuid::Uuid;
 
 const BATCH: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
-const FIRST: &str = "worker@one";
-const SECOND: &str = "worker@two";
+pub(super) const FIRST: &str = "worker@one";
+pub(super) const SECOND: &str = "worker@two";
 
-struct Hub {
-    state: Arc<AppState>,
+pub(super) struct Hub {
+    pub(super) state: Arc<AppState>,
     app: axum::Router,
-    human: String,
-    agent: String,
-    thread: String,
+    pub(super) human: String,
+    pub(super) agent: String,
+    pub(super) thread: String,
 }
 
 impl Hub {
@@ -56,7 +56,7 @@ impl Hub {
         hub
     }
 
-    async fn memory() -> Self {
+    pub(super) async fn memory() -> Self {
         Self::new(Store::open_in_memory(Default::default()).unwrap()).await
     }
 
@@ -76,7 +76,7 @@ impl Hub {
         format!("/api/threads/{}/notifications{suffix}", self.thread)
     }
 
-    async fn request(
+    pub(super) async fn request(
         &self,
         token: &str,
         peer: Option<&str>,
@@ -111,7 +111,7 @@ impl Hub {
         )
     }
 
-    async fn call(
+    pub(super) async fn call(
         &self,
         token: &str,
         peer: Option<&str>,
@@ -136,12 +136,12 @@ impl Hub {
         .await
     }
 
-    async fn list(&self) -> Value {
+    pub(super) async fn list(&self) -> Value {
         self.call(&self.human, None, &self.path(""), None, 200)
             .await
     }
 
-    async fn pickup(&self, peer: &str, ids: Value) -> Value {
+    pub(super) async fn pickup(&self, peer: &str, ids: Value) -> Value {
         self.call(
             &self.agent,
             Some(peer),
@@ -153,7 +153,7 @@ impl Hub {
             .clone()
     }
 
-    async fn reroute(&self, ids: Value, peer: &str, status: u16) -> Value {
+    pub(super) async fn reroute(&self, ids: Value, peer: &str, status: u16) -> Value {
         self.call(
             &self.human,
             None,
@@ -164,7 +164,7 @@ impl Hub {
         .await
     }
 
-    async fn replay(&self, peer: &str, after: u64) -> Value {
+    pub(super) async fn replay(&self, peer: &str, after: u64) -> Value {
         let path = format!("/api/wait?peer={peer}&since={after}&replies_only=true&timeout_ms=1");
         self.call(&self.agent, Some(peer), &path, None, 200).await["event"].clone()
     }
