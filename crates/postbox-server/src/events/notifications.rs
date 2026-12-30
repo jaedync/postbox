@@ -85,19 +85,21 @@ impl EventJournal {
             replay.push(json);
             events.push(Arc::new(event));
         }
-        let (ram_keep_from, sqlite_keep_from) = {
+        let keep_froms = {
             let inner = self.inner.lock().expect("journal mutex poisoned");
             if events.len() > inner.capacity {
                 return Err(StoreError::NotificationBatchTooLarge);
             }
-            (
-                inner.keep_from(first_seq, events.len(), bytes),
-                inner.sqlite_keep_from(first_seq, events.len(), bytes),
+            inner.simulate_retention_keep_froms(
+                events.iter().zip(&replay).map(|(ev, json)| (ev.seq, json.len())),
             )
         };
-        let replies = batch.commit(first_seq, sqlite_keep_from, &replay)?;
+        let sqlite_keep_froms: Vec<u64> = keep_froms.iter().map(|(_, sql)| *sql).collect();
+        let replies = batch.commit_with_keep_froms(first_seq, &sqlite_keep_froms, &replay)?;
         let mut inner = self.inner.lock().expect("journal mutex poisoned");
-        for (event, json) in events.into_iter().zip(replay) {
+        for ((event, json), (ram_keep_from, sqlite_keep_from)) in
+            events.into_iter().zip(replay).zip(keep_froms)
+        {
             debug_assert!(event.seq >= inner.next_seq);
             inner.next_seq = event.seq.saturating_add(1);
             let json_len = json.len();

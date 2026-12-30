@@ -30,7 +30,31 @@ pub fn parse_activity_retention_cap(raw: Option<&str>) -> Option<usize> {
     {
         return None;
     }
-    trimmed.parse::<usize>().ok().filter(|&cap| cap > 0)
+    match trimmed.parse::<usize>() {
+        Ok(0) => None,
+        Ok(cap) => {
+            let max_i64 = i64::MAX as usize;
+            if cap > max_i64 {
+                tracing::warn!(
+                    env = ACTIVITY_RETENTION_CAP_ENV,
+                    value = trimmed,
+                    max = max_i64,
+                    "activity retention cap exceeds i64::MAX; clamping to i64::MAX"
+                );
+                Some(max_i64)
+            } else {
+                Some(cap)
+            }
+        }
+        Err(_) => {
+            tracing::warn!(
+                env = ACTIVITY_RETENTION_CAP_ENV,
+                value = trimmed,
+                "invalid POSTBOX_ACTIVITY_RETENTION_CAP; defaulting to unlimited"
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn env_activity_retention_cap() -> Option<usize> {
@@ -578,11 +602,13 @@ fn prune_if_needed(
     conn: &Connection,
     retention_cap: Option<usize>,
 ) -> Result<usize, StoreError> {
-    let Some(cap) = retention_cap.filter(|&c| c > 0) else {
+    let Some(raw_cap) = retention_cap.filter(|&c| c > 0) else {
         return Ok(0);
     };
+    let max_i64 = i64::MAX as usize;
+    let cap = raw_cap.min(max_i64);
     let threshold = if cap >= 250 {
-        cap.saturating_add(cap / 25)
+        cap.saturating_add(cap / 25).min(max_i64)
     } else {
         cap
     };

@@ -786,3 +786,131 @@ async fn json_body_limits_and_1_mib_relay_limit_are_enforced() {
         .await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn r1_h1_recover_wal_prefix_does_not_duplicate_ram_buffered_form_answers() {
+    let hub = TestHub::new();
+    // Force SQLite event_replay to retain fewer events than the 2,048-event RAM ring so
+    // `sqlite_through > ram_through` once RAM evicts at least one older event.
+    hub.state
+        .event_journal
+        .set_sqlite_replay_limits(10, 256 * 1024 * 1024);
+
+    let (st, form) = hub
+        .call(
+            "POST",
+            "/api/artifacts",
+            &hub.human,
+            Some(json!({
+                "title": "H1 Replay Dedup Form",
+                "kind": "form",
+                "payload": {
+                    "fields": [{"type": "confirm", "id": "ok", "label": "Ok", "required": true}]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{form}");
+    let fid = form["artifact"]["id"].as_str().unwrap().to_string();
+
+    // Answer #1 will be evicted from BOTH RAM and SQLite after 2,050 filler events.
+    let (st, a1) = hub
+        .call(
+            "POST",
+            &format!("/api/artifacts/{fid}/answers"),
+            &hub.human,
+            Some(json!({
+                "server_rev": 0,
+                "artifact_rev": 1,
+                "answers": {"ok": true},
+                "feedback": "first-evicted-from-both",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{a1}");
+    let seq1 = a1["event_seq"].as_u64().unwrap();
+
+    // Publish 10 filler events, then Answer #2 so Answer #2 stays INSIDE the 2,048-event RAM
+    // ring while being evicted from the 10-event SQLite event_replay window.
+    for i in 0..10u64 {
+        hub.state.event_journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: format!("h1-pre-{i}"),
+                from: "worker".into(),
+                from_handle: None,
+                from_label: None,
+                reply: "ok".into(),
+            },
+            100 + i,
+        );
+    }
+
+    let (st, a2) = hub
+        .call(
+            "POST",
+            &format!("/api/artifacts/{fid}/answers"),
+            &hub.human,
+            Some(json!({
+                "server_rev": 1,
+                "artifact_rev": 1,
+                "answers": {"ok": true},
+                "feedback": "second-in-ram-only",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{a2}");
+    let seq2 = a2["event_seq"].as_u64().unwrap();
+
+    // Push RAM past its 2,048-event capacity so Answer #1 is evicted from RAM (`ram_through >= seq1`)
+    // while Answer #2 remains in RAM (`seq2 > ram_through`) and SQLite only retains the last 10 events.
+    for i in 0..2040u64 {
+        hub.state.event_journal.publish(
+            ResponseEventKind::AskReplied {
+                ask_id: format!("h1-post-{i}"),
+                from: "worker".into(),
+                from_handle: None,
+                from_label: None,
+                reply: "ok".into(),
+            },
+            200 + i,
+        );
+    }
+
+    // Replaying all answers since 0 must return [seq1, seq2] with ZERO duplicates and has_more=false.
+    let (st, batch_all) = hub
+        .call(
+            "GET",
+            &format!("/api/events/replay?artifact_id={fid}&since=0&limit=10"),
+            &hub.human,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{batch_all}");
+    let seqs: Vec<u64> = batch_all["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![seq1, seq2], "must not duplicate RAM-buffered answer: {batch_all}");
+    assert_eq!(batch_all["has_more"], false, "{batch_all}");
+
+    // Replaying with limit=1 after seq1 must return [seq2] with has_more=false (not duplicated!).
+    let (st, batch_one) = hub
+        .call(
+            "GET",
+            &format!("/api/events/replay?artifact_id={fid}&since={seq1}&limit=1"),
+            &hub.human,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{batch_one}");
+    let one_seqs: Vec<u64> = batch_one["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(one_seqs, vec![seq2], "{batch_one}");
+    assert_eq!(batch_one["has_more"], false, "false has_more from duplicate answer: {batch_one}");
+}

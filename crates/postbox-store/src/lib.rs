@@ -1187,6 +1187,15 @@ impl Store {
         Ok(rows)
     }
 
+    /// Return the oldest retained sequence number in `event_replay`, or `None` when empty.
+    pub fn replay_min_seq(&self) -> Result<Option<u64>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT MIN(seq) FROM event_replay")?;
+        let min: Option<i64> = stmt.query_row([], |r| r.get(0))?;
+        Ok(min.map(|v| v.max(0) as u64))
+    }
+
     /// Stream persisted `event_replay` JSON rows strictly in `(after_seq, through_seq]` in ascending
     /// sequence order, stopping early when `visit` returns `false`.
     pub fn replay_range_visit<F>(

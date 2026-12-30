@@ -1202,6 +1202,10 @@ async fn anchor_head_cursor(
     }
 }
 
+fn compute_watch_deadline_for_duration(now: Instant, duration: Duration) -> Option<Instant> {
+    now.checked_add(duration)
+}
+
 /// Execute `postbox watch` with explicit backoff settings and output writers (used by tests).
 pub async fn run_watch_with_config(
     server: &str,
@@ -1217,8 +1221,8 @@ pub async fn run_watch_with_config(
         None => None,
     };
     let (peer_header, name_header) = resolve_identity(&opts);
-    let deadline =
-        resolve_watch_timeout_ms(&opts)?.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = resolve_watch_timeout_ms(&opts)?
+        .and_then(|ms| compute_watch_deadline_for_duration(Instant::now(), Duration::from_millis(ms)));
 
     let initial_cursor = if let Some(since) = opts.since {
         Some(since)
@@ -2672,5 +2676,71 @@ mod tests {
         assert!(seen[0].contains("/api/events/replay?"), "expected replay head probe: {}", seen[0]);
         assert!(seen[1].contains("/api/wait?") && seen[1].contains("since=10&"), "first wait must pass anchored since=10: {}", seen[1]);
         assert!(seen[2].contains("/api/wait?") && seen[2].contains("since=10&"), "retry wait must keep anchored since=10: {}", seen[2]);
+    }
+
+    #[tokio::test]
+    async fn r1_l1_watch_overflowing_timeout_does_not_panic() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        assert_eq!(
+            compute_watch_deadline_for_duration(Instant::now(), Duration::MAX),
+            None,
+            "overflowing duration must fall back to endless None instead of panicking"
+        );
+        assert!(
+            compute_watch_deadline_for_duration(Instant::now(), Duration::from_millis(100))
+                .is_some()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            let body = r#"{"error":"bad target"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let opts = WatchOptions {
+            thread: Some("thr-l1".into()),
+            artifact: None,
+            ask: None,
+            peer: None,
+            as_peer: None,
+            name: None,
+            since: Some(0),
+            once: true,
+            timeout: Some(format!("{}ms", u64::MAX)),
+            exec: None,
+            format: WatchFormat::Json,
+            ack: false,
+            no_ack: true,
+            nudge_herdr: None,
+        };
+        let res = run_watch_with_config(
+            &format!("http://{addr}"),
+            Some("tok"),
+            opts,
+            WatchBackoffConfig {
+                base_delay_ms: 5,
+                max_delay_ms: 20,
+            },
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        srv.await.unwrap();
+        assert!(res.is_err(), "expected HTTP 400 error without panicking on Instant overflow");
     }
 }

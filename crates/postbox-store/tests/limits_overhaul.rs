@@ -344,3 +344,36 @@ fn event_replay_metadata_and_streaming_range_visit_work() {
     assert!(visited[0].contains(r#""seq":2"#));
     assert!(visited[1].contains(r#""seq":3"#));
 }
+
+#[test]
+fn r1_m2_activity_retention_cap_clamps_extreme_values_without_i64_wrap() {
+    use postbox_store::activity::parse_activity_retention_cap;
+
+    let max_i64 = i64::MAX as usize;
+    let over_i64 = (i64::MAX as u128 + 1).to_string();
+    let max_usize = usize::MAX.to_string();
+
+    assert_eq!(parse_activity_retention_cap(Some(&over_i64)), Some(max_i64));
+    assert_eq!(parse_activity_retention_cap(Some(&max_usize)), Some(max_i64));
+    assert_eq!(parse_activity_retention_cap(Some("invalid")), None);
+    assert_eq!(parse_activity_retention_cap(Some("-5")), None);
+    assert_eq!(parse_activity_retention_cap(Some("0")), None);
+    assert_eq!(parse_activity_retention_cap(Some("unlimited")), None);
+
+    // Direct extreme caps on Store must never wrap threshold/cap to a negative i64 in SQLite.
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    store.set_activity_retention_cap(Some(usize::MAX));
+    for i in 1..=5u64 {
+        store.record_activity(send_activity(i)).unwrap();
+    }
+    store.set_activity_retention_cap(Some(max_i64 - 1));
+    store.record_activity(send_activity(6)).unwrap();
+
+    let feed = store
+        .query_activity(ActivityFilter {
+            limit: Some(50),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(feed.items.len(), 6);
+}

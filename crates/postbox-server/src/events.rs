@@ -838,6 +838,61 @@ impl JournalInner {
         first_seq.saturating_add(u64::from(bytes > self.sqlite_max_bytes))
     }
 
+    /// Simulate sequential RAM and SQLite retention floors across a multi-event batch
+    /// without mutating either window before the durable commit succeeds.
+    fn simulate_retention_keep_froms(
+        &self,
+        staged_seqs_and_sizes: impl IntoIterator<Item = (u64, usize)>,
+    ) -> Vec<(u64, u64)> {
+        let mut sim_ram_window: VecDeque<(u64, usize)> = self
+            .buffer
+            .iter()
+            .map(|(ev, size)| (ev.seq, *size))
+            .collect();
+        let mut sim_ram_bytes = self.bytes;
+        let mut sim_sql_window: VecDeque<(u64, usize)> = self.sqlite_window.clone();
+        let mut sim_sql_bytes = self.sqlite_bytes;
+        let mut keep_froms = Vec::new();
+        for (seq, size) in staged_seqs_and_sizes {
+            let ram_keep_from = if size > MAX_REPLAY_BYTES {
+                sim_ram_window.clear();
+                sim_ram_bytes = 0;
+                seq.saturating_add(1)
+            } else {
+                sim_ram_bytes = sim_ram_bytes.saturating_add(size);
+                while sim_ram_window.len() + 1 > self.capacity
+                    || sim_ram_bytes > MAX_REPLAY_BYTES
+                {
+                    let Some((_, removed)) = sim_ram_window.pop_front() else {
+                        break;
+                    };
+                    sim_ram_bytes = sim_ram_bytes.saturating_sub(removed);
+                }
+                sim_ram_window.push_back((seq, size));
+                sim_ram_window.front().map_or(seq, |(s, _)| *s)
+            };
+            let sqlite_keep_from = if size > self.sqlite_max_bytes {
+                sim_sql_window.clear();
+                sim_sql_bytes = 0;
+                seq.saturating_add(1)
+            } else {
+                sim_sql_bytes = sim_sql_bytes.saturating_add(size);
+                while sim_sql_window.len() + 1 > self.sqlite_max_events
+                    || sim_sql_bytes > self.sqlite_max_bytes
+                {
+                    let Some((_, removed)) = sim_sql_window.pop_front() else {
+                        break;
+                    };
+                    sim_sql_bytes = sim_sql_bytes.saturating_sub(removed);
+                }
+                sim_sql_window.push_back((seq, size));
+                sim_sql_window.front().map_or(seq, |(s, _)| *s)
+            };
+            keep_froms.push((ram_keep_from, sqlite_keep_from));
+        }
+        keep_froms
+    }
+
     fn retain_sqlite_event(&mut self, seq: u64, size: usize, keep_from: u64) {
         while self.sqlite_window.front().is_some_and(|(s, _)| *s < keep_from) {
             let (_, removed) = self.sqlite_window.pop_front().expect("front was present");
@@ -1089,8 +1144,12 @@ impl HistoryUnavailable {
     }
 }
 
-fn earlier_answers(
-    store: &Mutex<postbox_store::Store>, target: &SubscriptionTarget, since: u64, through: u64, limit: usize,
+fn earlier_answers_locked(
+    store: &postbox_store::Store,
+    target: &SubscriptionTarget,
+    since: u64,
+    through: u64,
+    limit: usize,
 ) -> Result<Vec<SequencedEvent>, HistoryUnavailable> {
     use postbox_store::artifacts::AnswerTarget;
     let filter = match target {
@@ -1098,24 +1157,27 @@ fn earlier_answers(
         SubscriptionTarget::Thread { thread_id } => AnswerTarget::Thread(thread_id),
         _ => return Ok(Vec::new()),
     };
-    let rows = store.lock().map_err(|_| "store mutex poisoned".to_string())
-        .and_then(|store| store.replay_answers(filter, since, through, limit).map_err(|err| err.to_string()))
+    let rows = store
+        .replay_answers(filter, since, through, limit)
         .map_err(|error| {
             tracing::error!(%error, "failed to recover form answer history");
             HistoryUnavailable
         })?;
-    Ok(rows.into_iter().map(|row| {
-        let answer = row.answer;
-        SequencedEvent {
-            seq: row.seq,
-            at: answer.created_at,
-            event: ResponseEventKind::form_answered(answer, row.thread_id, row.gate_decision),
-        }
-    }).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let answer = row.answer;
+            SequencedEvent {
+                seq: row.seq,
+                at: answer.created_at,
+                event: ResponseEventKind::form_answered(answer, row.thread_id, row.gate_decision),
+            }
+        })
+        .collect())
 }
 
-fn replay_sqlite_prefix(
-    store: &Mutex<postbox_store::Store>,
+fn replay_sqlite_prefix_locked(
+    store: &postbox_store::Store,
     filter: &JournalFilter,
     after_seq: u64,
     through_seq: u64,
@@ -1124,10 +1186,6 @@ fn replay_sqlite_prefix(
     if through_seq <= after_seq || limit == 0 {
         return Ok(Vec::new());
     }
-    let store = store.lock().map_err(|_| {
-        tracing::error!("store mutex poisoned during event_replay read");
-        HistoryUnavailable
-    })?;
     let mut out = Vec::new();
     store
         .replay_range_visit(after_seq, through_seq, |json| {
@@ -1153,32 +1211,74 @@ fn replay_sqlite_prefix(
     Ok(out)
 }
 
-fn recover_wal_prefix(
-    store: &Mutex<postbox_store::Store>,
+struct WalPrefixRecovery {
+    events: Vec<Arc<SequencedEvent>>,
+    missed: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_wal_prefix_locked(
+    store: &postbox_store::Store,
     filter: &JournalFilter,
     cursor: u64,
-    sqlite_through: u64,
+    head: u64,
+    ram_floor: Option<u64>,
     ram_through: u64,
+    sqlite_through: u64,
+    initial_missed: u64,
     limit: usize,
-) -> Result<Vec<Arc<SequencedEvent>>, HistoryUnavailable> {
-    if cursor >= ram_through || limit == 0 {
-        return Ok(Vec::new());
+) -> Result<WalPrefixRecovery, HistoryUnavailable> {
+    if cursor >= ram_through {
+        return Ok(WalPrefixRecovery {
+            events: Vec::new(),
+            missed: initial_missed,
+        });
     }
+    // Inspect live SQLite MIN(seq) under the store lock so rows evicted externally or
+    // between lock transitions are counted in `missed` and recovered via `earlier_answers`.
+    let live_sqlite_floor = store.replay_min_seq().map_err(|error| {
+        tracing::error!(%error, "failed to read SQLite event replay floor");
+        HistoryUnavailable
+    })?;
+    let live_sqlite_through = live_sqlite_floor
+        .map_or(head, |f| f.saturating_sub(1))
+        .max(sqlite_through);
+    let effective_floor = match (ram_floor, live_sqlite_floor) {
+        (Some(r), Some(s)) => Some(r.min(s)),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+    let live_missed = match effective_floor {
+        Some(floor) => floor.saturating_sub(cursor.saturating_add(1)),
+        None => head.saturating_sub(cursor),
+    };
+    let missed = initial_missed.max(live_missed);
+    if limit == 0 {
+        return Ok(WalPrefixRecovery {
+            events: Vec::new(),
+            missed,
+        });
+    }
+    // Clamp form-answer recovery to `ram_through` so answers still in RAM are never duplicated.
+    let answers_through = live_sqlite_through.min(ram_through);
     let mut prefix = Vec::new();
-    if cursor < sqlite_through {
-        let answers = earlier_answers(store, &filter.target, cursor, sqlite_through, limit)?;
+    if cursor < answers_through {
+        let answers = earlier_answers_locked(store, &filter.target, cursor, answers_through, limit)?;
         prefix.extend(answers.into_iter().map(Arc::new));
     }
     if prefix.len() < limit {
-        let sqlite_after = cursor.max(sqlite_through);
+        let sqlite_after = cursor.max(answers_through);
         if sqlite_after < ram_through {
             let remaining = limit - prefix.len();
             let sqlite_events =
-                replay_sqlite_prefix(store, filter, sqlite_after, ram_through, remaining)?;
+                replay_sqlite_prefix_locked(store, filter, sqlite_after, ram_through, remaining)?;
             prefix.extend(sqlite_events);
         }
     }
-    Ok(prefix)
+    Ok(WalPrefixRecovery {
+        events: prefix,
+        missed,
+    })
 }
 
 #[derive(Clone)]
@@ -1280,65 +1380,109 @@ impl JournalSubscription {
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Refresh ownership snapshot BEFORE taking `self.inner` lock.
+                    // Refresh ownership snapshot BEFORE taking `store` or `self.inner` locks.
                     self.filter.refresh_snapshot();
                     let is_wal = matches!(self.storage, JournalStorage::Wal(_));
-                    if let JournalStorage::Wal(store) = &self.storage {
+                    // Hold `store -> inner` across resync, snapshot, and SQLite prefix read so
+                    // concurrent publications cannot evict rows between the two reads.
+                    let store_guard = match &self.storage {
+                        JournalStorage::Wal(store) => Some(store.lock().ok()),
+                        JournalStorage::Counter(_) | JournalStorage::Memory => None,
+                    };
+                    let mut wal_resync_failed = false;
+                    if let Some(Some(store)) = store_guard.as_ref() {
                         let dirty = self
                             .inner
                             .lock()
                             .expect("event journal mutex poisoned")
                             .sqlite_window_dirty;
-                        if dirty
-                            && let Ok(guard) = store.lock()
-                            && let Ok(meta) = guard.replay_metadata()
-                        {
-                            self.inner
-                                .lock()
-                                .expect("event journal mutex poisoned")
-                                .replace_sqlite_window(meta);
+                        if dirty {
+                            match store.replay_metadata() {
+                                Ok(meta) => {
+                                    self.inner
+                                        .lock()
+                                        .expect("event journal mutex poisoned")
+                                        .replace_sqlite_window(meta);
+                                }
+                                Err(_) => {
+                                    wal_resync_failed = true;
+                                }
+                            }
                         }
+                    } else if is_wal {
+                        wal_resync_failed = true;
                     }
                     // Rejoin at the snapshot boundary. Only signal actual history
                     // loss, not a slow receiver that can still catch up in full.
-                    let (head, ram_through, sqlite_through, mut missed, mut ram_replayed) = {
+                    let (head, ram_floor, ram_through, sqlite_through, mut missed, mut ram_replayed) = {
                         let inner = self.inner.lock().expect("event journal mutex poisoned");
                         self.rx = self.rx.resubscribe();
                         let head = inner.head_seq();
-                        let ram_through = inner
-                            .ram_floor()
-                            .map_or(head, |f| f.saturating_sub(1));
+                        let ram_floor = inner.ram_floor();
+                        let ram_through = ram_floor.map_or(head, |f| f.saturating_sub(1));
                         let sqlite_through = inner
                             .sqlite_floor()
                             .map_or(head, |f| f.saturating_sub(1));
                         let ram_replayed = inner.replay_after(self.last_seq, &self.filter, usize::MAX);
                         let missed = inner.missed_after_with_storage(self.last_seq, is_wal);
-                        (head, ram_through, sqlite_through, missed, ram_replayed)
+                        (head, ram_floor, ram_through, sqlite_through, missed, ram_replayed)
                     };
-                    if let JournalStorage::Wal(store) = &self.storage
-                        && self.last_seq < ram_through
-                    {
-                        let sqlite_after = self.last_seq.max(sqlite_through);
-                        if sqlite_after < ram_through {
-                            match replay_sqlite_prefix(
-                                store,
-                                &self.filter,
-                                sqlite_after,
-                                ram_through,
-                                usize::MAX,
-                            ) {
-                                Ok(sqlite_events) => {
-                                    for ev in sqlite_events.into_iter().rev() {
-                                        ram_replayed.push_front(ev);
+                    if is_wal && self.last_seq < ram_through {
+                        if let Some(Some(store)) = store_guard.as_ref()
+                            && !wal_resync_failed
+                        {
+                            match store.replay_min_seq() {
+                                Ok(live_sqlite_floor) => {
+                                    let effective_sqlite_through = live_sqlite_floor
+                                        .map_or(head, |f| f.saturating_sub(1))
+                                        .max(sqlite_through);
+                                    let effective_floor = match (ram_floor, live_sqlite_floor) {
+                                        (Some(r), Some(s)) => Some(r.min(s)),
+                                        (Some(r), None) | (None, Some(r)) => Some(r),
+                                        (None, None) => None,
+                                    };
+                                    let live_missed = match effective_floor {
+                                        Some(floor) => {
+                                            floor.saturating_sub(self.last_seq.saturating_add(1))
+                                        }
+                                        None => head.saturating_sub(self.last_seq),
+                                    };
+                                    missed = missed.max(live_missed);
+                                    let sqlite_after = self.last_seq.max(effective_sqlite_through);
+                                    if sqlite_after < ram_through {
+                                        match replay_sqlite_prefix_locked(
+                                            store,
+                                            &self.filter,
+                                            sqlite_after,
+                                            ram_through,
+                                            usize::MAX,
+                                        ) {
+                                            Ok(sqlite_events) => {
+                                                for ev in sqlite_events.into_iter().rev() {
+                                                    ram_replayed.push_front(ev);
+                                                }
+                                            }
+                                            Err(_) => {
+                                                missed = missed.saturating_add(
+                                                    ram_through.saturating_sub(sqlite_after),
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 Err(_) => {
+                                    let sqlite_after = self.last_seq.max(sqlite_through);
                                     missed = missed
                                         .saturating_add(ram_through.saturating_sub(sqlite_after));
                                 }
                             }
+                        } else {
+                            let sqlite_after = self.last_seq.max(sqlite_through);
+                            missed =
+                                missed.saturating_add(ram_through.saturating_sub(sqlite_after));
                         }
                     }
+                    drop(store_guard);
                     self.replayed = ram_replayed;
                     self.replay_through = head;
                     if missed > 0 {
@@ -1606,6 +1750,29 @@ impl EventJournal {
         }
     }
 
+    fn sync_sqlite_window_locked(&self, store: &postbox_store::Store) -> Result<(), HistoryUnavailable> {
+        let dirty = self
+            .inner
+            .lock()
+            .expect("event journal mutex poisoned")
+            .sqlite_window_dirty;
+        if !dirty {
+            return Ok(());
+        }
+        let meta = store.replay_metadata().map_err(|error| {
+            tracing::error!(%error, "failed to resync SQLite replay metadata");
+            HistoryUnavailable
+        })?;
+        // Caller holds `store` lock across `replace_sqlite_window` (`store -> inner`),
+        // preventing a concurrent publisher from advancing SQLite before we install `meta`.
+        self.inner
+            .lock()
+            .expect("event journal mutex poisoned")
+            .replace_sqlite_window(meta);
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn sync_sqlite_window_if_dirty(&self) -> Result<(), HistoryUnavailable> {
         let JournalStorage::Wal(store) = &self.storage else {
             return Ok(());
@@ -1622,16 +1789,7 @@ impl EventJournal {
             tracing::error!("store mutex poisoned during replay metadata resync");
             HistoryUnavailable
         })?;
-        let meta = guard.replay_metadata().map_err(|error| {
-            tracing::error!(%error, "failed to resync SQLite replay metadata");
-            HistoryUnavailable
-        })?;
-        drop(guard);
-        self.inner
-            .lock()
-            .expect("event journal mutex poisoned")
-            .replace_sqlite_window(meta);
-        Ok(())
+        self.sync_sqlite_window_locked(&guard)
     }
 
     /// Override SQLite `event_replay` retention limits (for deterministic tests and runtime tuning).
@@ -1941,54 +2099,9 @@ impl EventJournal {
                             serde_json::to_string(ev.as_ref()).expect("journal event is JSON");
                         staged.push((ev, json));
                     }
-                    // Simulate sequential retention independently for RAM and SQLite windows.
-                    let mut sim_ram_window: VecDeque<(u64, usize)> = inner
-                        .buffer
-                        .iter()
-                        .map(|(ev, size)| (ev.seq, *size))
-                        .collect();
-                    let mut sim_ram_bytes = inner.bytes;
-                    let mut sim_sql_window: VecDeque<(u64, usize)> = inner.sqlite_window.clone();
-                    let mut sim_sql_bytes = inner.sqlite_bytes;
-                    let mut keep_froms = Vec::with_capacity(staged.len());
-                    for (ev, json) in &staged {
-                        let size = json.len();
-                        let ram_keep_from = if size > MAX_REPLAY_BYTES {
-                            sim_ram_window.clear();
-                            sim_ram_bytes = 0;
-                            ev.seq.saturating_add(1)
-                        } else {
-                            sim_ram_bytes = sim_ram_bytes.saturating_add(size);
-                            while sim_ram_window.len() + 1 > inner.capacity
-                                || sim_ram_bytes > MAX_REPLAY_BYTES
-                            {
-                                let Some((_, removed)) = sim_ram_window.pop_front() else {
-                                    break;
-                                };
-                                sim_ram_bytes = sim_ram_bytes.saturating_sub(removed);
-                            }
-                            sim_ram_window.push_back((ev.seq, size));
-                            sim_ram_window.front().map_or(ev.seq, |(seq, _)| *seq)
-                        };
-                        let sqlite_keep_from = if size > inner.sqlite_max_bytes {
-                            sim_sql_window.clear();
-                            sim_sql_bytes = 0;
-                            ev.seq.saturating_add(1)
-                        } else {
-                            sim_sql_bytes = sim_sql_bytes.saturating_add(size);
-                            while sim_sql_window.len() + 1 > inner.sqlite_max_events
-                                || sim_sql_bytes > inner.sqlite_max_bytes
-                            {
-                                let Some((_, removed)) = sim_sql_window.pop_front() else {
-                                    break;
-                                };
-                                sim_sql_bytes = sim_sql_bytes.saturating_sub(removed);
-                            }
-                            sim_sql_window.push_back((ev.seq, size));
-                            sim_sql_window.front().map_or(ev.seq, |(seq, _)| *seq)
-                        };
-                        keep_froms.push((ram_keep_from, sqlite_keep_from));
-                    }
+                    let keep_froms = inner.simulate_retention_keep_froms(
+                        staged.iter().map(|(ev, json)| (ev.seq, json.len())),
+                    );
                     (staged, keep_froms)
                 };
                 let mut persisted = Vec::with_capacity(staged_events.len());
@@ -2262,8 +2375,19 @@ impl EventJournal {
         limit: usize,
     ) -> Result<JournalSubscription, SubscribeError> {
         let filter = filter.into();
-        self.sync_sqlite_window_if_dirty()?;
-        let is_wal = matches!(self.storage, JournalStorage::Wal(_));
+        // Hold `store -> inner` across WAL metadata resync, snapshot, and prefix recovery so
+        // concurrent publishers cannot evict rows from SQLite between snapshot and read.
+        let store_guard = match &self.storage {
+            JournalStorage::Wal(store) => Some(store.lock().map_err(|_| {
+                tracing::error!("store mutex poisoned during event_replay subscribe");
+                HistoryUnavailable
+            })?),
+            JournalStorage::Counter(_) | JournalStorage::Memory => None,
+        };
+        if let Some(store) = store_guard.as_deref() {
+            self.sync_sqlite_window_locked(store)?;
+        }
+        let is_wal = store_guard.is_some();
         let inner = self.inner.lock().expect("event journal mutex poisoned");
         let rx = self.tx.subscribe();
         // A reply that observes a watcher must also have a live receiver.
@@ -2287,37 +2411,43 @@ impl EventJournal {
         };
 
         let head = inner.head_seq();
-        let ram_through = inner.ram_floor().map_or(head, |f| f.saturating_sub(1));
+        let ram_floor = inner.ram_floor();
+        let ram_through = ram_floor.map_or(head, |f| f.saturating_sub(1));
         let sqlite_through = inner.sqlite_floor().map_or(head, |f| f.saturating_sub(1));
         let prefix_limit = inner.sqlite_max_events.max(inner.capacity).min(limit);
         let cursor = since.unwrap_or(head);
         let cursor_reset = cursor > head;
-        let missed = inner.missed_after_with_storage(cursor, is_wal);
+        let mut missed = inner.missed_after_with_storage(cursor, is_wal);
         let mut replayed = inner.replay_after(cursor, &filter, limit);
         let mut initial_cursor = if replayed.is_empty() { head } else { cursor };
         drop(inner);
 
-        // The receiver is already attached. Read only the missing prefix, with no journal
-        // lock during database access. Live and buffered records cannot overlap this range.
-        if let (Some(cursor), JournalStorage::Wal(store)) = (since, &self.storage)
+        // The receiver is already attached. Read only the missing prefix while still holding
+        // `store_guard` (and no journal lock). Live and buffered records cannot overlap this range.
+        if let (Some(cursor), Some(store)) = (since, store_guard.as_deref())
             && cursor < ram_through
         {
-            let earlier = recover_wal_prefix(
+            let recovery = recover_wal_prefix_locked(
                 store,
                 &filter,
                 cursor,
-                sqlite_through,
+                head,
+                ram_floor,
                 ram_through,
+                sqlite_through,
+                missed,
                 prefix_limit,
             )?;
-            if !earlier.is_empty() {
+            missed = recovery.missed;
+            if !recovery.events.is_empty() {
                 initial_cursor = cursor;
-                for event in earlier.into_iter().rev() {
+                for event in recovery.events.into_iter().rev() {
                     replayed.push_front(event);
                 }
                 replayed.truncate(limit);
             }
         }
+        drop(store_guard);
 
         Ok(JournalSubscription {
             filter,
@@ -2372,13 +2502,23 @@ impl EventJournal {
         let filter = filter.into();
         let limit = limit.clamp(1, MAX_REPLAY_BATCH_LIMIT);
         let probe_limit = limit.saturating_add(1);
-        self.sync_sqlite_window_if_dirty()?;
-        let is_wal = matches!(self.storage, JournalStorage::Wal(_));
+        let store_guard = match &self.storage {
+            JournalStorage::Wal(store) => Some(store.lock().map_err(|_| {
+                tracing::error!("store mutex poisoned during event_replay batch read");
+                HistoryUnavailable
+            })?),
+            JournalStorage::Counter(_) | JournalStorage::Memory => None,
+        };
+        if let Some(store) = store_guard.as_deref() {
+            self.sync_sqlite_window_locked(store)?;
+        }
+        let is_wal = store_guard.is_some();
 
-        let (head, ram_through, sqlite_through, cursor_reset, missed, mut replayed) = {
+        let (head, ram_floor, ram_through, sqlite_through, cursor_reset, mut missed, mut replayed) = {
             let inner = self.inner.lock().expect("event journal mutex poisoned");
             let head = inner.head_seq();
-            let ram_through = inner.ram_floor().map_or(head, |f| f.saturating_sub(1));
+            let ram_floor = inner.ram_floor();
+            let ram_through = ram_floor.map_or(head, |f| f.saturating_sub(1));
             let sqlite_through = inner.sqlite_floor().map_or(head, |f| f.saturating_sub(1));
             let cursor = since.unwrap_or(head);
             let cursor_reset = cursor > head;
@@ -2386,6 +2526,7 @@ impl EventJournal {
             let replayed = inner.replay_after(cursor, &filter, probe_limit);
             (
                 head,
+                ram_floor,
                 ram_through,
                 sqlite_through,
                 cursor_reset,
@@ -2394,24 +2535,27 @@ impl EventJournal {
             )
         };
 
-        if let (Some(cursor), JournalStorage::Wal(store)) = (since, &self.storage)
+        if let (Some(cursor), Some(store)) = (since, store_guard.as_deref())
             && cursor < ram_through
         {
-            for event in recover_wal_prefix(
+            let recovery = recover_wal_prefix_locked(
                 store,
                 &filter,
                 cursor,
-                sqlite_through,
+                head,
+                ram_floor,
                 ram_through,
+                sqlite_through,
+                missed,
                 probe_limit,
-            )?
-            .into_iter()
-            .rev()
-            {
+            )?;
+            missed = recovery.missed;
+            for event in recovery.events.into_iter().rev() {
                 replayed.push_front(event);
             }
             replayed.truncate(probe_limit);
         }
+        drop(store_guard);
 
         let has_more = replayed.len() > limit;
         if has_more {
@@ -4765,5 +4909,258 @@ mod tests {
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
         assert_eq!(body["matched"], false);
         assert_eq!(body["timeout"], true);
+    }
+
+    #[tokio::test]
+    async fn r1_h2b_eviction_mismatch_adjusts_missed_on_replay_subscribe_and_lagged() {
+        let store = postbox_store::Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        let state = AppState::new(store);
+        {
+            let mut inner = state.event_journal.inner.lock().unwrap();
+            inner.capacity = 2;
+            inner.sqlite_max_events = 6;
+        }
+        for i in 1..=6u64 {
+            state.event_journal.publish(
+                ResponseEventKind::AskReplied {
+                    ask_id: format!("h2b-{i}"),
+                    from: "worker".into(),
+                    from_handle: None,
+                    from_label: None,
+                    reply: format!("r-{i}"),
+                },
+                100 + i,
+            );
+        }
+
+        // Attach a live subscriber at seq 2 before overflowing the broadcast buffer.
+        let mut live = state.event_journal.subscribe(SubscriptionTarget::All, Some(2));
+        // Drain seq 3..=6? No, leave `last_seq = 2` and drop `replayed` to simulate a consumer
+        // that lagged at cursor 2 while SQLite evicted seq 1..=5.
+        live.replayed.clear();
+        live.replay_through = 2;
+        live.last_seq = 2;
+
+        // Shrink SQLite retention to 4 and publish 3 more events so SQLite only retains 6..=9
+        // and RAM retains 8..=9, while the broadcast channel lags (capacity 32).
+        state.event_journal.set_sqlite_replay_limits(4, 256 * 1024 * 1024);
+        for i in 7..=42u64 {
+            state.event_journal.publish(
+                ResponseEventKind::AskReplied {
+                    ask_id: format!("h2b-{i}"),
+                    from: "worker".into(),
+                    from_handle: None,
+                    from_label: None,
+                    reply: format!("r-{i}"),
+                },
+                100 + i,
+            );
+        }
+        // SQLite now holds seq 39..=42 and RAM holds 41..=42. Simulate a stale `sqlite_window`
+        // (as produced by the H2A/H2B races where `inner` still thinks seq 3..=42 exist in SQLite).
+        {
+            let mut inner = state.event_journal.inner.lock().unwrap();
+            inner.sqlite_window = (3..=42u64).map(|s| (s, 50)).collect();
+            inner.sqlite_bytes = inner.sqlite_window.len() * 50;
+            inner.sqlite_window_dirty = false;
+        }
+
+        let batch = state
+            .event_journal
+            .replay_batch(SubscriptionTarget::All, Some(2), 50)
+            .unwrap();
+        let seqs: Vec<u64> = batch.events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![39, 40, 41, 42]);
+        assert_eq!(
+            batch.missed, 36,
+            "replay_batch must report seq 3..=38 as missed when vanished from SQLite"
+        );
+
+        let sub = state
+            .event_journal
+            .subscribe_with_limit(SubscriptionTarget::All, Some(2), 50)
+            .unwrap();
+        assert_eq!(
+            sub.missed, 36,
+            "subscribe_with_limit must report seq 3..=38 as missed when vanished from SQLite"
+        );
+
+        let item = live.next_item().await.expect("lagged item expected");
+        assert_eq!(
+            item,
+            JournalStreamItem::Lagged { missed: 36 },
+            "Lagged recovery must report seq 3..=38 as missed when vanished from SQLite"
+        );
+    }
+
+    #[test]
+    fn r1_h2a_concurrent_dirty_resync_and_publish_never_drops_events_silently() {
+        let store = postbox_store::Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        let state = Arc::new(AppState::new(store));
+        {
+            let mut inner = state.event_journal.inner.lock().unwrap();
+            inner.capacity = 4;
+            inner.sqlite_max_events = 8;
+        }
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_state = Arc::clone(&state);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 1..=300u64 {
+                writer_state.event_journal.publish(
+                    ResponseEventKind::AskReplied {
+                        ask_id: format!("conc-{i}"),
+                        from: "worker".into(),
+                        from_handle: None,
+                        from_label: None,
+                        reply: format!("body-{i}"),
+                    },
+                    100 + i,
+                );
+                if i % 3 == 0 {
+                    writer_state
+                        .event_journal
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .sqlite_window_dirty = true;
+                }
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let mut checks = 0usize;
+        while !done.load(std::sync::atomic::Ordering::Acquire) || checks < 20 {
+            state.event_journal.sync_sqlite_window_if_dirty().unwrap();
+            let batch = state
+                .event_journal
+                .replay_batch(SubscriptionTarget::All, Some(0), 200)
+                .unwrap();
+            assert!(!batch.cursor_reset);
+            assert!(!batch.has_more);
+            assert_eq!(
+                batch.events.len() as u64 + batch.missed,
+                batch.last_seq,
+                "every seq in 1..=head must be either returned or counted in missed (events={:?}, missed={}, head={})",
+                batch.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                batch.missed,
+                batch.last_seq
+            );
+            if let Some(first) = batch.events.first() {
+                assert_eq!(
+                    first.seq,
+                    batch.missed + 1,
+                    "first event must start immediately after missed prefix"
+                );
+            }
+            checks += 1;
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn r1_m1_publish_notifications_enforces_per_event_sqlite_retention() {
+        use postbox_store::notifications::{NotificationRequest, Recipient};
+
+        let store = postbox_store::Store::open_in_memory(postbox_core::Config::default()).unwrap();
+        let state = AppState::new(store);
+        let tid = state
+            .store
+            .lock()
+            .unwrap()
+            .create_thread("m1-topic", "M1 Topic", postbox_core::ThreadState::Inbox, [], 10)
+            .unwrap()
+            .id;
+
+        // Seed 3 unpicked-up deliveries so one Reroute batch stages 3 events at once.
+        let mut delivery_ids = Vec::new();
+        for idx in 1..=3u64 {
+            let pub_res = state
+                .event_journal
+                .publish_notifications(
+                    &tid,
+                    "owner",
+                    Recipient {
+                        address: "a1@m1",
+                        principal: "tok::a1@m1",
+                    },
+                    NotificationRequest::Post {
+                        kind: "comment",
+                        body: &format!("seed-{idx}"),
+                    },
+                    20 + idx,
+                )
+                .unwrap();
+            delivery_ids.push(pub_res.replies[0].1.delivery_id.clone());
+        }
+
+        // Case 1: sqlite_max_events (2) < batch size (3).
+        state
+            .event_journal
+            .set_sqlite_replay_limits(2, 256 * 1024 * 1024);
+        let rerouted = state
+            .event_journal
+            .publish_notifications(
+                &tid,
+                "owner",
+                Recipient {
+                    address: "a2@m1",
+                    principal: "tok::a2@m1",
+                },
+                NotificationRequest::Reroute {
+                    delivery_ids: &delivery_ids,
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(rerouted.replies.len(), 3);
+        let meta = state.store.lock().unwrap().replay_metadata().unwrap();
+        assert!(
+            meta.len() <= 2,
+            "SQLite event_replay must enforce sqlite_max_events=2 across a 3-event notification batch, got {} rows",
+            meta.len()
+        );
+        assert_eq!(
+            state.event_journal.inner.lock().unwrap().sqlite_window.len(),
+            meta.len()
+        );
+
+        // Case 2: sqlite_max_bytes smaller than the 3-event batch combined bytes, larger than 1 event.
+        let single_event_bytes = meta.last().unwrap().1;
+        let tight_bytes = single_event_bytes + 32;
+        state
+            .event_journal
+            .set_sqlite_replay_limits(10, tight_bytes);
+        let next_ids: Vec<String> = rerouted
+            .replies
+            .iter()
+            .map(|(_, n)| n.delivery_id.clone())
+            .collect();
+        let rerouted2 = state
+            .event_journal
+            .publish_notifications(
+                &tid,
+                "owner",
+                Recipient {
+                    address: "a3@m1",
+                    principal: "tok::a3@m1",
+                },
+                NotificationRequest::Reroute {
+                    delivery_ids: &next_ids,
+                },
+                60,
+            )
+            .expect("multi-event notification batch must succeed when sqlite_max_bytes < batch total");
+        assert_eq!(rerouted2.replies.len(), 3);
+        let meta2 = state.store.lock().unwrap().replay_metadata().unwrap();
+        let total_bytes: usize = meta2.iter().map(|(_, b)| *b).sum();
+        assert!(
+            total_bytes <= tight_bytes,
+            "SQLite event_replay bytes {total_bytes} exceeded sqlite_max_bytes {tight_bytes}"
+        );
+        assert_eq!(
+            state.event_journal.inner.lock().unwrap().sqlite_bytes,
+            total_bytes
+        );
     }
 }
