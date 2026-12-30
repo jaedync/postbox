@@ -1,5 +1,5 @@
 //! A question in words: an agent asks a person, and no form waits. The next post of a person in the thread answers it.
-use postbox_core::{Command, Config, Principal, Target, ThreadRecord, TransitionError, TransitionOutcome, apply};
+use postbox_core::{Command, Config, Principal, Target, ThreadRecord, ThreadState, TransitionError, TransitionOutcome, apply};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,7 @@ pub(crate) fn last_request(conn: &Connection, thread_id: &str) -> rusqlite::Resu
 }
 
 /// Older hubs kept a question in words open after the reply of a person. This closes each of them, one time. The clock
-/// has seconds, so a post in the second of the question does not count. No agent wakes for it.
+/// has seconds, so a post in the second of the question does not count. No agent wakes for it, and a reminder stays.
 pub(crate) fn close_answered(conn: &Connection, cfg: Config) -> Result<usize, StoreError> {
     const ANSWERED: &str = "SELECT id, person, updated_at FROM (
             SELECT t.id, t.updated_at, (
@@ -49,7 +49,12 @@ pub(crate) fn close_answered(conn: &Connection, cfg: Config) -> Result<usize, St
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut closed = 0;
     for (thread, id, at) in answered {
-        closed += usize::from(Store::answer_in_words_on_tx(&tx, cfg, &thread, &Principal::Human { id }, at)?.is_some());
+        let person = Principal::Human { id };
+        let Some(answer) = Store::close_question(&tx, cfg, &thread, &person, at)? else { continue };
+        if !matches!(answer.next.state, ThreadState::Snoozed { .. }) {
+            Store::back_to_agents(&tx, cfg, &thread, answer, &person, at)?;
+        }
+        closed += 1;
     }
     tx.commit()?;
     Ok(closed)
@@ -79,6 +84,18 @@ impl Store {
         person: &Principal,
         now: u64,
     ) -> Result<Option<TransitionOutcome>, StoreError> {
+        Self::close_question(tx, cfg, thread_id, person, now)?
+            .map(|answered| Self::back_to_agents(tx, cfg, thread_id, answered, person, now))
+            .transpose()
+    }
+
+    fn close_question(
+        tx: &Connection,
+        cfg: Config,
+        thread_id: &str,
+        person: &Principal,
+        now: u64,
+    ) -> Result<Option<TransitionOutcome>, StoreError> {
         if !matches!(person, Principal::Human { .. }) {
             return Ok(None);
         }
@@ -98,12 +115,22 @@ impl Store {
             current = apply(&current, &Command::Tick { now }, cfg)?.next;
         }
         let answer = Command::HumanAnswer { principal: person.clone() };
-        let answered = Self::write_command(tx, cfg, thread_id, current, &answer, person, now)?;
+        Self::write_command(tx, cfg, thread_id, current, &answer, person, now).map(Some)
+    }
+
+    fn back_to_agents(
+        tx: &Connection,
+        cfg: Config,
+        thread_id: &str,
+        answered: TransitionOutcome,
+        person: &Principal,
+        now: u64,
+    ) -> Result<TransitionOutcome, StoreError> {
         let back = Command::HumanHandoff { principal: person.clone(), next_target: Target::Any };
         match Self::write_command(tx, cfg, thread_id, answered.next.clone(), &back, person, now) {
-            Ok(outcome) => Ok(Some(outcome)),
+            Ok(outcome) => Ok(outcome),
             // An agent works in the thread already.
-            Err(StoreError::Transition(TransitionError::InvalidState)) => Ok(Some(answered)),
+            Err(StoreError::Transition(TransitionError::InvalidState)) => Ok(answered),
             Err(error) => Err(error),
         }
     }

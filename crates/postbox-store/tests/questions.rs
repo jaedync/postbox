@@ -10,6 +10,10 @@ fn agent() -> Principal {
 
 /// A question that waits, and the posts that came after it. The store alone does not answer, as the hub did before.
 fn after(posts: &[(&str, &str, u64)]) -> ThreadSummary {
+    after_reminder(posts, None)
+}
+
+fn after_reminder(posts: &[(&str, &str, u64)], wake_at: Option<u64>) -> ThreadSummary {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.db");
     let mut store = Store::open(&path, Config::default()).unwrap();
@@ -20,6 +24,10 @@ fn after(posts: &[(&str, &str, u64)]) -> ThreadSummary {
     for &(via, kind, at) in posts {
         let writer = if via == "human" { Principal::Human { id: "owner".into() } } else { agent() };
         store.append_message(&id, &writer, kind, "Text", at).unwrap();
+    }
+    if let Some(wake_at) = wake_at {
+        let person = Principal::Human { id: "owner".into() };
+        store.apply_command(&id, &Command::HumanSnooze { principal: person.clone(), wake_at }, &person, 103).unwrap();
     }
     let before = store.get_thread(&id).unwrap();
     assert!(before.record.approval.pending && before.question.is_some());
@@ -35,6 +43,13 @@ fn a_question_that_a_person_answered_before_the_update_closes_at_the_start() {
     assert!(!thread.record.approval.pending && thread.question.is_none());
     assert_eq!(thread.record.approval.approved_by, None);
     assert!(matches!(thread.record.state, ThreadState::WaitingAgent { .. }));
+}
+
+#[test]
+fn a_reminder_that_a_person_set_after_the_answer_stays() {
+    let thread = after_reminder(&[("human", "comment", 101)], Some(9000));
+    assert!(!thread.record.approval.pending && thread.question.is_none());
+    assert!(matches!(thread.record.state, ThreadState::Snoozed { wake_at: 9000, .. }), "{:?}", thread.record.state);
 }
 
 #[test]
