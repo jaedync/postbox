@@ -224,6 +224,50 @@ for (const [order, seqs] of [["the copy for another agent", [1, 2]], ["its own d
   });
 }
 
+test("in any order of the inbox and a thread watch, each post to several agents comes one time", async t => {
+  // A small generator with a fixed seed, so a failure comes back with the same round number.
+  let state = 0x5eed;
+  const below = (n) => { state = (Math.imul(state, 1103515245) + 12345) >>> 0; return Math.floor((state / 2 ** 32) * n); };
+  const tick = clock(t);
+  for (let round = 0; round < 150; round += 1) {
+    const watch = ["none", "once", "always"][below(3)];
+    const a = await open(t);
+    if (watch !== "none") a.ext.subscribeReply({ target: topic, once: watch === "once" });
+    const events = [];
+    const wanted = new Set();
+    for (let post = 0; post < 4; post += 1) {
+      const to = ["one@desk", peer, "two@desk"].filter(() => below(3) > 0);
+      if (to.length < 2) to.splice(0, to.length, "one@desk", "two@desk");
+      if (below(2)) to.reverse();
+      // A watch for one reply ends with the first post, whoever gets it.
+      if (to.includes(peer) || watch === "always" || (watch === "once" && post === 0)) wanted.add(post);
+      to.forEach((address, at) => events.push(reply(events.length + 1, {
+        notify_peer: address, delivery_id: `00000000-0000-4000-8000-${String(round * 100 + events.length).padStart(12, "0")}`,
+        message_id: `post-${post}`, body: `<post-${post}>`, notified: to, ...(at > 0 && { rerouted: true }),
+      })));
+    }
+    // The session reads what it has and ends its turn. The next batch of a topic waits for that.
+    const turn = async (ms) => { tick(ms); await drain(); a.request(...a.queue); a.end(); await drain(); };
+    // Each subscription has its own place in the journal, and a replay can bring an event again.
+    const places = new Map([...a.subscriptions.keys()].map((id) => [id, 0]));
+    while ([...places.values()].some((at) => at < events.length)) {
+      const open = [...places].filter(([, at]) => at < events.length);
+      const [id, at] = open[below(open.length)];
+      a.receive(events[at], false, id);
+      if (below(5) === 0) a.receive(events[below(at + 1)], false, id);
+      places.set(id, at + 1);
+      if (below(6) === 0) await turn(5000);
+    }
+    for (let left = 0; left < 5; left += 1) await turn(30_000);
+    assert.equal(a.ledger().pending.size, 0, `round ${round}`);
+    const text = a.queue.map((message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n");
+    for (let post = 0; post < 4; post += 1) {
+      assert.equal(text.split(`<post-${post}>`).length - 1, wanted.has(post) ? 1 : 0, `round ${round}, post ${post}, watch ${watch}`);
+    }
+    await a.stop();
+  }
+});
+
 test("a watcher that does not get a delivery of its own still hears of a post to several agents", async t => {
   const a = await open(t);
   a.ext.subscribeReply({ target: topic });
