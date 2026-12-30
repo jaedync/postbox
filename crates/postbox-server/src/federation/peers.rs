@@ -86,27 +86,24 @@ pub(crate) fn find_named_peer(
 ) -> Result<NamedPeer, (StatusCode, String)> {
     let name = name.trim().trim_start_matches('@');
     let inner = lock_inner(state)?;
-    Ok(match inner.resolve_peer(name) {
-        ResolvedPeer::Local(address) | ResolvedPeer::Remote { address, .. } => {
-            NamedPeer::Found(address.canonical())
-        }
-        ResolvedPeer::Ambiguous(_) => NamedPeer::Ambiguous,
-        ResolvedPeer::Unknown(_) => {
-            let is = |text: &str| text.eq_ignore_ascii_case(name);
-            let is_handle = |peer: &&FederatedPeerRecord| is(&peer.handle);
-            let is_label = |peer: &&FederatedPeerRecord| peer.label.as_deref().is_some_and(is);
-            // A session that ended keeps its names for some minutes. They must not hide the session that runs now.
-            let runs = |peer: &FederatedPeerRecord| peer.status != PeerStatus::Offline;
-            let one_runs = inner.peers.values().any(|peer| runs(peer) && (is_handle(&peer) || is_label(&peer)));
-            let named = || inner.peers.values().filter(|peer| runs(peer) || !one_runs);
-            let (mut handles, mut labels) = (named().filter(is_handle), named().filter(is_label));
-            match (handles.next(), handles.next(), labels.next(), labels.next()) {
-                (Some(peer), None, ..) | (None, _, Some(peer), None) => NamedPeer::Found(peer.address.clone()),
-                (None, _, None, _) => NamedPeer::Unknown,
-                _ => NamedPeer::Ambiguous,
+    if let Some(peer) = inner.peers.get(&super::validation::normalize_peer_ref(name)) {
+        return Ok(NamedPeer::Found(peer.address.clone()));
+    }
+    let is = |text: &str| text.eq_ignore_ascii_case(name);
+    let names: [&dyn Fn(&FederatedPeerRecord) -> bool; 3] =
+        [&|peer| peer.name == name, &|peer| is(&peer.handle), &|peer| peer.label.as_deref().is_some_and(is)];
+    // A session that ended keeps its names for some minutes. They must not hide the session that runs now.
+    for ended_too in [false, true] {
+        for has_name in names {
+            let mut named = inner.peers.values().filter(|peer| (ended_too || peer.status != PeerStatus::Offline) && has_name(peer));
+            match (named.next(), named.next()) {
+                (Some(peer), None) => return Ok(NamedPeer::Found(peer.address.clone())),
+                (Some(_), Some(_)) => return Ok(NamedPeer::Ambiguous),
+                (None, _) => {}
             }
         }
-    })
+    }
+    Ok(NamedPeer::Unknown)
 }
 
 pub(super) fn prune_expired_offline_peers(

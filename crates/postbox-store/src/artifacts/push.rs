@@ -726,6 +726,28 @@ mod tests {
     }
 
     #[test]
+    fn a_move_to_another_channel_does_not_make_a_seen_first_post_unread() {
+        for moved in [false, true] {
+            let mut r = Reader::new();
+            r.wants(PushChoice::All);
+            r.store.create_channel("ops", "", 1).unwrap();
+            let all = ChannelViewChange { push: Some(PushChoice::All), ..Default::default() };
+            r.store.change_channel_view(&person_key("owner"), "ops", &all, r.now).unwrap();
+            r.now = r.made;
+            r.agent_says("message");
+            assert_eq!(r.posts().len(), 1, "the first post");
+            r.now += 60;
+            r.view(ChannelViewChange { seen_at: Some(r.made), ..Default::default() });
+            if moved {
+                r.store.place_thread(&r.thread, "ops", crate::channels::Mover::Person, r.now).unwrap();
+            }
+            r.now += 60;
+            r.agent_says("message");
+            assert_eq!(r.posts().len(), 1, "moved: {moved}. The person saw the first post, so the second one sends a push");
+        }
+    }
+
+    #[test]
     fn a_new_file_is_a_post_until_the_person_opens_it() {
         use crate::artifacts::PublishArtifactInput;
         use postbox_artifacts::{scanner::PublishPolicy, ArtifactKind};

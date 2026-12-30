@@ -222,6 +222,35 @@ mod tests {
         assert!(!listens(), "it has to register again");
     }
 
+    /// The hub allows one request of 300 seconds. An agent without a heartbeat is offline after 180.
+    #[tokio::test]
+    async fn an_agent_with_one_long_request_is_not_offline() {
+        use crate::federation::{ForumSender, peers::{PEER_OFFLINE_AFTER_SECS, PEER_STALE_AFTER_SECS}, require_forum_listener};
+        use axum::{Json, http::HeaderMap};
+
+        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
+        let (_, token) = store.issue_scoped_token("agent", ME.1, "one", 1).unwrap();
+        let state = AppState::new(store);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let me = serde_json::from_value(serde_json::json!({ "peer": ME.0 })).unwrap();
+        let me = super::super::peers::register_peer(axum::extract::State(state.clone()), super::super::CachedAuth(None), headers, Json(me));
+        assert!(me.await.is_ok());
+        let listens = || require_forum_listener(&state, ME.0, ForumSender::Agent, now_secs()).is_ok();
+        let request = PostWatch::open(&state, ME.0, ME.1).unwrap();
+        assert!(listens());
+        // The hub looks at its agents some times each minute.
+        for _ in 0..4 {
+            state.federation.inner.lock().unwrap().peers.get_mut(ME.0).unwrap().last_seen_at -= PEER_STALE_AFTER_SECS + 1;
+            state.federation.tick_and_snapshot_peers(now_secs(), PEER_STALE_AFTER_SECS, PEER_OFFLINE_AFTER_SECS);
+        }
+        state.federation.inner.lock().unwrap().peers.get_mut(ME.0).unwrap().last_seen_at -= PEER_STALE_AFTER_SECS - 1;
+        let while_open = listens();
+        request.time_out();
+        let _next = PostWatch::open(&state, ME.0, ME.1).unwrap();
+        assert_eq!((while_open, listens()), (true, true), "(while the request is open, with the next request)");
+    }
+
     /// Requests that overlap and end in any order, against a plain list of them.
     #[test]
     fn any_order_of_requests_agrees_with_the_list_of_open_ones() {

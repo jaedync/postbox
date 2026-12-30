@@ -324,8 +324,13 @@ impl Store {
         let before: Option<String> = tx
             .query_row("SELECT channel FROM thread_channels WHERE thread_id = ?1", params![thread_id], |row| row.get(0))
             .optional()?;
-        if let (Mover::Agent, Some(before)) = (mover, before.filter(|before| *before != name)) {
+        let moves = before.as_deref() != Some(name.as_str());
+        if let (Mover::Agent, true, Some(before)) = (mover, moves, before) {
             return Err(StoreError::ThreadPlaced(before));
+        }
+        if moves {
+            // What a person saw in the channel of before says nothing about this one. So the next post sends a push again.
+            tx.execute("DELETE FROM push_posts WHERE thread_id = ?1", params![thread_id])?;
         }
         tx.execute(
             "INSERT INTO thread_channels(thread_id, channel, placed_at) VALUES(?1, ?2, ?3)

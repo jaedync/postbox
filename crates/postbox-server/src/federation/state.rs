@@ -720,7 +720,12 @@ impl FederationState {
         let mut out = Vec::with_capacity(inner.peers.len());
         let mut listener_expired = inner.post_watches.sweep(now);
         let mut any_went_offline = false;
+        let inner = &mut *inner;
         for rec in inner.peers.values_mut() {
+            // An open request is as good as a heartbeat, and it can stay open for longer than an agent without one counts as online.
+            if rec.status != PeerStatus::Offline && inner.post_watches.listens(&rec.address, &rec.owner_principal_id, now) {
+                rec.last_seen_at = rec.last_seen_at.max(now);
+            }
             if rec.tick(now, stale_after, offline_after) {
                 any_went_offline = true;
             }

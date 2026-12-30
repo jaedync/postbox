@@ -126,6 +126,47 @@ async fn a_session_that_ended_does_not_hide_the_next_one_with_its_name() {
     assert_eq!(woken(&wake(&hub, json!(["kim"])).await), ["pi-dev-2@one"]);
 }
 
+/// The same with the short name of the address in place of the label.
+#[tokio::test]
+async fn a_session_that_ended_on_another_machine_does_not_hide_the_one_that_runs() {
+    let mut wrong = vec![];
+    // The label of a session follows its work. With equal labels, the new session removes the old one.
+    for (label, next) in [("Otto", ("otto@desk", "Otto")), ("Old work", ("otto@desk", "New work")), ("Old work", ("pi-9@desk", "Otto"))] {
+        let hub = hub().await;
+        listen(&hub, "/api/peers/register", json!({"peer":"otto@laptop","display_name":label})).await;
+        hub.call(&hub.agent, Some("otto@laptop"), "/api/peers/disconnect", Some(json!({"peer":"otto@laptop"})), 200).await;
+        listen(&hub, "/api/peers/register", json!({"peer":next.0,"display_name":next.1})).await;
+        let posted = wake(&hub, json!(["otto"])).await;
+        if woken(&posted) != [next.0] {
+            wrong.push(format!("otto@laptop ({label}) ended, {} ({}) runs: {}", next.0, next.1, reasons(&posted)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_tries_at_the_same_time_make_one_post() {
+    let hub = std::sync::Arc::new(hub().await);
+    let path = format!("/api/threads/{}/messages", hub.thread);
+    let tries: Vec<_> = (0..24)
+        .map(|_| {
+            let (hub, path) = (hub.clone(), path.clone());
+            tokio::spawn(async move {
+                let body = json!({"kind":"message","body":"Please review.","wake":[FIRST],"key":"k1"});
+                let (status, post) = hub.request(&hub.agent, Some(MIRA), &path, Some(body)).await;
+                (status, post["id"].clone(), post["notified"].as_array().map(Vec::len))
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for each in tries {
+        all.push(each.await.unwrap());
+    }
+    assert_eq!(all.iter().filter(|(status, ..)| *status == 201).count(), 1, "{all:?}");
+    assert!(all.iter().all(|(_, id, woken)| *id == all[0].1 && *woken == Some(1)), "{all:?}");
+    assert_eq!(count(&hub).await, 1);
+}
+
 #[tokio::test]
 async fn an_agent_with_a_short_name_does_not_wake_itself() {
     let hub = hub().await;
