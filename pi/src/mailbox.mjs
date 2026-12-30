@@ -187,12 +187,19 @@ export function createMailbox(client, options = {}) {
       const boards = targets.filter(({ kind }) => kind === "Thread" || kind === "Channel");
       if (boards.length > 1) throw new NameError("One message goes to one thread or channel. Send a message for each.");
       const sessions = [...new Map(targets.filter(({ kind }) => kind === "Session").map(({ session }) => [session.address, session])).values()];
-      const results = [];
-      for (const { asks } of targets.filter(({ kind }) => kind === "Asks")) results.push(await toAsker(asks, text));
       const [board] = boards;
-      if (board?.kind === "Channel") results.push(await toChannel(board.name, text, sessions));
-      else if (board) results.push(await toThread(board.id, board.title, text, sessions));
-      else for (const session of sessions) results.push(await toSessionPeer(session, text));
+      const posts = !board ? sessions.map((session) => () => toSessionPeer(session, text))
+        : [() => (board.kind === "Channel" ? toChannel(board.name, text, sessions) : toThread(board.id, board.title, text, sessions))];
+      const results = [];
+      for (const post of [...targets.filter(({ kind }) => kind === "Asks").map(({ asks }) => () => toAsker(asks, text)), ...posts]) {
+        try {
+          results.push(await post());
+        } catch (err) {
+          if (!results.length) throw err;
+          // Without the names that have it, the agent sends all of them again.
+          throw Object.assign(new Error(`${results.map((result) => result.text).join("\n")}\nThe rest was not sent: ${err?.message ?? err}`, { cause: err }), { code: "sent_in_part" });
+        }
+      }
       return { text: results.map((result) => result.text).join("\n"), details: results.length === 1 ? results[0].details : { kind: "several", sent: results.map((result) => result.details) } };
     },
   };

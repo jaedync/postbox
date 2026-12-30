@@ -43,6 +43,17 @@ test("a list with one wrong name sends nothing", async () => {
   assert.match(await say(["dev-2", "mira@op", "dev-3"]), /^Sent to dev-2 .*\nSent to dev-3 /, "two names of one session send one message");
 });
 
+test("a list whose second message fails says who has the first one", async () => {
+  const { client, say } = setup();
+  const send = client.send;
+  client.send = async (args) => {
+    if (args.to === "pi-infra-0002@op") return send.call(client, args);
+    throw new Error("the hub is gone");
+  };
+  await assert.rejects(say(["dev-2", "dev-3"]), (err) => /^Sent to dev-2 .*\nThe rest was not sent: the hub is gone$/.test(err.message));
+  await assert.rejects(say(["dev-3", "dev-2"]), /^Error: the hub is gone$/);
+});
+
 test("the owner and this session are no targets", async () => {
   const { say } = setup();
   for (const name of ["owner", "the user", "@human"]) await assert.rejects(say(name), /ask with publish\(\{ title, fields \}\)/, name);
