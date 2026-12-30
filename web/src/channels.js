@@ -4,7 +4,7 @@
 import { createApiClient } from './api.js';
 import { OPEN, answeredView, askKey, isSecondTap, transitionAsk } from './ask-state.js';
 import { createAttention } from './attention.js';
-import { createChannelData, sendPost, sendText, untilAnswer } from './channel-data.js';
+import { createChannelData, sendPost, sendText, textCame, untilAnswer } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
 import { GENERAL, ago, agentRows, asksInForm, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
@@ -185,21 +185,36 @@ export function startChannels(api) {
   const ASK_BOX = 'y:';
   const askBoxOf = (thread) => `${ASK_BOX}${thread.id}:${askKey(thread)}`;
 
-  /** The box of a question goes away with it, and the next question of the thread starts with an empty one. */
+  /**
+   * The box of a question goes away with it, and the next question of the thread starts with an empty one. A text that
+   * is on its way keeps its box until the hub answers.
+   */
   function dropClosedBoxes() {
     if (store.get().link === 'Loading') return;
     const { threads } = store.get();
     const open = new Set(threads.filter((thread) => thread.record?.approval?.pending).map(askBoxOf));
-    for (const id of [...ui.drafts.keys()].filter((key) => key.startsWith(ASK_BOX) && !open.has(key))) {
+    for (const id of [...ui.drafts.keys()].filter((key) => key.startsWith(ASK_BOX) && !open.has(key) && !boxes.get(key)?.isSending())) {
+      const draft = ui.drafts.get(id);
       boxes.delete(id);
       ui.drafts.delete(id);
+      if (draft.text.trim()) queueMicrotask(() => void keepText(id.split(':')[1], draft));
     }
+  }
+
+  /** The reader wrote this text for a question that is closed now. It goes to the box of the thread, unless the hub has it. */
+  async function keepText(threadId, draft) {
+    const text = draft.text.trim();
+    const open = draft.open?.text === text ? draft.open : null;
+    const came = open && await textCame(api, open).catch((error) => { console.warn('The thread did not say if the text came:', error?.status ?? error?.name); return false; });
+    if (came || !store.thread(threadId)) return;
+    replyBox(threadId).add(text, open);
+    notice('The question is closed. Your unsent text is in its thread.', false, { label: 'Open', run: () => ctx.act.showThread(store.thread(threadId)) });
   }
 
   /** The box of a question in words. The page keeps it, so the text stays when the card comes back. */
   ctx.answerBox = (host, thread) => {
     const id = askBoxOf(thread);
-    const box = boxOf(id, 'Reply', { context: threadContext(thread.id), send: async (text, to, draft) => {
+    const box = boxOf(id, 'Reply', { context: askContext(thread.id), send: async (text, to, draft) => {
       await answering(thread, async () => { await sendReply(thread.id, text, to, draft); return true; });
       boxes.delete(id);
       ui.drafts.delete(id);
@@ -269,7 +284,13 @@ export function startChannels(api) {
    */
   async function follow(target) {
     let signedOut = false;
-    const place = () => placeOf(target).catch((error) => { signedOut = error?.sessionEnded || error?.status === 401; if (signedOut) return null; throw error; });
+    // The first refusal can be the end of the session. When the lists still come, a second one is a fault of the link.
+    const place = () => placeOf(target).catch((error) => {
+      signedOut = !target.refused && (error?.sessionEnded || error?.status === 401);
+      if (!signedOut) throw error;
+      target.refused = true;
+      return null;
+    });
     const found = await attempt(async () => ({ place: await untilAnswer(place, { goesOn: () => link === target, onWait: hubIsAway }) }), 'The link did not open. Try again.');
     if (link !== target) return; // The reader went on, or a newer link came.
     // The refusal of this list starts the sign-in, and the address keeps the link. A list that comes tries the link again.
@@ -551,14 +572,14 @@ export function startChannels(api) {
     if (shown.goal && !loading) shown.goal = null;
     shown.loaded = whole;
     drawNews(place.name);
-    drawDock('main', dom.dock, 'c:' + place.name, 'Message #' + place.name, {
+    drawDock('main', dom.dock, boxOf('c:' + place.name, 'Message #' + place.name, {
       context: () => ({ agents: ctx.agents, known: ctx.known, home: place.name, near: (agent) => agent.channel === place.name }),
       send: async (text, to, draft) => {
         const id = await sendPost(api, draft, { title: titleFrom(text), text, channel: place.name, deliver: (thread) => post(thread, text, to) });
         if (shown.key === 'Channel:' + place.name) shown.pinned = true; // The reader can be in another channel by now.
         posted(id);
       },
-    });
+    }));
   }
 
   /** The cards of the questions. A card that the reader answered goes, and the next one comes up to its place. */
@@ -699,16 +720,30 @@ export function startChannels(api) {
     return { agents: ctx.agents, known: ctx.known, thread, notified: thread ? store.messages(thread).notices.map((entry) => entry.notify_peer) : [], near: (agent) => (thread?.contributors ?? []).some((person) => person.handle === agent.handle) };
   };
 
+  /** The agent that asks gets the answer, and the other agents of the thread do not. */
+  const askContext = (id) => () => {
+    const thread = store.thread(id);
+    const messages = thread?.question ? store.messages(thread).value : null;
+    return { ...threadContext(id)(), asker: messages?.find(({ author }) => author === thread.question.author)?.author_handle ?? null };
+  };
+
+  /** The box of a thread, also when the thread is not open. */
+  const replyBox = (id) => boxOf('t:' + id, 'Reply', { context: threadContext(id), send: async (text, to, draft) => {
+    await sendReply(id, text, to, draft);
+    // From the end, the pane follows to the new reply. The reader can be in another thread by now.
+    if (view.pane.tag === 'Thread' && view.pane.id === id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
+  } });
+
   async function sendReply(id, text, to, draft) {
     const { value, current } = store.messages(store.thread(id));
     await sendText(api, draft, { id, text, known: current && store.get().link === 'Live' ? value.map((message) => message.id) : null, deliver: (thread) => post(thread, text, to) });
     posted(id);
   }
 
-  function drawDock(slot, host, id, placeholder, wiring) {
+  function drawDock(slot, host, box) {
     host.hidden = false;
-    if (docks[slot]?.id !== id) {
-      docks[slot] = boxOf(id, placeholder, wiring);
+    if (docks[slot] !== box) {
+      docks[slot] = box;
       host.replaceChildren(docks[slot].node);
       docks[slot].grow();
     }
@@ -853,11 +888,8 @@ export function startChannels(api) {
       if (paneToEnd && store.messages(thread).value) { showNewest(); paneToEnd = false; }
       else if (atEnd && newest !== dom['pane-list'].lastElementChild?.dataset.key) showNewest();
       else if (atEnd) dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      drawDock('pane', dom['pane-dock'], 't:' + thread.id, 'Reply', { context: threadContext(thread.id), send: async (text, to, draft) => {
-        await sendReply(thread.id, text, to, draft);
-        // From the end, the pane follows to the new reply. The reader can be in another thread by now.
-        if (view.pane.tag === 'Thread' && view.pane.id === thread.id && view.pane.tab === 'replies') dom['pane-body'].scrollTop = dom['pane-body'].scrollHeight;
-      } });
+      replyBox(thread.id).settle(store.messages(thread).value ?? [], ctx.viewer?.handle);
+      drawDock('pane', dom['pane-dock'], replyBox(thread.id));
     }
   }
 

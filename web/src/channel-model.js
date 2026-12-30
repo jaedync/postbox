@@ -444,11 +444,12 @@ const MAX_WOKEN = 64;
 export const knownAgents = (peers, homes) => new Map([...peers.map((peer) => peer.handle), ...homes.keys()].filter(Boolean).map((handle) => [handle.toLowerCase(), handle]));
 
 /**
- * Who gets a new post. Names in the text win, then the choice of the reader. A reply goes to the agents of its thread:
- * the ones that wrote, or before that the ones that got the post (`notified`). A new post goes to all agents of its
- * channel, `home`. Only an agent that listens can get it. A post for an agent that is gone goes to no other agent.
+ * Who gets a new post. Names in the text win, then the choice of the reader. The answer to a question goes to the agent
+ * that asks, `asker`. A reply goes to the agents of its thread: the ones that wrote, or before that the ones that got
+ * the post (`notified`). A new post goes to all agents of its channel, `home`. Only an agent that listens
+ * can get it. A post for an agent that is gone goes to no other agent.
  */
-export function recipientsFor({ text = '', agents, known = new Map(), thread = null, notified = [], home = null, chosen = null }) {
+export function recipientsFor({ text = '', agents, known = new Map(), thread = null, notified = [], home = null, chosen = null, asker = null }) {
   const byName = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent]));
   const pick = (names, why) => {
     const wanted = [...new Set(names.filter(Boolean).map((name) => String(name).toLowerCase()))];
@@ -465,7 +466,7 @@ export function recipientsFor({ text = '', agents, known = new Map(), thread = n
   // A slash comes after the name of a package, not of an agent.
   const first = /^(?:\d+[.)])?[\s([{<>"'“‘*_~`¡¿#+•-]*@([a-z0-9](?:[\w.-]*\w)?)(?![\w/])/i.exec(String(text).trim())?.[1];
   if (first) return { tag: 'Away', handles: [first], why: 'named' };
-  const wrote = thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
+  const wrote = asker ? [asker] : thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
   const near = thread
     ? wrote.length ? wrote : agents.filter((agent) => notified.includes(agent.address)).map((agent) => agent.handle)
     : agents.filter((agent) => home && agent.listening && agent.channel === home).map((agent) => agent.handle).sort((a, b) => a.localeCompare(b));

@@ -61,8 +61,11 @@ export function transitionLink(link, event) {
 }
 
 /** True when I wrote this text in the thread, in a message that is not in `known`. */
-const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messages.some((message) =>
+export const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messages.some((message) =>
   message.via === 'human' && (!me || message.author_handle === me) && !known.includes(message.id) && message.body.trim() === text.trim());
+
+/** Asks the hub for a text that had no answer. */
+export const textCame = async (api, { id, text, known }) => holds(await api.getThreadTimeline(id), text, known);
 
 /**
  * Sends a text to a thread one time. When the answer gets lost, the messages of the thread say whether the text came,
@@ -71,7 +74,7 @@ const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messag
  */
 export async function sendText(api, draft, { id, text, known = [], deliver }) {
   const before = draft.open?.id === id && draft.open.text === text ? draft.open : null;
-  const came = async () => holds(await api.getThreadTimeline(id), text, draft.open.known);
+  const came = () => textCame(api, draft.open);
   if (before && await came()) { draft.open = null; return; }
   draft.open = before ?? { id, text, known: known ?? ((await api.getThreadTimeline(id)).messages ?? []).map((message) => message.id) };
   try {

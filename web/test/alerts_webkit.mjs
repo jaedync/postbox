@@ -134,18 +134,43 @@ test('the next question in words shows at once, also when no list came between t
   await cards(page).getByText('May I delete the logs too?').waitFor({ timeout: 6000 });
 });
 
-test('the box of a question goes away with its question, and it holds no update', async (t) => {
+test('the box of a question goes away with its question, and its text goes to the thread', async (t) => {
   const { h, page, mira, first } = await ready(t);
   await askInWords(mira, first, 'May I clean the disk?');
   await cards(page).getByText('May I clean the disk?').waitFor();
   await cards(page).locator('textarea').fill('No, keep all');
   await h.person('POST', `/api/threads/${first}/messages`, { kind: 'comment', body: 'Yes, clean it' }); // From another device.
   await assertSoon(async () => (await cards(page).count()) === 0, 'the card goes');
-  assert.deepEqual(await page.evaluate(() => [...globalThis.postboxChannels.ctx.ui.drafts.values()].map((draft) => draft.text).filter(Boolean)), []);
+  await page.locator('.notice-text').getByText('Your unsent text is in its thread.').waitFor();
+  assert.deepEqual(await texts(page), ['No, keep all']);
   await askInWords(mira, first, 'Shall I delete the backups?');
   await cards(page).getByText('Shall I delete the backups?').waitFor();
   assert.equal(await cards(page).locator('textarea').inputValue(), '');
+  await tapAlert(page, post(first));
+  await page.locator('#pane').getByText('I look at the cache.').waitFor();
+  assert.equal(await page.locator('#pane-dock textarea').inputValue(), 'No, keep all');
 });
+
+test('my answer is not lost when another device answers while mine does not reach the hub', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  await askInWords(mira, first, 'Left or right?');
+  await cards(page).getByText('Left or right?').waitFor();
+  const [away, sent] = [Promise.withResolvers(), Promise.withResolvers()];
+  await page.route('**/api/threads/*/messages', async (route) => { sent.resolve(); await away.promise; return route.abort('connectionfailed'); });
+  await cards(page).locator('textarea').fill('Left, and here is why');
+  await cards(page).locator('.composer-send').tap();
+  await sent.promise;
+  await h.person('POST', `/api/threads/${first}/messages`, { kind: 'comment', body: 'Right' });
+  await page.waitForFunction(() => !globalThis.postboxChannels.ctx.threads[0].record.approval.pending);
+  away.resolve();
+  await page.locator('.notice-text').getByText('Your unsent text is in its thread.').waitFor();
+  assert.deepEqual(await texts(page), ['Left, and here is why']);
+  await page.locator('.notice-action').tap();
+  await assertSoon(async () => (await page.locator('#pane-dock textarea').inputValue()) === 'Left, and here is why', 'the notice opens the box');
+  assert.deepEqual(await mine(h, first), ['Right']);
+});
+
+const texts = (page) => page.evaluate(() => [...globalThis.postboxChannels.ctx.ui.drafts.values()].map((draft) => draft.text).filter(Boolean));
 
 /** The hub gets a post, and the page gets no answer to it nor to the question whether it came. */
 async function loseAnswers(page) {
@@ -179,7 +204,7 @@ test('the same word answers the next question too, when the first answer had no 
   await assertSoon(async () => (await mine(h, first)).length === 2, 'the hub has the second answer');
 });
 
-test('an empty box in a thread forgets the text that had no reply', async (t) => {
+for (const [name, empties] of [['the box of a thread empties itself when its text is in the thread', false], ['a box that I emptied while its text was on the way forgets that text', true]]) test(name, async (t) => {
   const { h, page, mira, first } = await ready(t);
   const lose = await loseAnswers(page);
   await tapAlert(page, post(first));
@@ -188,10 +213,10 @@ test('an empty box in a thread forgets the text that had no reply', async (t) =>
   await box.fill('Yes');
   lose(true);
   await send.tap();
+  if (empties) await box.fill('');
   await page.locator('.notice-bar.is-error').waitFor();
   lose(false);
-  await page.locator('#pane-list').getByText('Yes', { exact: true }).waitFor(); // The reader sees that it came.
-  await box.fill('');
+  await assertSoon(async () => (await box.inputValue()) === '', 'the text is not here and in the thread');
   await mira.say(first, 'Done. Shall I also delete the backups?');
   await page.locator('#pane').getByText('Shall I also delete the backups?').waitFor();
   await box.fill('Yes');
@@ -207,6 +232,7 @@ test('news of another agent does not take the place of the question on its card'
   const card = cards(page).first();
   await card.locator('.reply-preview').getByText('the build is green').waitFor();
   assert.equal(await card.locator('.post-name').textContent(), 'mira');
+  assert.equal(await card.locator('.goes-to strong').textContent(), 'mira', 'the answer goes to the agent that asks');
   // The first text of this thread can be from the second of the question, and then the card has it too.
   const texts = async () => (await card.locator('.post-body').allTextContents()).filter((text) => text !== 'I look at the cache.');
   assert.deepEqual(await texts(), ['May I delete ALL the backups?']);
@@ -224,6 +250,17 @@ test('a link asks again after one refusal that the session survives', async (t) 
   await tapAlert(page, request(first));
   await page.locator('#pane').getByText('I look at the cache.').waitFor();
   assert.deepEqual([refused, await page.evaluate(() => globalThis.samePage)], [true, true]);
+});
+
+test('a link that the hub refuses each time says so, and it does not ask for ever', async (t) => {
+  const { page } = await ready(t, 'iPhone 15', '/#/settings');
+  await page.waitForTimeout(800); // The lists of the start are here.
+  let asked = 0;
+  await page.route('**/api/threads/0000*', (route) => { asked += 1; return route.fulfill({ status: 401, json: {} }); });
+  await tapAlert(page, request('00000000-0000-7000-8000-00000000000a'));
+  await page.locator('.notice-text').getByText('The link did not open.').waitFor();
+  assert.equal(asked, 2);
+  assert.match(page.url(), /#\/you$/);
 });
 
 test('a thread that I left while the hub was away is not gone when I come back', async (t) => {

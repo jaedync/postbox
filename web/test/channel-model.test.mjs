@@ -283,6 +283,9 @@ test('a post goes to the agents that it names, to the agents of its thread, or t
   assert.deepEqual(reply({ contributors: [owner], artifact_author: bot('builder') }), ['Agents', 'builder']);
   assert.deepEqual(reply({ contributors: [bot('late')] }), ['Away', 'late'], 'a reply does not wake a channel that has no part in the thread');
   assert.deepEqual(reply({ contributors: [owner] }), ['Nobody', undefined]);
+  const answer = (asker) => to({ home: null, asker, thread: thread('t', { contributors: [bot('reviewer'), bot('late'), bot('builder')] }) });
+  assert.deepEqual(answer('builder'), ['Agents', 'builder'], 'an answer goes to the agent that asks');
+  assert.deepEqual(answer('late'), ['Away', 'late'], 'and to no other agent when that one does not listen');
   assert.equal(recipientsFor({ agents, text: '@builder' }).agents[0].address, 'builder@m');
   const known = knownAgents([{ handle: 'Mira' }, { handle: null }], new Map([['old-one', 'infra']]));
   assert.deepEqual(to({ known, text: '@mira delete the old backups' }), ['Away', 'Mira'], 'a post for an agent that is offline goes to no other agent');
