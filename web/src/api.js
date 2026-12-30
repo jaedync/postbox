@@ -196,7 +196,7 @@ export function saveStoredToken(token) {
     try {
       window.localStorage?.removeItem(TOKEN_STORAGE_KEY);
     } catch (err) {
-      console.warn("Could not clear legacy localStorage Postbox token:", err?.name || err);
+      console.warn("Could not clear the legacy Postbox token:", err?.name || err);
     }
     if (token) window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
     else window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
