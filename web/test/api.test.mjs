@@ -23,6 +23,62 @@ function makeJsonResponse(status, body) {
   };
 }
 
+test("activity and artifact list requests carry the next offset and filters", async () => {
+  const paths = [];
+  const api = createApiClient({ demoMode: false, getToken: () => "test", fetchImpl: async path => {
+    paths.push(path);
+    return makeJsonResponse(200, { items: [], hits: [], has_more: false, next_offset: null });
+  } });
+  await api.getActivity({ offset: 100, limit: 40 });
+  await api.listArtifacts({ q: "two words", limit: 10, offset: 20 });
+  await api.listArtifacts({ thread_id: "thread", offset: 200 });
+  assert.deepEqual(paths, ["/api/activity?limit=40&offset=100", "/api/artifacts?q=two+words&limit=10&offset=20",
+    "/api/artifacts?thread_id=thread&offset=200"]);
+});
+
+test("the library follows artifact offsets on a hub without the grid API and accepts legacy lists", async () => {
+  const paths = [];
+  const row = id => ({ id, updated_at: 10, title: id, kind: 'markdown' });
+  const api = createApiClient({ demoMode: false, getToken: () => "test", fetchImpl: async path => {
+    paths.push(path);
+    if (path.startsWith('/api/library')) return makeJsonResponse(404, {});
+    return makeJsonResponse(200, path.includes('offset=2') ? [row('a')]
+      : { artifacts: [row('c'), row('b')], has_more: true, next_offset: 2 });
+  } });
+  const page = await api.listLibrary({});
+  assert.deepEqual(page.items.map(item => item.id), ['c', 'b']);
+  const tail = await api.listLibrary({ before: page.next });
+  assert.deepEqual(tail.items.map(item => item.id), ['a']);
+  assert.equal(tail.next, null);
+  assert.equal(tail.counts.document, 3);
+  assert.equal(paths.length, 3);
+});
+
+test("activity pages deduplicate overlaps and keep older items through head refreshes", async () => {
+  const { mergeActivityPage } = await import('../src/api.js');
+  const row = id => ({ id, kind: 'send', body: 'note' });
+  const main = { items: [row(4), row(3)], has_more: true, next_offset: 2 };
+  const first = mergeActivityPage(null, main);
+  const more = mergeActivityPage(first, { items: [row(3), row(2)], next_offset: 4, has_more: true }, 2);
+  assert.deepEqual(more.items.map(item => item.id), [4, 3, 2]);
+  const refreshed = mergeActivityPage(more, { ...main, items: [row(5), row(4)] });
+  assert.deepEqual(refreshed.items.map(item => item.id), [5, 4, 3, 2]);
+  assert.equal(refreshed.next, 4);
+  assert.deepEqual(mergeActivityPage(first, [row(6)]), { items: [row(6)], next: null });
+  assert.throws(() => mergeActivityPage(first, { ...main, next_offset: 2 }, 2), /offset/i);
+  assert.throws(() => mergeActivityPage(first, { items: [], has_more: true, next_offset: 3 }, 2), /offset/i);
+});
+
+test("a published attachment on a thread opens its own revision, not the latest attachment of that thread", async () => {
+  const api = createApiClient({ demoMode: false, getToken: () => "test", fetchImpl: async path =>
+    path.startsWith("/api/library") ? makeJsonResponse(405, {}) : makeJsonResponse(200, {
+      artifacts: [{ id: 'earlier', thread_id: 'thread', kind: 'markdown', title: 'Draft', updated_at: 10 }],
+    }) });
+  const { itemHref } = await import('../src/library.js');
+  const page = await api.listLibrary();
+  assert.equal(itemHref(page.items[0]), '#/artifact/earlier');
+});
+
 test("live api client calls reviewHunk, decideGalleryItem, addArtifactComment, and listArtifacts with bearer auth", async () => {
   const requests = [];
   const fetchImpl = async (url, opts = {}) => {

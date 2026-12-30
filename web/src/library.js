@@ -204,7 +204,10 @@ export function createLibrary({ load, onType, age, pane }) {
   const statusText = el('span'), again = el('button', 'btn btn-secondary', 'Try again');
   again.type = 'button';
   again.addEventListener('click', () => void send('RETRY'));
-  status.append(statusText, again);
+  const more = el('button', 'btn btn-secondary', 'Load more artifacts');
+  more.type = 'button';
+  more.addEventListener('click', () => void send('MORE'));
+  status.append(statusText, again, more);
   bar.append(chips, find);
   node.append(bar, results, status, end);
 
@@ -271,7 +274,8 @@ export function createLibrary({ load, onType, age, pane }) {
     const says = list.tag === 'Failed' ? 'The artifacts did not load.' : list.retry ? 'Loading…' : list.tag === 'Ready' && !items.length ? empty : '';
     if (statusText.textContent !== says) statusText.textContent = says;
     again.hidden = list.tag !== 'Failed';
-    status.hidden = !says;
+    more.hidden = list.tag !== 'Ready' || !list.next?.offset;
+    status.hidden = !says && more.hidden;
     // A node that moves, hides or goes away loses the focus.
     const lost = !node.contains(focused) || focused === again && again.hidden;
     if (hadFocus && (lost || document.activeElement !== focused)) (lost ? results : focused).focus({ preventScroll: true });
@@ -284,7 +288,7 @@ export function createLibrary({ load, onType, age, pane }) {
     if (list.tag !== 'Loading' || list.request !== request) return;
     const { before } = list;
     const isCurrent = () => list.tag === 'Loading' && list.request === request;
-    if (!items.length || list.retry) render();
+    if (!items.length || list.retry || before?.offset) render();
     let changed = false;
     try {
       const answer = await load({ type, q: words(), before });
@@ -310,7 +314,7 @@ export function createLibrary({ load, onType, age, pane }) {
     renewed = false;
     // The end can still be on screen after a short page.
     last.unobserve(end);
-    if (list.tag === 'Ready' && list.next) last.observe(end);
+    if (list.tag === 'Ready' && list.next && !list.next.offset) last.observe(end);
     if (changed) void refresh();
   }
   const refresh = () => send('REFRESH');
