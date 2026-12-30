@@ -84,6 +84,25 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
   });
 }
 
+test('a page that does not change gets one look', async (t) => {
+  const page = await open(t, 'iPhone 15', '<main><p>Quiet</p></main>');
+  await page.clock.install();
+  await page.evaluate(async () => {
+    const { append } = Element.prototype;
+    globalThis.looks = 0;
+    // Each look puts a probe for the safe area in the page.
+    document.body.append = function (...nodes) { looks += 1; return append.apply(this, nodes); };
+    const { watchLayout } = await import('/src/layout-faults.js');
+    watchLayout({ viewOf: () => 'You', report: () => {} });
+  });
+  await page.clock.runFor(60_000);
+  const first = await page.evaluate(() => looks);
+  assert.ok(first >= 1 && first <= 2, first + ' looks');
+  await page.evaluate(() => { document.querySelector('p').textContent = 'New'; });
+  await page.clock.runFor(60_000);
+  assert.equal(await page.evaluate(() => looks), first + 1, 'a change gets one more');
+});
+
 test('a quiet page reports a fault once, a passing one never, and no text of the page', async (t) => {
   const page = await open(t, 'iPhone 15', '<main></main>');
   await page.clock.install();

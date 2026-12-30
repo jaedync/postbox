@@ -3,7 +3,7 @@
 import { QUICK_REACTIONS, stripMarkdownPreview } from './agents-view.js';
 import { createAvatarNode } from './avatars.js';
 import {
-  ago, asksMe, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, postTime, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
+  ago, asksInForm, asksMe, authorOf, channelOf, clockTime, dayLabel, isAgent, mentionsIn, formAnswerOf, openingOf, parseProgress, postTime, receiptOf, receiptOfPost, replyCount, repliesOf, splitPost, talkSummary,
 } from './channel-model.js';
 import { answerRows, draftFor, dropDrafts } from './decisions.js';
 import { openMenu } from './overlay.js';
@@ -317,7 +317,7 @@ export function formCard(ctx, thread, { inPane = false } = {}) {
   const { value: artifact } = ctx.store.file(thread);
   if (!artifact) return el('div', 'form-card is-loading');
   // A form that nobody answered stays open, also when its thread does not wait for the reader.
-  const waits = asksMe(thread) || artifact.editing || (!artifact.submittedAt && thread.record?.state?.phase !== 'settled');
+  const waits = asksInForm(thread, artifact) || artifact.editing || (!artifact.submittedAt && thread.record?.state?.phase !== 'settled');
   if (!waits && artifact.submittedAt) return answerLine(ctx, thread, artifact);
   if (!waits) return button('doc-card', `Open ${thread.title}`, () => ctx.openThread(thread, 'file'), el('span', 'file-tile', icon(...ART.form)), el('span', 'file-text', el('span', 'file-title', thread.title), el('span', 'file-facts', 'Questions · closed')));
   const card = el('section', 'form-card');
@@ -332,7 +332,7 @@ export function formCard(ctx, thread, { inPane = false } = {}) {
     return card;
   }
   const { sig } = ctx.store.file(thread);
-  card.dataset.form = JSON.stringify([artifact.id, sig, Boolean(artifact.editing), artifact.conflict ?? null, thread.delivery?.stage ?? null]);
+  card.dataset.form = JSON.stringify([artifact.id, sig, Boolean(artifact.editing), artifact.conflict ?? null, thread.delivery?.before ?? thread.delivery?.stage ?? null]);
   card.append(wholeForm(ctx, thread, artifact));
   return card;
 }

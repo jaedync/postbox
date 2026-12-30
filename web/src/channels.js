@@ -6,7 +6,7 @@ import { OPEN, answeredView, askKey, transitionAsk } from './ask-state.js';
 import { createAttention } from './attention.js';
 import { createChannelData, sendPost, sendText, untilAnswer } from './channel-data.js';
 import { createComposer, stashBoxes, unstashBoxes } from './channel-composer.js';
-import { GENERAL, ago, agentRows, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
+import { GENERAL, ago, agentRows, asksInForm, asksMe, authorOf, channelOf, channelRows, clockTime, dayLabel, homesOf, isAgent, isPosted, knownAgents, replyCount, repliesOf, seenAtOf, titleFrom, withFile } from './channel-model.js';
 import { createFilePane } from './channel-file.js';
 import { reportError, reportRefusal, watchErrors } from './client-errors.js';
 import { watchLayout } from './layout-faults.js';
@@ -16,7 +16,7 @@ import { createSettings } from './channel-settings.js';
 import { createSwitcher } from './channel-switcher.js';
 import { agentListRows, channelRow, emptyChannel, fileRows, flowRows, levelOf, postsOf, repliesRows, sideRows, talkRows } from './channel-views.js';
 import { asksOf, createPainting, sentText, youRows } from './channel-you.js';
-import { dropDrafts, hasDrafts, noAnswer, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
+import { dropDrafts, forgetStash, hasDrafts, noAnswer, returnDrafts, stashDrafts, unstashDrafts } from './decisions.js';
 import { createLibrary } from './library.js';
 import { moveRows } from './list-motion.js';
 import { closeOverlay, openMenu, openPanel } from './overlay.js';
@@ -38,6 +38,9 @@ const MAX_FRESH = 200;
 const REST_MS = 60_000;
 const FILL_MS = 1200;
 const QUIET_TRIES = 3;
+/** A second tap on Submit comes in this time, and then the next card can be under the finger. */
+const DOUBLE_TAP_MS = 1000;
+const noAnswerYet = () => ({ at: 0, touched: null });
 const PUSHES = Object.freeze([['all', 'Push all posts', ART.reply], ['questions', 'Push only questions', ART.form], ['none', 'Push nothing', ART.close]]);
 const PHONE = matchMedia('(max-width: 767.98px)');
 
@@ -83,7 +86,7 @@ function goToSignIn() {
 }
 
 export function startChannels(api) {
-  const ui = { asks: new Map(), kind: null, goal: null, expanded: new Set(), quietOpen: false, full: false, limits: new Map(), scroll: new Map(), drafts: new Map(), marks: new Map() };
+  const ui = { asks: new Map(), askedAt: new Map(), kind: null, goal: null, expanded: new Set(), quietOpen: false, full: false, limits: new Map(), scroll: new Map(), drafts: new Map(), marks: new Map() };
   const attention = createAttention();
   const photos = createProfilePhotos(api);
   const painting = createPainting(api);
@@ -150,9 +153,22 @@ export function startChannels(api) {
     if (next === OPEN) ui.asks.delete(id); else ui.asks.set(id, next);
   }
 
+  let lastAnswer = noAnswerYet();
+  /** The second tap of a double tap must not answer the next question. A reader who touches that card first means it. */
+  for (const type of ['click', 'input']) dom['flow-list'].addEventListener(type, (event) => {
+    const card = event.target.closest('.ask');
+    if (!card) return;
+    if (!event.target.closest('.form-actions, .composer-send')) lastAnswer.touched = card.dataset.thread;
+    else if (Date.now() - lastAnswer.at < DOUBLE_TAP_MS && lastAnswer.touched !== card.dataset.thread) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+
   /** The question goes off the page at once. When the hub does not take the answer, it comes back with its text. */
   async function answering(thread, send) {
     moveAsk(thread.id, { type: 'send', key: askKey(store.thread(thread.id) ?? thread) });
+    lastAnswer = { at: Date.now(), touched: null };
     draw();
     let taken = false;
     try {
@@ -160,6 +176,7 @@ export function startChannels(api) {
       return taken;
     } finally {
       moveAsk(thread.id, taken ? { type: 'sent', at: ctx.now() } : { type: 'failed' });
+      if (!taken) lastAnswer = noAnswerYet(); // The same card is back, and the reader can send it again.
       draw();
     }
   }
@@ -193,6 +210,7 @@ export function startChannels(api) {
     },
     showThread: (thread) => open({ place: { tag: 'Channel', name: channelOf(thread, ctx.data.directory) }, pane: { tag: 'Thread', id: thread.id, tab: 'replies' } }),
     async answer(thread, artifact, payload) {
+      if (ui.asks.get(thread.id)?.tag === 'Sending') return;
       const here = view.place.tag === 'You' && view.pane.tag === 'None';
       let result = null;
       await answering(thread, async () => {
@@ -307,7 +325,11 @@ export function startChannels(api) {
       const thread = threads.find((entry) => entry.id === id);
       moveAsk(id, { type: 'data', asks: Boolean(thread) && asksMe(thread), key: thread ? askKey(thread) : null, now });
     }
-    const data = { ...store.get(), threads: threads.map((thread) => (ui.asks.has(thread.id) ? answeredView(thread) : thread)) };
+    const data = { ...store.get(), threads: threads.map((thread) => (ui.asks.has(thread.id) ? answeredView(thread, ui.asks.get(thread.id)) : thread)) };
+    ui.askedAt = new Map(threads.filter(asksMe).map((thread) => {
+      const [key, old] = [askKey(thread), ui.askedAt.get(thread.id)];
+      return [thread.id, old?.key === key ? old : { key, at: thread.updated_at }];
+    }));
     const agents = agentRows({ peers: data.peers, directory: data.directory, threads: data.threads, now });
     Object.assign(ctx, { data, viewer: data.me, threads: data.threads, agents, agentsByName: new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent])), homes: homesOf(data) });
     ctx.known = knownAgents(data.peers, ctx.homes);
@@ -334,7 +356,7 @@ export function startChannels(api) {
   function hubIsBack() {
     if (awayNotice) dom.notice.hidden = true;
   }
-  const isFilled = (thread) => { const { value, error } = thread.artifact_kind === 'form' ? store.file(thread) : store.messages(thread); return Boolean(value ?? error); };
+  const isFilled = (thread) => { const { value, error } = asksInForm(thread) ? store.file(thread) : store.messages(thread); return Boolean(value ?? error); };
   function fill() {
     if (start.tag === 'Shown') return;
     if (view.place.tag !== 'You' || view.pane.tag !== 'None' || asksOf(ctx).slice(0, 2).every(isFilled)) appear();
@@ -534,7 +556,15 @@ export function startChannels(api) {
     if (card) dom.flow.scrollTop += card.getBoundingClientRect().top - dom.flow.getBoundingClientRect().top - 12;
   }
 
-  const settings = createSettings(api, { photos, theme, notice, leave: () => location.reload() });
+  const settings = createSettings(api, { photos, theme, notice, leave });
+  /** The reader signed out. The next one at this tab must not find any text. */
+  function leave() {
+    dropDrafts();
+    ui.drafts.clear();
+    inTab(forgetStash);
+    texts = 'Gone';
+    location.reload();
+  }
   const library = createLibrary({
     load: api.listLibrary, pane: dom.flow, age: (at) => ago(Math.max(0, ctx.now() - at)),
     onType: (kind) => { ui.kind = kind; dom.flow.scrollTop = 0; draw(); },
@@ -721,7 +751,7 @@ export function startChannels(api) {
     // The push of a file opens the replies. The mark of the thread tells the hub that I came after that file.
     const fileNow = thread.artifact_id + '/' + thread.artifact_rev;
     const newFile = thread.artifact_unread === true && markedFiles.get(id) !== fileNow;
-    const reads = tab === 'file' && !file && thread.artifact_unread === true && store.file(thread).value?.artifact_rev === thread.artifact_rev ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
+    const reads = tab === 'file' && (!file || file === thread.artifact_id) && thread.artifact_unread === true && store.file(thread).value?.artifact_rev === thread.artifact_rev ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
       : tab === 'replies' && messages && (newFile || (thread.unread_for_human && messages.length)) ? () => api.markThreadRead(id, messages.at(-1)?.id).then(() => { markedFiles.set(id, fileNow); store.patchThread(id, { unread_for_human: false }); }) : null;
     if (!reads) return;
     marking.add(id);
@@ -861,7 +891,8 @@ export function startChannels(api) {
 
   // ---------------------------------------------------------------- texts that wait, and a new release
 
-  // Who has the texts: Before (the last page left them in the tab), Here (this page), Moved (the next page has them now).
+  // Who has the texts: Before (the last page left them in the tab), Here (this page), Moved (the next page has them now),
+  // Gone (the reader signed out).
   let texts = 'Before';
   /** The tab can refuse its storage. The texts then live only as long as the page. */
   const inTab = (run) => { try { run(sessionStorage); return true; } catch (error) { console.warn('The unsent texts did not move:', error?.name); return false; } };

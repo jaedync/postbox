@@ -62,6 +62,19 @@ export function createSettings(api, { photos, theme, notice, leave }) {
     }
   }
 
+  /** A channel can have another choice since the last visit. */
+  const choices = el('div', 'push-choices');
+  async function readChoices() {
+    if (choices.querySelector(':disabled')) return; // A change is on its way.
+    const fresh = el('div');
+    try {
+      await mountChannelPush(fresh, { api });
+      choices.replaceChildren(...fresh.children);
+    } catch (error) {
+      console.warn('The push choices of the channels did not load:', error?.status ?? error?.name);
+    }
+  }
+
   const signOut = button('btn btn-secondary', 'Sign out', async () => {
     signOut.disabled = true;
     try {
@@ -84,17 +97,17 @@ export function createSettings(api, { photos, theme, notice, leave }) {
       if (!node) {
         look = appearance(theme);
         const push = el('div', 'push-controls');
-        const alerts = group('Push notifications', push);
+        const alerts = group('Push notifications', push, choices);
         const mail = el('a', 'settings-link', 'Devices, tokens and trash');
         mail.href = '/mail#/settings';
         password.section.hidden = true;
         node = el('div', 'settings', photos.settings(), look.node, alerts, password.section, el('div', 'settings-foot', signOut, mail));
         mountPushSettings(push, { api });
-        mountChannelPush(alerts, { api }).catch((error) => console.warn('The push choices of the channels did not load:', error?.status ?? error?.name));
       }
       look.draw();
       password.reset();
       void readPassword();
+      void readChoices();
       return node;
     },
   };

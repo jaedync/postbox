@@ -214,6 +214,7 @@ export function watchLayout({ viewOf, report = reportLayout, env = globalThis })
       found.set(key, state ? 'Told' : 'Once');
       if (state) void report({ ...told, view: viewOf() }, env); else isNew = true;
     }
+    observer.takeRecords(); // The look puts its own probe in the page, and that is no change.
     if (isNew) settle(AGAIN_MS);
   }
   function settle(wait = Math.max(SETTLED_MS, last + REST_MS - Date.now())) {
@@ -221,7 +222,8 @@ export function watchLayout({ viewOf, report = reportLayout, env = globalThis })
     timer = setTimeout(look, wait);
   }
   const change = () => settle();
-  new env.MutationObserver(change).observe(doc.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] });
+  const observer = new env.MutationObserver(change);
+  observer.observe(doc.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] });
   env.addEventListener('resize', change);
   env.addEventListener('scroll', change, { capture: true, passive: true });
   doc.addEventListener('visibilitychange', change);

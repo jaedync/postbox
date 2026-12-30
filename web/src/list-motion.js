@@ -30,14 +30,17 @@ function leave(flow, frame, gone) {
   layer.setAttribute('aria-hidden', 'true');
   layer.inert = true;
   Object.assign(layer.style, { top: flow.offsetTop + 'px', left: flow.offsetLeft + 'px', width: frame.width + 'px', height: frame.height + 'px' });
-  const ends = gone.map(({ node, rect }) => {
+  const moves = gone.map(({ node, rect }) => {
+    const style = node.getAttribute('style') ?? '';
     Object.assign(node.style, { position: 'absolute', margin: '0', top: rect.top - frame.top + 'px', left: rect.left - frame.left + 'px', width: rect.width + 'px', height: rect.height + 'px' });
     layer.append(node);
-    return node.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-18px) scale(0.965)' }], { duration: LEAVE_MS, easing: 'cubic-bezier(0.3, 0, 0.8, 0.4)', fill: 'forwards' }).finished;
+    const move = node.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-18px) scale(0.965)' }], { duration: LEAVE_MS, easing: 'cubic-bezier(0.3, 0, 0.8, 0.4)', fill: 'forwards' });
+    return { move, reset: () => { move.cancel(); node.setAttribute('style', style); } };
   });
   flow.before(layer);
   // A hidden tab can cancel an animation, and the layer must go in each case.
-  void Promise.allSettled(ends).then(() => layer.remove());
+  // The page keeps the node of the painting and shows it again, so nothing of the way out stays on a node.
+  void Promise.allSettled(moves.map(({ move }) => move.finished)).then(() => { layer.remove(); for (const { reset } of moves) reset(); });
 }
 
 /**

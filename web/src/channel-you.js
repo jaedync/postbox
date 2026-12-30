@@ -3,7 +3,7 @@
 import { loadStoredToken } from './api.js';
 import { periodOf, seedOf } from './calm-pick.js';
 import { createCalmController } from './calm.js';
-import { ATTENTION, asksMe, authorOf, channelOf, isAgent, postTime, replyCount, takesPart } from './channel-model.js';
+import { ATTENTION, asksInForm, asksMe, authorOf, channelOf, isAgent, postTime, replyCount, takesPart } from './channel-model.js';
 import { button, fileCard, moreButton, nameOf, postSig, replyBar, textBody, timeNode, wakeText, wholeForm, face } from './channel-parts.js';
 import { hashOf } from './channel-route.js';
 import { levelOf, section, threadRow } from './channel-views.js';
@@ -14,15 +14,20 @@ const MAX_NEWS = 30;
 /** With this many cards left the painting loads, so it is there when the last card goes. */
 const LOAD_AT = 2;
 
-export const asksOf = (ctx) => ctx.threads.filter((thread) => asksMe(thread)).sort((a, b) => b.created_at - a.created_at);
+/** The newest question first. `ctx.ui.askedAt` has the time of each one, and news in its thread does not move its card. */
+export function asksOf(ctx) {
+  const at = (thread) => ctx.ui.askedAt.get(thread.id)?.at ?? thread.created_at;
+  return ctx.threads.filter((thread) => asksMe(thread)).sort((a, b) => at(b) - at(a));
+}
 
 /** The words of a question without a form: the newest text of an agent. */
 const wordsOf = (messages) => messages?.findLast((message) => message.via === 'agent' && !['progress', 'form', 'form_answer', 'file'].includes(message.kind)) ?? null;
 
 function askCard(ctx, thread) {
   const { value: messages } = ctx.store.messages(thread);
-  const isForm = thread.artifact_kind === 'form';
-  const artifact = isForm ? ctx.store.file(thread).value : null;
+  const file = thread.artifact_kind === 'form' ? ctx.store.file(thread).value : null;
+  const isForm = asksInForm(thread, file);
+  const artifact = isForm ? file : null;
   const words = isForm ? null : wordsOf(messages);
   const author = words ? { handle: words.author_handle, via: words.via } : authorOf(thread, isForm ? null : messages);
   const node = el('article', 'ask');
@@ -44,7 +49,7 @@ function askCard(ctx, thread) {
   } else {
     if (words) main.append(...textBody(ctx, words.id, words.body));
     else if (!messages) main.append(el('div', 'post-body is-loading'));
-    if (thread.artifact_id) main.append(fileCard(ctx, thread));
+    if (thread.artifact_id && thread.artifact_kind !== 'form') main.append(fileCard(ctx, thread));
     const box = el('section', 'form-card is-box');
     box.dataset.form = 'words:' + thread.id;
     ctx.answerBox(box, thread);

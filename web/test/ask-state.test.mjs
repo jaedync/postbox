@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { OPEN, answeredView, askKey, transitionAsk } from '../src/ask-state.js';
-import { asksMe } from '../src/channel-model.js';
+import { asksInForm, asksMe } from '../src/channel-model.js';
 
 const form = (rev = 1, stage = 'waiting_human') => ({ id: 't', artifact_id: 'a', artifact_kind: 'form', artifact_rev: rev, message_count: 1, delivery: { stage }, record: { state: { phase: 'inbox' }, approval: { pending: true } }, contributors: [{ handle: 'mira', via: 'agent' }] });
 const send = (thread, at = 100) => transitionAsk(OPEN, { type: 'send', key: askKey(thread), at });
@@ -14,7 +14,7 @@ test('a sent answer hides its question until the hub agrees', () => {
   state = transitionAsk(state, { type: 'sent', at: 102 });
   assert.equal(state.tag, 'Sent');
   assert.equal(data(state, form(), 103), state);
-  assert.equal(data(state, form(1, 'sent'), 103).tag, 'Sent', 'the approval of the thread still waits');
+  assert.equal(data(state, form(1, 'sent'), 103), OPEN, 'the form is answered, and the thread asks again in words');
   assert.equal(data(state, { ...form(1, 'sent'), record: { state: { phase: 'inbox' } } }, 103), OPEN);
 });
 
@@ -43,8 +43,24 @@ test('an answered question counts nowhere, for a form and for words', () => {
   const words = { ...form(), artifact_id: null, artifact_kind: null, delivery: null };
   for (const thread of [form(), words]) {
     assert.equal(asksMe(thread), true);
-    assert.equal(asksMe(answeredView(thread)), false);
+    for (const tag of ['Sending', 'Sent']) assert.equal(asksMe(answeredView(thread, { tag })), false);
     assert.equal(asksMe(thread), true, 'the thread itself does not change');
   }
   assert.notEqual(askKey(words), askKey({ ...words, message_count: 2 }));
+});
+
+test('a thread asks in its form only while nobody answered that form', () => {
+  assert.equal(asksInForm(form()), true);
+  assert.equal(asksInForm(form(1, 'sent')), false, 'a new question in words after an answered form');
+  const noDelivery = { ...form(), delivery: null };
+  assert.equal(asksInForm(noDelivery), true);
+  assert.equal(asksInForm(noDelivery, { submittedAt: null }), true);
+  assert.equal(asksInForm(noDelivery, { submittedAt: 5 }), false);
+  assert.equal(asksInForm({ ...form(), artifact_kind: 'markdown' }), false);
+  assert.equal(asksInForm({ ...form(), record: { state: { phase: 'settled' } } }), false);
+});
+
+test('while an answer is on its way, the view keeps the stage that the hub has', () => {
+  assert.deepEqual(answeredView(form(), { tag: 'Sending' }).delivery, { stage: 'sent', before: 'waiting_human' });
+  assert.deepEqual(answeredView(form(), { tag: 'Sent' }).delivery, { stage: 'sent' });
 });

@@ -114,6 +114,106 @@ test('iPhone 15: a question in words has its box in the card, and my reply answe
   assert.deepEqual(faults, []);
 });
 
+/** The painting of the day comes from the network, so a test gives its own. */
+async function withPainting(page) {
+  await page.route('**/api/calm/current', (route) => route.fulfill({ json: { available: true, date: 'today', period: 'day', season: 'winter', painting: { id: 'aic-113100', title: 'North Woods Club', artist: 'Winslow Homer', year: '1892', src: '/paintings/aic-113100.webp' } } }));
+  await page.route('**/paintings/*.webp', (route) => route.fulfill({ contentType: 'image/svg+xml', body: PAPER }));
+}
+const submit = (page) => cards(page).first().locator('.form-actions [type=submit]');
+
+test('iPhone 15: the painting comes back each time that nothing waits', async (t) => {
+  const { page, mira } = await seeded(t, 'iPhone 15', 1);
+  await withPainting(page);
+  const go = [field('go', 'Which way?', ['Left', 'Right'])];
+  for (const time of [1, 2, 3]) {
+    await cards(page).first().getByText(time === 1 ? 'Keep the cache' : 'Left').tap();
+    await submit(page).tap();
+    await assertSoon(async () => (await cards(page).count()) === 0, 'the card goes');
+    await page.waitForFunction(() => !document.querySelector('.leaving'));
+    const mount = page.locator('.flow-list .calm-mount');
+    await mount.locator('.calm').waitFor();
+    await assertSoon(() => mount.evaluate((node) => getComputedStyle(node).opacity === '1' && getComputedStyle(node).position === 'static'), 'the painting shows, time ' + time);
+    await mira.ask('Next question ' + time, 'infra', go);
+    await cards(page).first().waitFor();
+    await page.waitForFunction(() => !document.querySelector('.leaving'));
+  }
+});
+
+test('iPhone 15: a double tap on Submit answers one question', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'infra', purpose: '' });
+  const mira = await h.agent('mira');
+  const asks = [];
+  for (let n = 1; n <= 4; n++) asks.push(await mira.ask('Speed ' + n, 'infra', [{ id: 's', type: 'scale', label: 'How fast?', min: 1, max: 5 }]));
+  const answered = async () => (await Promise.all(asks.map(({ artifact }) => h.person('GET', `/api/artifacts/${artifact}/answers`)))).filter(({ answers }) => answers.length).length;
+  const { page } = await open(t, h, 'iPhone 15');
+  let left = 4;
+  for (const gap of [120, 450]) {
+    await assertSoon(async () => (await cards(page).count()) === left, 'the cards');
+    await page.waitForFunction(() => !document.querySelector('.leaving'));
+    await cards(page).first().locator('input[type=range]').fill('3');
+    const { x, y, width, height } = await submit(page).boundingBox();
+    await page.touchscreen.tap(x + width / 2, y + height / 2);
+    await page.waitForTimeout(gap);
+    await page.touchscreen.tap(x + width / 2, y + height / 2);
+    left -= 1;
+    await assertSoon(async () => (await answered()) >= 4 - left, 'the hub has the answer');
+    await page.waitForTimeout(700);
+    assert.equal(await answered(), 4 - left, `one answer with ${gap} ms between the taps`);
+  }
+  await page.waitForTimeout(400); // More than a second after the last answer.
+  await submit(page).tap();
+  await assertSoon(async () => (await cards(page).count()) === 1, 'the card goes');
+  // A reader who changes something on the next card can send it at once.
+  await cards(page).first().locator('input[type=range]').fill('4');
+  await submit(page).tap();
+  await assertSoon(async () => (await cards(page).count()) === 0, 'the next one goes too');
+});
+
+test('iPhone 15: a question in words shows after an answered form in the same thread', async (t) => {
+  const { h, page, mira, asks: [ask] } = await seeded(t, 'iPhone 15', 1);
+  await cards(page).first().getByText('Keep the cache').tap();
+  await submit(page).tap();
+  await assertSoon(async () => (await cards(page).count()) === 0, 'the card goes');
+  await assertSoon(async () => (await h.person('GET', `/api/artifacts/${ask.artifact}/answers`)).answers.length === 1, 'the hub has the answer');
+  await mira.run('POST', `/api/threads/${ask.id}/command`, { action: 'claim' });
+  await mira.say(ask.id, 'May I also delete the old backups?');
+  await mira.run('POST', `/api/threads/${ask.id}/command`, { action: 'ask_human' });
+  const question = cards(page).first();
+  await question.locator('.composer-input').waitFor();
+  await question.locator('.post-body').getByText('May I also delete the old backups?').waitFor();
+  assert.equal(await question.getByText('Edit answer').count(), 0, 'the old form is not the question');
+  await question.locator('.composer-input').fill('No, keep them');
+  await question.locator('.composer-send').tap();
+  await assertSoon(async () => (await cards(page).count()) === 0, 'the card goes');
+  await assertSoon(async () => JSON.stringify(await h.person('GET', `/api/threads/${ask.id}/timeline`)).includes('No, keep them'), 'the hub has my reply');
+  await page.reload();
+  await page.locator('html[data-startup=ready]').waitFor();
+  assert.equal(await cards(page).count(), 0, 'the question does not come back');
+});
+
+test('iPhone 15: Change after an answer opens the form, also when the hub is slow', async (t) => {
+  const { page } = await seeded(t, 'iPhone 15', 1);
+  await page.route('**/api/artifacts/**', async (route) => { if (route.request().method() === 'GET') await page.waitForTimeout(300); await route.continue(); });
+  await cards(page).first().getByText('Keep the cache').tap();
+  await submit(page).tap();
+  await page.getByRole('button', { name: 'Change' }).tap();
+  const form = page.locator('#pane form');
+  await form.waitFor();
+  await page.waitForTimeout(1500);
+  assert.equal(await form.count(), 1, 'the form stays open');
+  assert.equal(await form.locator('.choice-item.is-checked').textContent(), 'Keep the cache');
+});
+
+test('iPhone 15: after the sign-out this tab has none of my texts', async (t) => {
+  const { page } = await seeded(t, 'iPhone 15', 1);
+  await cards(page).first().locator('.form-feedback textarea').fill('PRIVATE WORDS');
+  await page.locator('.head-me').tap();
+  await page.getByRole('button', { name: 'Sign out' }).tap();
+  await page.locator('#password-input').waitFor();
+  assert.ok(!(await page.evaluate(() => JSON.stringify([{ ...sessionStorage }, { ...localStorage }]))).includes('PRIVATE'), 'no text stays');
+});
+
 test('iPad Pro 11: a new question moves nothing under my finger', async (t) => {
   const { page, mira } = await seeded(t, 'iPad Pro 11', 3);
   await cards(page).nth(2).waitFor();

@@ -687,6 +687,7 @@ test('iPhone 15: a new release waits for my text and for a quiet minute, and the
   await mira.run('PUT', '/api/threads/' + file + '/channel', { channel: 'atlas' });
   const { page, faults } = await open(t, h, 'iPhone 15', '/#/c/atlas');
   const box = page.locator('#dock .composer-input');
+  await box.tap();
   await box.fill('Half a post');
   let loads = 0;
   page.on('load', () => { loads += 1; });
@@ -789,4 +790,40 @@ test('iPhone 15: rows that come, go and move keep their order, and the row with 
   });
   assert.deepEqual(result, []);
   assert.deepEqual(faults, []);
+});
+
+test('iPad Pro 11: a form in a channel takes one answer while the first one is on its way', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'infra' });
+  const mira = await h.agent('mira');
+  const ask = await mira.ask('Cache', 'infra', [{ id: 'go', type: 'choice', label: 'Which way?', required: true, options: ['Keep it', 'Clear it'] }]);
+  const { page, faults } = await open(t, h, 'iPad Pro 11', '/#/c/infra');
+  let release;
+  const held = new Promise((done) => { release = done; });
+  let sent = 0;
+  await page.route('**/api/artifacts/*/answers', async (route) => { if (route.request().method() === 'POST') { sent += 1; await held; } await route.continue(); });
+  const form = page.locator('#flow-list .form-card form');
+  await form.getByText('Keep it').tap();
+  await form.locator('.form-actions [type=submit]').tap();
+  await page.waitForTimeout(800);
+  assert.equal(await form.locator('.form-actions [type=submit]').isDisabled(), true, 'the form says that it sends');
+  assert.equal(sent, 1);
+  release();
+  await page.locator('#flow-list').getByText('You answered').waitFor();
+  assert.equal((await h.person('GET', `/api/artifacts/${ask.artifact}/answers`)).answers.length, 1);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a file that I open from Artifacts is not new any more', async (t) => {
+  const h = await hub(t);
+  const mira = await h.agent('mira');
+  await mira.run('POST', '/api/artifacts', { title: 'Disk report', kind: 'markdown', create_thread: true, body: '# Disk\n\nAll is well.' });
+  const { page } = await open(t, h, 'iPhone 15', '/#/artifacts');
+  const card = page.locator('.library .card', { hasText: 'Disk report' });
+  await card.waitFor();
+  const unread = async () => (await h.person('GET', '/api/threads')).some((thread) => thread.artifact_unread === true);
+  assert.equal(await unread(), true);
+  await card.tap();
+  await page.locator('#pane').getByText('All is well.').waitFor();
+  await assertSoon(async () => !(await unread()), 'the hub knows that I read it');
 });

@@ -307,8 +307,13 @@ export function createChannelData(api, { onChange, onError, onFiles = null, retr
     },
     file(thread) {
       if (thread.alone) return cached(files, thread.artifact_id, thread.alone, () => loadFile(thread.artifact_id));
-      const sig = [thread.artifact_rev, thread.artifact_server_rev, thread.delivery?.stage === 'waiting_human'].join(':');
-      return cached(files, thread.artifact_id, sig, () => loadFile(thread.artifact_id));
+      const sig = [thread.artifact_rev, thread.artifact_server_rev, (thread.delivery?.before ?? thread.delivery?.stage) === 'waiting_human'].join(':');
+      return cached(files, thread.artifact_id, sig, async () => {
+        const fresh = await loadFile(thread.artifact_id);
+        // The reader opened the form again. A newer version of the same answer must not close it.
+        const now = files.get(thread.artifact_id)?.value;
+        return now?.editing && now.server_rev === fresh.server_rev ? { ...fresh, editing: true } : fresh;
+      });
     },
     /** A file that has no thread. Its value is null until it loads. */
     alone(id) {

@@ -39,6 +39,15 @@ export function asksMe(thread) {
 }
 
 /**
+ * True when the question of a thread is its form. A thread with an answered form can ask again in words. `form` is the
+ * loaded form. Without it a delivery says that an answer went out.
+ */
+export function asksInForm(thread, form = null) {
+  if (!asksMe(thread) || thread.artifact_kind !== 'form') return false;
+  return thread.delivery?.stage === 'waiting_human' || !(form ? form.submittedAt : thread.delivery);
+}
+
+/**
  * The mark of the reader in a channel. A channel is new since the day that it was made, also when its reader only
  * muted it. The general channel has no such day, and it starts with the first of the other channels.
  */
