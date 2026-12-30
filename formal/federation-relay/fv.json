@@ -30,11 +30,11 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "1c994383b0bba15fe39f5d82e9410839d7eb12e4",
+  "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
-      "what": "145-189,231-282,411-478,480-595,623-953,955-1008,1010-1033,1046-1098,1100-1259,1284-1396: lookup, dispatch, correlation, cursors, retry, receipt and guard drop"
+      "what": "147-191,233-284,413-480,482-604,636-966,968-1021,1023-1046,1059-1111,1113-1272,1297-1409: lookup, dispatch, correlation, cursors, retry, receipt and guard drop"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -54,15 +54,15 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "178-193,234-355,393-424,707-748: inbox, expiry, resolution, route reload and snapshots"
+      "what": "178-193,234-355,393-424,708-749: inbox, expiry, resolution, route reload and snapshots"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
-      "what": "140-147,755-778,859-943: peer normalization and loopback endpoint checks"
+      "what": "140-147,757-780,861-945: peer normalization and loopback endpoint checks"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "56-61,183-286,1644-1697: wall clock, hub construction and HTTP router"
+      "what": "56-61,183-286,1651-1704: wall clock, hub construction and HTTP router"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -82,7 +82,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/mod.rs",
-      "what": "90-120: relay HTTP routes"
+      "what": "91-121: relay HTTP routes"
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-accept-error",
       "base": "fixed",
-      "mirrors": "relay.rs:466: accept error",
+      "mirrors": "relay.rs:468: accept error",
       "replace": [
         {
           "from": "code < 300 or",
@@ -221,7 +221,7 @@
     {
       "name": "mutant-skip-reservation",
       "base": "fixed",
-      "mirrors": "relay.rs:1363: skip reservation",
+      "mirrors": "relay.rs:1376: skip reservation",
       "replace": [
         {
           "from": "route:InFlight, job:Posting",
@@ -235,7 +235,7 @@
     {
       "name": "mutant-busy-as-missing",
       "base": "fixed",
-      "mirrors": "relay.rs:1225: busy as missing",
+      "mirrors": "relay.rs:1238: busy as missing",
       "replace": [
         {
           "from": "s.route == InFlight) record(Begin, 0, s, 409",
@@ -249,7 +249,7 @@
     {
       "name": "mutant-missing-as-gone",
       "base": "fixed",
-      "mirrors": "relay.rs:1234: missing as gone",
+      "mirrors": "relay.rs:1247: missing as gone",
       "replace": [
         {
           "from": "target == Down) record(Begin, 0, s, 502",
@@ -263,7 +263,7 @@
     {
       "name": "mutant-discard-pin",
       "base": "fixed",
-      "mirrors": "relay.rs:1350: discard pin",
+      "mirrors": "relay.rs:1363: discard pin",
       "replace": [
         {
           "from": "val target = if (s.fixture == Pinned) First else s.link",
@@ -277,7 +277,7 @@
     {
       "name": "mutant-abort-stuck",
       "base": "fixed",
-      "mirrors": "relay.rs:1301: abort stuck",
+      "mirrors": "relay.rs:1314: abort stuck",
       "replace": [
         {
           "from": "if (s.route == InFlight) Pending",
@@ -291,7 +291,7 @@
     {
       "name": "mutant-refuse-401",
       "base": "fixed",
-      "mirrors": "relay.rs:470: refuse 401",
+      "mirrors": "relay.rs:472: refuse 401",
       "replace": [
         {
           "from": "Set(401, 403, 408, 429)",
@@ -305,7 +305,7 @@
     {
       "name": "mutant-refuse-403",
       "base": "fixed",
-      "mirrors": "relay.rs:470: refuse 403",
+      "mirrors": "relay.rs:472: refuse 403",
       "replace": [
         {
           "from": "Set(401, 403, 408, 429)",
@@ -319,7 +319,7 @@
     {
       "name": "mutant-refuse-408",
       "base": "fixed",
-      "mirrors": "relay.rs:470: refuse 408",
+      "mirrors": "relay.rs:472: refuse 408",
       "replace": [
         {
           "from": "Set(401, 403, 408, 429)",
@@ -333,7 +333,7 @@
     {
       "name": "mutant-refuse-429",
       "base": "fixed",
-      "mirrors": "relay.rs:470: refuse 429",
+      "mirrors": "relay.rs:472: refuse 429",
       "replace": [
         {
           "from": "Set(401, 403, 408, 429)",
@@ -347,7 +347,7 @@
     {
       "name": "mutant-refuse-server",
       "base": "fixed",
-      "mirrors": "relay.rs:470: refuse server",
+      "mirrors": "relay.rs:472: refuse server",
       "replace": [
         {
           "from": "and code < 500",
@@ -361,7 +361,7 @@
     {
       "name": "mutant-retry-refusal",
       "base": "fixed",
-      "mirrors": "relay.rs:1164: retry refusal",
+      "mirrors": "relay.rs:1177: retry refusal",
       "replace": [
         {
           "from": "else if (refused(code))",
@@ -375,7 +375,7 @@
     {
       "name": "mutant-skip-success",
       "base": "fixed",
-      "mirrors": "relay.rs:1199: skip success",
+      "mirrors": "relay.rs:1212: skip success",
       "replace": [
         {
           "from": "route:Absent, life:Replied",
@@ -403,7 +403,7 @@
     {
       "name": "mutant-reuse-id",
       "base": "fixed",
-      "mirrors": "relay.rs:760: reuse id",
+      "mirrors": "relay.rs:773: reuse id",
       "replace": [
         {
           "from": "val reserved = s.route != Absent or s.life != Fresh",
@@ -445,7 +445,7 @@
     {
       "name": "mutant-omit-receipt",
       "base": "fixed",
-      "mirrors": "relay.rs:538: omit receipt",
+      "mirrors": "relay.rs:544: omit receipt",
       "replace": [
         {
           "from": "sent:s.sent+1",
@@ -473,7 +473,7 @@
     {
       "name": "mutant-late-cursor",
       "base": "fixed",
-      "mirrors": "relay.rs:945: late cursor",
+      "mirrors": "relay.rs:958: late cursor",
       "replace": [
         {
           "from": "end, 202, s.cursor",
@@ -515,7 +515,7 @@
     {
       "name": "mutant-late-status",
       "base": "fixed",
-      "mirrors": "relay.rs:1253: late status",
+      "mirrors": "relay.rs:1266: late status",
       "replace": [
         {
           "from": "else record(Answer, 0, s, 404, 0)",
@@ -543,7 +543,7 @@
     {
       "name": "mutant-leave-wait",
       "base": "fixed",
-      "mirrors": "relay.rs:879: leave wait",
+      "mirrors": "relay.rs:892: leave wait",
       "replace": [
         {
           "from": "failWait(end, Cancelled), 502",
@@ -557,7 +557,7 @@
     {
       "name": "mutant-timeout-status",
       "base": "fixed",
-      "mirrors": "relay.rs:1016: timeout status",
+      "mirrors": "relay.rs:1029: timeout status",
       "replace": [
         {
           "from": "if (l == Timeout) 504",
@@ -571,7 +571,7 @@
     {
       "name": "mutant-cycle-status",
       "base": "fixed",
-      "mirrors": "relay.rs:815: cycle status",
+      "mirrors": "relay.rs:828: cycle status",
       "replace": [
         {
           "from": "reverse:true, head:s.head+1 }, 409",
@@ -585,7 +585,7 @@
     {
       "name": "mutant-offline-status",
       "base": "fixed",
-      "mirrors": "relay.rs:1018: offline status",
+      "mirrors": "relay.rs:1031: offline status",
       "replace": [
         {
           "from": "failWait(s, Offline), 503",
@@ -599,7 +599,7 @@
     {
       "name": "mutant-orphan-wait",
       "base": "fixed",
-      "mirrors": "peers.rs:1806: orphan wait",
+      "mirrors": "peers.rs:1807: orphan wait",
       "replace": [
         {
           "from": "val fails = s.life == Waiting",
@@ -613,7 +613,7 @@
     {
       "name": "mutant-stale-finish",
       "base": "fixed",
-      "mirrors": "relay.rs:1206: stale finish",
+      "mirrors": "relay.rs:1219: stale finish",
       "replace": [
         {
           "from": "...end, route:Absent, life:Replied",

@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "1c994383b0bba15fe39f5d82e9410839d7eb12e4",
+  "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -45,7 +45,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:431-439), mint_event_ticket (:936-973), resolve_event_ticket (:977-1001)"
+      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:431-439), mint_event_ticket (:937-974), resolve_event_ticket (:978-1002)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -123,7 +123,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:936-973 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:937-974 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -221,7 +221,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:986 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:987 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",
