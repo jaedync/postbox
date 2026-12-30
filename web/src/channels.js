@@ -258,7 +258,7 @@ export function startChannels(api) {
   }
 
   async function changeView(name, change) {
-    store.putView(await api.changeChannelView(name, change));
+    await store.changeView(name, change);
     return true;
   }
 
@@ -478,12 +478,15 @@ export function startChannels(api) {
   /** A post that names the reader and has no replies is read when it is in view. */
   const callsHere = (thread) => levelOf(ctx, thread) === 'Needs' && !asksMe(thread) && replyCount(thread) === 0 && whereIs(thread.id, '.post-body') === 'Here';
 
+  /** The channel shows the post, and only the thread shows its replies. */
+  const hasNewReplies = (id) => { const thread = store.thread(id); return thread?.unread_for_human === true && replyCount(thread) > 0; };
+
   function markSeen(name, { quiet = false } = {}) {
     const here = ctx.threads.filter((thread) => channelOf(thread, ctx.data.directory) === name);
     const newest = here.reduce((at, thread) => Math.max(at, thread.created_at), 0);
     if (newest <= seenAtOf(name, ctx.data.directory)) return;
     // The time of the newest post, not of this device: a clock that is behind would leave the post new, and mark it again and again.
-    const save = async () => { await changeView(name, { seen_at: newest }); await closePostAlerts((alert) => alert.channel === name); };
+    const save = async () => { await changeView(name, { seen_at: newest }); await closePostAlerts((alert) => alert.channel === name && !hasNewReplies(alert.threadId)); };
     if (quiet) save().catch((error) => console.warn('The mark was not saved:', error?.status ?? error?.name));
     else void attempt(save, 'The channel was not marked as read. Try again.');
   }

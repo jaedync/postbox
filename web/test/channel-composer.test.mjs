@@ -218,6 +218,30 @@ test('the lists load again when the event stream starts, so an event before it i
   assert.equal(lists, 2, 'an event on an open stream loads only what it can change');
 });
 
+test('the last of two fast choices is the last one at the hub and on the page', async () => {
+  const saved = [];
+  const waits = [Promise.withResolvers(), Promise.withResolvers()];
+  const api = { changeChannelView: async (channel, change) => { await waits[saved.length].promise; saved.push(change.push); if (change.push === 'none') throw new Error('down'); return { channel, ...change }; } };
+  const store = createChannelData(api, { onChange: () => {}, onError: () => {} });
+  const choices = [store.changeView('infra', { push: 'none' }), store.changeView('infra', { push: 'all' })];
+  waits[1].resolve();
+  waits[0].resolve();
+  assert.deepEqual((await Promise.allSettled(choices)).map(({ status }) => status), ['rejected', 'fulfilled'], 'a failure stops no later choice');
+  assert.deepEqual([saved, store.get().directory.views], [['none', 'all'], [{ channel: 'infra', push: 'all' }]]);
+});
+
+test('a reader who may not see who has a post still reads the posts', async () => {
+  let changed = () => {};
+  const refusal = Object.assign(new Error('no'), { status: 403 });
+  const api = { getThreadTimeline: async () => ({ messages: [{ id: 'm', body: 'Hi' }] }), listNotifications: async () => { throw refusal; } };
+  const store = createChannelData(api, { onChange: () => changed(), onError: () => {}, retryMs: 2 });
+  const thread = { id: 't', message_count: 1, updated_at: 1 };
+  store.messages(thread);
+  await new Promise((resolve) => { changed = resolve; });
+  const { value, notices, error } = store.messages(thread);
+  assert.deepEqual([value?.length, notices, error], [1, [], null]);
+});
+
 test('an event reloads only the parts that it can change, and an unknown one reloads all', () => {
   assert.deepEqual(partsOf('peer_updated'), ['peers', 'directory']);
   assert.deepEqual(partsOf('thread_reply'), ['threads']);

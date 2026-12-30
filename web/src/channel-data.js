@@ -204,7 +204,10 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
 
   async function loadMessages(id) {
     const messages = (await api.getThreadTimeline(id)).messages ?? [];
-    const notices = await api.listNotifications(id, { agents: true });
+    const notices = await api.listNotifications(id, { agents: true }).catch((error) => {
+      if (error?.status !== 403) throw error;
+      return []; // This reader may see the posts, and not who has them.
+    });
     return { messages, notices: Array.isArray(notices) ? notices : notices?.notifications ?? [] };
   }
 
@@ -214,6 +217,7 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
 
   const threadSig = (thread, stamp) => [thread.message_count, thread.updated_at, stamp].join(':');
   const stamps = new Map();
+  let lastChange = Promise.resolve();
   let stop = null;
 
   return {
@@ -278,10 +282,18 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
       data.threads = data.threads.map((thread) => (thread.id === id ? { ...thread, ...change } : thread));
       onChange('data');
     },
-    /** The hub answers a change of a mark, a mute or a push choice with the new view. */
-    putView(view) {
-      data.directory = { ...data.directory, views: [...data.directory.views.filter(({ channel }) => channel !== view.channel), view] };
-      onChange('data');
+    /**
+     * Changes a mark, a mute or a push choice, one after the other: the last choice of the reader is then also the last
+     * one at the hub. The hub answers with the new view.
+     */
+    changeView(name, change) {
+      const saved = lastChange.then(async () => {
+        const view = await api.changeChannelView(name, change);
+        data.directory = { ...data.directory, views: [...data.directory.views.filter(({ channel }) => channel !== view.channel), view] };
+        onChange('data');
+      });
+      lastChange = Promise.allSettled([saved]);
+      return saved;
     },
     /** A reaction changes neither the count nor the time of a thread. */
     touch(id) {
