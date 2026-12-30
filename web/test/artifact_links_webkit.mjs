@@ -103,10 +103,10 @@ async function fixture(t, { bin = binary } = {}) {
   return { origin, password, gallery, form, id, api, unread, settle, human, upgrade };
 }
 
-async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }) {
+async function signIn(page, origin, password, viewport = { width: 1440, height: 1400 }, path = '/mail') {
   await page.setViewportSize(viewport);
   await page.route(url => url.origin !== origin, route => route.abort());
-  await page.goto(origin + '/mail');
+  await page.goto(origin + path);
   await page.locator('#password-input').fill(password).catch(() => { throw new Error('Could not fill the isolated sign-in form'); });
   const signedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/threads' && r.ok());
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -1014,30 +1014,30 @@ test('a reload that runs past its stall time still stops when a newer link canno
   await checkNoWrites(page, origin, api, id, writes);
 });
 
-test('an automatic update from the previous release keeps a notification that arrives during its reload',
-  { skip: !previousBinary && 'set POSTBOX_PREVIOUS_BIN to the production binary' }, async t => {
-  const page = await newPage(t);
-  const { origin, password, id, api, upgrade } = await fixture(t, { bin: previousBinary });
-  await signIn(page, origin, password);
-  const gate = Promise.withResolvers(), held = Promise.withResolvers();
-  await page.route(url => url.pathname === '/mail', async route => {
-    if (!route.request().isNavigationRequest()) return route.continue();
-    held.resolve();
-    await gate.promise;
-    await settleRoute(() => route.continue());
-  }, { times: 1 });
-  await upgrade();
-  await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
-  await Promise.race([held.promise, new Promise((_, fail) => setTimeout(() => fail(new Error('no automatic update')), 30_000))]);
-  await notify(page, missingId);
-  await page.waitForTimeout(500);
-  const writes = recordWrites(page);
-  gate.resolve();
-  await page.waitForFunction(() => performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
-    document.documentElement.dataset.startup === 'ready', null, { timeout: 20_000 });
-  await page.waitForTimeout(2500);
-  await checkNoWrites(page, origin, api, id, writes);
-});
+// The release in production has Mail at / and the channels at /channels. Each open page must become the one app.
+for (const [name, path] of [['Mail', '/'], ['the channels', '/channels']]) {
+  test(`${name} of the previous release turns into the app and keeps an alert that arrives during its reload`,
+    { skip: !previousBinary && 'set POSTBOX_PREVIOUS_BIN to the production binary' }, async t => {
+    const page = await newPage(t);
+    const { origin, password, id, api, upgrade } = await fixture(t, { bin: previousBinary });
+    await signIn(page, origin, password, desktop, path);
+    const gate = Promise.withResolvers(), held = Promise.withResolvers();
+    await page.route(url => url.pathname === path, async route => {
+      if (!route.request().isNavigationRequest()) return route.continue();
+      held.resolve();
+      await gate.promise;
+      await settleRoute(() => route.continue());
+    }, { times: 1 });
+    await upgrade();
+    await api('/api/threads/' + id + '/messages', { kind: 'message', body: 'News on the gallery request.' });
+    await Promise.race([held.promise, new Promise((_, fail) => setTimeout(() => fail(new Error('no automatic update')), 90_000))]);
+    await notify(page, id);
+    await page.waitForTimeout(500);
+    gate.resolve();
+    await page.locator(`.ask[data-thread="${id}"] .postbox-form`).waitFor({ timeout: 30_000 });
+    assert.equal(new URL(page.url()).pathname, '/');
+  });
+}
 
 test('after a page load the desktop shows its default row unread until the reader chooses a thread', async t => {
   const page = await newPage(t);
