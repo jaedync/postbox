@@ -66,6 +66,11 @@ function offlineApp(source) {
   source = until(source, "const importRow =", "const licensesDetails =");
   source = until(source, 'if (typeof entry.upstream === "string"', 'row.append(head, meta);');
   source = replace(source, 'paintingBaseUrl: "/paintings"', 'paintingBaseUrl: ""');
+  // The channels are a page of their own, and the preview is one file.
+  source = until(source, `{
+      id: "act-channels",`, `{
+      id: "act-settings",`);
+  source = replace(source, '["channels", document.getElementById("nav-channels-link")], ', '');
   return until(source, "const devSection =", "const keysSection =");
 }
 
@@ -150,6 +155,8 @@ async function buildPreview(out) {
   html = replace(html, '<script src="./first-paint.js"></script>', '');
   html = replace(html, ' data-startup="loading"', '');
   html = replace(html, '<link rel="preload" as="style" href="./agents.css">', "");
+  html = html.replace(/<a [^>]*href="\/channels"[^>]*>[\s\S]*?<\/a>/g, "");
+  if (html.includes("/channels")) throw new Error("The preview still links to the channels.");
   html = replace(html, "__POSTBOX_UI_VERSION__", "demo");
   html = replace(html, "<title>Postbox</title>", "<title>Postbox · Demo</title>");
   html = replace(html, '<span class="brand-name">Postbox</span>', '<span class="brand-name">Postbox</span><span class="demo-label">Demo</span>');
