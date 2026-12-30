@@ -4704,7 +4704,7 @@ function patchMountedThreadDetail(thread) {
   return true;
 }
 
-let replyError = null; // The notice of a reply that failed. It goes when the reply came.
+const replyErrors = new Map(); // The notice of each reply that failed. It goes when the reply came.
 async function postThreadReply(threadId, text) {
   const current = () => state.threads.find(t => t.id === threadId);
   if (!canReplyToThread(current())) throw new Error('Open the current request before you reply.');
@@ -4862,11 +4862,11 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     bindReply(composer, replyInput, replyBtn, {
       threadId: thread.id,
       send: text => postThreadReply(thread.id, text),
-      onError: err => { noticeFailure(err, 'Could not send the reply.'); replyError = state.notice; },
+      onError: err => { noticeFailure(err, 'Could not send the reply.'); replyErrors.set(thread.id, state.notice); },
       // The list of threads can show the reply in the middle of a dispatch.
       onSaved: () => queueMicrotask(() => {
-        if (replyError !== null && state.notice === replyError) dispatch({ type: 'NOTICE_CLEAR' });
-        replyError = null;
+        if (state.notice && state.notice === replyErrors.get(thread.id)) dispatch({ type: 'NOTICE_CLEAR' });
+        replyErrors.delete(thread.id);
         uiVersion.flushPendingIfIdle();
       }),
     });
