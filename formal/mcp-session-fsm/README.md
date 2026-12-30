@@ -16,7 +16,7 @@ All three plugins contain identical copies of both files.
 
 This target has higher concurrency risk than two other plugin candidates:
 
-1. `transitionWatchState` (`server.mjs:197-249`) updates the state of one `postbox_watch` call.
+1. `transitionWatchState` (`server.mjs:221-273`) updates the state of one `postbox_watch` call.
    [events-sse-wait](../events-sse-wait/README.md) verifies server-side `/api/wait` semantics.
 2. [publish_files.mjs](../../plugins/antigravity/mcp/publish_files.mjs) handles each upload separately. It does not own a shared reconnect timer.
 
@@ -47,12 +47,12 @@ The live probe at `fd63efb` observed both references after shutdown, and `sessio
 The handler retained a connection, while `preparing()` prevented registration (`server.mjs:2040-2041,2058`). The phase stayed `Closed` with no task.
 That result applied to a retained handler, because the stdio process exits after shutdown (`server.mjs:2560-2586`).
 
-**Shipped fix and verification:** `ensureConn` now guards both cache writes with `if (!isClosed())` (`server.mjs:1998-2001`).
+**Shipped fix and verification:** `ensureConn` now guards both cache writes with `if (!isClosed())` (`server.mjs:2117-2120`).
 In [mcpSessionFsm.qnt](mcpSessionFsm.qnt), `at-sync` sets `CACHE_AFTER_CLOSE = false` and passes `ShutdownQuiescesPeer`.
 The `mutant-late-cache` check removes this guard and violates `ShutdownQuiescesPeer`.
 In [live.mjs](live.mjs), after `handle.shutdown()` and late `/healthz` resolution, both `session.conn` and `lastConn` stay empty.
 The phase stays `Closed` with `registerTask` absent.
-[replay.mjs](replay.mjs) checks the same sequence (`Initialize Shutdown Ready`), and [code_mutants.py](code_mutants.py) catches the `late-cache` mutation (`server.mjs:1998`).
+[replay.mjs](replay.mjs) checks the same sequence (`Initialize Shutdown Ready`), and [code_mutants.py](code_mutants.py) catches the `late-cache` mutation (`server.mjs:2117`).
 
 ### F2: An idle reconnect can request local startup after a stop
 
@@ -71,11 +71,11 @@ The timer paths required only one `initialize`.
 Each case made two resolver calls and zero tool calls. A real child process recorded `serve --local` and exited instead of starting a service.
 The failed start left the handler in `Failed` with no automatic retry.
 
-**Shipped fix and verification:** `registerInBackground` passes `lastConn === null` to `ensureConn` (`server.mjs:2105`), which forwards `allowSpawn` to `ensurePostboxConnection` (`server.mjs:1972,1994`).
+**Shipped fix and verification:** `registerInBackground` passes `lastConn === null` to `ensureConn` (`server.mjs:2224`), which forwards `allowSpawn` to `ensurePostboxConnection` (`server.mjs:2091,2113`).
 Idle retries after a known connection run with `allowSpawn: false`.
 In `ensurePostboxConnection`, a failed local `/healthz` check with `options.allowSpawn === false` throws `ECONNREFUSED` before credential bootstrap or child spawn (`daemon.mjs:1567-1569`).
-Tool calls keep `allowSpawn: true` (`server.mjs:1982`).
-If an active tool joins a failed idle lookup, `ensureConn` retries with `allowSpawn: true` while the handler is open (`server.mjs:1984-1993`).
+Tool calls keep `allowSpawn: true` (`server.mjs:2101`).
+If an active tool joins a failed idle lookup, `ensureConn` retries with `allowSpawn: true` while the handler is open (`server.mjs:2103-2112`).
 In [mcpSessionFsm.qnt](mcpSessionFsm.qnt), `at-sync` sets `ALLOW_IDLE_SPAWN = false`, models joined tool retries in `afterLookup`, and passes `NoIdleDaemonRestart`.
 The `mutant-idle-spawn` check removes the `allowSpawn` guard and violates `NoIdleDaemonRestart`.
 In [live.mjs](live.mjs), all three real scenarios (`initialize`, `register`, and `heartbeat`) end in `Backoff` with zero daemon spawn and zero tool calls.
@@ -187,7 +187,7 @@ Corpus SHA-256: `85c7d7a3860c8ff99d08136d183a39fa10e03a23ce902ec0ac47765b278f2f2
 ### Mutation and temporal controls
 
 [code_mutants.py](code_mutants.py) runs each edit in a temp copy with fresh `TMPDIR` and rejects leftover temp files.
-It runs clean before and after controls, a negative control (`server.mjs:265`, `failures: 0 + 0`, passes), and a positive control (`failures: 1`, fails).
+It runs clean before and after controls, a negative control (`server.mjs:289`, `failures: 0 + 0`, passes), and a positive control (`failures: 1`, fails).
 Only exit `42` with `MISMATCH trace <label> field <name>` counts as a kill.
 [temporal.py](temporal.py) verifies all three temporal properties on `at-sync` (`8,629` distinct states, depth `18`).
 It also detects all three lost callbacks: registration, a connection lookup after close, and the final daemon health reply.

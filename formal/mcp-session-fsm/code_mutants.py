@@ -13,35 +13,35 @@ SUITE = Path(__file__).resolve().parent
 ROOT = SUITE.parents[1]
 PLUGIN = Path("plugins/antigravity/mcp")
 CHANGES = [
-    ("late-cache", "server.mjs:1998", "if (!isClosed())", "if (true)"),
+    ("late-cache", "server.mjs:2117", "if (!isClosed())", "if (true)"),
     ("idle-spawn", "daemon.mjs:1567", "if (options.allowSpawn === false)", "if (false)"),
-    ("reuse-generation", "server.mjs:281", "registrationGen + 1", "registrationGen"),
-    ("wrong-owner", "server.mjs:2356", "{ registrationGen, promise }", "{ registrationGen: registrationGen + 1, promise }"),
-    ("no-join", "server.mjs:2294", "session.registerTask?.registrationGen === registrationGen", "false"),
-    ("sync-finally", "server.mjs:2297", "Promise.resolve().then(async () => {", "(async () => {"),
-    ("retain-task", "server.mjs:2353", "session.registerTask = null", "return"),
-    ("probe-owner", "server.mjs:2099", "if (ownsProbe())", "if (true)"),
-    ("probe-success", "server.mjs:2102", "if (!ownsProbe()) return;", "if (false) return;"),
-    ("skip-local-check", "server.mjs:2090", "lastConn?.mode === \"local\"", "false"),
-    ("ignore-health", "server.mjs:2095", "if (!health.ok)", "if (false)"),
-    ("leak-retry", "server.mjs:2053", "clearTimeout(reconnectTimer);", "if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);"),
-    ("duplicate-retry", "server.mjs:2056", "reconnectTimer = setTimeout", "setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout"),
-    ("omit-retry", "server.mjs:2055", "next.phase === \"Backoff\"", "false"),
-    ("flat-retry", "server.mjs:153", "baseMs * 2 ** exp", "baseMs"),
-    ("uncapped", "server.mjs:153", "Math.min(baseMs * 2 ** exp, maxMs)", "baseMs * 2 ** exp"),
-    ("no-heartbeat", "server.mjs:2344", "startHeartbeat(registrationGen);", "void registrationGen;"),
-    ("keep-heartbeat", "server.mjs:2049", "clearInterval(session.heartbeatTimer);", "void session.heartbeatTimer;"),
-    ("wrong-handle", "server.mjs:2341", "resp.data.handle", "null"),
-    ("stale-heartbeat", "server.mjs:2238", "isOnline() && session.registration.registrationGen === registrationGen", "isOnline()"),
-    ("ignore-forgotten", "server.mjs:2273", "err?.status === 403", "false"),
-    ("lose-on-503", "server.mjs:2267", "shouldInvalidateConn(err)", "shouldInvalidateConn(err) || err?.status === 503"),
-    ("keep-dead-connection", "server.mjs:2268", "session.conn = null", "void activeConn"),
-    ("revive-closed", "server.mjs:2319", "if (isClosed()) {", "if (isClosed()) { startHeartbeat(registrationGen);"),
-    ("no-compensation", "server.mjs:2319", "if (isClosed())", "if (false)"),
-    ("reset-cache", "server.mjs:2347", "shouldInvalidateConn(err)", "false"),
-    ("all-transient", "server.mjs:2067", "isTransientWaitError(err)", "true"),
-    ("no-transient", "server.mjs:2067", "isTransientWaitError(err)", "false"),
-    ("drop-on-503", "server.mjs:2347", "shouldInvalidateConn(err)", "true"),
+    ("reuse-generation", "server.mjs:305", "registrationGen + 1", "registrationGen"),
+    ("wrong-owner", "server.mjs:2475", "{ registrationGen, promise }", "{ registrationGen: registrationGen + 1, promise }"),
+    ("no-join", "server.mjs:2413", "session.registerTask?.registrationGen === registrationGen", "false"),
+    ("sync-finally", "server.mjs:2416", "Promise.resolve().then(async () => {", "(async () => {"),
+    ("retain-task", "server.mjs:2472", "session.registerTask = null", "return"),
+    ("probe-owner", "server.mjs:2218", "if (ownsProbe())", "if (true)"),
+    ("probe-success", "server.mjs:2221", "if (!ownsProbe()) return;", "if (false) return;"),
+    ("skip-local-check", "server.mjs:2209", "lastConn?.mode === \"local\"", "false"),
+    ("ignore-health", "server.mjs:2214", "if (!health.ok)", "if (false)"),
+    ("leak-retry", "server.mjs:2172", "clearTimeout(reconnectTimer);", "if (next.phase !== \"Closed\") clearTimeout(reconnectTimer);"),
+    ("duplicate-retry", "server.mjs:2175", "reconnectTimer = setTimeout", "setTimeout(() => void registerInBackground(), next.delayMs); reconnectTimer = setTimeout"),
+    ("omit-retry", "server.mjs:2174", "next.phase === \"Backoff\"", "false"),
+    ("flat-retry", "server.mjs:155", "baseMs * 2 ** exp", "baseMs"),
+    ("uncapped", "server.mjs:155", "Math.min(baseMs * 2 ** exp, maxMs)", "baseMs * 2 ** exp"),
+    ("no-heartbeat", "server.mjs:2463", "startHeartbeat(registrationGen);", "void registrationGen;"),
+    ("keep-heartbeat", "server.mjs:2168", "clearInterval(session.heartbeatTimer);", "void session.heartbeatTimer;"),
+    ("wrong-handle", "server.mjs:2460", "resp.data.handle", "null"),
+    ("stale-heartbeat", "server.mjs:2357", "isOnline() && session.registration.registrationGen === registrationGen", "isOnline()"),
+    ("ignore-forgotten", "server.mjs:2392", "err?.status === 403", "false"),
+    ("lose-on-503", "server.mjs:2386", "shouldInvalidateConn(err)", "shouldInvalidateConn(err) || err?.status === 503"),
+    ("keep-dead-connection", "server.mjs:2387", "session.conn = null", "void activeConn"),
+    ("revive-closed", "server.mjs:2438", "if (isClosed()) {", "if (isClosed()) { startHeartbeat(registrationGen);"),
+    ("no-compensation", "server.mjs:2438", "if (isClosed())", "if (false)"),
+    ("reset-cache", "server.mjs:2466", "shouldInvalidateConn(err)", "false"),
+    ("all-transient", "server.mjs:2186", "isTransientWaitError(err)", "true"),
+    ("no-transient", "server.mjs:2186", "isTransientWaitError(err)", "false"),
+    ("drop-on-503", "server.mjs:2466", "shouldInvalidateConn(err)", "true"),
     ("remote-mode", "daemon.mjs:1447", "\"REMOTE_CONNECTED\"", "\"RESOLVE\""),
     ("private-dir", "daemon.mjs:391", "0o700", "0o750"),
     ("reject-link", "daemon.mjs:526", "fs.lstatSync(filePath).isSymbolicLink()", "false"),
@@ -106,7 +106,7 @@ def mutate(work, change, *, kill=True):
     if name == "sync-finally":
         # The IIFE can finish its catch/finally before registerTask is installed.
         if lines[2354].strip() != "});":
-            raise ValueError("Review async closure at server.mjs:2355")
+            raise ValueError("Review async closure at server.mjs:2474")
         lines[2354] = lines[2354].replace("});", "})();")
     try:
         path.write_text("".join(lines), encoding="utf-8")
@@ -127,8 +127,8 @@ def main():
         for relative in [PLUGIN, SUITE.relative_to(ROOT)]:
             shutil.copytree(ROOT / relative, work / relative)
         verify(work, "control before", kill=False)
-        mutate(work, ("negative control", "server.mjs:265", "failures: 0", "failures: 0 + 0"), kill=False)
-        mutate(work, ("positive control", "server.mjs:265", "failures: 0", "failures: 1"))
+        mutate(work, ("negative control", "server.mjs:289", "failures: 0", "failures: 0 + 0"), kill=False)
+        mutate(work, ("positive control", "server.mjs:289", "failures: 0", "failures: 1"))
         for change in CHANGES:
             mutate(work, change)
         verify(work, "control after", kill=False)

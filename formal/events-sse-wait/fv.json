@@ -32,15 +32,15 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
+  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "28-153,194-219,260-500,509-653,683-952,955-1054,1090-1136,1298-1514,1613-1664,1810-1977,2018-2037,2157-2224,2226-2471,2501-2621,2668-2676,2692-2868,2872-2907,3004-3016,3089-3233,3309-3339,3359-3435,3448-3507,3549-3597: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
+      "what": "28-153,194-219,260-500,509-653,683-952,955-1054,1090-1136,1298-1514,1613-1664,1810-1977,2018-2037,2157-2224,2226-2471,2501-2621,2671-2679,2695-2871,2875-2910,3007-3019,3092-3252,3328-3358,3378-3454,3467-3526,3568-3616: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "297-320,325-349,393-413,1602-1604: in-memory reads, SSE barrier and routing"
+      "what": "298-321,326-350,394-414,1670-1672: in-memory reads, SSE barrier and routing"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -144,7 +144,7 @@
     {
       "name": "mutant-ignore-header",
       "base": "at-sync",
-      "mirrors": "events.rs:2671-2675: ignore header",
+      "mirrors": "events.rs:2674-2678: ignore header",
       "replace": [
         {
           "from": "val c = if (m == 4) 0 else url(m, s.head)",
@@ -256,7 +256,7 @@
     {
       "name": "mutant-timeout-zero",
       "base": "at-sync",
-      "mirrors": "events.rs:3205: timeout zero",
+      "mirrors": "events.rs:3220: timeout zero",
       "replace": [
         {
           "from": "phase: TimedOut, pool: release(s.pool, 2)",
@@ -270,7 +270,7 @@
     {
       "name": "mutant-wait-continues",
       "base": "at-sync",
-      "mirrors": "events.rs:3217: wait continues",
+      "mirrors": "events.rs:3232: wait continues",
       "replace": [
         {
           "from": "val once = s.fixture == Poll and batch.length() > 0",
@@ -382,7 +382,7 @@
     {
       "name": "mutant-failed-open",
       "base": "at-sync",
-      "mirrors": "events.rs:1959,3142: failed open",
+      "mirrors": "events.rs:1959,3145: failed open",
       "replace": [
         {
           "from": "pool: release(acquire(p, i), i)",
@@ -452,7 +452,7 @@
     {
       "name": "mutant-skip-grace",
       "base": "at-sync",
-      "mirrors": "events.rs:3203: skip grace",
+      "mirrors": "events.rs:3218: skip grace",
       "replace": [
         {
           "from": "grace: true, phase: TimedOut",
@@ -704,7 +704,7 @@
     {
       "name": "mutant-short-sse",
       "base": "at-sync",
-      "mirrors": "events.rs:3405: short sse",
+      "mirrors": "events.rs:3424: short sse",
       "replace": [
         {
           "from": "pending: if (immediate) [] else matches",

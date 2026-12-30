@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
+  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -23,15 +23,15 @@
     },
     {
       "path": "crates/postbox-server/src/federation/types.rs",
-      "what": "247-284,387-403,483-509,558-583: presence and remote transport"
+      "what": "281-318,426-442,522-548,597-622: presence and remote transport"
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "28-33,77-148,253-288,397-437,487-697,980-1055,1275-1453,1522-1730,1735-1798: registration, heartbeat, disconnect, prune and route removal"
+      "what": "28-33,112-183,292-327,436-477,527-737,1022-1097,1317-1495,1564-1772,1777-1840: registration, heartbeat, disconnect, prune and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "258-327,680-730: peer resolution, clock snapshots, active keys"
+      "what": "285-354,707-757: peer resolution, clock snapshots, active keys"
     },
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -47,7 +47,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "99-129,379-390: AppState and handle lookup"
+      "what": "100-130,380-391: AppState and handle lookup"
     },
     {
       "path": "crates/postbox-store/src/forum.rs",
@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1766-1774 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1808-1816 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",
@@ -331,7 +331,7 @@
     {
       "name": "mutant-prune-early",
       "base": "at-sync",
-      "mirrors": "federation/peers.rs:92 uses the offline TTL for prune",
+      "mirrors": "federation/peers.rs:127 uses the offline TTL for prune",
       "replace": [
         {
           "from": "age >= PRUNE",
@@ -387,7 +387,7 @@
     {
       "name": "mutant-local-remote",
       "base": "strict-unknown-policy",
-      "mirrors": "federation/state.rs:265-275 selects local delivery for a remote route",
+      "mirrors": "federation/state.rs:292-302 selects local delivery for a remote route",
       "replace": [
         {
           "from": "if (w.fixture == Remote) Forward",

@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
+  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -37,7 +37,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "notify_token_revoked (:909-916), is_token_active_by_id (:1371-1385), revoke_token, revoke_token_by_secret (:1494-1633)"
+      "what": "notify_token_revoked (:917-924), is_token_active_by_id (:1379-1393), revoke_token, revoke_token_by_secret (:1502-1641)"
     },
     {
       "path": "crates/postbox-server/src/federation/auth.rs",
@@ -45,15 +45,15 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:404-412), mint_event_ticket (:902-939), resolve_event_ticket (:943-967)"
+      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:431-439), mint_event_ticket (:931-968), resolve_event_ticket (:972-996)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "on_token_revoked_ids wiring (:237-247), resolve_auth_or_ticket_async (:353-380)"
+      "what": "on_token_revoked_ids wiring (:238-248), resolve_auth_or_ticket_async (:354-381)"
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "JournalFilter::allows_visibility (:408-464), check_target_access (:2735-2867), replay_handler (:2872-3015), evaluate_stream_lease (:3020-3040), wait_handler (:3089-3339), sse_events_handler (:3359-3566)"
+      "what": "JournalFilter::allows_visibility (:408-464), check_target_access (:2738-2870), replay_handler (:2875-3018), evaluate_stream_lease (:3023-3043), wait_handler (:3092-3358), sse_events_handler (:3378-3585)"
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
@@ -65,7 +65,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:842-1106)"
+      "what": "post_answers human gate (:845-1109)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -123,7 +123,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:902-939 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:931-968 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2956 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2959 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -221,7 +221,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:952 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:981 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",

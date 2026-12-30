@@ -1,7 +1,7 @@
 {
   "spec": "agentWakes.qnt",
   "quint": "0.33.1",
-  "syncCommit": "21152ebb53b8bd556b5a30300ef7a1cea0c5fcdd",
+  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
   "covers": [
     {
       "path": "crates/postbox-store/src/agent_wakes.rs",
@@ -94,7 +94,7 @@
     {
       "name": "mutant-limit-without-answer",
       "base": "at-sync",
-      "mirrors": "crates/postbox-server/src/notifications.rs:176 leaves out the names above the limit.",
+      "mirrors": "crates/postbox-server/src/notifications.rs:201 leaves out the names above the limit.",
       "replace": [
         {
           "from": "refused: r.refused.concat(over) }",
@@ -108,7 +108,7 @@
     {
       "name": "mutant-wakes-itself",
       "base": "at-sync",
-      "mirrors": "crates/postbox-server/src/notifications.rs:135 lets an agent wake itself.",
+      "mirrors": "crates/postbox-server/src/notifications.rs:145 lets an agent wake itself.",
       "replace": [
         {
           "from": "else if (name == author) refuse(Yourself)",
@@ -122,7 +122,7 @@
     {
       "name": "mutant-wakes-twice",
       "base": "at-sync",
-      "mirrors": "crates/postbox-server/src/notifications.rs:134 keeps a second name of the same agent.",
+      "mirrors": "crates/postbox-server/src/notifications.rs:144 keeps a second name of the same agent.",
       "replace": [
         {
           "from": "else if (name.in(r.seen)) r",
@@ -136,7 +136,7 @@
     {
       "name": "mutant-stopped-client-listens",
       "base": "at-sync",
-      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:64 keeps a client that went away.",
+      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:67 keeps a client that went away.",
       "replace": [
         {
           "from": "if (timedOut) Between(now + GRACE) else Gone",
@@ -150,7 +150,7 @@
     {
       "name": "mutant-one-end-closes-all",
       "base": "at-sync",
-      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:62 stops at the first of two requests that ends.",
+      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:65 stops at the first of two requests that ends.",
       "replace": [
         {
           "from": "if (n > 1) Open(n - 1) else",
@@ -164,7 +164,7 @@
     {
       "name": "mutant-no-grace",
       "base": "at-sync",
-      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:63 has no time between two requests.",
+      "mirrors": "crates/postbox-server/src/federation/post_watches.rs:66 has no time between two requests.",
       "replace": [
         {
           "from": "if (timedOut) Between(now + GRACE) else Gone",
@@ -178,7 +178,7 @@
     {
       "name": "mutant-watch-shows-all",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1300 shows each reply that the watch gets.",
+      "mirrors": "pi/src/index.mjs:1304 shows each reply that the watch gets.",
       "replace": [
         {
           "from": "val leaves = e.seq.in(had) or ownDeliveryComes(e, posts[e.post].woken, started, had)",
@@ -192,7 +192,7 @@
     {
       "name": "mutant-ignore-start",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:260 leaves out a post that came before the inbox started.",
+      "mirrors": "pi/src/index.mjs:261 leaves out a post that came before the inbox started.",
       "replace": [
         {
           "from": "(mine > start or mine.in(had_))",
@@ -206,7 +206,7 @@
     {
       "name": "mutant-forget-had",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:260 forgets the posts that it had before the restart.",
+      "mirrors": "pi/src/index.mjs:261 forgets the posts that it had before the restart.",
       "replace": [
         {
           "from": "(mine > start or mine.in(had_))",
@@ -220,7 +220,7 @@
     {
       "name": "mutant-wrong-place",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:259 counts the reply of an agent as the first delivery.",
+      "mirrors": "pi/src/index.mjs:260 counts the reply of an agent as the first delivery.",
       "replace": [
         {
           "from": "val mine = e.seq + place(ME) - place(e.to)",
@@ -234,7 +234,7 @@
     {
       "name": "mutant-inbox-only",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:254 leaves each reply that names other agents to the inbox.",
+      "mirrors": "pi/src/index.mjs:255 leaves each reply that names other agents to the inbox.",
       "replace": [
         {
           "from": "has(peers, ME) and e.to != ME and",

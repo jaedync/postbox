@@ -30,7 +30,7 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "4473852058125249f1ca42c7a5f75c130cdf9ace",
+  "syncCommit": "13c2ae8d8cce061a58751022263ccad9e0d3579c",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -46,15 +46,15 @@
     },
     {
       "path": "crates/postbox-server/src/federation/types.rs",
-      "what": "249-284,384-403,481-520,555-583: presence, return phase, route and envelopes"
+      "what": "283-318,423-442,520-559,594-622: presence, return phase, route and envelopes"
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
-      "what": "77-107,242-289,303-388,397-435,516-532,542-548,609-642,699-758,1522-1730,1735-1798: inbox, directory, disconnect and route removal"
+      "what": "112-142,281-328,342-427,436-475,556-572,582-588,649-682,739-798,1564-1772,1777-1840: inbox, directory, disconnect and route removal"
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "177-191,207-328,366-397,680-716: inbox, expiry, resolution, route reload and snapshots"
+      "what": "178-193,234-355,393-424,707-743: inbox, expiry, resolution, route reload and snapshots"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -62,7 +62,7 @@
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "54-59,181-284,1575-1627: wall clock, hub construction and HTTP router"
+      "what": "55-60,182-285,1643-1695: wall clock, hub construction and HTTP router"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -82,11 +82,11 @@
     },
     {
       "path": "crates/postbox-server/src/federation/mod.rs",
-      "what": "83-113: relay HTTP routes"
+      "what": "90-120: relay HTTP routes"
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "1018-1028,1051-1183: SQLite journal head, publication transaction and replay window"
+      "what": "1026-1036,1059-1191: SQLite journal head, publication transaction and replay window"
     }
   ],
   "checks": [
@@ -389,7 +389,7 @@
     {
       "name": "mutant-expire-flight",
       "base": "fixed",
-      "mirrors": "state.rs:244: expire flight",
+      "mirrors": "state.rs:271: expire flight",
       "replace": [
         {
           "from": "if (s.route == Pending) record(Sweep",
@@ -459,7 +459,7 @@
     {
       "name": "mutant-drain-ended",
       "base": "fixed",
-      "mirrors": "peers.rs:386: drain ended",
+      "mirrors": "peers.rs:425: drain ended",
       "replace": [
         {
           "from": "s.queued and not(terminal(s))",
@@ -487,7 +487,7 @@
     {
       "name": "mutant-head-reset",
       "base": "fixed",
-      "mirrors": "lib.rs:216: head reset",
+      "mirrors": "lib.rs:217: head reset",
       "replace": [
         {
           "from": "...s, restarted:true",
@@ -599,7 +599,7 @@
     {
       "name": "mutant-orphan-wait",
       "base": "fixed",
-      "mirrors": "peers.rs:1767: orphan wait",
+      "mirrors": "peers.rs:1809: orphan wait",
       "replace": [
         {
           "from": "val fails = s.life == Waiting",
@@ -627,7 +627,7 @@
     {
       "name": "mutant-retarget-flight",
       "base": "fixed",
-      "mirrors": "peers.rs:642: also replace the captured endpoint of an active POST on registration",
+      "mirrors": "peers.rs:682: also replace the captured endpoint of an active POST on registration",
       "replace": [
         {
           "from": "{ ...s, link:Second }",

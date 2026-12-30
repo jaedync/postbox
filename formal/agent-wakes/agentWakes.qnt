@@ -6,7 +6,7 @@ module agentWakes {
   // ---------------------------------------------------------------- bounds
   /// POSTBOX_AGENT_WAKES_PER_HOUR in this model.
   pure val LIMIT = 1
-  /// One tick is NEXT_REQUEST_SECS, 10 seconds (federation/post_watches.rs:12).
+  /// One tick is NEXT_REQUEST_SECS, 10 seconds (federation/post_watches.rs:14).
   pure val HOUR = 360
   pure val GRACE = 1
   pure val MAX_POSTS = 3
@@ -22,7 +22,7 @@ module agentWakes {
 
   type Fixture = Hub | Session
   type Reason = Unknown | Away | Yourself | Limit
-  /// federation/post_watches.rs:16-21.
+  /// federation/post_watches.rs:18-23.
   type Watch = Gone | Open(int) | Between(int)
   type Refusal = { name: str, reason: Reason }
   type Post = { person: bool, author: str, at: int, names: List[str], woken: List[str], refused: List[Refusal] }
@@ -54,14 +54,14 @@ module agentWakes {
   pure def has(list: List[str], x: str): bool = list.foldl(false, (found, y) => found or y == x)
   pure def setOf(list: List[str]): Set[str] = list.foldl(Set(), (got, y) => got.union(Set(y)))
 
-  /// PostWatches::listens (federation/post_watches.rs:36-42).
+  /// PostWatches::listens (federation/post_watches.rs:39-45).
   pure def listens(w: Watch, at: int): bool = match w {
     | Gone => false
     | Open(_) => true
     | Between(until) => at < until
   }
 
-  /// Wakes::resolve (notifications.rs:114-158): the names in their order, and each address one time.
+  /// Wakes::resolve (notifications.rs:116-165): the names in their order, and each address one time.
   pure def resolve(author: str, names: List[str], w: str -> Watch, at: int): { to: List[str], refused: List[Refusal], seen: Set[str] } =
     names.foldl({ to: [], refused: [], seen: Set() }, (r, name) =>
       def refuse(why) = { ...r, refused: r.refused.append({ name: name, reason: why }), seen: r.seen.union(Set(name)) }
@@ -77,7 +77,7 @@ module agentWakes {
     else if (p.at + HOUR > at) n + p.woken.length()
     else n)
 
-  /// Store::wake_agents (agent_wakes.rs:51-56) and Wakes::deliver (notifications.rs:163-196).
+  /// Store::wake_agents (agent_wakes.rs:51-56) and Wakes::deliver (notifications.rs:182-213).
   pure def agentPost(list: List[Post], author: str, names: List[str], w: str -> Watch, at: int): Post =
     val r = resolve(author, names, w, at)
     val spent = used(list, at)
@@ -88,13 +88,13 @@ module agentWakes {
     { person: false, author: author, at: at, names: names, woken: woken, refused: r.refused.concat(over) }
 
   /// The events of one post. A person: one delivery for each agent, and a watch gets the first one
-  /// (notifications.rs:270-279). An agent: the reply first, then the deliveries (notifications.rs:187-194).
+  /// (events/notifications.rs:66-90). An agent: the reply first, then the deliveries (notifications.rs:204-211).
   pure def eventsOf(p: Post, post: int, last: int): List[Event] =
     val first = if (p.person) [] else [{ seq: last + 1, post: post, to: "", again: false }]
     p.woken.foldl(first, (got, peer) =>
       got.append({ seq: last + 1 + got.length(), post: post, to: peer, again: got.length() > 0 }))
 
-  /// ownDeliveryComes (pi/src/index.mjs:249-262): the inbox has this post, or it will get it.
+  /// ownDeliveryComes (pi/src/index.mjs:250-263): the inbox has this post, or it will get it.
   pure def ownDeliveryComes(e: Event, peers: List[str], start: int, had_: Set[int]): bool =
     def place(who) = if (who == "") -1 else peers.indices().filter(i => peers[i] == who).fold(0, (_, i) => i)
     val mine = e.seq + place(ME) - place(e.to)
@@ -114,7 +114,7 @@ module agentWakes {
     posts' = posts, watch' = watch, waits' = waits, kept' = kept, sameSession,
   }
 
-  /// PostWatches::open (post_watches.rs:45-56), when a request with `listen=true` starts to wait.
+  /// PostWatches::open (post_watches.rs:48-59), when a request with `listen=true` starts to wait.
   action openWait(a: str): bool = all {
     fixture == Hub, waits.get(a) < MAX_WAITS,
     watch' = watch.set(a, match watch.get(a) {
@@ -126,7 +126,7 @@ module agentWakes {
     now' = now, moves' = moves, posts' = posts, sameSession,
   }
 
-  /// PostWatches::close (post_watches.rs:59-69): a timeout, or an event, an error or a closed connection.
+  /// PostWatches::close (post_watches.rs:62-72): a timeout, or an event, an error or a closed connection.
   action closeWait(a: str, timedOut: bool): bool = all {
     fixture == Hub, waits.get(a) > 0,
     watch' = watch.set(a, match watch.get(a) {
@@ -170,7 +170,7 @@ module agentWakes {
     events' = events, thread' = thread, had' = had, shown' = shown, confirmed' = confirmed, left' = left, sameHub,
   }
 
-  /// The next event for the inbox: a delivery to ME. The agent confirms it and reads the post (index.mjs:1283-1318).
+  /// The next event for the inbox: a delivery to ME. The agent confirms it and reads the post (index.mjs:1287-1322).
   action inboxGets: bool =
     val mine = events.indices().filter(i => events[i].seq > inbox and events[i].to == ME)
     all {
