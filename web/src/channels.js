@@ -23,7 +23,7 @@ import { el, icon } from './viewers.js';
 
 const PAGE = 40;
 const NEAR_END = 60;
-const SEEN_AFTER_MS = 900;
+const SEEN_AFTER_MS = 1100; // More than a second: the hub compares the seconds of a file and of the read mark after it.
 const CLOCK_MS = 30_000;
 const MAX_FRESH = 200;
 /** A new release loads the page again only when the reader did nothing for this time. */
@@ -501,7 +501,7 @@ export function startChannels(api) {
     const fileNow = thread.artifact_id + '/' + thread.artifact_rev;
     const newFile = thread.artifact_unread === true && markedFiles.get(id) !== fileNow;
     const reads = tab === 'file' && !file && thread.artifact_unread === true && store.file(thread).value?.artifact_rev === thread.artifact_rev ? () => api.markArtifactRead(thread.artifact_id, thread.artifact_rev).then(() => store.patchThread(id, { artifact_unread: false }))
-      : tab === 'replies' && (thread.unread_for_human || newFile) && messages?.length ? () => api.markThreadRead(id, messages.at(-1).id).then(() => { markedFiles.set(id, fileNow); store.patchThread(id, { unread_for_human: false }); }) : null;
+      : tab === 'replies' && messages && (newFile || (thread.unread_for_human && messages.length)) ? () => api.markThreadRead(id, messages.at(-1)?.id).then(() => { markedFiles.set(id, fileNow); store.patchThread(id, { unread_for_human: false }); }) : null;
     if (!reads) return;
     marking.add(id);
     reads().then(() => closePostAlerts((alert) => alert.threadId === id)).catch((error) => console.warn('The read mark was not saved:', error?.status ?? error?.name)).finally(() => marking.delete(id));

@@ -609,6 +609,13 @@ test('iPhone 15: a thread that I open after a new file counts as read, so that i
   await page.waitForTimeout(1500);
   assert.equal(marks.length, 1, 'one time for each file');
   assert.ok(file);
+  // A thread that `postbox_publish` made has no messages.
+  const { artifact } = await mira.run('POST', '/api/artifacts', { title: 'Photos', kind: 'markdown', body: 'Three photos.', create_thread: true });
+  await h.person('PUT', `/api/threads/${artifact.thread_id}/channel`, { channel: 'atlas' });
+  await page.goto(h.origin + '/channels#/you');
+  const opened = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith(`/threads/${artifact.thread_id}/read`));
+  await page.goto(h.origin + '/channels#/c/atlas/t/' + artifact.thread_id);
+  await opened;
   assert.deepEqual(faults, []);
 });
 
