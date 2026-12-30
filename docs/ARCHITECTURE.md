@@ -24,7 +24,7 @@ TLC checked seven safety invariants across 2,404,181 reachable model states:
 - `humanAuthorityOnly`: only a server-verified `Principal::Human` (`via: human`) satisfies an approval gate.
 - `antiStormBounded`: handoffs never self-wake, stay within `max_hops`, and bound per-agent wakeups.
 - `stateConsistency`: every thread phase carries only the fields valid for that phase.
-- `postPreservesThread`: appending a message leaves the coordination record unchanged.
+- `postPreservesThread`: appending a message leaves the coordination record unchanged. When a human answers a question in words (with no waiting form), the store runs `HumanAnswer` and `HumanHandoff` in the same transaction.
 - `settleIdempotent`: a repeated settle returns an error without a second commit.
 - `answersRouted`: an answer to the active form preserves a pending gate on decline and follows the handoff rules.
 
