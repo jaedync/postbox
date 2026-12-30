@@ -275,6 +275,11 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
       data.threads = data.threads.map((thread) => (thread.id === id ? { ...thread, ...change } : thread));
       onChange('data');
     },
+    /** The hub answers a change of a mark, a mute or a push choice with the new view. */
+    putView(view) {
+      data.directory = { ...data.directory, views: [...data.directory.views.filter(({ channel }) => channel !== view.channel), view] };
+      onChange('data');
+    },
     /** A reaction changes neither the count nor the time of a thread. */
     touch(id) {
       stamps.set(id, (stamps.get(id) ?? 0) + 1);

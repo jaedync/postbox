@@ -28,7 +28,7 @@ const CLOCK_MS = 30_000;
 const MAX_FRESH = 200;
 /** A new release loads the page again only when the reader did nothing for this time. */
 const REST_MS = 60_000;
-const PUSHES = Object.freeze([['all', 'Push all posts'], ['questions', 'Push only questions'], ['none', 'Push nothing']]);
+const PUSHES = Object.freeze([['all', 'Push all posts', ART.reply], ['questions', 'Push only questions', ART.form], ['none', 'Push nothing', ART.close]]);
 const PHONE = matchMedia('(max-width: 767.98px)');
 
 const $ = (id) => document.getElementById(id);
@@ -250,18 +250,20 @@ export function startChannels(api) {
 
   function channelMenu(anchor, row) {
     if (!row) return;
-    const change = (run, failure) => attempt(async () => { await run(); store.refresh(['directory']); }, failure);
     openMenu(anchor, [
-      [{ label: row.muted ? 'Unmute' : 'Mute', icon: icon(...ART.bell), run: () => change(() => api.changeChannelView(row.name, { muted: !row.muted }), 'The mute was not saved. Try again.') },
+      [{ label: row.muted ? 'Unmute' : 'Mute', icon: icon(...ART.bell), run: () => attempt(() => changeView(row.name, { muted: !row.muted }), 'The mute was not saved. Try again.') },
         { label: 'Mark as read', icon: icon(...ART.check), run: () => markSeen(row.name) }],
-      PUSHES.map(([push, label]) => ({ label, checked: row.push === push, run: () => choosePush(row.name, push) })),
+      PUSHES.map(([push, label, art]) => ({ label, icon: icon(...art), checked: row.push === push, run: () => choosePush(row.name, push) })),
     ], { label: 'Channel options' });
   }
 
+  async function changeView(name, change) {
+    store.putView(await api.changeChannelView(name, change));
+    return true;
+  }
+
   async function choosePush(name, push) {
-    const saved = await attempt(() => api.changeChannelView(name, { push }), 'The choice was not saved. Try again.');
-    if (!saved) return;
-    store.refresh(['directory']);
+    if (!await attempt(() => changeView(name, { push }), 'The choice was not saved. Try again.')) return;
     if (push !== 'none' && !deviceGetsPush()) notice('This device gets no push. Turn it on in the Settings of Mail.');
   }
 
@@ -481,7 +483,7 @@ export function startChannels(api) {
     const newest = here.reduce((at, thread) => Math.max(at, thread.created_at), 0);
     if (newest <= seenAtOf(name, ctx.data.directory)) return;
     // The time of the newest post, not of this device: a clock that is behind would leave the post new, and mark it again and again.
-    const save = async () => { await api.changeChannelView(name, { seen_at: newest }); store.refresh(['directory']); await closePostAlerts((alert) => alert.channel === name); };
+    const save = async () => { await changeView(name, { seen_at: newest }); await closePostAlerts((alert) => alert.channel === name); };
     if (quiet) save().catch((error) => console.warn('The mark was not saved:', error?.status ?? error?.name));
     else void attempt(save, 'The channel was not marked as read. Try again.');
   }

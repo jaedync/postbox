@@ -566,6 +566,66 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   assert.deepEqual(faults.filter((text) => !/network connection|Failed to load resource|Load failed/i.test(text)), []);
 });
 
+test('iPad Pro 11: the thread of a swarm shows its workers and its step, and my reply goes to their session', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  const mira = await h.agent('mira');
+  const thread = await mira.post('Check the fix', 'Five workers check the new release.', 'atlas');
+  const worker = (as, key, body) => mira.run('POST', `/api/threads/${thread}/messages`, { kind: 'message', body, as, key });
+  await worker('scout', 'run7:1', 'The old pages load.');
+  await worker('critic', 'run7:2', 'One test waits for a fixed time.');
+  await worker('critic', 'run7:2', 'One test waits for a fixed time.');
+  await mira.say(thread, '5/7 Check the fix', 'progress');
+  const { page, faults } = await open(t, h, 'iPad Pro 11', '/channels#/c/atlas/t/' + thread);
+  const pane = page.locator('#pane');
+  await pane.getByText('One test waits for a fixed time.').waitFor();
+  if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + '/swarm.png' });
+  assert.equal(await pane.getByText('One test waits for a fixed time.').count(), 1, 'a second try is no second reply');
+  for (const name of ['mira/scout', 'mira/critic']) assert.equal(await pane.getByText(name, { exact: true }).count(), 1, name);
+  await pane.locator('.composer-input').fill('Fix that test');
+  assert.match(await pane.locator('.composer').innerText(), /To\s+mira(?!\/)/);
+  await pane.getByRole('button', { name: 'Send' }).tap();
+  await assertSoon(async () => (await h.person('GET', `/api/threads/${thread}/notifications`)).some((one) => one.notify_peer === mira.peer), 'the session gets the reply');
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a channel has its own push choice, and one switch in Settings ends all of them', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'atlas' });
+  await (await h.agent('mira')).post('Old backups', 'I deleted the old one.', 'atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const view = () => page.evaluate(async () => {
+    const { views } = await (await fetch('/api/channels')).json();
+    const { push, muted } = views.find((one) => one.channel === 'atlas') ?? {};
+    return push + (muted ? ', muted' : '');
+  });
+  const menu = () => page.getByRole('button', { name: 'Channel options' }).tap();
+  const choose = async (role, name, result) => {
+    await menu();
+    await page.getByRole(role, { name, exact: true }).tap();
+    await assertSoon(async () => (await view()) === result, name + ' gives ' + result);
+  };
+  await choose('menuitemradio', 'Push all posts', 'all');
+  await page.getByText('This device gets no push. Turn it on in the Settings of Mail.').waitFor();
+  await menu();
+  assert.equal(await page.getByRole('menuitemradio', { checked: true }).innerText(), 'Push all posts');
+  await page.waitForTimeout(800);
+  assert.equal(await page.getByRole('menu').count(), 1, 'the menu stays open while the lists load again');
+  if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + '/push-menu.png' });
+  await page.keyboard.press('Escape');
+  await choose('menuitem', 'Mute', 'questions, muted');
+  await choose('menuitemradio', 'Push nothing', 'none, muted');
+  await choose('menuitemradio', 'Push all posts', 'all');
+
+  await page.goto(h.origin + '/#/settings');
+  await page.getByText('#atlas has its own choice.').waitFor();
+  if (process.env.SHOTS) await page.locator('.push-settings').screenshot({ path: process.env.SHOTS + '/push-settings.png' });
+  await page.getByRole('button', { name: 'Push only questions from all channels' }).tap();
+  await page.getByText('All channels push only questions.').waitFor();
+  assert.equal(await view(), 'questions');
+  assert.deepEqual(faults, []);
+});
+
 test('iPhone 15: a page that the browser kept takes only the texts of now, and a quiet Mail page stays as it was', async (t) => {
   const h = await hub(t);
   const mira = await h.agent('mira');

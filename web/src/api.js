@@ -2022,6 +2022,7 @@ export function createApiClient({
     if (!res.ok) {
       throw await errorOf(res);
     }
+    if (res.status === 204) return null;
     return res.json();
   }
 
