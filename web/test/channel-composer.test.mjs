@@ -199,7 +199,9 @@ test('a file that did not load loads again, and the page never takes the failure
   assert.equal(store.file(thread).error, null);
 });
 
-test('the lists load again when the event stream starts, so an event before it is not lost', async () => {
+test('the lists load again when the event stream starts, so an event before it is not lost', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const later = () => { t.mock.timers.tick(1000); return new Promise((resolve) => setImmediate(resolve)); };
   let live = null;
   let lists = 0;
   const api = { getMe: async () => ({ handle: 'owner' }), listThreads: async () => { lists += 1; return []; }, listChannels: async () => ({ channels: [], placements: {}, work: [], views: [] }), listPeers: async () => [], getActivity: async () => ({ items: [] }),
@@ -208,11 +210,11 @@ test('the lists load again when the event stream starts, so an event before it i
   await store.start();
   assert.equal(lists, 1);
   live({}, { opened: true, reconnected: false });
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  await later();
   assert.equal(lists, 2);
   assert.equal(store.get().link, 'Live');
   live({}, { reconnected: false });
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  await later();
   assert.equal(lists, 2, 'an event on an open stream loads only what it can change');
 });
 

@@ -739,8 +739,13 @@ export function createPostboxTools(client, options = {}) {
             return okResult(`Renewed lease on thread ${p.thread_id}.`, outcome);
           } catch (refused) {
             if (refused?.status !== 409) throw refused;
-            const thread = await client.getThread(p.thread_id).catch(() => null); // The refusal is the answer. This only explains it.
-            throw new Error(`${refused.message}${thread ? `. ${whyNoClaim(thread)}` : ""}`);
+            let why; // The refusal is the answer. The state of the thread only explains it.
+            try {
+              why = whyNoClaim(await client.getThread(p.thread_id));
+            } catch (lookup) {
+              why = `The state of the thread did not load (${lookup?.status ?? "no answer"})`;
+            }
+            throw new Error(`${refused.message}. ${why}`);
           }
         }
       },

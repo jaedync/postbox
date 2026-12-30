@@ -16,7 +16,7 @@ function fakeClient(answer = () => ({})) {
 }
 
 /** The reports do not hold a run, so the test lets their requests finish. */
-const settled = () => new Promise((done) => setTimeout(done, 5));
+const settled = () => new Promise((done) => setImmediate(done));
 
 test("a channel name comes from a project name, and other text has none", () => {
   assert.equal(channelNameFrom("Pi Extras"), "pi-extras");
@@ -74,12 +74,16 @@ test("a session reports work at its start, again during a long run, and its end"
 
 test("a long session name fits the hub, and a slow start does not come after the end", async () => {
   const seen = [];
-  const client = { httpJson: async (_method, _path, body) => { if (body.state === "working") await new Promise((done) => setTimeout(done, 15)); seen.push(body); } };
+  const slow = Promise.withResolvers();
+  const client = { httpJson: async (_method, _path, body) => { if (body.state === "working") await slow.promise; seen.push(body); } };
   const work = createWorkReporter(client, { channelOf: async () => null, onError: assert.fail });
   const ctx = { sessionManager: { getSessionName: () => "é".repeat(200) } };
   work.start(ctx);
   work.settle(ctx);
-  await new Promise((done) => setTimeout(done, 40));
+  await settled();
+  assert.deepEqual(seen, [], "the end waits for the start");
+  slow.resolve();
+  await settled();
   assert.deepEqual(seen.map((body) => body.state), ["working", "idle"]);
   assert.equal([...seen[0].note].length, 140);
 });
