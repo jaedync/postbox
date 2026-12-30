@@ -20,8 +20,8 @@ use support::{Answer, Step, check_guards, human};
 
 const MODEL_CFG: Config = Config {
     lease_ttl: 2,
-    max_hops: 2,
-    max_wakes_per_agent: 3,
+    max_hops: Some(2),
+    max_wakes_per_agent: Some(3),
 };
 
 fn bigint_u64(v: &Value) -> u64 {
@@ -202,6 +202,7 @@ fn step_from_state(st: &Value, prev_clock: u64) -> Step {
         "humanApprove" => Command::HumanApprove { principal: human },
         "humanAnswer" => Command::HumanAnswer { principal: human },
         "humanRevoke" => Command::HumanRevoke { principal: human },
+        "clearApproval" => Command::ClearApproval,
         "humanHandoff" => Command::HumanHandoff {
             principal: human,
             next_target: parse_target(&pick_str(picks, "t")),
@@ -296,7 +297,7 @@ fn witness_holds(
         "witnessSnoozeWoke" => matches!(old.state, Snoozed { .. }) && next.state == Inbox,
         "witnessHumanApproved" => stamped,
         "witnessHopCapReached" => {
-            old.hop_count == MODEL_CFG.max_hops
+            MODEL_CFG.max_hops == Some(old.hop_count)
                 && matches!(step, Step::Command(Command::AgentHandoff { .. }))
                 && result.as_ref().is_ok_and(|out| {
                     out.deliveries.iter().any(|d| {
@@ -339,6 +340,12 @@ fn witness_holds(
         "witnessRevoked" => {
             old.approval.approved_by.is_some()
                 && matches!(step, Step::Command(Command::HumanRevoke { .. }))
+                && next.approval.approved_by.is_none()
+                && next.state == old.state
+        }
+        "witnessRevisionCleared" => {
+            old.approval.approved_by.is_some()
+                && matches!(step, Step::Command(Command::ClearApproval))
                 && next.approval.approved_by.is_none()
                 && next.state == old.state
         }
@@ -464,7 +471,7 @@ fn replay_all_quint_traces_conform_to_rust_machine() {
     );
     assert_eq!(openings.len(), 4, "post openings: {openings:?}");
     assert!(actions.contains("post"), "missing thread post action");
-    assert_eq!(actions.len(), 16, "Quint actions: {actions:?}");
+    assert_eq!(actions.len(), 17, "Quint actions: {actions:?}");
     assert_eq!(replies.len(), 5, "Quint replies: {replies:?}");
     println!(
         "{trace_count} traces, {step_count} steps, {} witnesses, {replies:?}",

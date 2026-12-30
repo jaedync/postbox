@@ -1158,7 +1158,7 @@ async fn m1_precompiled_bundle_scanner_avoids_recompilation_under_lru_eviction()
     };
 
     // 1. intake::prepare compiles the scanner off the store lock and attaches it to BundleInput.
-    let bundle = intake::prepare(&hub.state, Vec::new(), None, policy, std::slice::from_ref(&unique_pat))
+    let (bundle, _pins) = intake::prepare(&hub.state, Vec::new(), None, policy, std::slice::from_ref(&unique_pat))
         .await
         .expect("intake::prepare must succeed");
     assert!(

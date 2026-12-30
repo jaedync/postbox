@@ -60,19 +60,21 @@ impl Step {
             }
             _ => return vec![],
         };
-        let capped = sender.is_some() && rec.hop_count >= cfg.max_hops;
+        let capped = sender.is_some()
+            && cfg.max_hops.is_some_and(|cap| rec.hop_count >= cap);
         rec.subscriptions
             .iter()
             .filter_map(|(agent, mode)| {
                 if sender == Some(agent) || !target.matches(agent) {
                     return None;
                 }
+                let under_wake_cap = cfg
+                    .max_wakes_per_agent
+                    .is_none_or(|cap| rec.wakes_sent[agent] < cap);
                 let kind = match mode {
                     SubMode::Digest => DeliveryKind::Digest,
                     SubMode::Wake if capped => DeliveryKind::Digest,
-                    SubMode::Wake if rec.wakes_sent[agent] < cfg.max_wakes_per_agent => {
-                        DeliveryKind::Wake
-                    }
+                    SubMode::Wake if under_wake_cap => DeliveryKind::Wake,
                     SubMode::Silent | SubMode::Wake => return None,
                 };
                 Some(DeliveryEvent {

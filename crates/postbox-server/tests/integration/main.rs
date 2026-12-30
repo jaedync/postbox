@@ -26,6 +26,7 @@ mod pb5_unix_socket;
 mod peer_events;
 mod peer_replay;
 mod peer_wait_graph_fixes;
+mod policy_and_leases;
 mod profile_photos;
 mod sec_hub_limits_and_fts;
 mod sec_peer_ownership_isolation;

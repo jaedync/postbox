@@ -9,7 +9,7 @@ At `e521184`, the store and server include the fixes for `F1`, `F2`, and `F3`.
 The [Rust replay](../../crates/postbox-server/tests/delivery_approval_scopes_model.rs) checks traces against the Axum router and SQLite.
 TLC checks safety within the stated bounds. The model excludes progress guarantees and Rust thread schedules.
 
-## Twenty safety checks
+## Twenty-one safety checks
 
 The last column lists [manifest](fv.json) mutant names without the `mutant-` prefix. All 38 mutants start from `at-sync` and must violate their listed invariant.
 
@@ -24,7 +24,7 @@ The last column lists [manifest](fv.json) mutant names without the `mutant-` pre
 | `explicitConsent` | Only a complete, revision-bound, in-scope confirmation grants approval and stamps the approving form and revision. | `unbound`, `missing-confirm`, `partial` |
 | `decisionComplete` | An in-scope answer closes the pending gate to `WaitingAgent` and classifies a false confirm as `Declined`. | `no-decline` |
 | `matchingWithdrawal` | An answer without positive consent on the approved form revision on an active thread withdraws approval. | `skip-withdrawal` |
-| `unrelatedConsentStable` | Answers on another form or another revision leave an existing approval unchanged. | `other-revision`, `other-artifact` |
+| `unrelatedConsentStable` | Answers on another form leave an existing approval unchanged. | `other-artifact` |
 | `staleWriteRefused` | Writes to trashed forms return 404. Stale revision or `server_rev` writes return 409 without state changes. | `wrong-conflict` |
 | `ackTargetExact` | A hidden thread returns 404. A stale answer returns 409. A matching acknowledgment before submission returns 400. | `wrong-target`, `ignore-version`, `accept-waiting`, `no-live-answer` |
 | `monotoneAck` | Explicit and automatic receipts advance delivery monotonically, record agent handles, and allow direct pickup from `Sent`. | `stale-mark`, `skip-direct`, `lose-delivery` |
@@ -35,6 +35,7 @@ The last column lists [manifest](fv.json) mutant names without the `mutant-` pre
 | `pickupAcrossSwitch` | Switching live forms preserves the pickup agent of a picked-up form version. | `forget-pickup` |
 | `withdrawalAfterRestore` | A matching withdrawal during trash clears the approval before restore. | `discard-hidden` |
 | `sameSecondReask` | Backfill keeps `pending: true` when a legacy ask shares the second of an accepted answer. | `trust-tie` |
+| `revisionClearsApproval` | Publishing a new artifact revision clears prior human approval and its approval scope. | `revision-keeps-approval` |
 
 ## Regression cases fixed at `e521184`
 
@@ -121,14 +122,14 @@ The model excludes purge, expiry, other answer writers, SQLite contention, start
 
 ## Verification record
 
-At `e521184`, the [manifest](fv.json) configures Quint `0.33.1` and 39 TLC outcomes.
-`at-sync` must satisfy all 20 safety invariants, and each of the 38 model mutants must violate its target invariant.
+The [manifest](fv.json) configures Quint `0.33.1` and 39 TLC outcomes.
+`at-sync` satisfies all 21 safety invariants across 43,423 distinct states (depth 10), and each of the 38 model mutants violates its target invariant.
 
 The generated corpus from `at-sync` with seed `0x5eed` contains 280 traces: 240 eight-step random walks and 40 named witnesses.
-New witnesses cover pickup returns (`witnessPickupReturn`, `witnessRestoredPickup`), hidden withdrawal followed by restore (`witnessHiddenEdit`), and equal versions (`witnessEqualVersions`).
-The corpus covers 2,138 steps across 11 actions, including 283 read-only inspections. `replay_quint` checks every state, both receipt tables, and the final transition of each witness.
+The witnesses cover revision approval clearing (`witnessRevisionClearsApproval`), pickup returns (`witnessPickupReturn`, `witnessRestoredPickup`), hidden withdrawal followed by restore (`witnessHiddenEdit`), and equal versions (`witnessEqualVersions`).
+The corpus covers 2,137 steps across 11 actions. `replay_quint` checks every state, both receipt tables, and the final transition of each witness.
 
-The [mutation runner](code_mutants.py) checks `replay_quint` against isolated source changes in `delivery.rs`, `trash.rs`, and `artifacts_api.rs`.
+The [mutation runner](code_mutants.py) checks `replay_quint` against isolated source changes in `delivery.rs`, `artifacts/publish.rs`, `trash.rs`, and `artifacts_api.rs`.
 It copies tracked workspace inputs to a temporary folder outside the checkout and runs 43 isolated Rust changes plus two clean controls.
 Each change must cause a `MISMATCH trace` assertion inside `replay_quint`. Both clean controls must pass.
 All 38 model mutants have matching Rust changes. Five extra Rust changes cover form trash, thread restore, form identity in answers, pickup handles, and hidden-thread acknowledgments.

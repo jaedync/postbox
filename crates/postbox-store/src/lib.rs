@@ -40,10 +40,10 @@ pub use activity::{
     canonical_pair, parse_pair_filter, transition_activity_status, ActiveLeaseSummary,
     ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
     ActivityItem, ActivityKind, ActivityStatus, ActivityVisibility, ClaimPeerOutcome,
-    ConversationSummary, NewActivity, PeerActivity, ACTIVITY_PRUNE_THRESHOLD,
-    ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_CONVERSATIONS,
-    MAX_ACTIVITY_GRAPH_EDGES, MAX_ACTIVITY_GRAPH_NODES, MAX_ACTIVITY_LIMIT,
-    MAX_CONVERSATION_BODY_BYTES, MAX_PROTECTED_PENDING_ASKS,
+    ConversationSummary, NewActivity, PeerActivity, ReleasePeerOutcome, TransferPeerOutcome,
+    ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT,
+    MAX_ACTIVITY_CONVERSATIONS, MAX_ACTIVITY_GRAPH_EDGES, MAX_ACTIVITY_GRAPH_NODES,
+    MAX_ACTIVITY_LIMIT, MAX_CONVERSATION_BODY_BYTES, MAX_PROTECTED_PENDING_ASKS,
 };
 pub use auth_settings::{
     hash_password, pbkdf2_hmac_sha256, verify_password_against, verify_stored_hash, PasswordStatus,
@@ -1789,6 +1789,140 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Return true when any active non-trashed working thread held by `owners` can be extended
+    /// at `now` (used on read-only WAL pool connections to avoid locking the writer on idle heartbeats).
+    pub fn has_renewable_leases(
+        &self,
+        owners: &HashSet<String>,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        if owners.is_empty() || self.cfg.lease_ttl == 0 {
+            return Ok(false);
+        }
+        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT state_json FROM threads
+             WHERE trashed_at IS NULL
+               AND phase = 'working'
+               AND (next_due_at IS NULL OR next_due_at > ?1)",
+        )?;
+        let rows = stmt.query_map(params![now_i64], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            let Ok(rec) = serde_json::from_str::<ThreadRecord>(&raw) else {
+                continue;
+            };
+            if let ThreadState::Working { owner, lease_until } = &rec.state
+                && owners.contains(owner)
+                && now >= rec.clock
+                && now < *lease_until
+                && now.saturating_add(self.cfg.lease_ttl) > *lease_until
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Extend every active non-trashed working lease held by `owners` through `postbox_core::apply`
+    /// inside a single `BEGIN IMMEDIATE` transaction. Expired leases (`now >= lease_until`) are
+    /// never renewed, and `updated_at` and `audit` remain untouched for keepalive heartbeats.
+    pub fn renew_active_leases(
+        &mut self,
+        owners: &HashSet<String>,
+        now: u64,
+    ) -> Result<Vec<(String, u64)>, StoreError> {
+        if owners.is_empty() || self.cfg.lease_ttl == 0 {
+            return Ok(Vec::new());
+        }
+        let cfg = self.cfg;
+        let now_i64 = now.min(i64::MAX as u64) as i64;
+        let candidates: Vec<String> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, state_json FROM threads
+                 WHERE trashed_at IS NULL
+                   AND phase = 'working'
+                   AND (next_due_at IS NULL OR next_due_at > ?1)",
+            )?;
+            let rows = stmt.query_map(params![now_i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, raw) = row?;
+                let Ok(rec) = serde_json::from_str::<ThreadRecord>(&raw) else {
+                    continue;
+                };
+                if let ThreadState::Working { owner, lease_until } = &rec.state
+                    && owners.contains(owner)
+                    && now >= rec.clock
+                    && now < *lease_until
+                    && now.saturating_add(cfg.lease_ttl) > *lease_until
+                {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self.begin_write()?;
+        let mut renewed = Vec::new();
+        for thread_id in candidates {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT state_json FROM threads WHERE id = ?1 AND trashed_at IS NULL",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                continue;
+            };
+            let Ok(mut current) = serde_json::from_str::<ThreadRecord>(&raw) else {
+                continue;
+            };
+            let ThreadState::Working { owner, lease_until } = current.state.clone() else {
+                continue;
+            };
+            if !owners.contains(&owner)
+                || now < current.clock
+                || now >= lease_until
+                || now.saturating_add(cfg.lease_ttl) <= lease_until
+            {
+                continue;
+            }
+            if now > current.clock {
+                let Ok(ticked) = apply(&current, &Command::Tick { now }, cfg) else {
+                    continue;
+                };
+                current = ticked.next;
+            }
+            let Ok(outcome) = apply(&current, &Command::AgentRenew { agent: owner }, cfg) else {
+                continue;
+            };
+            let ThreadState::Working {
+                lease_until: new_lease_until,
+                ..
+            } = outcome.next.state
+            else {
+                continue;
+            };
+            let next_json = serde_json::to_string(&outcome.next)?;
+            let next_phase = phase_label(&outcome.next.state);
+            let next_due = next_due_at(&outcome.next.state);
+            tx.execute(
+                "UPDATE threads SET state_json = ?1, phase = ?2, next_due_at = ?3 WHERE id = ?4",
+                params![next_json, next_phase, next_due, thread_id],
+            )?;
+            renewed.push((thread_id, new_lease_until));
+        }
+        tx.commit()?;
+        Ok(renewed)
+    }
+
     pub fn append_message(
         &mut self,
         thread_id: &str,
@@ -2903,8 +3037,8 @@ mod tests {
     fn sqlite_cas_claim_fts_and_human_boundary() {
         let mut store = Store::open_in_memory(Config {
             lease_ttl: 10,
-            max_hops: 2,
-            max_wakes_per_agent: 8,
+            max_hops: Some(2),
+            max_wakes_per_agent: Some(8),
         })
         .unwrap();
 
@@ -3045,8 +3179,8 @@ mod tests {
     fn m6_sweep_due_continues_past_clock_regression_and_corrupt_rows() {
         let mut store = Store::open_in_memory(Config {
             lease_ttl: 10,
-            max_hops: 2,
-            max_wakes_per_agent: 8,
+            max_hops: Some(2),
+            max_wakes_per_agent: Some(8),
         })
         .unwrap();
         let agent = Principal::Agent { id: "a1".into() };
@@ -3252,5 +3386,58 @@ mod tests {
             query_count <= 1,
             "PB-AUD-05: expected <=1 batched delivery query for 25 threads, got {query_count}"
         );
+    }
+
+    #[test]
+    fn renew_active_leases_extends_only_live_owned_leases_and_updates_next_due_at() {
+        let mut store = Store::open_in_memory(Config::default()).unwrap();
+        assert_eq!(store.config().lease_ttl, 1800);
+        let a1 = Principal::Agent { id: "a1".into() };
+        let a2 = Principal::Agent { id: "a2".into() };
+
+        let t_live = store
+            .create_thread("live", "Live", Store::target_any(), [], 100)
+            .unwrap()
+            .id;
+        store
+            .apply_command(&t_live, &Command::AgentClaim { agent: "a1".into() }, &a1, 100)
+            .unwrap();
+
+        let t_other = store
+            .create_thread("other", "Other", Store::target_any(), [], 100)
+            .unwrap()
+            .id;
+        store
+            .apply_command(&t_other, &Command::AgentClaim { agent: "a2".into() }, &a2, 100)
+            .unwrap();
+
+        let t_expired = store
+            .create_thread("exp", "Expired", Store::target_any(), [], 100)
+            .unwrap()
+            .id;
+        store
+            .apply_command(&t_expired, &Command::AgentClaim { agent: "a1".into() }, &a1, 100)
+            .unwrap();
+
+        let owners: HashSet<String> = ["a1".to_string()].into_iter().collect();
+        // Same timestamp -> stutter skipped (no write needed).
+        assert!(!store.has_renewable_leases(&owners, 100).unwrap());
+        assert!(store.renew_active_leases(&owners, 100).unwrap().is_empty());
+
+        // Advance 500s -> both t_live and t_expired are still active (< 1900); extend both to 2400.
+        assert!(store.has_renewable_leases(&owners, 600).unwrap());
+        let renewed = store.renew_active_leases(&owners, 600).unwrap();
+        assert_eq!(renewed.len(), 2);
+        for (_, until) in &renewed {
+            assert_eq!(*until, 2400);
+        }
+        // `next_due_at` updated so sweeping at 2000 does NOT prematurely expire t_live,
+        // while t_other (unrenewed, due at 1900) DOES expire at 2000.
+        let swept = store.sweep_due(2000).unwrap();
+        assert_eq!(swept, vec![t_other.clone()]);
+
+        // At 2400, t_live and t_expired are expired (`now >= lease_until`): heartbeat MUST NOT renew them.
+        assert!(!store.has_renewable_leases(&owners, 2400).unwrap());
+        assert!(store.renew_active_leases(&owners, 2400).unwrap().is_empty());
     }
 }

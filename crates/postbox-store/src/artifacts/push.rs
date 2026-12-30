@@ -30,13 +30,22 @@ enum PendingRequest {
     },
 }
 
-/// Encryption material and the current badge count for one reserved delivery. Do not log these fields.
+/// Bind the job to the keys used for the actual send, not the earlier reservation.
+/// Never log the endpoint or keys.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PushTarget {
+    job: PushJob,
     pub endpoint: String,
     pub p256dh: String,
     pub auth_key: String,
     pub count: u16,
+}
+
+impl PushTarget {
+    /// An ask can select a form, so the reservation, not the trigger, sets the retry policy.
+    pub fn is_form(&self) -> bool {
+        matches!(self.job.request, PendingRequest::Form { .. })
+    }
 }
 
 impl std::fmt::Debug for PushTarget {
@@ -128,6 +137,13 @@ fn pending_request(
         }),
         _ => approval_seq.map(PendingRequest::Approval),
     })
+}
+
+fn clear_deliveries(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    // Only current form schemas cascade. Keep both ledgers correct independently of FK settings.
+    tx.execute("DELETE FROM push_form_deliveries WHERE subscription_id = ?1", [id])?;
+    tx.execute("DELETE FROM push_deliveries WHERE subscription_id = ?1", [id])?;
+    Ok(())
 }
 
 impl Store {
@@ -237,33 +253,38 @@ impl Store {
                 "cannot delete another principal's push subscription".into(),
             ));
         }
-        tx.execute(
-            "DELETE FROM push_deliveries WHERE subscription_id = ?1",
-            params![sub_id],
-        )?;
-        tx.execute(
-            "DELETE FROM push_subscriptions WHERE id = ?1",
-            params![sub_id],
-        )?;
+        clear_deliveries(&tx, sub_id)?;
+        tx.execute("DELETE FROM push_subscriptions WHERE id = ?1", [sub_id])?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Remove a subscription and its delivery records. Returns `true` when a row was removed.
-    pub fn expire_push_subscription(&mut self, sub_id: &str) -> Result<bool, ArtifactStoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM push_deliveries WHERE subscription_id = ?1",
-            params![sub_id],
-        )?;
+    /// An endpoint keeps its ID on re-enrollment. A late rejection applies only to the sent keys.
+    pub fn expire_push_subscription(&mut self, target: &PushTarget) -> Result<bool, ArtifactStoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = &target.job.subscription_id;
         let removed = tx.execute(
-            "DELETE FROM push_subscriptions WHERE id = ?1",
-            params![sub_id],
+            "DELETE FROM push_subscriptions WHERE id = ?1 AND p256dh = ?2 AND auth_key = ?3",
+            params![id, target.p256dh, target.auth_key],
         )?;
+        if removed != 0 {
+            clear_deliveries(&tx, id)?;
+        }
         tx.commit()?;
-        Ok(removed > 0)
+        Ok(removed != 0)
+    }
+
+    /// Release only the exhausted form claim. Standalone approvals stay recorded.
+    pub fn release_push_form_delivery(&mut self, target: &PushTarget) -> Result<(), ArtifactStoreError> {
+        let job = &target.job;
+        if let PendingRequest::Form { artifact_id, server_rev, approval_seq } = &job.request {
+            self.conn.execute(
+                "DELETE FROM push_form_deliveries
+                 WHERE subscription_id = ?1 AND artifact_id = ?2 AND server_rev = ?3 AND approval_seq = ?4",
+                params![job.subscription_id, artifact_id, server_rev, approval_seq.unwrap_or(0)],
+            )?;
+        }
+        Ok(())
     }
 
     /// Record at most one delivery per subscription and pending request version.
@@ -387,6 +408,7 @@ impl Store {
             .prepare_cached(&sql)?
             .query_row(params![job.subscription_id, now], |r| {
                 Ok(PushTarget {
+                    job: job.clone(),
                     endpoint: r.get(0)?,
                     p256dh: r.get(1)?,
                     auth_key: r.get(2)?,
@@ -396,5 +418,53 @@ impl Store {
             .optional()?;
         snapshot.commit()?;
         Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postbox_core::Config;
+
+    #[test]
+    fn pb4_remove_subscription_cleans_both_ledgers_without_fk_cascades() {
+        for expire in [false, true] {
+            let mut store = Store::open_in_memory(Config::default()).unwrap();
+            let (token, _) = store.issue_scoped_token("human", "owner", "web", 1).unwrap();
+            let sub = store.upsert_push_subscription(
+                "https://example.org/push", "point", "auth", None, &token, 1,
+            ).unwrap();
+            // Current schemas cascade form rows. Exercise explicit cleanup independently.
+            store.conn.pragma_update(None, "foreign_keys", false).unwrap();
+            store.conn.execute(
+                "INSERT INTO push_form_deliveries VALUES ('form', 1, 0, ?1)", [&sub.id],
+            ).unwrap();
+            store.conn.execute(
+                "INSERT INTO push_deliveries VALUES (?1, 'thread', 1)", [&sub.id],
+            ).unwrap();
+            if expire {
+                let target = PushTarget {
+                    job: PushJob {
+                        subscription_id: sub.id,
+                        thread_id: "thread".into(),
+                        request: PendingRequest::Approval(1),
+                    },
+                    endpoint: sub.endpoint,
+                    p256dh: sub.p256dh,
+                    auth_key: sub.auth_key,
+                    count: 1,
+                };
+                assert!(store.expire_push_subscription(&target).unwrap());
+            } else {
+                store.delete_push_subscription(&sub.id, &token).unwrap();
+            }
+            let rows: i64 = store.conn.query_row(
+                "SELECT (SELECT count(*) FROM push_subscriptions)
+                      + (SELECT count(*) FROM push_deliveries)
+                      + (SELECT count(*) FROM push_form_deliveries)",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(rows, 0, "expire={expire}");
+        }
     }
 }

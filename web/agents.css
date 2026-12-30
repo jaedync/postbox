@@ -171,6 +171,7 @@
 /* ---- the stream of every exchange */
 .agents-feed-wrap { width: 100%; max-width: 820px; overflow-wrap: anywhere; }
 .agents-feed-wrap .exchange-stream { gap: 28px; }
+.activity-more { flex: none; min-height: 44px; margin: 16px auto; }
 .ask-card, .send-card { display: flex; flex-direction: column; gap: 8px; }
 .exchange-head, .ask-reply-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 12px; }
 .exchange-who { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }

@@ -308,7 +308,7 @@ async fn publish_with_auth(
         private: body.private,
         allow_infra: body.allow_infra,
     };
-    let bundle =
+    let (bundle, pins) =
         intake::prepare(state, body.files, body.entry, policy, &body.custom_infra_patterns).await?;
     let slug = body.slug.unwrap_or_else(|| slugify(&body.title));
     let create_thread = body.create_thread;
@@ -362,6 +362,8 @@ async fn publish_with_auth(
             let mut res = store
                 .commit_prepared_publish(prepared, &principal_c, session, at)
                 .map_err(map_artifact_err)?;
+            // This transaction can outlive the HTTP future that started it.
+            drop(pins);
             if let (Some(key), Some(name)) = (session, &preferred_name) {
                 // The artifact exists now. An error here would make the client publish it again.
                 match store.upsert_agent_handle(key, Some(name), at) {
@@ -439,6 +441,9 @@ async fn publish_with_auth(
     }
     if matches!(effective, Principal::Agent { .. }) {
         state.broadcast_peer_activity_for(res.artifact.thread_id.clone(), activity_handle, at);
+        if had_artifact_id && let Some(tid) = &res.artifact.thread_id {
+            notify_thread_changed(state, tid.clone(), at);
+        }
     } else if (had_artifact_id || had_thread_id) && let Some(tid) = &res.artifact.thread_id {
         notify_thread_changed(state, tid.clone(), at);
     } else if had_artifact_id {

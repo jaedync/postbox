@@ -1101,7 +1101,7 @@ function initialValues(fields, draft, previous) {
   return values;
 }
 
-const FEEDBACK_LIMIT = 4000;
+const FEEDBACK_LIMIT = 64_000;
 const NOTES_ID = /^(?:other_|extra_|additional_)?(?:notes?|comments?|feedback|tweaks|instructions)$/i;
 // "Notes", "5. Extra notes (optional)" and "Anything else?", but not "Release notes" or "Other hosts".
 const NOTES_LABEL = /^(?:\d+[.)]\s*)?(?:(?:optional|any|other|extra|additional|further|general)\s+)*(?:notes?|comments?|feedback|tweaks|instructions|anything else)\b/i;

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TEST = "delivery_approval_scopes_model"
 RECORD = "formal/delivery-and-approval-scopes"
 D = Path("crates/postbox-store/src/delivery.rs")
+P = Path("crates/postbox-store/src/artifacts/publish.rs")
 T = D.with_name("trash.rs")
 A = Path("crates/postbox-server/src/artifacts_api.rs")
 
@@ -33,15 +34,15 @@ MUTANTS = (
     ("old-stamp", (D, 69, "approved_artifact_id = NULL", "approved_artifact_id = approval_scopes.approved_artifact_id")),
     ("allow-older", (D, 796, "if self.latest_live_form_id", "if false && self.latest_live_form_id")),
     ("floor-edge", (D, 811, "id <= ?4", "id < ?4")),
-    ("unbound", (A, 886, "rev_bound && ", ""),
-     (A, 900, " if rev_bound", "")),
+    ("unbound", (A, 891, "rev_bound && ", ""),
+     (A, 905, " if rev_bound", "")),
     ("missing-confirm", (D, 430, "all_true = false", "()")),
     ("partial", (D, 421, "all_true = false;", ""),
-     (A, 831, "!stored.unanswered.is_empty()", "false")),
-    ("no-decline", (A, 901, "GateDecision::Declined", "GateDecision::Answered")),
-    ("skip-withdrawal", (A, 920, "consent != FormConsent::Approved", "false")),
-    ("other-revision", (A, 922, "== Some((stored.artifact_id.clone(), stored.artifact_rev))", ".is_some_and(|(id, _)| id == stored.artifact_id)")),
-    ("other-artifact", (A, 922, "== Some((stored.artifact_id.clone(), stored.artifact_rev))", ".is_some_and(|(_, rev)| rev == stored.artifact_rev)")),
+     (A, 836, "!stored.unanswered.is_empty()", "false")),
+    ("no-decline", (A, 906, "GateDecision::Declined", "GateDecision::Answered")),
+    ("skip-withdrawal", (A, 925, "consent != FormConsent::Approved", "false")),
+    ("revision-keeps-approval", (P, 596, "clear_thread_approval_on_tx(&tx, self.cfg, tid, principal, now)?;", "let _ = tid;")),
+    ("other-artifact", (A, 927, "== Some((stored.artifact_id.clone(), stored.artifact_rev))", ".is_some_and(|(_, rev)| rev == stored.artifact_rev)")),
     ("wrong-conflict", (A, 64, "StatusCode::CONFLICT", "StatusCode::NOT_FOUND")),
     ("wrong-target", (D, 175, "*id == rec.artifact_id", "true")),
     ("ignore-version", (D, 179, " && *server_rev == rec.server_rev", "")),
@@ -62,7 +63,7 @@ MUTANTS = (
     ("repeat-backfill", (D, 485, "AND NOT EXISTS (SELECT 1 FROM form_deliveries fd WHERE fd.thread_id = t.id)", "AND 1 = 1")),
     ("one-slot", (D, 693, "form_delivery_receipts", "form_deliveries")),
     ("forget-pickup", (D, 690, "d.picked_up_by_handle,", "CASE WHEN d.artifact_id = (SELECT artifact_id FROM form_deliveries WHERE thread_id = ?1) THEN d.picked_up_by_handle END,")),
-    ("discard-hidden", (A, 842, "consent != FormConsent::Approved", "false")),
+    ("discard-hidden", (A, 847, "consent != FormConsent::Approved", "false")),
     ("trust-tie", (D, 546, "at >= ?2", "at > ?2")),
 )
 

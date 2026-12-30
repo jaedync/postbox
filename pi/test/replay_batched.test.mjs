@@ -36,6 +36,157 @@ async function fixture(t, handler, options = {}) {
   return watcher;
 }
 
+function overflow() {
+  let state = transitionReplay(initialReplay(0), { type: "OPEN", cursor: "0" }).state;
+  const delivered = [];
+  function step(event) {
+    const result = transitionReplay(state, event);
+    state = result.state;
+    delivered.push(...result.ready.map(e => e.seq));
+    return state;
+  }
+  for (let seq = 1; seq <= 129; seq++) step({ type: "FRAME", payload: reply(seq) });
+  assert.equal(state.through, 129);
+  assert.equal(state.spilled, true);
+  return { step, delivered };
+}
+
+const page = (start, count, hasMore) => ({
+  type: "BATCH", events: Array.from({ length: count }, (_, i) => reply(start + i)),
+  lastSeq: start + count - 1, hasMore,
+});
+
+for (const first of ["DRAIN", "BATCH"]) {
+  for (const second of ["DRAIN", "BATCH"]) {
+    test("all 129 spilled frames survive stale " + first + " then " + second, () => {
+      const { step, delivered } = overflow();
+      const stale = type => step({ type, events: [], lastSeq: 0, hasMore: false });
+      const one = stale(first);
+      const two = stale(second);
+      step({ type: "FRAME", payload: reply(130) });
+      step(page(1, 100, true));
+      const final = step(page(101, 30, false));
+      assert.deepEqual(delivered, Array.from({ length: 130 }, (_, i) => i + 1));
+      for (const state of [one, two]) {
+        assert.equal(state.phase, "Replaying");
+        assert.equal(state.spilled, true);
+        assert.equal(state.through, 129);
+      }
+      assert.equal(final.phase, "Live");
+    });
+  }
+}
+
+for (const type of ["BATCH", "DRAIN"]) {
+  test("R1: a stale " + type + " cannot rewind the spill cursor", () => {
+    const { step } = overflow();
+    step(page(1, 100, true));
+    const stale = () => step({ type, events: [], lastSeq: 0, hasMore: false });
+    assert.equal(stale().after, 100);
+    step(page(101, 100, true));
+    assert.equal(stale().after, 200);
+    assert.equal(step(page(201, 1, false)).phase, "Live");
+  });
+
+  for (const reset of [true, false]) {
+    test("R1: spilled " + type + (reset ? " rebases on reset" : " backs off on stale pages"), { timeout: 5000 }, async t => {
+      let stream, first, attempts = 0, delays = 0;
+      const seen = [], warnings = [];
+      const respond = res => {
+        if (attempts > (reset ? 1 : 3)) {
+          res.end(JSON.stringify({ events: page(1, 129, false).events, last_seq: 129, has_more: false }));
+          return;
+        }
+        const cursor = { cursor_reset: reset, last_seq: reset ? 5 : 0 };
+        if (type === "DRAIN") res.writeHead(408).end(JSON.stringify({ ...cursor, timeout: true }));
+        else res.end(JSON.stringify({ ...cursor, events: [], has_more: false }));
+        if (reset) sendSse(stream, reply(6));
+      };
+      const watcher = await fixture(t, (req, res) => {
+        if (req.url === "/api/events") { stream = res; return sse(res, 0); }
+        if (++attempts > 1) return respond(res);
+        first = res;
+        for (let seq = 1; seq <= 129; seq++) sendSse(stream, reply(seq));
+      }, { backoff: { baseDelayMs: 1, get maxDelayMs() { ++delays; return 5; } } });
+      watcher.on("event", e => { if (e.seq === 129) respond(first); });
+      watcher.on("replay_error", err => warnings.push(err.message));
+      const done = new Promise(resolve => watcher.on("reply", e => {
+        seen.push(e.seq);
+        if (e.seq === (reset ? 6 : 129)) resolve();
+      }));
+      watcher.subscribe({ target: { thread_id: "topic" }, since: 0, once: false });
+      watcher.start();
+      await done;
+      assert.equal(attempts, reset ? 1 : 4);
+      assert.equal(warnings.length, reset ? 0 : 1);
+      if (!reset) assert.ok(delays >= 3, "each stale response must use backoff");
+      assert.deepEqual(seen, reset ? [6] : Array.from({ length: 129 }, (_, i) => i + 1));
+    });
+  }
+}
+
+for (const fault of ["refused", "unordered", "no progress"]) {
+  test("spill recovery after " + fault + " replay response", { timeout: 5000 }, async t => {
+    let stream, first;
+    const requests = [], seen = [], errors = [];
+    const watcher = await fixture(t, (req, res) => {
+      const url = new URL(req.url, "http://localhost");
+      if (url.pathname === "/api/events") {
+        stream = res;
+        return sse(stream, 0);
+      }
+      const since = Number(url.searchParams.get("since"));
+      requests.push(since);
+      if (requests.length === 1) {
+        first = res;
+        for (let i = 1; i <= 129; i++) sendSse(stream, reply(i));
+        return;
+      }
+      const events = Array.from({ length: Math.min(100, 130 - since) }, (_, i) => reply(since + i + 1));
+      res.end(JSON.stringify({ events, last_seq: events.at(-1).seq, has_more: since === 0 }));
+    });
+    watcher.on("event", ev => {
+      if (ev.seq !== 129) return;
+      if (fault === "refused") first.writeHead(403).end();
+      else first.end(JSON.stringify({ events: fault === "unordered" ? [reply(2), reply(1)] : [],
+        last_seq: fault === "unordered" ? 129 : 0, has_more: true }));
+    });
+    watcher.on("replay_error", err => { errors.push(err.message); sendSse(stream, reply(130)); });
+    const complete = new Promise(resolve => watcher.on("reply", ev => {
+      seen.push(ev.seq);
+      if (ev.seq === 130) resolve();
+    }));
+    watcher.subscribe({ target: { thread_id: "topic" }, since: 0, once: false });
+    watcher.start();
+    await complete;
+    assert.equal(errors.length, 1);
+    assert.deepEqual(requests, [0, 0, 100]);
+    assert.deepEqual(seen, Array.from({ length: 130 }, (_, i) => i + 1));
+  });
+}
+
+test("a late frame already covered by a spill page cannot repeat in the final snapshot", () => {
+  const { step, delivered } = overflow();
+  step(page(1, 100, true));
+  step(page(101, 100, true));
+  step({ type: "FRAME", payload: reply(130) });
+  step(page(201, 1, false));
+  assert.deepEqual(delivered, Array.from({ length: 201 }, (_, i) => i + 1));
+});
+
+test("spill replay waits for a final snapshot past the overlap and emits the suffix once", () => {
+  const { step, delivered } = overflow();
+  step({ type: "FRAME", payload: reply(130) });
+  step(page(1, 100, true));
+  const overlap = step(page(101, 100, true));
+  assert.equal(overlap.phase, "Replaying");
+  assert.equal(overlap.spilled, true);
+  assert.equal(overlap.after, 200);
+  assert.deepEqual(overlap.pending, []);
+  assert.equal(step(page(201, 1, false)).phase, "Live");
+  assert.deepEqual(delivered, Array.from({ length: 201 }, (_, i) => i + 1));
+});
+
 test("B21: transitionReplay BATCH advances across pages and deduplicates live overlap", () => {
   let state = transitionReplay(initialReplay(0), { type: "OPEN", cursor: "5" }).state;
   assert.equal(state.phase, "Replaying");

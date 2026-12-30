@@ -1067,3 +1067,121 @@ fn pb_m3_publish_scans_and_prepares_before_begin_immediate() {
         "HTML sanitization output must remain intact"
     );
 }
+
+#[test]
+fn revision_clear_approval_clamps_u64_max_timestamp() {
+    use postbox_core::Command;
+    use rusqlite::params;
+
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let agent = Principal::Agent {
+        id: "agent-clamp".into(),
+    };
+    let human = Principal::Human {
+        id: "owner".into(),
+    };
+    let tid = store
+        .create_thread("clamp-rev", "Clamp rev", Store::target_any(), [], 10)
+        .unwrap()
+        .id;
+    store
+        .apply_command(
+            &tid,
+            &Command::AgentClaim {
+                agent: "agent-clamp".into(),
+            },
+            &agent,
+            11,
+        )
+        .unwrap();
+    store
+        .apply_command(
+            &tid,
+            &Command::AgentAskHuman {
+                agent: "agent-clamp".into(),
+            },
+            &agent,
+            12,
+        )
+        .unwrap();
+    store
+        .apply_command(
+            &tid,
+            &Command::HumanApprove {
+                principal: human.clone(),
+            },
+            &human,
+            13,
+        )
+        .unwrap();
+
+    let rev1 = store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: None,
+                slug: "clamp-doc".into(),
+                title: "Clamp doc v1".into(),
+                kind: ArtifactKind::Markdown,
+                body: Some("v1".into()),
+                payload: None,
+                thread_id: Some(tid.clone()),
+                create_thread: false,
+                thread_slug: None,
+                initial_phase: Default::default(),
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            14,
+        )
+        .unwrap();
+
+    store
+        .publish_artifact(
+            PublishArtifactInput {
+                artifact_id: Some(rev1.artifact.id),
+                slug: "clamp-doc".into(),
+                title: "Clamp doc v2".into(),
+                kind: ArtifactKind::Markdown,
+                body: Some("v2".into()),
+                payload: None,
+                thread_id: Some(tid.clone()),
+                create_thread: false,
+                thread_slug: None,
+                initial_phase: Default::default(),
+                policy: PublishPolicy::default(),
+                custom_infra_patterns: vec![],
+            },
+            &agent,
+            u64::MAX,
+        )
+        .unwrap();
+
+    let updated_at: i64 = store
+        .conn
+        .query_row(
+            "SELECT updated_at FROM threads WHERE id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        updated_at,
+        i64::MAX,
+        "clear_thread_approval_on_tx must clamp threads.updated_at to i64::MAX"
+    );
+
+    let audit_at: i64 = store
+        .conn
+        .query_row(
+            "SELECT at FROM audit WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        audit_at,
+        i64::MAX,
+        "clear_thread_approval_on_tx must clamp audit.at to i64::MAX"
+    );
+}

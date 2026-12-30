@@ -63,6 +63,76 @@ async function host({ api, ctx, history, offers, state }) {
   } });
 }
 
+// Pi drains settled actions in order, including a complete run for each trigger.
+async function earlierTrigger(source) {
+  const h = await session(register, { host });
+  const { pi } = h.state;
+  const turns = [];
+  try {
+    pi._isAgentRunActive = true;
+    h.start(); h.request(); h.turn("completed");
+    h.client.receive(post(1, "deferred"));
+    mock.timers.tick(5000);
+    pi._preparePrompt = async text => ({ text, images: [] });
+    pi._validateModelAndAuth = async () => {};
+    pi._prepareRun = async trigger => {
+      h.hooks.before_agent_start(trigger, h.ctx);
+      const message = trigger.message ?? { role: "user", content: trigger.prompt };
+      h.history.push(message);
+      return [message];
+    };
+    pi.agent.prompt = async messages => {
+      h.start();
+      turns.push(messages[0].customType ?? messages[0].role);
+      h.request();
+      const { requested } = await boundary(h, "stop");
+      pi._flushPendingCustomMessages();
+      if (requested) { turns.push("continuation"); h.request(); h.turn("completed"); }
+    };
+    let first = true;
+    h.state.onSettle = async event => {
+      if (first) {
+        first = false;
+        if (source === "user") await pi.prompt("first prompt");
+        else await pi.sendCustomMessage({ customType: "other", content: "another extension" }, { triggerTurn: true });
+      }
+      h.settle(event.aborted);
+    };
+    await pi._emitAgentSettled();
+    mock.timers.tick(30_000);
+    await flush();
+    assert.deepEqual(h.state.errors, []);
+    return { source, turns, copies: h.history.filter(m => m.customType === "postbox-reply").length,
+      errors: h.errors.length, delivered: [...restoreSubscriptionLedger(h.store, "branch").delivered] };
+  } finally { await h.stop(); }
+}
+
+async function persistentFailure(fault) {
+  const h = await session(register, { host });
+  try {
+    h.state.fault = fault;
+    h.client.receive(direct(1, "retry"));
+    for (let n = 0; n < 40; n++) {
+      await flush();
+      mock.timers.tick(250);
+    }
+    await flush();
+    const attempts = h.offers.length;
+    const warnings = h.errors.length;
+    assert.equal(attempts, 6);
+    assert.equal(warnings, 1);
+    const runtimeErrors = h.state.errors.splice(0).map(e => e.event);
+    assert.deepEqual(runtimeErrors, fault === "Reject" ? Array(6).fill("send_message") : []);
+    h.state.fault = "None";
+    mock.timers.tick(5750);
+    await flush();
+    assert.equal(h.history.length, 1);
+    h.start(); h.request(); h.turn("completed");
+    await h.state.finish();
+    return { fault, attempts, warnings, recovered: h.history.length };
+  } finally { await h.stop(); }
+}
+
 async function boundaries() {
   const h = await session(register, { host });
   const { pi } = h.state;
@@ -124,6 +194,10 @@ async function archive(reset) {
     next = await session(register, { store: h.store, client, host });
     const copies = [...h.history, ...next.history];
     const visible = next.hooks.context_with_system({ messages: copies })?.messages ?? copies;
+    const [old] = reset ? ledger.archived.values() : ledger.pending.values();
+    assert.equal(old.forum.supersededBy, ledger.pending.get(reset ? 1 : 2).id);
+    assert.equal(next.offers.length, 0);
+    assert.equal(visible.length, 1);
     return { archived: ledger.archived.size, pending: ledger.pending.size,
       sameBatch: next.offers[0]?.message.details.id === h.offers[0].message.details.id,
       offersAfterReload: next.offers.length, visible: visible.length };
@@ -133,7 +207,7 @@ async function archive(reset) {
   }
 }
 
-// index.mjs:499-512,1128-1142. An addressed post can arrive after Esc but before settlement.
+// index.mjs:525-540,1226-1246. An addressed post can arrive after Esc but before settlement.
 async function gap(beforeSettle) {
   const h = await session(register, { host });
   const { pi } = h.state;
@@ -153,10 +227,16 @@ async function gap(beforeSettle) {
     await pi._emitAgentSettled();
     if (!beforeSettle) receive(2);
     mock.timers.tick(60000);
-    if (h.client.calls[1]) await accept(h.client.calls[1]);
-    const { pending } = restoreSubscriptionLedger(h.store, "branch");
-    return { pickups: h.client.calls.length, triggers: h.offers.map(o => o.options.triggerTurn),
-      phases: [...pending.values()].map(w => w.forum.phase) };
+    assert.equal(h.client.calls.length, 2);
+    await accept(h.client.calls[1]);
+    const triggers = h.offers.map(o => o.options.triggerTurn);
+    assert.deepEqual(triggers, [false, true]);
+    h.start();
+    h.request();
+    h.turn("completed");
+    const { delivered } = restoreSubscriptionLedger(h.store, "branch");
+    assert.deepEqual([...delivered], [1, 2]);
+    return { pickups: h.client.calls.length, triggers, delivered: [...delivered] };
   } finally {
     await h.state.finish();
     await h.stop();
@@ -200,13 +280,67 @@ async function refusal(fault, busy = false) {
       h.state.pi._flushPendingCustomMessages();
     }
     await flush();
+    const runtimeErrors = h.state.errors.splice(0).map(e => e.event);
+    assert.deepEqual(runtimeErrors, fault === "Reject" ? ["send_message"] : []);
     h.state.fault = "None";
+    h.state.onSettle = event => h.settle(event.aborted);
+    // AS:785-808. A failed boundary append gives Pi no continuation. Settlement
+    // runs the deferred trigger and awaits the provider, which finish() releases.
+    if (busy) assert.deepEqual(observations.continuation, { requested: false, granted: false });
+    const settled = busy ? h.state.pi._emitAgentSettled() : null;
     mock.timers.tick(250);
+    await flush();
+    const attempts = h.offers.length;
+    assert.equal(attempts, 2);
+    assert.equal(h.history.length, 1);
+    assert.equal(h.history[0].details.id, h.offers[0].message.details.id);
+    assert.equal(h.offers[1].options.triggerTurn, true);
+    assert.equal(h.errors.length, 1);
+    h.start();
+    h.request();
     h.client.receive(post(2, "fresh"));
     mock.timers.tick(5000);
-    const { pending } = restoreSubscriptionLedger(h.store, "branch");
-    return { attempts: h.offers.length, history: h.history.length, extensionErrors: h.errors.length,
-      runtimeErrors: h.state.errors.map(e => e.event), phases: [...pending.values()].map(w => w.forum.phase) };
+    const continued = await boundary(h, "stop");
+    assert.deepEqual(continued, { requested: true, granted: true });
+    h.state.pi._flushPendingCustomMessages();
+    h.request();
+    h.turn("completed");
+    await h.state.finish();
+    await settled;
+    const { delivered } = restoreSubscriptionLedger(h.store, "branch");
+    assert.deepEqual([...delivered], [1, 2]);
+    return { attempts, history: h.history.length, extensionErrors: h.errors.length,
+      runtimeErrors, delivered: [...delivered], continued };
+  } finally { await h.stop(); }
+}
+
+// AS:785-808,1564-1577. A deferred call can return to idle before any timer fires.
+async function deferredRejection() {
+  const h = await session(register, { host });
+  try {
+    const { pi } = h.state;
+    pi._isAgentRunActive = true;
+    h.start();
+    h.request();
+    h.turn("completed");
+    h.client.receive(direct(1, "after turn"));
+    h.state.fault = "Reject";
+    h.state.onSettle = event => h.settle(event.aborted);
+    await assert.rejects(pi._emitAgentSettled(), /prepare failed/);
+    assert.equal(h.ctx.isIdle(), true);
+    assert.equal(h.history.length, 0);
+    h.state.fault = "None";
+    mock.timers.tick(30_000);
+    await flush();
+    assert.equal(h.offers.length, 2);
+    assert.equal(h.history[0].details.id, h.offers[0].message.details.id);
+    h.start();
+    h.request();
+    h.turn("completed");
+    await h.state.finish();
+    const { delivered } = restoreSubscriptionLedger(h.store, "branch");
+    assert.deepEqual([...delivered], [1]);
+    return { attempts: h.offers.length, delivered: [...delivered] };
   } finally { await h.stop(); }
 }
 
@@ -222,18 +356,21 @@ function spill(stale = false) {
   step({ type: "BATCH", events: page(0), lastSeq: 100, hasMore: true });
   if (stale) step({ type: "FRAME", payload: frame(130) });
   step({ type: "BATCH", events: page(100), lastSeq: 200, hasMore: true });
+  assert.equal(state.phase, "Replaying");
+  assert.equal(state.spilled, true);
+  assert.equal(state.after, 200);
   return { spilled, through, lastEventSeq: 200, hasMore: true, phase: state.phase };
 }
 
-// replay.mjs:59-65,88-92. A second stale answer can follow a spill even
+// replay.mjs:68-76,87-107. A second stale answer can follow a spill even
 // when both answers use the same cursor. Observe both HTTP response forms.
 function doubleShort(first, second) {
   let state = initialReplay(0);
-  let count = 0;
+  const delivered = [];
   function step(event) {
     const result = transitionReplay(state, event);
     state = result.state;
-    count += result.ready.length;
+    delivered.push(...result.ready.map(e => e.seq));
   }
   step({ type: "OPEN", cursor: "0" });
   for (let seq = 1; seq <= 129; seq++) step({ type: "FRAME", payload: frame(seq) });
@@ -242,13 +379,21 @@ function doubleShort(first, second) {
   stale(first);
   const { spilled, through, after } = state;
   stale(second);
-  return { first, second, spilled, through, after, phase: state.phase, delivered: count };
+  const phase = state.phase;
+  assert.equal(phase, "Replaying");
+  assert.equal(spilled && state.spilled, true);
+  for (const since of [0, 100, 200]) {
+    step({ type: "BATCH", events: page(since), lastSeq: Math.min(201, since + 100), hasMore: since < 200 });
+  }
+  assert.equal(state.phase, "Live");
+  assert.deepEqual(delivered, Array.from({ length: 201 }, (_, i) => i + 1));
+  return { first, second, spilled, through, after, phase, delivered: delivered.length };
 }
 
 // Delay the first HTTP response until the real watcher has seen 129 SSE frames.
 // The stream can still supply 201 even when the client stops reading HTTP pages.
 async function watcherOverlap(stale = false) {
-  const requests = [], replies = [];
+  const requests = [], replies = [], warnings = [];
   let stream, first;
   const send = seq => stream.write("id: " + seq + "\ndata: " + JSON.stringify(frame(seq)) + "\n\n");
   const reply = (res, since) => {
@@ -280,18 +425,20 @@ async function watcherOverlap(stale = false) {
   try {
     watcher.on("event", e => { if (e.seq === 129) reply(first, 0); });
     const done = new Promise((resolve, reject) => {
-      watcher.on("replay_error", reject);
+      watcher.on("replay_error", err => warnings.push(err.message));
       watcher.on("reply", e => {
         replies.push(e.seq);
         if (e.seq === 200) send(201);
-        if (e.seq === (stale ? 130 : 201)) resolve();
+        if (e.seq === 201) resolve();
       });
       AbortSignal.timeout(10000).addEventListener("abort", () => reject(new Error("watcher timeout")));
     });
     watcher.subscribe({ target: { thread_id: "notes" }, since: 0, once: false });
     watcher.start();
     await done;
-    if (!stale) assert.deepEqual(replies, Array.from({ length: 201 }, (_, i) => i + 1));
+    assert.deepEqual(warnings, stale ? ["Replay cursor did not advance"] : []);
+    assert.deepEqual(requests, stale ? [0, 0, 0, 100, 200] : [0, 100, 200]);
+    assert.deepEqual(replies, Array.from({ length: 201 }, (_, i) => i + 1));
     return { requests, delivered: replies.length, first: replies[0] };
   } finally {
     watcher.stop();
@@ -302,6 +449,12 @@ async function watcherOverlap(stale = false) {
 
 mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000000 });
 try {
+  observations.earlier = [];
+  for (const source of ["other", "user"]) observations.earlier.push(await earlierTrigger(source));
+  assert.deepEqual(observations.earlier, ["other", "user"].map(source => ({
+    source, turns: [source, "postbox-reply"], copies: 1, errors: 0, delivered: [1],
+  })));
+  observations.persistent = [await persistentFailure("Throw"), await persistentFailure("Reject")];
   await boundaries();
   observations.beforeSettle = await gap(true);
   observations.afterSettle = await gap(false);
@@ -313,6 +466,7 @@ try {
   observations.throw = await refusal("Throw");
   observations.boundaryThrow = await refusal("Throw", true);
   observations.reject = await refusal("Reject");
+  observations.deferredReject = await deferredRejection();
 } finally { mock.timers.reset(); }
 observations.spill = spill();
 observations.staleSpill = spill(true);
@@ -321,17 +475,3 @@ observations.doubleShort = responses.flatMap(a => responses.map(b => doubleShort
 observations.watcher = await watcherOverlap();
 observations.staleWatcher = await watcherOverlap(true);
 console.log(JSON.stringify(observations, null, 2));
-if (process.argv.includes("--require-safe")) {
-  const failures = [
-    observations.beforeSettle.pickups !== 2 && "settlement",
-    Object.values(observations.archive).some(o => o.sameBatch) && "archive",
-    observations.current.sameBatch && "current",
-    !observations.throw.history && "throw", !observations.reject.history && "reject",
-    !observations.boundaryThrow.history && "boundaryThrow",
-    observations.spill.phase === "Live" && "spill",
-    observations.staleSpill.phase === "Live" && "stale spill",
-    observations.doubleShort.some(o => o.phase === "Live" && o.delivered < 129) && "lost prefix",
-    observations.staleWatcher.first !== 1 && "watcher gap",
-  ].filter(Boolean);
-  assert.deepEqual(failures, [], "wake safety");
-}

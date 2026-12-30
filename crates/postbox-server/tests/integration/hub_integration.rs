@@ -21,8 +21,8 @@ async fn five_agent_concurrent_swarm_claim_exclusivity_and_anti_storm() {
     let dir = tempdir().unwrap();
     let cfg = Config {
         lease_ttl: 60,
-        max_hops: 2,
-        max_wakes_per_agent: 8,
+        max_hops: Some(2),
+        max_wakes_per_agent: Some(8),
     };
     let mut store = Store::open(dir.path().join("pb.db"), cfg).unwrap();
     let agents: Vec<String> = (1..=5).map(|i| format!("agent-{i}")).collect();
@@ -92,7 +92,7 @@ async fn five_agent_concurrent_swarm_claim_exclusivity_and_anti_storm() {
                 postbox_core::DeliveryKind::Digest => total_digests += 1,
             }
         }
-        assert!(out.next.hop_count <= cfg.max_hops);
+        assert!(out.next.hop_count <= cfg.max_hops.unwrap());
         // Next agent claims for the next round.
         let mut s = state.store.lock().unwrap();
         s.apply_command(

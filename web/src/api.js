@@ -5,6 +5,80 @@ import { demoLibrary, previewOf, typeOf } from './demo-library.js';
 
 const TOKEN_STORAGE_KEY = "postbox_api_token";
 
+function pageQuery(params) {
+  const query = new URLSearchParams();
+  for (const key of ['kind', 'q', 'thread_id', 'peer', 'pair', 'since', 'limit', 'offset']) {
+    if (params?.[key] != null && params[key] !== '') query.set(key, String(params[key]));
+  }
+  return query.size ? '?' + query : '';
+}
+
+// Legacy hubs return a single list with no continuation. Never guess from its length.
+function nextOffset(page, offset, count) {
+  const next = page.next_offset;
+  if (next == null && !page.has_more) return null;
+  if (page.has_more === false || !count || !Number.isSafeInteger(next) || next !== offset + count) {
+    throw new Error('Invalid page offset');
+  }
+  return next;
+}
+
+/** Merge raw events before matching an ask with a reply from another page. */
+export function mergeActivityPage(previous, page, offset = 0) {
+  const rows = Array.isArray(page) ? page : page?.items ?? page?.events ?? page?.activity;
+  if (!Array.isArray(rows)) throw new Error('Invalid activity page');
+  const next = nextOffset(page, offset, rows.length);
+  const old = previous?.items ?? [];
+  if (offset) {
+    // A new event during the read can shift an item onto the next page.
+    const known = new Set(old.map(row => row?.id));
+    const added = rows.filter(row => row?.id == null || !known.has(row.id));
+    return { items: [...old, ...added], next };
+  }
+  // Keep older pages on a live update only when we can join the two ranges.
+  const last = rows.at(-1)?.id;
+  const overlap = next && last != null ? old.findIndex(row => row?.id === last) : -1;
+  if (overlap < 0) return { items: rows, next };
+  const items = [...rows, ...old.slice(overlap + 1)];
+  return { items, next: previous.next == null ? null : items.length };
+}
+
+// A position is valid only for the list that supplied it. On refresh, read the
+// prefix through the last loaded (updated_at, id) before filtering or counting.
+async function artifactGrid(load, { type, q, before, through }) {
+  const rows = [];
+  let offset = before?.offset ?? 0;
+  const older = (a, b) => a.updated_at < b.updated_at ||
+    (a.updated_at === b.updated_at && a.id < b.id);
+  for (;;) {
+    const page = await load(offset);
+    const batch = Array.isArray(page) ? page : page?.artifacts;
+    if (!Array.isArray(batch) || !batch.every(row => row?.id)) throw new Error('Invalid artifact page');
+    const next = nextOffset(page, offset, batch.length);
+    if (rows.length && batch.length && !older(batch[0], rows.at(-1))) {
+      throw new Error('The artifact order changed during refresh.');
+    }
+    // A deletion can move the boundary inside a page. Leave the surplus for More.
+    const cut = through && offset > 0 ? batch.findIndex(row => older(row, through)) : -1;
+    if (cut >= 0) {
+      rows.push(...batch.slice(0, cut));
+      offset += cut;
+      break;
+    }
+    rows.push(...batch);
+    offset = next;
+    if (!through || next == null || !older(through, rows.at(-1))) break;
+  }
+  // A thread may have newer attachments. Open the specific artifact from this row.
+  const cards = rows.map(({ id, title, kind, current_rev, author, author_handle, updated_at }) =>
+    ({ id, title, kind, current_rev, author, author_handle, updated_at, type: typeOf(kind) }));
+  const { items, counts } = demoLibrary(cards, { type, q, limit: cards.length || 1 });
+  for (const [key, n] of Object.entries(before?.counts ?? {})) counts[key] = (counts[key] || 0) + n;
+  const last = rows.at(-1);
+  const boundary = last ? { id: last.id, updated_at: last.updated_at } : null;
+  return { items, counts, boundary, next: offset == null ? null : { offset, counts } };
+}
+
 const SSE_EVENT_NAMES = [
   "thread_updated",
   "artifact_updated",
@@ -1343,10 +1417,10 @@ export function createApiClient({
           const q = String(params.q).trim().toLowerCase();
           items = items.filter((a) => a.title.toLowerCase().includes(q));
         }
-        if (typeof params?.limit === "number") {
-          items = items.slice(0, params.limit);
-        }
-        return { artifacts: structuredClone(items) };
+        if (params.thread_id) items = items.filter(a => a.thread_id === params.thread_id);
+        const offset = params.offset ?? 0;
+        const end = offset + (params.limit ?? items.length);
+        return { artifacts: structuredClone(items.slice(offset, end)), has_more: end < items.length, next_offset: end < items.length ? end : null };
       },
       async listLibrary(query) {
         const items = db.threads.filter((t) => t.artifact).map(({ id, slug, title, updated_at, artifact }) => ({
@@ -1459,10 +1533,13 @@ export function createApiClient({
       async getSessionHistory() {
         return null;
       },
-      async getActivity() {
+      async getActivity({ limit, offset = 0 } = {}) {
+        const items = db.activity || [];
+        const end = offset + (limit ?? items.length);
         return {
           peers: structuredClone(db.peers || []),
-          items: structuredClone(db.activity || []),
+          items: structuredClone(items.slice(offset, end)),
+          has_more: end < items.length, next_offset: end < items.length ? end : null,
         };
       },
       async createThread({ title, slug, body = "", target = null, initial_phase = "waiting_agent" } = {}) {
@@ -1966,6 +2043,9 @@ export function createApiClient({
     return data.ticket;
   }
 
+  const listArtifacts = (params = {}, signal = AbortSignal.timeout(COMMAND_TIMEOUT_MS)) =>
+    requestJson('/api/artifacts' + pageQuery(params), { signal });
+
   return {
     isDemo: false,
     withSession,
@@ -2079,19 +2159,22 @@ export function createApiClient({
         throw err;
       }
     },
-    async listArtifacts(params = {}) {
-      const qs = new URLSearchParams();
-      if (params?.kind) qs.set("kind", String(params.kind));
-      if (params?.q) qs.set("q", String(params.q));
-      if (params?.limit != null) qs.set("limit", String(params.limit));
-      if (params?.thread_id) qs.set("thread_id", String(params.thread_id));
-      const suffix = qs.toString() ? `?${qs.toString()}` : "";
-      return requestJson(`/api/artifacts${suffix}`);
-    },
-    async listLibrary({ type, q, before } = {}) {
-      const query = new URLSearchParams(Object.entries({ type, q, before }).filter(([, value]) => value));
-      // The library sends its next request after this one, so this one must end.
-      return requestJson(`/api/library${query.size ? `?${query}` : ''}`, { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) });
+    listArtifacts,
+    async listLibrary({ type, q, before, through, isCurrent } = {}) {
+      const signedIn = trackSession();
+      const signal = AbortSignal.timeout(COMMAND_TIMEOUT_MS);
+      if (before?.offset == null) {
+        const query = new URLSearchParams(Object.entries({ type, q, before }).filter(([, value]) => value));
+        try {
+          return await requestJson('/api/library' + (query.size ? '?' + query : ''), { signal });
+        } catch (err) {
+          if (before || ![404, 405].includes(err?.status)) throw err;
+        }
+      }
+      return artifactGrid(offset => {
+        if (!signedIn() || isCurrent?.() === false) throw new Error('The library request ended.');
+        return listArtifacts({ limit: 200, offset: offset || undefined }, signal);
+      }, { type, q, before, through });
     },
     async getArtifact(artifactId, rev) {
       return requestJson(`/api/artifacts/${encodeURIComponent(artifactId)}${rev ? `?rev=${Number(rev)}` : ''}`);
@@ -2207,9 +2290,9 @@ export function createApiClient({
       const query = new URLSearchParams(peer ? { peer } : { handle });
       return requestJson(`/api/peers/history?${query}`, { signal, cache: 'no-store' });
     },
-    async getActivity() {
+    async getActivity(params = {}) {
       try {
-        return await requestJson("/api/activity");
+        return await requestJson("/api/activity" + pageQuery(params), { signal: AbortSignal.timeout(COMMAND_TIMEOUT_MS) });
       } catch (err) {
         if (err?.status === 404 || err?.status === 405) return null;
         throw err;

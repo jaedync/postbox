@@ -62,8 +62,7 @@ pub fn collect_blobs(
     let unused = lock(state)?.unused_blobs(cutoff)?;
     for sha256 in unused {
         let hash_lock = blobs.hash_lock(&sha256);
-        // An upload or a publish can win here; then the row is in use and stays.
-        let _guard = hash_lock.blocking_lock();
+        let Some(_guard) = hash_lock.try_collect() else { continue };
         let deleted = lock(state)?.delete_unused_blob(&sha256, cutoff)?;
         if deleted {
             remove_if_present(&blobs.path(&sha256))?;
@@ -99,7 +98,7 @@ fn remove_stray_files(
                 continue;
             }
             let hash_lock = blobs.hash_lock(sha256);
-            let _guard = hash_lock.blocking_lock();
+            let Some(_guard) = hash_lock.try_collect() else { continue };
             if !older_than(&path, cutoff)? {
                 continue;
             }

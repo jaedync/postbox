@@ -269,9 +269,11 @@ function attachmentSize(att) {
 export function attachmentRows(attachments, room, lookup, expanded) {
   if (!attachments.length) return [];
   const label = "attached  ";
-  const typeWidth = Math.min(10, Math.max(...attachments.map((a) => textWidth(attachmentType(a)))));
-  const sizeWidth = Math.max(...attachments.map((a) => textWidth(attachmentSize(a))));
-  const longest = Math.max(...attachments.map((a) => textWidth(flatText(a.title) || shortId(a.id))));
+  // A whole thread can exceed the engine's argument limit for Math.max(...rows).
+  const widest = field => attachments.reduce((max, row) => Math.max(max, textWidth(field(row))), 0);
+  const typeWidth = Math.min(10, widest(attachmentType));
+  const sizeWidth = widest(attachmentSize);
+  const longest = widest(a => flatText(a.title) || shortId(a.id));
   const nameWidth = Math.max(8, Math.min(32, longest, room - label.length - typeWidth - sizeWidth - 4));
   const rows = [];
   attachments.forEach((att, i) => {

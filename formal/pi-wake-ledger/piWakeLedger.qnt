@@ -1,7 +1,6 @@
-// Postbox 2ab352a023b866c835ef0d4e746b76b6ad20d501. JS paths are under pi/src/.
+// Postbox 980fc5ee4f78c3f58f544a1c7ded95eb51b13fe8. JS paths are under pi/src/.
 // AS = Pi 1.12.0 dist/core/agent-session.js. Names in comments identify synchronous segments.
 module piWakeLedger {
-  pure val FIXED = false
   pure val WAKE_IDS = Set(1, 2)
   pure val MAX_PENDING = 128
   pure val PAGE_SIZE = 100
@@ -12,18 +11,19 @@ module piWakeLedger {
   pure val RELEASE = 20
   pure val SLACK = 2
 
-  type Fixture = Topic | Busy | Collision | Compact | Pickup | EscGap | Spill | Pages | Transport | Access | Identity
-  type Op = Begin | Receive | Same | Other | Second | Reset | Quiet | Refused | Rejected | CheckIdle
+  type Fixture = Topic | Busy | Collision | Compact | Pickup | EscGap | Spill | Pages | Transport | Access | Identity | Ahead | SendRetry
+  type Op = Begin | Receive | Same | Other | Second | Reset | Quiet | Refused | AsyncRefused | Rejected | Preempt | CheckIdle
           | Start | Request | Complete | FailedSend | Abort | Settle | Reload | Reoffer
           | CommitA | CommitB | ReplyA | ReplyB | Malformed | Lost | Retry | Rename | Invalidate | Late | CommitOld | ReplyOld
           | Open | Frame | More | Final | Short | Timeout | Single | Rebase | Close | AfterClose
           | Connect | Connected | Error | Early | Due | Self | Match | Digest | Disconnect
           | FirstReceipt | Escape | Followup | FinishEsc | Deadline | SecondReceipt | BeforeSettle
           | Decide | Direct | Forum | Wrong | Verified | Obsolete | Inspect
-  type Run = Idle | Starting | Running | Settling
-  type Stage = Rest | Compaction | Preparing | Deferred | BeforeRequest | Reading | Finished | Stopped
+          | PriorStart | PriorSettle | OwnStart | OwnComplete | SendAgain
+  type Run = Idle | Starting | Preparing | Running | Settling
+  type Stage = Rest | Compaction | Preparation | Deferred | BeforeRequest | Reading | Finished | Stopped
   type Overlay = Absent | Queued | Interrupted | Retained
-  type Fault = Clean | Throw | Reject
+  type Fault = Clean | Throw | Reject | PromiseFault | OtherTrigger
   // IDs identify different durable wakes even when a reset reuses sequence 1.
   // completed is a ghost log of IDs in delivered records, independent of the dedup cache.
   type Wake = {
@@ -50,11 +50,13 @@ module piWakeLedger {
   type Case = Exact | Local | Later | Online | Missing | Unknown | Foreign | NoRelease | NoClock | ShortName
   type Peer = { example: Case, replay: bool, seen: int, verified: bool, wrong: bool,
                 late: bool, since: int, rewind: int, direct: bool, forum: bool }
-  type State = { fixture: Fixture, g: Gap, w: Wake, c: Race, r: Replay, k: Connection, p: Peer }
+  type DeferredQueue = PendingStart | PriorRunning | AwaitOwn | OwnRunning | Consumed | Duplicated
+  type RetryState = { failures: int, waitMs: int, warnings: int }
+  type State = { fixture: Fixture, queue: DeferredQueue, retryState: RetryState, g: Gap, w: Wake, c: Race, r: Replay, k: Connection, p: Peer }
   var s: State
   var op: Op
 
-  // index.mjs:253-263,539-558,959-965,1031-1035,1181-1224. Busy and Collision seed an empty request.
+  // index.mjs:254-265,568-587,988-1003,1121-1127,1286-1329. Busy and Collision seed an empty request.
   pure def initialWake(busy: bool, compact: bool): Wake = {
     n: 0, epoch: 0, last: 0, pending: Set(), archive: Set(), marked: Set(), completed: [],
     ready: false, overlay: Absent, held: [], history: [], turn: Set(), runState: if (busy) Running else Idle,
@@ -67,13 +69,13 @@ module piWakeLedger {
     count: if (full) MAX_PENDING - 1 else 0, head: if (full) MAX_PENDING - 1 else 0,
     spilled: false, debt: 0, lo: 0, hi: 0, rebased: false, checks: 0, first: 0, firstTimeout: false, exact: true
   }
-  // index.mjs:1037-1043,1068-1097,1318-1341,1495-1518; connection.mjs:25-30.
+  // index.mjs:1129-1135,1160-1189,1431-1454,1608-1631; connection.mjs:25-30.
   // Pickup seeds two separate branches, each with an outstanding RPC for one delivery ID.
   action init = {
-    nondet f = Set(Topic, Busy, Collision, Compact, Pickup, EscGap, Spill, Pages, Transport, Access, Identity).oneOf()
+    nondet f = Set(Topic, Busy, Collision, Compact, Pickup, EscGap, Spill, Pages, Transport, Access, Identity, Ahead, SendRetry).oneOf()
     all {
       op' = Begin,
-      s' = { fixture: f, w: initialWake(f == Busy or f == Collision, f == Compact),
+      s' = { fixture: f, queue: PendingStart, retryState: { failures: 0, waitMs: 0, warnings: 0 }, w: initialWake(f == Busy or f == Collision, f == Compact),
         c: { owner: Free, a: Calling, b: Calling, calls: 1, renamed: false, old: NoCall, veto: false, recover: false,
              errors: 0, invalid: false, accepted: false, recorded: 0 },
         g: { phase: FirstRPC, overlay: Absent, visible: false, early: false, calls: 1 },
@@ -84,7 +86,7 @@ module piWakeLedger {
     }
   }
   // All actions commit through this boundary. op distinguishes callbacks with identical effects.
-  // client.mjs:1355-1364. Each fixture writes its state before any nested callback.
+  // client.mjs:1366-1375. Each fixture writes its state before any nested callback.
   action record(updated: State, e: Op): bool = all { s' = updated, op' = e }
   val w = s.w
   val c = s.c
@@ -96,56 +98,73 @@ module piWakeLedger {
   val forumFirst = s.fixture == Topic or s.fixture == Busy
   val live = w.pending.union(w.archive)
   pure def members(xs: List[int]): Set[int] = xs.indices().map(i => xs.nth(i))
-  // index.mjs:737-747,979-1001. Observe the durable and volatile changes together.
+  // index.mjs:766-776,1025-1086. Observe the durable and volatile changes together.
   action wake(x: Wake, e: Op): bool = record({ ...s, w: x }, e)
 
-  // index.mjs:978-1001,1005-1029. AS:2040-2077. Only the last held message starts a run.
+  // index.mjs:482-485,1016-1086,1090-1119. AS:2040-2077. Only the last held message starts a run.
   // A refusal targets the first (forum) item. Other successful sends can reach Pi first.
   pure def dispatch(x: Wake, start: bool, refuse: bool): Wake = {
     val items = x.held
     val sent = if (refuse) items.tail() else items
-    val retry = if (refuse and FIXED) [items.head()] else []
+    val retry = if (refuse) [items.head()] else []
+    val phase = if (refuse) Absent else if (x.ready and x.overlay == Absent and members(sent).contains(1)) Queued else x.overlay
     val trigger = start and sent.length() > 0
     val defer = trigger and x.runState == Settling
-    val running = if (defer) Starting else if (x.runState == Settling) Idle else x.runState
-    { ...x, held: retry, history: x.history.concat(sent), runState: running,
-      stage: if (defer) Deferred else if (trigger) Preparing else x.stage,
+    val running = if (defer) Starting else if (trigger) Preparing else if (x.runState == Settling) Idle else x.runState
+    { ...x, held: retry, overlay: phase, history: x.history.concat(sent), runState: running,
+      stage: if (defer) Deferred else if (trigger) Preparation else x.stage,
       triggers: if (trigger) x.triggers.append(sent.nth(sent.length() - 1)) else x.triggers,
-      timer: defer or (retry.length() > 0 and running == Idle),
+      timer: trigger or (retry.length() > 0 and running == Idle),
       unread: x.unread or (not(start) and sent.length() > 0), fault: if (refuse) Throw else x.fault }
   }
-  // index.mjs:967,1024-1029. AS:1173-1180,1564-1577. Preparation already makes Pi busy.
+  // index.mjs:1005,1114-1119. AS:1173-1180,1564-1577. Preparation already makes Pi busy.
   pure def enqueue(x: Wake, id: int, refuse: bool): Wake = {
     val y = { ...x, held: x.held.append(id) }
     if (x.stage == Rest) dispatch(y, true, refuse)
-    else { ...y, timer: x.runState == Idle or x.runState == Starting }
+    else { ...y, timer: x.runState == Idle or x.runState == Starting or x.runState == Preparing }
   }
-  // index.mjs:293-309,1149-1179. The first post in a forum waits for the quiet timer.
+  // index.mjs:295-311,1254-1284. The first post in a forum waits for the quiet timer.
   action receive = {
     val x = { ...w, n: 1, last: 1, pending: Set(1) }
     all { w.n == 0, wake(if (forumFirst) x else enqueue(x, 1, false), Receive) }
   }
-  // index.mjs:339-351,460-465,1061-1090,1119; forum.mjs:53-78. One unaddressed batch.
+  // index.mjs:354-366,475-480,1153-1182,1211; forum.mjs:54-79. One unaddressed batch.
   action quiet(refuse: bool): bool = all {
     forumFirst, w.n == 1, not(w.ready), w.pending.contains(1), not(refuse) or w.stage == Rest,
     wake(enqueue({ ...w, ready: true, overlay: Queued }, 1, refuse), if (refuse) Refused else Quiet),
   }
-  // index.mjs:988; AS:1564-1577,2955-2964. Preparation rejects after the void extension call returns.
-  // FIXED assumes Pi reports this failure to the sender before another request can start.
-  action reject = all {
-    forumFirst, w.stage == Preparing, w.n == 1, w.fault == Clean,
-    wake({ ...w, fault: Reject, stage: Rest, history: [], held: if (FIXED) [1] else [], timer: FIXED }, Rejected),
+  // index.mjs:1052; AS:1564-1577,2955-2964. Preparation rejects after the void extension call returns.
+  // The idle timer sees a return to idle without agent_start and retries in the same callback (index.mjs:1090-1111).
+  action reject = {
+    val refusedStart = { ...w, fault: Reject, stage: Rest, runState: Idle, history: [], held: [1], overlay: Absent }
+    all { (forumFirst and w.stage == Preparation) or (s.fixture == Collision and w.stage == Deferred),
+      w.n == 1, w.fault == Clean,
+      wake(dispatch(refusedStart, true, false), Rejected) }
   }
-  // index.mjs:372-394,513-522,1451-1456. The hub rebases the active cursor to zero.
+  // index.mjs:1674-1680,1121-1127; AS:1621-1632. A different trigger starts after our own preparation failed.
+  action preempt = all {
+    (forumFirst and w.stage == Preparation) or (s.fixture == Collision and w.stage == Deferred),
+    w.n == 1, w.fault == Clean,
+    wake({ ...w, fault: OtherTrigger, stage: BeforeRequest, runState: Running, timer: false,
+           history: [], overlay: Absent, held: [1] }, Preempt),
+  }
+  // index.mjs:1025-1068. A promise adapter can reject immediately. The microtask runs before the idle timer.
+  action asyncRefusal = all {
+    forumFirst, w.n == 1, not(w.ready), w.pending.contains(1), w.stage == Rest,
+    wake({ ...w, fault: PromiseFault, ready: true, held: [1], timer: true, triggers: [1] }, AsyncRefused),
+  }
+  // index.mjs:387-409,541-551,1564-1569. The hub rebases the active cursor to zero.
   action reset = all {
     w.n == 1, w.epoch == 0, not(forumFirst) or w.ready,
-    wake({ ...w, epoch: w.epoch + 1, last: 0, archive: w.pending, pending: Set(), marked: Set(),
-           resetAfterStop: w.stage == Rest and w.overlay == Interrupted }, Reset),
+    val retry = w.ready and w.overlay == Absent and members(w.held).contains(1)
+    val x = { ...w, epoch: w.epoch + 1, last: 0, archive: w.pending, pending: Set(), marked: Set(),
+              overlay: if (retry) Queued else w.overlay, resetAfterStop: w.stage == Rest and w.overlay == Interrupted }
+    wake(if (retry and w.stage == Rest) dispatch(x, true, false) else x, Reset),
   }
-  // index.mjs:467-479,1167-1179; forum.mjs:60-77. The second post can name a different topic.
+  // index.mjs:332-344,486-504,1220-1223,1271-1283; forum.mjs:61-78. The second post can name a different topic.
   action another(same: bool): bool = {
     val interrupted = w.overlay == Interrupted
-    val retain = same and interrupted and (w.pending.contains(1) or (FIXED and w.archive.contains(1)))
+    val retain = same and interrupted and (w.pending.contains(1) or w.archive.contains(1))
     val seq = if (w.epoch == 1) 1 else 2
     val x = { ...w, n: 2, last: seq, pending: w.pending.union(Set(2)), same: same,
       resumed: same and interrupted, overlay: if (retain) Retained else w.overlay }
@@ -157,34 +176,34 @@ module piWakeLedger {
         if (s.fixture != Topic) Second else if (same) Same else Other),
     }
   }
-  // index.mjs:1157-1169. A delayed auto-peer copy must not schedule an already consumed wake.
+  // index.mjs:1262-1274. A delayed auto-peer copy must not schedule an already consumed wake.
   action duplicate = all {
     w.n == 1, w.epoch == 0, not(w.duplicate), w.marked.contains(1),
     wake({ ...w, duplicate: true }, Reoffer),
   }
-  // index.mjs:1011-1021. This timer fires after compaction, or after a repaired send failure.
+  // index.mjs:1094-1110. This timer fires after compaction, or after a repaired send failure.
   action idleCheck = all {
     w.timer, w.held.length() > 0, Set(Rest, Compaction).contains(w.stage),
     wake(dispatch({ ...w, stage: Rest }, true, false), CheckIdle),
   }
-  // index.mjs:1031-1035. AS:797-806,1005-1008. Deferred actions run after settlement.
+  // index.mjs:1121-1127. AS:797-806,1005-1008. Deferred actions run after settlement.
   action start = all {
-    Set(Preparing, Deferred).contains(w.stage),
+    Set(Preparation, Deferred).contains(w.stage),
     wake({ ...w, stage: BeforeRequest, runState: Running, timer: false }, Start),
   }
-  // index.mjs:1122-1126; AS:1707-1726. A later handler can cancel the first continuation.
+  // index.mjs:1214-1218; AS:1707-1726. A later handler can cancel the first continuation.
   action beforeSettle = all {
     w.stage == BeforeRequest, w.unread, not(w.rescued),
     wake({ ...w, rescued: w.unread }, BeforeSettle),
   }
-  // index.mjs:1181-1225. Matching history includes archived IDs, not just current sequence numbers.
+  // index.mjs:1285-1329. Matching history includes archived IDs, not just current sequence numbers.
   action request = all {
     w.stage == BeforeRequest,
     wake({ ...w, stage: Reading, unread: false, more: false, rescued: false,
            visible: members(w.history).size(),
            turn: members(w.history).intersect(w.pending.union(w.archive)) }, Request),
   }
-  // index.mjs:310-324,484-498,524-534,1227-1250. AS:593-617,899-903.
+  // index.mjs:312-326,509-524,553-563,1331-1362. AS:593-617,899-903.
   action turn(abort: bool, refuse: bool): bool = {
     val ids = if (abort) Set() else w.turn
     val current = ids.intersect(w.pending)
@@ -193,37 +212,39 @@ module piWakeLedger {
     // AS:617-620,717-735. A sole failed send adds no runnable custom message.
     val runnable = deliver and (not(refuse) or w.held.length() > 1)
     val overlay = if (ids.contains(1)) Absent
-      else if (w.turn.contains(1) and w.overlay == Queued) Interrupted else w.overlay
+      else if (w.turn.contains(1) and w.overlay == Queued) Interrupted
+      else if (w.ready and w.overlay == Absent and members(w.held).contains(1)) Queued else w.overlay
     val x = { ...w, pending: w.pending.exclude(ids), archive: w.archive.exclude(ids),
       marked: w.marked.union(seqs), completed: w.completed.concat((if (w.epoch == 0) [1,2] else [2,1]).select(i => ids.contains(i))),
-      overlay: overlay, ready: w.ready and not(ids.contains(1)), turn: Set(), more: if (FIXED) runnable else deliver,
+      overlay: overlay, ready: w.ready and not(ids.contains(1)), turn: Set(), more: runnable,
       stage: if (abort) Stopped else if (runnable) BeforeRequest else Finished }
     all {
-      w.stage == Reading, w.n > 0, not(forumFirst) or w.ready or not(live.contains(1)),
+      w.stage == Reading, w.n > 0 or (s.fixture == Collision and not(abort)), not(forumFirst) or w.ready or not(live.contains(1)),
       not(refuse) or (deliver and w.held.head() == 1 and w.fault == Clean and forumFirst),
       wake(if (deliver) dispatch(x, false, refuse) else x,
            if (abort) Abort else if (refuse) FailedSend else Complete),
     }
   }
-  // index.mjs:499-512,1128-1142. Esc keeps the text but cannot start a run.
+  // index.mjs:525-540,1225-1246. Esc keeps the text but cannot start a run.
   action settle = {
     val startRun = w.stage == Finished
-    val aside = w.overlay == Queued and not(startRun and members(w.held).contains(1))
+    val queued = w.overlay == Queued or (w.ready and members(w.held).contains(1))
+    val aside = queued and not(startRun and members(w.held).contains(1))
     val x = { ...w, runState: Settling, stage: Rest, overlay: if (aside) Interrupted else w.overlay }
     val y = dispatch(x, startRun, false)
     all { Set(Finished, Stopped).contains(w.stage), wake({ ...y, unread: false, more: false }, Settle) }
   }
-  // index.mjs:1318-1341,1474-1516,1086-1113. Replay the branch, not the volatile overlay.
-  // FIXED persists a same-topic supersession so reload can keep the text without starting a run.
+  // index.mjs:1431-1454,1587-1629,1178-1205. Replay the branch, not the volatile overlay.
+  // index.mjs:332-344,1220-1223; forum.mjs:41-44. Only the ID of the superseding post survives reload.
   action reload = {
-    val keep = FIXED and w.resumed
+    val keep = w.resumed
     val x = { ...w, reboot: true, held: [], overlay: if (keep) Retained else Queued, last: w.last }
     all {
       s.fixture == Topic, w.n == 2, w.stage == Rest, w.fault == Clean,
       wake(if (keep) x else enqueue(x, 1, false), Reload),
     }
   }
-  // index.mjs:1037-1059. Keep the owner and both request phases across each await.
+  // index.mjs:1129-1151. Keep the owner and both request phases across each await.
   action race(x: Race, e: Op): bool = record({ ...s, c: x }, e)
   // crates/postbox-store/src/notifications.rs:173-258. The first normal transaction wins.
   // Recovery can read a saved result. It cannot claim a new notification for an old address.
@@ -237,17 +258,17 @@ module piWakeLedger {
     c.b == Calling,
     race({ ...c, b: Committed, owner: if (c.owner == Free) B else c.owner }, CommitB),
   }
-  // index.mjs:353-370,1042-1049,1086-1090; forum.mjs:17-22. An empty receipt retires the loser.
+  // index.mjs:368-385,1134-1141,1178-1182; forum.mjs:17-22. An empty receipt retires the loser.
   action replyA = {
     val won = c.owner == A
     all { c.a == Committed,
       race({ ...c, a: if (won) Won else Denied, accepted: won, recorded: c.recorded + 1 }, ReplyA) }
   }
-  // index.mjs:353-370,1042-1049,1086-1090. Independent response order for B.
+  // index.mjs:368-385,1134-1141,1178-1182. Independent response order for B.
   action replyB = all {
     c.b == Committed, race({ ...c, b: if (c.owner == B) Won else Denied }, ReplyB),
   }
-  // index.mjs:445-458,1044-1058; forum.mjs:17-22,47-49. A foreign ID is not an empty receipt.
+  // index.mjs:460-473,1136-1150; forum.mjs:17-22,48-50. A foreign ID is not an empty receipt.
   action failed(malformed: bool): bool = {
     val acceptsForeign = false
     val retryable = not(malformed and acceptsForeign)
@@ -255,11 +276,11 @@ module piWakeLedger {
       race({ ...c, a: if (retryable) Delay else Denied, errors: c.errors + 1, invalid: malformed },
            if (malformed) Malformed else Lost) }
   }
-  // index.mjs:433-443,1091-1097. Expiry of the backoff preserves the frozen batch.
+  // index.mjs:448-458,1183-1189. Expiry of the backoff preserves the frozen batch.
   action retry = all {
     c.a == Delay, race({ ...c, a: Calling, calls: c.calls + 1, invalid: false }, Retry),
   }
-  // index.mjs:1040-1043,1326-1327,1475-1478,1514-1516,1577-1608,1638. A reload discards volatile backoff.
+  // index.mjs:1132-1135,1439-1440,1588-1591,1627-1629,1698-1730,1760. A reload discards volatile backoff.
   action rename = all {
     c.calls == 1, Set(Delay, Calling, Committed).contains(c.a),
     race({ ...c, a: Calling, calls: c.calls + 1, renamed: true, recover: true, invalid: false,
@@ -270,28 +291,28 @@ module piWakeLedger {
     c.old == OnWire,
     race({ ...c, old: Answered, owner: if (c.owner == Free and not(c.veto)) A else c.owner }, CommitOld),
   }
-  // index.mjs:1043,1326-1337. The extension now holds a different ledger object, even at the same epoch.
+  // index.mjs:1135,1439-1450. The extension now holds a different ledger object, even at the same epoch.
   action replyOld = all {
     c.old == Answered, race({ ...c, old: Ignored }, ReplyOld),
   }
-  // index.mjs:372-394,513-522,1451-1456. The old owner loses its unfinished batch.
+  // index.mjs:387-409,541-551,1564-1569. The old owner loses its unfinished batch.
   action invalidate = all {
     c.a == Committed, race({ ...c, a: Stale }, Invalidate),
   }
-  // index.mjs:1042-1044. A late receipt cannot append to the new epoch.
+  // index.mjs:1134-1136. A late receipt cannot append to the new epoch.
   action late = all {
     c.a == Stale, race({ ...c, a: Retired, recorded: c.recorded }, Late),
   }
 
-  // index.mjs:1128-1142,1227-1250. Preserve the interval between the two callbacks.
+  // index.mjs:1225-1246,1331-1362. Preserve the interval between the two callbacks.
   action gap(x: Gap, e: Op): bool = record({ ...s, g: x }, e)
-  // index.mjs:1037-1049,1086-1097. The busy session receives its first valid pickup receipt.
+  // index.mjs:1129-1141,1178-1189. The busy session receives its first valid pickup receipt.
   action firstReceipt = all {
     g.phase == FirstRPC, gap({ ...g, phase: Held, overlay: Queued }, FirstReceipt),
   }
-  // index.mjs:1227-1249. The pending batch was not in the aborted request.
+  // index.mjs:1331-1358. The pending batch was not in the aborted request.
   action escape = all { g.phase == Held, gap({ ...g, phase: Between }, Escape) }
-  // index.mjs:467-479,1175-1179. Only an interrupted batch becomes retained.
+  // index.mjs:486-504,1280-1284. Only an interrupted batch becomes retained.
   action followup = {
     val retained = g.overlay == Interrupted
     val nextPhase = if (g.phase == Between) Arrived else Scheduled
@@ -299,32 +320,32 @@ module piWakeLedger {
       gap({ ...g, phase: nextPhase, overlay: if (retained) Retained else g.overlay,
             visible: retained, early: g.phase == Between }, Followup) }
   }
-  // index.mjs:499-512,1128-1142; forum.mjs:60-77. Before set_aside, a queued batch blocks its key.
-  // FIXED reevaluates waiting topics after set_aside and arms a timer for any newly visible window.
+  // index.mjs:525-540,1225-1246; forum.mjs:61-78. Before set_aside, a queued batch blocks its key.
+  // index.mjs:487-491,522,1241-1246. Only posts observed since abort qualify for this second check.
   action finishEsc = {
     val fresh = g.phase == Arrived
-    val resume = fresh and FIXED
+    val resume = fresh
     all { Set(Between, Arrived).contains(g.phase),
       gap({ ...g, phase: if (fresh) Scheduled else Aside, overlay: if (resume) Retained else Interrupted,
             visible: resume }, FinishEsc) }
   }
-  // index.mjs:1061-1097,1114-1119. A timer cannot start a pickup for a hidden window.
+  // index.mjs:1153-1189,1206-1211. A timer cannot start a pickup for a hidden window.
   action deadline = all {
     g.phase == Scheduled,
     gap({ ...g, phase: if (g.visible) SecondRPC else Blocked, visible: false,
           calls: if (g.visible) 2 else 1 }, Deadline),
   }
-  // index.mjs:1043-1048,1086-1090,1119. The second acceptance reaches an idle dispatcher.
+  // index.mjs:1135-1140,1178-1182,1211. The second acceptance reaches an idle dispatcher.
   action secondReceipt = all {
     g.phase == SecondRPC, gap({ ...g, phase: Sent }, SecondReceipt),
   }
 
-  // replay.mjs:10-24,32-94. Only consecutive matching sequences occur in these fixtures.
+  // replay.mjs:10-24,32-109. Only consecutive matching sequences occur in these fixtures.
   // Emit intervals instead of materializing up to 201 integers in each TLC state.
   pure def terminal(x: Replay, phase: Phase, lo: int, hi: int): Replay = {
     ...x, phase: phase, after: -1, through: -1, spilled: false, count: 0, lo: lo, hi: hi
   }
-  // client.mjs:870-879,1224-1241. A repeating subscription emits each new sequence once.
+  // client.mjs:872-881,1226-1243. A repeating subscription emits each new sequence once.
   // The contiguous ready interval determines progress independently of the JS subscription.
   action replay(x: Replay, e: Op): bool = {
     val forward = x.hi > r.delivered
@@ -333,11 +354,11 @@ module piWakeLedger {
     val first = if (e == Rebase) 0 else if (r.first == 0) x.lo else r.first
     record({ ...s, r: { ...x, delivered: last, first: first } }, e)
   }
-  // replay.mjs:37-46; client.mjs:1244-1249. The small stream opens at sequence 5.
+  // replay.mjs:37-46; client.mjs:1246-1250. The small stream opens at sequence 5.
   action open = all {
     r.phase == Waiting, replay({ ...r, phase: Replaying, head: SMALL_HEAD, through: SMALL_HEAD }, Open),
   }
-  // replay.mjs:47-57; client.mjs:1214-1222,1224-1241. An overflow transfers the entire prefix to replay.
+  // replay.mjs:47-57; client.mjs:1216-1224,1226-1243. An overflow transfers the entire prefix to replay.
   action frame = {
     val seq = r.head + 1
     val spill = r.count == MAX_PENDING
@@ -346,17 +367,17 @@ module piWakeLedger {
         through: if (spill) seq else r.through, spilled: spill or r.spilled,
         debt: if (r.count == MAX_PENDING) seq else r.debt, lo: 0, hi: 0 }, Frame) }
   }
-  // replay.mjs:66-87; client.mjs:1276-1311,1318-1325. last_seq equals the last match on a full page.
+  // replay.mjs:77-105; client.mjs:1294-1317,1329-1331. last_seq equals the last match on a full page.
   // crates/postbox-server/src/events.rs:2079-2098. Final snapshots can instead report the head.
   action page(single: bool): bool = {
     val span = if (s.fixture == Spill) PAGE_SIZE else if (single) 1 else 3
     val last = r.after + span
     val reached = last >= r.through or (r.count > 0 and last >= r.head - r.count + 1)
-    val finish = reached and not(FIXED and r.spilled)
+    val finish = reached and not(r.spilled)
     val hi = if (r.count > 0 and r.head > last) r.head else last
     val out = if (finish) terminal(r, Live, r.after + 1, hi)
               else { ...r, after: last, lo: r.after + 1, hi: last,
-                count: if (FIXED and r.spilled and last >= r.head) 0 else r.count }
+                count: if (r.spilled and last >= r.head) 0 else r.count }
     all {
       r.phase == Replaying, not(single) or s.fixture == Pages,
       last < (if (s.fixture == Spill) JOURNAL else SMALL_HEAD + 2),
@@ -364,19 +385,20 @@ module piWakeLedger {
         and (finish or out.after == last) }, if (single) Single else More),
     }
   }
-  // replay.mjs:59-65,88-92. A snapshot at zero predates all the arriving frames.
+  // replay.mjs:68-76,87-107. A snapshot at zero predates all the arriving frames.
   action shortPage(timeout: bool): bool = {
     val behind = r.spilled and 0 < r.through
-    val updated = if (behind) { ...r, after: 0, spilled: FIXED, lo: 0, hi: 0 }
+    val clamped = if (r.after > 0) r.after else 0
+    val updated = if (behind) { ...r, after: clamped, spilled: true, lo: 0, hi: 0, exact: r.exact and clamped >= r.after }
       else if (r.count == 0) terminal(r, Live, 0, 0)
       else terminal(r, Live, r.head - r.count + 1, r.head)
     all {
-      r.phase == Replaying, s.fixture == Spill, r.after == 0, r.checks < 2,
+      r.phase == Replaying, s.fixture == Spill, (r.after == 0 or r.spilled), r.checks < 2,
       replay({ ...updated, checks: r.checks + 1, firstTimeout: if (r.checks == 0) timeout else r.firstTimeout },
              if (timeout) Timeout else Short),
     }
   }
-  // replay.mjs:88-92; client.mjs:1305-1312. The final page contains the rest of the journal.
+  // replay.mjs:87-107; client.mjs:1311-1315. The final page contains the rest of the journal.
   action finalPage = {
     val hi = if (s.fixture == Spill) JOURNAL else SMALL_HEAD + 2
     all {
@@ -384,19 +406,19 @@ module piWakeLedger {
       replay(terminal({ ...r, debt: 0 }, Live, r.after + 1, hi), Final),
     }
   }
-  // replay.mjs:34-36; client.mjs:1337-1351. Reset aborts the outstanding replay.
+  // replay.mjs:34-36; client.mjs:1348-1362. Reset aborts the outstanding replay.
   action rebase = all {
     s.fixture == Pages, r.phase == Replaying, not(r.rebased),
     replay({ ...initialReplay(false), rebased: true }, Rebase),
   }
-  // replay.mjs:33,47-51; client.mjs:1165-1173. Closing discards buffered events.
+  // replay.mjs:33,47-51; client.mjs:1167-1175. Closing discards buffered events.
   action close = all {
     r.phase != Closed, replay(terminal({ ...r, debt: 0 }, Closed, 0, 0), Close),
   }
   // replay.mjs:33. A frame in a closed reducer cannot re-open it.
   action afterClose = all { r.phase == Closed, replay(r, AfterClose) }
 
-  // connection.mjs:147-155; client.mjs:1355-1373. Record effects with their transition.
+  // connection.mjs:147-155; client.mjs:1366-1384. Record effects with their transition.
   action link(x: Connection, e: Op): bool = record({ ...s, k: x }, e)
   // connection.mjs:157-168. Client transport is HTTP. Cursor zero is the initial string "0".
   action connect = all {
@@ -431,9 +453,9 @@ module piWakeLedger {
     link({ ...k, kind: Disconnected, attempt: 0, delay: 0, effect: Shut }, Disconnect),
   }
 
-  // index.mjs:577-597,607-639. Keep release decisions separate from live identity checks.
+  // index.mjs:606-626,636-668. Keep release decisions separate from live identity checks.
   action peer(x: Peer, e: Op): bool = record({ ...s, p: x }, e)
-  // index.mjs:577-597. Local releases tolerate two seconds; the hub clock has no allowance.
+  // index.mjs:606-626. Local releases tolerate two seconds; the hub clock has no allowance.
   action decide(example: Case): bool = {
     val seen = if (example == Local) RELEASE + SLACK else if (example == Later) RELEASE + 1 else RELEASE
     val slack = if (example == Local) SLACK else 0
@@ -441,13 +463,13 @@ module piWakeLedger {
       and example != Online and example != NoClock and example != ShortName and seen <= RELEASE + slack
     peer({ ...p, example: example, replay: ok }, Decide)
   }
-  // index.mjs:902-918,1149-1179; client.mjs:947-956. Direct and forum events remain active.
+  // index.mjs:931-947,1254-1284; client.mjs:949-958. Direct and forum events remain active.
   action receivePeer(isForum: bool): bool = all {
     not(p.verified), if (isForum) not(p.forum) else not(p.direct),
     peer({ ...p, seen: p.seen + 1, direct: p.direct or not(isForum), forum: p.forum or isForum },
          if (isForum) Forum else Direct),
   }
-  // index.mjs:607-639,902-918. An identity event can win before whoami resolves.
+  // index.mjs:636-668,931-947. An identity event can win before whoami resolves.
   action verify(wrong: bool): bool = {
     val accept = not(wrong)
     all { not(p.verified), not(wrong) or not(p.wrong),
@@ -455,15 +477,43 @@ module piWakeLedger {
         since: if (accept) p.seen else p.since, rewind: if (accept) p.since else p.rewind },
         if (wrong) Wrong else Verified) }
   }
-  // index.mjs:612-617,635-639. The original request resolves after the identity event.
+  // index.mjs:641-646,664-668. The original request resolves after the identity event.
   action obsolete = all { p.verified, not(p.late), peer({ ...p, late: true }, Obsolete) }
 
-  // index.mjs:539-558. Read-only inspection lets TLC check terminal states without deadlock.
+  // index.mjs:568-587. Read-only inspection lets TLC check terminal states without deadlock.
   action inspect = record(s, Inspect)
-  // index.mjs:1005-1022,1449-1472; client.mjs:1244-1328. Timers, replies and callbacks can interleave.
+  // index.mjs:1090-1112,1562-1585; client.mjs:1246-1334. Timers, replies and callbacks can interleave.
+  // AS:785-808,1773-1777,2059-2064; index.mjs:1674-1680,1121-1127.
+  // The earlier action may start a complete run while Pi still holds our trigger.
+  action priorStart = all {
+    s.queue == PendingStart,
+    record({ ...s, queue: PriorRunning }, PriorStart),
+  }
+  // index.mjs:1226-1240. The end of the earlier action arms the deferred watchdog again.
+  action priorSettle = all {
+    s.queue == PriorRunning, record({ ...s, queue: AwaitOwn }, PriorSettle),
+  }
+  // index.mjs:1674-1680,1121-1127. Pi now invokes the original Postbox callback.
+  action ownStart = all {
+    s.queue == AwaitOwn, record({ ...s, queue: OwnRunning }, OwnStart),
+  }
+  // index.mjs:1329-1363. Exactly one request accounts for the queued batch.
+  action ownComplete = all {
+    s.queue == OwnRunning, record({ ...s, queue: Consumed }, OwnComplete),
+  }
+  // index.mjs:1025-1040,1090-1112; connection.mjs:37-49. A repeated refusal has one diagnostic.
+  action sendAgain = {
+    val prev = s.retryState
+    val nextWait = if (prev.failures == 0) BASE_DELAY else if (prev.waitMs >= 15000) 30000 else 2 * prev.waitMs
+    all { prev.failures < 10,
+      record({ ...s, retryState: { failures: prev.failures + 1, waitMs: nextWait,
+        warnings: if (prev.failures == 0) 1 else prev.warnings } }, SendAgain) }
+  }
   action step = any {
+    all { s.fixture == Ahead, any { priorStart, priorSettle, ownStart, ownComplete } },
+    all { s.fixture == SendRetry, sendAgain },
     all { ledger, not(w.reboot), any {
-      receive, quiet(false), quiet(true), reject, reset, another(false), another(true), duplicate,
+      receive, quiet(false), quiet(true), asyncRefusal, reject, preempt, reset, another(false), another(true), duplicate,
       idleCheck, start, request, beforeSettle, turn(false, false), turn(false, true), turn(true, false), settle, reload,
     } },
     all { ledger, w.reboot, any { start, request } },
@@ -489,24 +539,28 @@ module piWakeLedger {
     live.union(done) == WAKE_IDS.filter(i => i <= w.n) and live.intersect(done) == Set()
       and done.size() == w.completed.length() and w.pending.intersect(w.archive) == Set()
   }
-  val EpochArchiveConsistency = w.reboot or not(w.resumed) or w.overlay == Retained
+  val EpochArchiveConsistency = not(w.resumed) or w.overlay == Retained
   val NoRevivedBatch = not(w.reboot) or (w.stage == Rest) == w.resumed
   val ResetIsolation = (op != Reset or (w.last == 0 and w.epoch == 1)) and (w.epoch == 0 or (not(w.pending.contains(1)) and w.last <= 1))
     and (not(w.archive.contains(1)) or w.epoch == 1)
   val CompletionCache = w.marked == members(w.completed).filter(i => i > w.epoch).map(i => i - w.epoch)
-  val BusyDeliveryLivenessSafety = w.overlay != Queued or members(w.held).contains(1) or members(w.history).contains(1)
+  val BusyDeliveryLivenessSafety = (op != Rejected or members(w.history).contains(1))
+    and (op != Preempt or members(w.held).contains(1))
+    and (w.overlay != Queued or members(w.held).contains(1) or members(w.history).contains(1))
+    and (not(w.ready) or w.overlay != Absent or members(w.held).contains(1))
   val HeldOwnership = members(w.held).subseteq(live) and members(w.held).intersect(members(w.history)) == Set()
     and (w.runState != Idle or w.held.length() == 0 or w.timer)
   val ExactTurn = w.turn.subseteq(members(w.history).intersect(live)) and
     (op != Request or w.turn == members(w.history).intersect(live))
   val BoundaryContinuation = (not(w.more) or w.stage == BeforeRequest) and (not(w.unread) or w.more)
   val Interruption = op != Abort or not(w.ready and members(w.history).contains(1)) or w.overlay == Interrupted
-  val QueueOnce = w.history.length() == members(w.history).size() + (if (w.reboot and not(FIXED and w.resumed)) 1 else 0)
+  val QueueOnce = w.history.length() == members(w.history).size() + (if (w.reboot and not(w.resumed)) 1 else 0)
   val OneContextCopy = op != Request or w.visible == members(w.history).size()
   val RequestRescue = op != BeforeSettle or w.rescued
   val FreshTopicProgress = g.phase != Blocked and (g.phase != Scheduled or g.visible)
   val MatchAdvances = r.hi == 0 or r.delivered == r.hi
-  val DeferredStart = (w.stage == Deferred) == (w.runState == Starting) and (w.stage != Deferred or w.timer)
+  val DeferredStart = s.queue != Duplicated and (w.stage == Deferred) == (w.runState == Starting) and (w.stage != Deferred or w.timer)
+    and (w.stage == Preparation) == (w.runState == Preparing) and (w.stage != Preparation or w.timer)
   val SingleOwnerForumPickup = (c.a != Won or c.owner == A) and (c.b != Won or c.owner == B)
     and not(c.a == Won and c.b == Won) and (not(c.veto) or c.owner != A)
   val ReceiptValidation = not(c.invalid) or c.a == Delay
@@ -526,19 +580,26 @@ module piWakeLedger {
   val SuppressSelf = op != Self or k.effect == Suppress
   val WakeFilter = (op != Match or k.effect == Deliver) and (op != Digest or k.effect == None)
   val ResumeCursor = k.cursor == k.observed
-  val RetryDeadline = (op != Early or k.kind == Backoff) and (op != Due or k.attempt == 2)
+  val RetryDeadline = (s.retryState.failures == 0 or (s.retryState.warnings == 1 and
+    s.retryState.waitMs == [250,500,1000,2000,4000,8000,16000,30000,30000,30000].nth(s.retryState.failures - 1)))
+    and (op != Early or k.kind == Backoff) and (op != Due or k.attempt == 2)
     and (k.kind != Backoff or k.delay == k.attempt * BASE_DELAY)
-  // Negated coverage goals for the unmodified implementation, not safety assumptions.
-  val witnessStall = g.phase != Blocked
-  val witnessControl = g.phase != Sent
+  // Negated coverage goals for the at-sync implementation, not safety assumptions.
+  val witnessEscGap = not(g.early and g.phase == Sent)
+  val witnessControl = not(not(g.early) and g.phase == Sent)
   val witnessRescue = op != BeforeSettle
   val witnessDedup = not(w.reboot and op == Request)
   val witnessArchive = not(w.reboot and w.resumed and w.resetAfterStop)
   val witnessRetain = not(w.reboot and w.resumed and w.epoch == 0)
   val witnessOther = not(w.reboot and not(w.same) and w.epoch == 1)
   val witnessThrow = not(w.fault == Throw and w.n == 2 and s.fixture == Topic and w.same)
-  val witnessReject = not(w.fault == Reject and w.n == 2)
-  val witnessBoundary = not(s.fixture == Busy and op == FailedSend)
+  val witnessReject = not(op == Rejected and w.history == [1] and forumFirst)
+  val witnessDeferredReject = not(op == Rejected and s.fixture == Collision)
+  val witnessCustom = not(op == Preempt and forumFirst)
+  val witnessUser = not(op == Preempt and s.fixture == Collision)
+  val witnessPromise = not(w.fault == PromiseFault and op == CheckIdle)
+  val witnessBoundary = not(s.fixture == Busy and op == FailedSend and w.history == [])
+  val witnessRetryBoundary = not(s.fixture == Busy and w.fault == Throw and w.stage == Deferred)
   val witnessBusy = not(s.fixture == Busy and w.completed.length() == 2)
   val witnessCollision = not(s.fixture == Collision and w.completed.length() == 2 and w.epoch == 1)
   val witnessArchiveRead = not(w.archive.contains(1) and w.turn.contains(1) and w.pending.contains(2))
@@ -555,12 +616,17 @@ module piWakeLedger {
   val witnessReceipt = not(c.invalid)
   val witnessRetry = not(c.a == Won and c.calls == MAX_ATTEMPT and not(c.renamed))
   val witnessLate = not(c.owner == A and c.a == Retired)
-  val witnessSpill = not(op == More and r.debt > 0 and r.checks == 0 and r.phase == Live and r.hi == 200)
-  val witnessStaleSpill = not(op == More and r.debt > 0 and r.checks > 0 and r.phase == Live)
-  val lostPrefix = r.checks == 2 and r.phase == Live and r.debt == 129 and r.delivered == 0
-  val witnessDoubleDrain = not(lostPrefix and r.firstTimeout and op == Timeout)
-  val witnessDoubleBatch = not(lostPrefix and not(r.firstTimeout) and op == Short)
-  val witnessSuffixOnly = not(r.checks == 2 and r.phase == Live and r.first == 130)
+  val witnessSpill = not(op == More and r.debt > 0 and r.checks == 0 and r.phase == Replaying and r.hi == 200)
+  val witnessStaleSpill = not(op == More and r.debt > 0 and r.checks > 0 and r.phase == Replaying and r.hi == 200)
+  val fenced = r.checks == 2 and r.phase == Replaying and r.debt == 129 and r.delivered == 0
+  val witnessDoubleDrain = not(fenced and r.firstTimeout and op == Timeout)
+  val witnessDoubleBatch = not(fenced and not(r.firstTimeout) and op == Short)
+  val witnessSuffix = not(fenced and r.count == 1 and r.head == 130)
+  val witnessRecovered = not(r.checks == 2 and r.head > MAX_PENDING and op == Final and r.first == 1 and r.delivered == JOURNAL)
+  val witnessStaleAfter = not(op == Short and r.after == PAGE_SIZE and r.spilled)
+  val witnessLateTimeout = not(op == Timeout and r.after == PAGE_SIZE and r.spilled)
+  val witnessEarlier = s.queue != Consumed
+  val witnessBackoff = s.retryState.failures != 10
   val witnessShort = not(op == Short and r.phase == Replaying)
   val witnessTimeout = not(op == Timeout and r.phase == Replaying)
   val witnessTail = not(op == Final and s.fixture == Pages and r.head == 7)

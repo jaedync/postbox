@@ -108,6 +108,11 @@ enum Cmd {
     },
     /// List registered peers on the local daemon.
     Peers,
+    /// Manage peer address ownership (human-only): release or transfer a peer address.
+    Peer {
+        #[command(subcommand)]
+        action: PeerCmd,
+    },
     /// Ping the local daemon over the Unix socket.
     Ping,
     /// Authenticate this CLI with device-code login and save a scoped token.
@@ -311,6 +316,23 @@ enum TokenCmd {
     Revoke { id: String },
 }
 
+#[derive(Subcommand)]
+enum PeerCmd {
+    /// Release durable and live ownership of a peer address (human-only).
+    Release {
+        /// Canonical peer address (`name@machine`).
+        peer: String,
+    },
+    /// Transfer durable and live ownership of a peer address to another principal (human-only).
+    Transfer {
+        /// Canonical peer address (`name@machine`).
+        peer: String,
+        /// Target owner principal ID.
+        #[arg(long = "to", alias = "principal", value_name = "PRINCIPAL_ID")]
+        principal_id: String,
+    },
+}
+
 #[derive(clap::Args)]
 struct ThreadListArgs {
     /// Show only threads in this phase.
@@ -488,6 +510,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Peers => {
             let resp = unix_rpc_call(&sock_path, &RpcRequest::ListPeers).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Cmd::Peer { action } => {
+            let (server_url, bearer) = resolved_creds?;
+            run_peer_cmd(action, &server_url, bearer.as_deref()).await?;
         }
         Cmd::Ping => {
             let resp = unix_rpc_call(&sock_path, &RpcRequest::Ping).await?;
@@ -2154,6 +2180,29 @@ async fn run_approve(
         payload["principal_id"] = serde_json::json!(pid);
     }
     let out = api_json("POST", server, "/api/auth/device/approve", Some(bearer), Some(payload)).await?;
+    print_json(&out)?;
+    Ok(())
+}
+
+async fn run_peer_cmd(
+    action: PeerCmd,
+    server: &str,
+    bearer: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bearer = bearer.ok_or(
+        "human bearer token required for peer admin commands; pass --token, set POSTBOX_TOKEN, or save matching credentials",
+    )?;
+    let (path, payload) = match action {
+        PeerCmd::Release { peer } => (
+            "/api/peers/release",
+            serde_json::json!({ "peer": peer }),
+        ),
+        PeerCmd::Transfer { peer, principal_id } => (
+            "/api/peers/transfer",
+            serde_json::json!({ "peer": peer, "principal_id": principal_id }),
+        ),
+    };
+    let out = api_json("POST", server, path, Some(bearer), Some(payload)).await?;
     print_json(&out)?;
     Ok(())
 }

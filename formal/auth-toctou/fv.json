@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "f3550dddd858a5dec1ed9c4b375d67382b406598",
+  "syncCommit": "00dca9756f105b8401fa2bb7f82ec9641d210ca7",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -25,7 +25,7 @@
     },
     {
       "path": "crates/postbox-cli/src/main.rs",
-      "what": "Resolve server mode and LAN policy at startup (:423-451)"
+      "what": "Resolve server mode and LAN policy at startup (:453-474)"
     },
     {
       "path": "crates/postbox-server/src/web_assets.rs",
@@ -45,7 +45,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:380-388), mint_event_ticket (:878-915), resolve_event_ticket (:919-943)"
+      "what": "TokenAuthCache (:24-110), token_cache_generation and subscribe_token_generation (:389-397), mint_event_ticket (:887-924), resolve_event_ticket (:928-952)"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -65,7 +65,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "post_answers human gate (:808-1072)"
+      "what": "post_answers human gate (:813-1077)"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
@@ -123,7 +123,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:878-915 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:887-924 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",

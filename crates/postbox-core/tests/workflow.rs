@@ -10,8 +10,8 @@ use support::{Answer, Step, check_guards, human};
 
 const CFG: Config = Config {
     lease_ttl: 3,
-    max_hops: 2,
-    max_wakes_per_agent: 4,
+    max_hops: Some(2),
+    max_wakes_per_agent: Some(4),
 };
 
 fn claim(agent: &str) -> Command {
@@ -231,24 +231,20 @@ fn check_gate(step: &Step, old: &ThreadRecord, next: &ThreadRecord) {
 
 #[test]
 fn an_inbox_answer_routes_even_when_both_wake_budgets_are_exhausted() {
+    let max_wakes = CFG.max_wakes_per_agent.unwrap();
     let mut commands = vec![
         Command::HumanHandoff {
             principal: human(),
             next_target: Target::Any
         };
-        CFG.max_wakes_per_agent as usize
+        max_wakes as usize
     ];
     commands.push(claim("a"));
     commands.push(Command::AgentAskHuman { agent: "a".into() });
     let inbox = run(&commands);
     assert_eq!(inbox.state, ThreadState::Inbox);
     assert!(inbox.approval.pending);
-    assert!(
-        inbox
-            .wakes_sent
-            .values()
-            .all(|&n| n == CFG.max_wakes_per_agent)
-    );
+    assert!(inbox.wakes_sent.values().all(|&n| n == max_wakes));
     for answer in [Answer::Accept, Answer::Decline] {
         let step = Step::FormAnswered(answer);
         let out = step.run(&inbox, CFG).unwrap();
@@ -277,14 +273,18 @@ fn valid_workflows_preserve_gates_leases_and_delivery_limits() {
             });
             assert_eq!(out.deliveries, step.expected_deliveries(&rec, CFG));
             assert!(out.next.clock >= rec.clock);
-            assert!(out.next.hop_count <= CFG.max_hops);
-            assert!(
-                out.next
-                    .wakes_sent
-                    .values()
-                    .chain(out.next.digests_sent.values())
-                    .all(|&n| n <= CFG.max_wakes_per_agent)
-            );
+            if let Some(max_hops) = CFG.max_hops {
+                assert!(out.next.hop_count <= max_hops);
+            }
+            if let Some(max_wakes) = CFG.max_wakes_per_agent {
+                assert!(
+                    out.next
+                        .wakes_sent
+                        .values()
+                        .chain(out.next.digests_sent.values())
+                        .all(|&n| n <= max_wakes)
+                );
+            }
             match &out.next.state {
                 ThreadState::Working { lease_until, .. } => assert!(*lease_until > out.next.clock),
                 ThreadState::Snoozed { wake_at } => assert!(*wake_at > out.next.clock),

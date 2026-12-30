@@ -243,6 +243,7 @@ const DURABLE_LEDGER_OPS = new Set([
   "consume",
   "delivered",
   "retire_window",
+  "retain_topic",
   "batch",
   "pickup",
   "reset",
@@ -256,6 +257,7 @@ function createVolatileWakeState() {
     inTurn: new Set(),
     pickup: new Map(),
     batchPhase: new Map(),
+    afterAbort: null,
   };
 }
 
@@ -326,6 +328,19 @@ function transitionLedger(state, d) {
       // A delayed replay consumes a watch even if the inbox already resolved the attempt.
       if (rec?.once) active.delete(key);
       else if (rec) rec.lastSeq = maxSeq(rec.lastSeq, seq);
+      break;
+    }
+    case "retain_topic": {
+      // A sequence can name a different post after reset. Bind both ends by ID.
+      const fresh = pending.get(seq);
+      if (fresh?.forum?.phase !== "Waiting" || fresh.id !== d.id || !Array.isArray(d.batches)) return;
+      const ids = new Set(d.batches);
+      for (const prior of allLedgerWakes(state)) {
+        const batch = prior.forum;
+        if (batch?.phase === "Ready" && ids.has(batch.id) && forumKey(prior.event) === forumKey(fresh.event)) {
+          batch.supersededBy = fresh.id;
+        }
+      }
       break;
     }
     case "retire_window": {
@@ -465,18 +480,28 @@ function transitionVolatile(volatile, ledger, d) {
       }
       break;
     }
+    case "retry_send": {
+      if (volatile.batchPhase.get(d.batch?.id) === "Queued") volatile.batchPhase.delete(d.batch.id);
+      break;
+    }
     case "retain_topic": {
-      // Only a fresh human message can resume this topic after interruption.
-      for (const prior of ledger.pending.values()) {
+      // Only posts after Esc qualify. A pre-existing waiting window must not undo Esc.
+      if (volatile.afterAbort) {
+        volatile.afterAbort.add(d.wake);
+        return [];
+      }
+      const batches = [];
+      for (const prior of allLedgerWakes(ledger)) {
         if (
           prior.forum?.phase === "Ready" &&
           volatile.batchPhase.get(prior.forum.id) === "Interrupted" &&
           forumKey(prior.event) === d.topicKey
         ) {
           volatile.batchPhase.set(prior.forum.id, "Retained");
+          batches.push(prior.forum.id);
         }
       }
-      break;
+      return batches;
     }
     case "request": {
       volatile.inTurn = new Set(d.matches);
@@ -495,6 +520,7 @@ function transitionVolatile(volatile, ledger, d) {
         }
       }
       volatile.inTurn.clear();
+      if (d.outcome === "aborted") volatile.afterAbort = new Set();
       break;
     }
     case "set_aside": {
@@ -509,9 +535,12 @@ function transitionVolatile(volatile, ledger, d) {
           volatile.batchPhase.set(wake.forum.id, "Interrupted");
         }
       }
-      break;
+      const fresh = volatile.afterAbort;
+      volatile.afterAbort = null;
+      return fresh;
     }
     case "reset": {
+      volatile.afterAbort?.clear();
       volatile.pickup.clear();
       const liveBatches = new Set();
       for (const wake of allLedgerWakes(ledger)) {
@@ -957,11 +986,20 @@ export default function registerPostboxExtension(pi, options = {}) {
   // Wakes for a busy session wait here, in order, not in Pi's queue: Esc and Alt+Up empty that
   // queue, and /compact keeps it for a later run. `run` follows Pi's run events; "Starting" is a
   // run that Pi was asked for and has not begun.
-  const held = new Set();
-  /** @type {"Idle" | "Starting" | "Running" | "Settling"} */
+  /** @type {Map<object, "Wake" | "Keep">} Failed appends after Esc must not start a turn. */
+  const held = new Map();
+  /** @type {"Idle" | "Starting" | "Preparing" | "Running" | "Settling"} */
   let run = "Idle";
+  let preparing = null;
   let startLimit = 0;
   let heldTimer = null;
+  let sendFailures = 0;
+  let lastSendError = null;
+  const sendSucceeded = () => {
+    sendFailures = 0;
+    lastSendError = null;
+    return true;
+  };
   // A message was written to a busy session and no model request has come after it.
   let unread = false;
 
@@ -976,63 +1014,117 @@ export default function registerPostboxExtension(pi, options = {}) {
     return batchMembers(wake)[0];
   };
 
-  // Write the held messages to the session. The last one starts a run if `start` is true.
-  const deliverHeld = (start) => {
-    clearTimeout(heldTimer);
-    heldTimer = null;
-    const wakes = [...held].map(stillPending).filter(Boolean);
-    held.clear();
-    for (const [i, wake] of wakes.entries()) {
-      const starts = start && i === wakes.length - 1;
-      try {
-        // sendMessage is fire-and-forget. Even agent_start precedes Pi's custom_message append.
-        pi.sendMessage(replyMessage(wake), starts ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: false });
-        // Pi defers a run asked for while it settles the last one, and stays idle until then.
-        if (starts && lastCtx?.isIdle?.() === true) {
-          run = "Starting";
-          startLimit = nowMs() + START_LIMIT_MS;
-          watchForIdle();
-        }
-        if (!start) unread = true;
-      } catch (err) {
-        reportError(err); // Keep the durable wake for the next runtime.
-      }
-    }
-    return wakes.length > 0;
+  // Pi 1.12 returns void even when _prepareRun rejects. In that case isIdle becomes
+  // true again without agent_start. A deferred start, by contrast, begins idle.
+  const transitionRun = (phase, wake = null) => {
+    run = phase;
+    preparing = wake;
+    if (phase === "Starting") startLimit = nowMs() + START_LIMIT_MS;
+    if (phase === "Starting" || phase === "Preparing") watchForIdle();
   };
 
-  // A run delivers what is held at its next turn_end. Compaction and a run that never starts
-  // have no such event, so look again.
+  const retrySend = (owner, wake, err, mode = "Wake") => {
+    if (ledger !== owner || !sessionStarted) return false;
+    if (preparing === wake) transitionRun("Idle");
+    sendFailures += 1;
+    const pending = stillPending(wake);
+    if (pending && !volatile.inTurn.has(pending.id)) {
+      transitionVolatile(volatile, ledger, { op: "retry_send", batch: pending.forum });
+      held.set(pending, mode);
+      watchForIdle();
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    if (message !== lastSendError) {
+      lastSendError = message;
+      reportError(err);
+    }
+    return false;
+  };
+
+  // A trigger can run until settlement. Only await adapters that return a promise
+  // for a non-triggering append, so the boundary can count successful writes.
+  const sendWake = (wake, starts, mode, deferred) => {
+    const owner = ledger;
+    // A trailing Keep may carry the only trigger for earlier successful appends.
+    const failed = err => retrySend(owner, wake, err, starts ? "Wake" : mode);
+    const accepted = () => starts || owner !== ledger || sendSucceeded();
+    transitionVolatile(volatile, ledger, { op: "queue", batch: wake.forum });
+    try {
+      const result = pi.sendMessage(replyMessage(wake), starts ? { triggerTurn: true, deliverAs: "steer" } : { triggerTurn: false });
+      if (starts && run !== "Running" && lastCtx?.isIdle) {
+        // Pi defers only during settlement. An always-idle adapter supplies no
+        // failure signal, so its sends retain the start timeout only.
+        const idle = lastCtx.isIdle();
+        const recoverable = !idle || deferred || typeof result?.then === "function";
+        transitionRun(idle ? "Starting" : "Preparing", recoverable ? wake : null);
+      }
+      if (typeof result?.then === "function") {
+        const resultPromise = Promise.resolve(result).then(accepted, failed);
+        if (!starts) return resultPromise;
+        return true;
+      }
+      return accepted();
+    } catch (err) {
+      return failed(err);
+    }
+  };
+
+  /** @param {"Start" | "Defer" | "Append" | "Keep"} intent */
+  const deliverHeld = (intent) => {
+    clearTimeout(heldTimer);
+    heldTimer = null;
+    // A retry and a forum scan can refer to different members of the same batch.
+    const pending = new Map();
+    for (const [wake, mode] of held) {
+      const current = stillPending(wake);
+      if (current) pending.set(current, intent === "Keep" ? "Keep" : mode);
+    }
+    held.clear();
+    const trigger = (intent === "Start" || intent === "Defer") && [...pending.values()].includes("Wake");
+    const results = [...pending].map(([wake, mode], i) =>
+      sendWake(wake, trigger && i === pending.size - 1, mode, intent === "Defer"));
+    return results.some(r => r?.then) ? Promise.all(results).then(sent => sent.some(Boolean)) : results.some(Boolean);
+  };
+
+  // A normal run delivers at turn_end. Check compaction, preparation and deferred
+  // starts here because they can end without a turn event.
   const watchForIdle = () => {
     clearTimeout(heldTimer);
-    if (!sessionStarted || run === "Running" || run === "Settling" || (!held.size && run !== "Starting")) {
-      heldTimer = null;
-      return;
-    }
-    const delay = held.size ? IDLE_CHECK_MS : Math.max(1, startLimit - nowMs());
+    heldTimer = null;
+    if (!sessionStarted || run === "Running" || run === "Settling" || (!held.size && run === "Idle")) return;
+    // Failed preparation becomes observable only at this check. Count its wait
+    // as the retry delay instead of adding a second timer after detection.
+    const retryDelay = computeBackoffDelay(sendFailures + Number(run === "Preparing"), {
+      baseDelayMs: IDLE_CHECK_MS, maxDelayMs: START_LIMIT_MS,
+    });
+    const delay = run === "Starting" ? Math.max(IDLE_CHECK_MS, startLimit - nowMs()) : retryDelay;
     heldTimer = setTimeout(() => {
       heldTimer = null;
-      if (!sessionStarted || (!held.size && run !== "Starting") || run === "Running" || run === "Settling") return;
-      // Pi is also idle while it waits to begin the run it was asked for. A second run asked
-      // for now would wait for the whole first one; the first one's turns deliver instead.
-      if (lastCtx?.isIdle?.() === false || (run === "Starting" && nowMs() < startLimit)) return watchForIdle();
-      run = "Idle";
-      if (held.size) deliverHeld(true);
+      if (!sessionStarted || run === "Running" || run === "Settling") return;
+      if (lastCtx?.isIdle?.() === false) return watchForIdle();
+      if (run === "Starting" && nowMs() < startLimit) return watchForIdle();
+      if (preparing) {
+        retrySend(ledger, preparing, new Error("Pi returned to idle before the Postbox turn started."));
+      }
+      transitionRun("Idle");
+      if (held.size) deliverHeld("Start");
     }, delay);
     heldTimer.unref?.();
   };
 
   const enqueue = (...wakes) => {
-    for (const wake of wakes) held.add(wake);
+    for (const wake of wakes) held.set(wake, "Wake");
     if (!held.size) return;
-    if (!sessionIsBusy()) deliverHeld(true);
+    if (!sessionIsBusy()) deliverHeld("Start");
     else if (run === "Idle" || run === "Starting") watchForIdle();
   };
 
   const work = createWorkReporter(client, { onError: reportError });
   pi.on("agent_start", (_event, ctx) => {
     if (sessionStarted) work.start(ctx);
-    run = "Running";
+    // A prior deferred action can run to completion before Pi invokes our trigger.
+    sendSucceeded();
+    transitionRun("Running", run === "Preparing" ? null : preparing);
     clearTimeout(heldTimer);
     heldTimer = null;
   });
@@ -1128,22 +1220,34 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (outcome === "completed" && unread) return { continue: true };
   });
 
+  const retainTopic = wake => {
+    const batches = transitionVolatile(volatile, ledger, { op: "retain_topic", wake, topicKey: forumKey(wake.event) });
+    if (batches.length) persist("retain_topic", { seq: wake.event.seq, id: wake.id, batches });
+  };
+
   // Pi reports idle after continuations and auto-retries, not at agent_end.
   pi.on("agent_settled", (event, ctx) => {
     if (sessionStarted && ctx) lastCtx = ctx;
-    run = "Settling";
+    const deferred = run === "Running" ? preparing : null;
+    transitionRun("Settling", deferred);
     flushForum();
     // After Esc the session keeps the messages for its next request, but starts no run:
     // the owner has just stopped one.
     const start = event?.aborted !== true;
-    transitionVolatile(volatile, ledger, {
-      op: "set_aside",
-      except: new Set(start ? [...held].map((wake) => wake.forum?.id).filter(Boolean) : []),
-    });
-    run = "Idle";
+    const except = new Set(start ? [...held.keys()].map(wake => wake.forum?.id).filter(Boolean) : []);
+    if (deferred?.forum) except.add(deferred.forum.id);
+    const fresh = transitionVolatile(volatile, ledger, { op: "set_aside", except });
+    transitionRun("Idle");
     if (sessionStarted) work.settle(ctx);
-    if (sessionStarted) deliverHeld(start);
+    if (sessionStarted && (!deferred || !start)) deliverHeld(start ? "Defer" : "Keep");
+    if (sessionStarted && deferred) transitionRun("Starting", deferred);
     unread = false;
+    if (sessionStarted && fresh?.size) {
+      for (const wake of fresh) {
+        if (ledger.pending.get(wake.event.seq) === wake) retainTopic(wake);
+      }
+      flushForum();
+    }
     if (sessionStarted && lastRegisterInfo && !lastRegisterInfo.forum_listening && canRecoverForum()) {
       lastRegisterInfo = {...lastRegisterInfo,forum_listening:true};
       return sendPeerHeartbeat();
@@ -1177,7 +1281,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const wake = ledger.pending.get(seq);
     if (!wake) return;
     if (wake.forum) {
-      transitionVolatile(volatile, ledger, { op: "retain_topic", topicKey: forumKey(ev) });
+      retainTopic(wake);
       flushForum();
     } else enqueue(wake);
   };
@@ -1247,11 +1351,19 @@ export default function registerPostboxExtension(pi, options = {}) {
         }
       }
     }
-    transitionVolatile(volatile, ledger, { op: "turn_end" });
+    transitionVolatile(volatile, ledger, { op: "turn_end", outcome });
     flushForum();
     // Pi appends these after the tool results of this turn, so the next model call has them. A
     // failed or aborted turn keeps them for the retry or for agent_settled.
-    if (outcome === "completed" && deliverHeld(false)) return { continue: true };
+    if (outcome !== "completed") return;
+    const owner = ledger;
+    const continued = sent => {
+      if (!sent || ledger !== owner || !sessionStarted) return;
+      unread = true;
+      return { continue: true };
+    };
+    const sent = deliverHeld("Append");
+    return sent?.then ? sent.then(continued) : continued(sent);
   });
 
   const subscribeReply = ({ target, since = null, once = true }) => {
@@ -1563,7 +1675,15 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   for (const hookName of ["before_agent_start", "turn_start"]) {
     try {
-      pi.on(hookName, (_event, ctx) => {
+      pi.on(hookName, (event, ctx) => {
+        // A different trigger can win before the idle check observes a failed start.
+        if (hookName === "before_agent_start" && preparing && event?.messageType) {
+          const id = preparing.forum?.id ?? preparing.id;
+          const own = event.messageType === "custom" && event.message?.customType === REPLY_TYPE &&
+            event.message.details?.sessionId === sessionId && event.message.details.id === id;
+          if (own) transitionRun("Preparing", preparing);
+          else if (run === "Preparing") retrySend(ledger, preparing, new Error("Pi started another turn before the Postbox turn."));
+        }
         const nameChanged = syncSessionDisplayName(ctx, { sendHeartbeat: false });
         const modelChanged = syncSessionModel(ctx, { sendHeartbeat: false });
         if ((nameChanged || modelChanged) && !closed && sessionStarted) {
@@ -1591,8 +1711,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     clearTimeout(heldTimer);
     heldTimer = null;
     held.clear();
+    sendSucceeded();
     unread = false;
-    run = "Idle";
+    transitionRun("Idle");
     const shutdownPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     let inboxSubId = null;
     if (shutdownPeer) {

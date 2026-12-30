@@ -4,7 +4,7 @@ import { computeBackoffDelay } from "./connection.mjs";
 // Retain only a small live suffix. The journal covers a longer overlap.
 const MAX_PENDING = 128;
 const OUTAGE_ATTEMPT = 3;
-const TIMEOUT_MS = 3000;
+const TIMEOUT_MS = 15_000;
 const live = Object.freeze({ phase: "Live" });
 
 function mergeOrderedUnique(first, second) {
@@ -56,19 +56,30 @@ export function transitionReplay(state, event) {
     return { state: { ...state, pending: [...state.pending, event.payload] }, ready: [] };
   }
   if (state.phase !== "Replaying") return { state, ready: [] };
+  if (event.type === "REBASE") {
+    // The reset response can trail the first low frames of the new journal.
+    // Only a sequence rollover separates those frames from the old suffix.
+    const first = state.pending.findIndex((item, i) => item.seq < (i ? state.pending[i - 1].seq : state.through));
+    const pending = first < 0 ? [] : state.pending.slice(first);
+    return { state: { ...state, after: event.after, pending, through: null, spilled: false }, ready: [] };
+  }
+  // SSE can lag behind HTTP. Never emit a frame from a spill page a second time.
+  const suffix = () => state.spilled ? state.pending.filter(item => item.seq > state.after) : state.pending;
   if (event.type === "DRAIN") {
     // A timeout sent before the overflow says nothing about the spilled events.
-    if (state.spilled && event.lastSeq < state.through) {
-      return { state: { ...state, after: event.lastSeq, spilled: false }, ready: [] };
+    const last = event.lastSeq ?? state.after;
+    const after = Math.max(state.after, last);
+    if (state.spilled && (event.hasMore || last < state.through || last < state.after)) {
+      return { state: { ...state, after }, ready: [] };
     }
-    return { state: live, ready: state.pending };
+    return { state: live, ready: suffix() };
   }
   if (event.type === "PAGE") {
     const after = event.payload.seq;
     const reached = (state.through !== null && after >= state.through) ||
       (state.pending.length > 0 && after >= state.pending[0].seq);
     if (reached) {
-      const ready = mergeOrderedUnique(state.pending, [event.payload]);
+      const ready = mergeOrderedUnique(suffix(), [event.payload]);
       return { state: live, ready };
     }
     return { state: { ...state, after }, ready: [event.payload] };
@@ -76,8 +87,15 @@ export function transitionReplay(state, event) {
   if (event.type === "BATCH") {
     const events = Array.isArray(event.events) ? event.events : [];
     const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : null;
+    const last = event.hasMore ? lastEventSeq ?? event.lastSeq : event.lastSeq;
+    const after = Math.max(state.after, last);
+    // After overflow only a complete snapshot can replace the discarded frames.
+    // Keep the unconsumed suffix for the final merge, not items already emitted.
+    if (state.spilled && (event.hasMore || last < state.through || last < state.after)) {
+      const pending = state.pending.filter(item => item.seq > after);
+      return { state: { ...state, after, pending }, ready: events };
+    }
     if (event.hasMore) {
-      const after = lastEventSeq ?? event.lastSeq;
       const reached = (state.through !== null && after >= state.through) ||
         (state.pending.length > 0 && after >= state.pending[0].seq);
       if (reached) {
@@ -85,10 +103,7 @@ export function transitionReplay(state, event) {
       }
       return { state: { ...state, after }, ready: events };
     }
-    if (state.spilled && event.lastSeq < state.through) {
-      return { state: { ...state, after: event.lastSeq, spilled: false }, ready: events };
-    }
-    return { state: live, ready: mergeOrderedUnique(events, state.pending) };
+    return { state: live, ready: mergeOrderedUnique(events, suffix()) };
   }
   return { state, ready: [] };
 }

@@ -125,6 +125,28 @@ test("readThread lists messages and attachments; peer text is marked and cleaned
   assert.equal(attachmentSummary({ id: 7 }), null);
 });
 
+test("postbox_read can page back through short and budget-limited messages without gaps", async () => {
+  const rows = Array.from({ length: 223 }, (_, id) => ({ id, body: id % 7 ? "short" : "x".repeat(4000) }));
+  const tools = createPostboxTools(client({ listMessages: async () => rows }));
+  const tool = tools.find(x => x.name === "postbox_read");
+  const seen = [];
+  let offset = 0;
+  do {
+    const page = await tool.execute("read", { thread_id: "t", offset, limit: 100 });
+    const { messages, next_offset } = page.details;
+    assert.ok(messages.length && messages.length <= 100);
+    seen.unshift(...messages.map(m => m.id));
+    assert.match(page.content[0].text, new RegExp("\\[" + (rows.length - offset) + "\\]"));
+    if (seen.length < rows.length) {
+      assert.equal(next_offset, seen.length);
+      assert.ok(page.content[0].text.includes("offset: " + next_offset));
+    } else assert.equal(next_offset, null);
+    offset = next_offset;
+  } while (offset !== null);
+  assert.deepEqual(seen, rows.map(m => m.id));
+  assert.equal((await tool.execute("bad", { thread_id: "t", offset: -1 })).isError, true);
+});
+
 test("postbox_read: thread, artifact with image blocks, and strict parameters", async (t) => {
   const dir = tempDir(t);
   const savedPaths = [];

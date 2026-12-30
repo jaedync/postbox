@@ -80,6 +80,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/threads/{id}/keep", post(auth::keep_thread))
         .route("/api/peers/register", post(peers::register_peer))
         .route("/api/peers/routes/{peer}", delete(peers::remove_remote_route))
+        .route("/api/peers/release", post(peers::release_peer))
+        .route("/api/peers/transfer", post(peers::transfer_peer))
         .route("/api/peers/heartbeat", post(peers::heartbeat_peer))
         .route("/api/peers/disconnect", post(peers::disconnect_peer))
         .route("/api/peers", get(peers::list_peers))

@@ -468,11 +468,11 @@ fn witness(name: &str, prev: &Value, st: &Value) -> bool {
                 && number(&slot(&s["forms"], id)["first"]) <= number(&g["floor"])
         }
         "witnessSuperseded" => result == "Unchanged" && g["pending"] == true && form() != id,
-        "witnessNewRevision" => {
-            approved
-                && input() == "No"
-                && form() == index(&g["id"])
-                && number(&slot(&s["forms"], form())["rev"]) > number(&g["rev"])
+        "witnessRevisionClearsApproval" => {
+            result == "Revised"
+                && prev["s"]["gate"]["approved"] == true
+                && !approved
+                && index(&g["id"]) == 0
         }
         "witnessOtherForm" => approved && input() == "No" && form() != index(&g["id"]),
         "witnessOlderWithdrawal" => result == "Withdrawn" && id != form(),
