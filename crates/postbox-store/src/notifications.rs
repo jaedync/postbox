@@ -206,6 +206,24 @@ pub struct PickupResult {
 }
 
 impl Store {
+    /// The agents that one post woke, in their order.
+    pub fn deliveries_of(&self, msg: &StoredMessage) -> Result<Vec<ForumNotification>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT delivery_id, notify_peer, requested_at, picked_up_at FROM forum_notifications WHERE message_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([&msg.id], |row| {
+            Ok(ForumNotification {
+                thread_id: msg.thread_id.clone(),
+                message_id: msg.id.clone(),
+                delivery_id: row.get(0)?,
+                notify_peer: row.get(1)?,
+                requested_at: row.get(2)?,
+                state: row.get::<_, Option<u64>>(3)?.into(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The deliveries of the posts of one person, and with `agents` also those of the posts of agents.
     pub fn forum_notifications(
         &self,

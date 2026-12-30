@@ -4,6 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::history::{self, Observation};
+use super::peers::PEER_OFFLINE_AFTER_SECS;
+use super::types::{PeerEvent, PeerStatus, transition_peer_status};
 use super::validation::lock_inner;
 use crate::{AppState, now_secs};
 
@@ -88,12 +91,14 @@ pub(crate) struct PostWatch {
 }
 
 impl PostWatch {
-    /// Only the owner of a registered address can listen for it.
+    /// Only the owner of an address can listen for it. After a start of the hub, the request can come before the address
+    /// registers again. It counts then for the owner of the request, and for no other owner.
     pub(crate) fn open(state: &Arc<AppState>, address: &str, owner: &str) -> Option<Self> {
         let now = now_secs();
+        keep_online(state, address, owner, now);
         let starts = {
             let mut inner = lock_inner(state).ok()?;
-            if inner.peers.get(address)?.owner_principal_id != owner {
+            if inner.peers.get(address).is_some_and(|peer| peer.owner_principal_id != owner) {
                 return None;
             }
             inner.post_watches.open(address, owner, now)
@@ -110,8 +115,30 @@ impl PostWatch {
     }
 
     pub(crate) fn time_out(mut self) {
+        keep_online(&self.state, &self.address, &self.owner, now_secs());
         self.end = End::TimedOut;
     }
+}
+
+/// A client that only waits sends no heartbeat, and its requests are as good as one. An agent that is offline stays so
+/// until it registers again: another agent can have its handle by then.
+fn keep_online(state: &AppState, address: &str, owner: &str, now: u64) {
+    // Lock in canonical `history -> inner` order.
+    let (Ok(mut history), Ok(mut inner)) = (history::lock(state), lock_inner(state)) else {
+        return tracing::warn!("an open request did not keep its agent online: lock poisoned");
+    };
+    let Some(peer) = inner.peers.get_mut(address).filter(|peer| peer.owner_principal_id == owner) else {
+        return;
+    };
+    let quiet = now.saturating_sub(peer.last_seen_at);
+    if peer.status == PeerStatus::Offline || quiet >= PEER_OFFLINE_AFTER_SECS {
+        return;
+    }
+    peer.last_seen_at = now;
+    peer.status = transition_peer_status(peer.status, PeerEvent::Heartbeat { now }, now);
+    let targets = history::targets(&inner, &[address.to_string()]);
+    drop(inner);
+    history.observe(state, &targets, Observation::Heartbeat, now);
 }
 
 impl Drop for PostWatch {
@@ -159,6 +186,40 @@ mod tests {
         assert!(!watches.sweep(110));
         assert!(watches.listens("open@one", ME.1, 110));
         assert!(watches.open(ME.0, ME.1, 111), "it starts again");
+    }
+
+    /// The program of the agent sends no heartbeat, for example because only `postbox watch` runs.
+    #[tokio::test]
+    async fn an_agent_that_only_waits_stays_online_until_it_is_offline_one_time() {
+        use crate::federation::{ForumSender, peers::PEER_STALE_AFTER_SECS, require_forum_listener};
+        use axum::{Json, http::HeaderMap};
+
+        let mut store = postbox_store::Store::open_in_memory(Default::default()).unwrap();
+        let (_, token) = store.issue_scoped_token("agent", ME.1, "one", 1).unwrap();
+        let state = AppState::new(store);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let me = serde_json::from_value(serde_json::json!({ "peer": ME.0 })).unwrap();
+        let me = super::super::peers::register_peer(axum::extract::State(state.clone()), super::super::CachedAuth(None), headers, Json(me));
+        assert!(me.await.is_ok());
+        // Time that passes since the agent was seen.
+        let passes = |secs: u64| {
+            let mut inner = state.federation.inner.lock().unwrap();
+            inner.peers.get_mut(ME.0).unwrap().last_seen_at -= secs;
+        };
+        let listens = || require_forum_listener(&state, ME.0, ForumSender::Agent, now_secs()).is_ok();
+        for _ in 0..5 {
+            let request = PostWatch::open(&state, ME.0, ME.1).unwrap();
+            passes(PEER_STALE_AFTER_SECS + 30);
+            assert!(listens(), "a long request is open");
+            request.time_out();
+            assert!(listens());
+            passes(9);
+        }
+        passes(PEER_OFFLINE_AFTER_SECS);
+        assert!(!listens());
+        let _request = PostWatch::open(&state, ME.0, ME.1).unwrap();
+        assert!(!listens(), "it has to register again");
     }
 
     /// Requests that overlap and end in any order, against a plain list of them.

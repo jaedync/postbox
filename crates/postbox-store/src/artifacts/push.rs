@@ -46,13 +46,19 @@ enum PendingRequest {
 /// Never log the endpoint or keys.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PushTarget {
-    job: PushJob,
+    pub job: PushJob,
     pub endpoint: String,
     pub p256dh: String,
     pub auth_key: String,
     pub count: u16,
     /// The channel of a post. A request has none: it opens in the inbox.
     pub channel: Option<String>,
+}
+
+impl PushJob {
+    pub fn is_post(&self) -> bool {
+        matches!(self.news, News::Post(_))
+    }
 }
 
 impl PushTarget {
@@ -155,6 +161,9 @@ fn pending_request(
 
 /// The newest post of a thread, or the post with this id, if it is of an agent, this person did not read it and wants
 /// each post of its channel. A step of the work (kind `progress`) is not a post.
+///
+/// A page marks only the current file of a thread as read. So a file is also read when the person read the thread after
+/// it came, or a later file of the thread.
 fn unread_post(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -177,6 +186,11 @@ fn unread_post(
                 SELECT a.id, a.via, a.created_at, a.rowid, 1,
                     EXISTS(SELECT 1 FROM artifact_reads r WHERE r.artifact_id = a.id AND r.principal_id = ?2)
                     OR EXISTS(SELECT 1 FROM artifact_form_answers f WHERE f.artifact_id = a.id AND f.via = 'human')
+                    OR EXISTS(SELECT 1 FROM thread_reads r
+                        WHERE r.thread_id = a.thread_id AND r.via = 'human' AND r.read_at > a.created_at)
+                    OR EXISTS(SELECT 1 FROM artifact_reads r JOIN artifacts b ON b.id = r.artifact_id
+                        WHERE r.principal_id = ?2 AND b.thread_id = a.thread_id AND b.trashed_at IS NULL
+                          AND (b.created_at, b.rowid) > (a.created_at, a.rowid))
                 FROM artifacts a WHERE a.thread_id = ?1 AND a.trashed_at IS NULL)
              SELECT p.id, p.via = 'agent' AND NOT p.seen AND NOT (p.at - t.created_at <= ?3 AND ?4 >= t.created_at)
              FROM posts p JOIN threads t ON t.id = ?1
@@ -341,8 +355,7 @@ impl Store {
     }
 
     /// Release only the exhausted claim of a form or a post. Standalone approvals stay recorded.
-    pub fn release_push(&mut self, target: &PushTarget) -> Result<(), ArtifactStoreError> {
-        let job = &target.job;
+    pub fn release_push(&mut self, job: &PushJob) -> Result<(), ArtifactStoreError> {
         match &job.news {
             News::Request(PendingRequest::Approval(_)) => {}
             News::Request(PendingRequest::Form { artifact_id, server_rev, approval_seq }) => {
@@ -661,7 +674,11 @@ mod tests {
         assert!(r.posts().is_empty(), "one time");
         r.wants(PushChoice::Questions);
         assert!(r.store.push_target(&jobs[0]).unwrap().is_none(), "the choice changed before the send");
+        r.store.release_push(&jobs[0]).unwrap();
         r.wants(PushChoice::All);
+        r.agent_says("message");
+        let jobs = r.posts();
+        assert_eq!(jobs.len(), 1, "nobody got the first one, so it does not hold back the next one");
         r.reads();
         assert!(r.store.push_target(&jobs[0]).unwrap().is_none(), "the person read it before the send");
         r.agent_says("progress");
@@ -672,7 +689,7 @@ mod tests {
         let jobs = r.posts();
         assert_eq!(jobs[0].news, News::Post(post));
         let target = r.store.push_target(&jobs[0]).unwrap().unwrap();
-        r.store.release_push(&target).unwrap();
+        r.store.release_push(&target.job).unwrap();
         assert_eq!(r.posts().len(), 1, "no device got it, so the next look tries again");
         r.ask();
         r.reads();
@@ -739,6 +756,24 @@ mod tests {
         assert!(r.posts().is_empty(), "the first file is unread");
         r.store.mark_artifact_read(&first, 1, &Principal::Human { id: "owner".into() }).unwrap();
         assert_eq!(r.posts().len(), 1, "the second file is new");
+        // The page marks the thread and its current file, which is the last one.
+        publish(&mut r);
+        let last = publish(&mut r);
+        for file_too in [true, false] {
+            if file_too {
+                r.store.mark_artifact_read(&last, 1, &Principal::Human { id: "owner".into() }).unwrap();
+            } else {
+                r.reads();
+            }
+            r.agent_says("message");
+            assert_eq!(r.posts().len(), 1, "no earlier file holds a post back");
+            publish(&mut r);
+            publish(&mut r);
+            assert!(r.posts().is_empty(), "the message is unread");
+        }
+        r.reads();
+        publish(&mut r);
+        assert_eq!(r.posts().len(), 1);
         r.store.conn.execute("UPDATE artifacts SET trashed_at = 5", []).unwrap();
         r.agent_says("message");
         assert_eq!(r.posts().len(), 1, "a file in the trash holds nothing back");

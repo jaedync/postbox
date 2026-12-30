@@ -100,6 +100,8 @@ pub(crate) enum NotWokenReason {
 pub(crate) struct NotWoken {
     name: String,
     reason: NotWokenReason,
+    #[serde(skip)]
+    address: Option<String>,
 }
 
 /// The agents that a post of an agent names: those that listen now, and the others.
@@ -125,6 +127,14 @@ impl Wakes {
         if !(1..=MAX_NOTIFIED).contains(&names.len()) || names.iter().any(|n| n.trim().is_empty()) {
             return bad("wake needs 1 to 64 names");
         }
+        // A client can call itself by a short name.
+        let caller = match caller {
+            Some(name) => match federation::find_named_peer(state, name)? {
+                NamedPeer::Found(address) => Some(address),
+                NamedPeer::Ambiguous | NamedPeer::Unknown => Some(name.to_string()),
+            },
+            None => None,
+        };
         let mut wakes = Self::default();
         let mut seen = HashSet::new();
         for name in names {
@@ -132,23 +142,38 @@ impl Wakes {
                 NamedPeer::Unknown => Err(NotWokenReason::Unknown),
                 NamedPeer::Ambiguous => Err(NotWokenReason::Ambiguous),
                 NamedPeer::Found(address) if !seen.insert(address.clone()) => continue,
-                NamedPeer::Found(address) if caller == Some(address.as_str()) => {
+                NamedPeer::Found(address) if caller.as_ref() == Some(&address) => {
                     Err(NotWokenReason::Yourself)
                 }
                 NamedPeer::Found(address) => {
                     match federation::require_forum_listener(state, &address, ForumSender::Agent, at) {
                         Ok(owner) => Ok((address, owner)),
-                        Err((StatusCode::CONFLICT, _)) => Err(NotWokenReason::Away),
+                        Err((StatusCode::CONFLICT, _)) => {
+                            wakes.not_woken.push(NotWoken { name, reason: NotWokenReason::Away, address: Some(address) });
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     }
                 }
             };
             match found {
                 Ok((address, owner)) => wakes.listeners.push((name, address, owner)),
-                Err(reason) => wakes.not_woken.push(NotWoken { name, reason }),
+                Err(reason) => wakes.not_woken.push(NotWoken { name, reason, address: None }),
             }
         }
         Ok(wakes)
+    }
+
+    /// The post was saved before, and its first answer got lost. The agents that it woke have it, also when they are
+    /// away now. It wakes no other agent.
+    pub(crate) fn repeat(&mut self, store: &Store, msg: &StoredMessage) -> Result<Vec<Notified>, StoreError> {
+        let notified: Vec<_> = store.deliveries_of(msg)?.into_iter().map(Notified::from).collect();
+        let has = |address: &str| notified.iter().any(|n| n.notify_peer == address);
+        self.not_woken.retain(|n| !n.address.as_deref().is_some_and(has));
+        self.not_woken.extend(self.listeners.drain(..).filter(|(_, address, _)| !has(address)).map(|(name, address, _)| {
+            NotWoken { name, reason: NotWokenReason::Away, address: Some(address) }
+        }));
+        Ok(notified)
     }
 
     /// Make the deliveries in the transaction that saves the post. The reply itself is the first event. Each delivery
@@ -171,9 +196,10 @@ impl Wakes {
             return Err(StoreError::NotificationBatchTooLarge);
         }
         self.not_woken
-            .extend(self.listeners.drain(woken.len()..).map(|(name, ..)| NotWoken {
+            .extend(self.listeners.drain(woken.len()..).map(|(name, address, _)| NotWoken {
                 name,
                 reason: NotWokenReason::Limit,
+                address: Some(address),
             }));
         let notified: Vec<Box<str>> =
             woken.iter().map(|n| Box::from(n.notify_peer.as_str())).collect();

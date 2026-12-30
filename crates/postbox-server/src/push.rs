@@ -29,6 +29,8 @@ use crate::{now_secs, AppState};
 // Bound queued work separately so a burst of 100 decisions does not require 100 connections.
 const MAX_OUTSTANDING: u32 = 128;
 const MAX_BATCHES: u32 = 4;
+/// Posts have their own places, so a slow push service cannot make a question wait behind them.
+const MAX_POST_BATCHES: u32 = 2;
 /// Push service time to live (7 days). Keeps pending requests deliverable when a mobile device sleeps.
 pub const PUSH_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const TTL: Duration = Duration::from_secs(PUSH_TTL_SECS);
@@ -259,7 +261,7 @@ impl DeliveryOutcome {
             if retries_left > 0 {
                 return DeliveryStep::Retry;
             }
-            if store.release_push(target).is_err() {
+            if store.release_push(&target.job).is_err() {
                 tracing::warn!("web push: could not release the reservation");
             }
         }
@@ -271,6 +273,7 @@ pub(crate) struct Service {
     pub(crate) keys: ConfigKeys,
     transport: Arc<dyn Transport>,
     slots: Arc<Semaphore>,
+    post_slots: Semaphore,
     outstanding: Arc<Semaphore>,
     /// The threads with a new post that nobody looked at yet.
     waiting_posts: Mutex<HashSet<String>>,
@@ -285,6 +288,7 @@ impl Service {
             keys,
             transport,
             slots: Arc::new(Semaphore::new(MAX_BATCHES as usize)),
+            post_slots: Semaphore::new(MAX_POST_BATCHES as usize),
             outstanding: Arc::new(Semaphore::new(MAX_OUTSTANDING as usize)),
             waiting_posts: Mutex::default(),
             retry_delays: FORM_RETRY_DELAYS,
@@ -323,12 +327,12 @@ impl Service {
         tokio::spawn(async move {
             let _permit = permit;
             if let Some(service) = state.push.as_ref() {
-                service.deliver_batch(&state, jobs).await;
+                service.deliver_batch(&state, jobs, &service.slots).await;
             }
         });
     }
 
-    /// An agent wrote a post or added a file. Requests have their own way, so these can never use up its places.
+    /// An agent wrote a post or added a file. The look comes later, and the send has its own places.
     pub(crate) fn notify_post(&self, state: &Arc<AppState>, thread_id: &str) {
         let Ok(mut waiting) = self.waiting_posts.lock() else {
             return tracing::warn!("web push of a post skipped: lock poisoned");
@@ -356,16 +360,16 @@ impl Service {
             };
             match jobs {
                 Ok(jobs) if jobs.is_empty() => {}
-                Ok(jobs) => service.deliver_batch(&state, jobs).await,
+                Ok(jobs) => service.deliver_batch(&state, jobs, &service.post_slots).await,
                 Err(_) => tracing::warn!("web push of a post skipped: reservation failed"),
             }
         });
     }
 
-    async fn deliver_batch(&self, state: &AppState, mut jobs: Vec<PushJob>) {
+    async fn deliver_batch(&self, state: &AppState, mut jobs: Vec<PushJob>, slots: &Semaphore) {
         let mut delays = self.retry_delays.into_iter();
         loop {
-            let Ok(active) = self.slots.acquire().await else {
+            let Ok(active) = slots.acquire().await else {
                 return tracing::warn!("web push skipped: worker pool closed");
             };
             // The store caps a batch at ten devices. A slow endpoint must not delay its peers.
@@ -394,6 +398,13 @@ impl Service {
         };
         let target = match target {
             Ok(Some(target)) => target,
+            // Nobody got this post, so it must not hold back the next one of its thread.
+            Ok(None) if job.is_post() => {
+                if !state.store.lock().is_ok_and(|mut store| store.release_push(job).is_ok()) {
+                    tracing::warn!("web push: could not release the reservation");
+                }
+                return DeliveryStep::Finished;
+            }
             // The request changed, the login was revoked or the subscription is gone.
             Ok(None) => return DeliveryStep::Finished,
             Err(_) => {

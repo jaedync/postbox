@@ -212,8 +212,9 @@ impl FederationInner {
         rec.listens_to(sender) || self.waits_for_posts(rec, now)
     }
 
+    /// A request can stay open for longer than an agent without a heartbeat counts as online.
     fn waits_for_posts(&self, rec: &FederatedPeerRecord, now: u64) -> bool {
-        rec.status == PeerStatus::Online
+        rec.status != PeerStatus::Offline
             && self.post_watches.listens(&rec.address, &rec.owner_principal_id, now)
     }
 

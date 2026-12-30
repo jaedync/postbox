@@ -115,6 +115,27 @@ async fn an_agent_is_found_by_its_address_name_handle_or_label() {
 }
 
 #[tokio::test]
+async fn a_session_that_ended_does_not_hide_the_next_one_with_its_name() {
+    let hub = hub().await;
+    listen(&hub, "/api/peers/register", json!({"peer":"pi-dev-1@one","display_name":"Kim"})).await;
+    assert_eq!(woken(&wake(&hub, json!(["kim"])).await), ["pi-dev-1@one"]);
+    let gone = json!({"peer":"pi-dev-1@one"});
+    hub.call(&hub.agent, Some("pi-dev-1@one"), "/api/peers/disconnect", Some(gone), 200).await;
+    assert_eq!(reasons(&wake(&hub, json!(["kim"])).await), json!([["kim", "away"]]));
+    listen(&hub, "/api/peers/register", json!({"peer":"pi-dev-2@one","display_name":"Kim"})).await;
+    assert_eq!(woken(&wake(&hub, json!(["kim"])).await), ["pi-dev-2@one"]);
+}
+
+#[tokio::test]
+async fn an_agent_with_a_short_name_does_not_wake_itself() {
+    let hub = hub().await;
+    listen(&hub, "/api/peers/heartbeat", json!({"peer":MIRA})).await;
+    let body = json!({"kind":"message","body":"Please review.","wake":[MIRA, FIRST]});
+    let posted = send(&hub, &hub.agent, Some("mira"), body, 201).await;
+    assert_eq!((woken(&posted), reasons(&posted)), (vec![FIRST], json!([[MIRA, "yourself"]])));
+}
+
+#[tokio::test]
 async fn the_post_stays_and_says_who_was_not_woken_and_why() {
     let hub = hub().await;
     let quiet = json!({"peer":"quiet@one"});
@@ -205,8 +226,10 @@ async fn a_session_listens_while_it_waits_for_its_posts() {
 
     // An older client waits for its messages, and it does not say that it takes posts.
     let old = wait(&hub, "timeout_ms=200");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(listening(&hub).await, false);
+    while !old.is_finished() {
+        assert_eq!(listening(&hub).await, false);
+        tokio::task::yield_now().await;
+    }
     assert_eq!(old.await.unwrap().0, 408);
 
     let waits = wait(&hub, "listen=true&timeout_ms=60000");
@@ -236,6 +259,44 @@ async fn a_session_listens_while_it_waits_for_its_posts() {
     until(&hub, true).await;
     gone.abort();
     until(&hub, false).await;
+}
+
+/// After a start of the hub, the request that waits can come back before the address registers again.
+#[tokio::test]
+async fn an_agent_that_waits_first_and_registers_later_listens() {
+    let hub = std::sync::Arc::new(hub().await);
+    // The address belongs to the agent since an earlier start.
+    hub.state.store.lock().unwrap().claim_peer_ownership("late@one", "worker", false, 1).unwrap();
+    let wait = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.request(&hub.agent, Some("late@one"), "/api/wait?peer=late@one&listen=true&timeout_ms=60000", None).await })
+    };
+    tokio::task::yield_now().await;
+    hub.call(&hub.agent, None, "/api/peers/register", Some(json!({"peer":"late@one","display_name":"Late"})), 200).await;
+    let mut posted = wake(&hub, json!(["late"])).await;
+    while woken(&posted).is_empty() {
+        assert!(!wait.is_finished(), "{:?}", wait.await);
+        assert_eq!(reasons(&posted), json!([["late", "away"]]));
+        tokio::task::yield_now().await;
+        posted = wake(&hub, json!(["late"])).await;
+    }
+    assert_eq!(wait.await.unwrap().1["event"]["message_id"], posted["id"]);
+}
+
+/// The first answer got lost, so the agent sends its post again.
+#[tokio::test]
+async fn a_second_try_with_the_same_key_names_the_agents_that_the_first_one_woke() {
+    let hub = hub().await;
+    let body = json!({"kind":"message","body":"Please review.","wake":[FIRST, "nobody", "mira"],"key":"k1"});
+    let first = send(&hub, &hub.agent, Some(MIRA), body.clone(), 201).await;
+    // The agent goes away before the second try. It has the post.
+    hub.call(&hub.agent, None, "/api/peers/heartbeat", Some(json!({"peer":FIRST,"forum_listening":false})), 200).await;
+    let second = send(&hub, &hub.agent, Some(MIRA), body, 200).await;
+    assert_eq!(woken(&first), [FIRST]);
+    for field in ["id", "notified", "not_woken"] {
+        assert_eq!(second[field], first[field], "{field}");
+    }
+    assert_eq!(count(&hub).await, 1);
 }
 
 #[tokio::test]

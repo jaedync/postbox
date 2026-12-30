@@ -93,8 +93,13 @@ pub(crate) fn find_named_peer(
         ResolvedPeer::Ambiguous(_) => NamedPeer::Ambiguous,
         ResolvedPeer::Unknown(_) => {
             let is = |text: &str| text.eq_ignore_ascii_case(name);
-            let mut handles = inner.peers.values().filter(|peer| is(&peer.handle));
-            let mut labels = inner.peers.values().filter(|peer| peer.label.as_deref().is_some_and(is));
+            let is_handle = |peer: &&FederatedPeerRecord| is(&peer.handle);
+            let is_label = |peer: &&FederatedPeerRecord| peer.label.as_deref().is_some_and(is);
+            // A session that ended keeps its names for some minutes. They must not hide the session that runs now.
+            let runs = |peer: &FederatedPeerRecord| peer.status != PeerStatus::Offline;
+            let one_runs = inner.peers.values().any(|peer| runs(peer) && (is_handle(&peer) || is_label(&peer)));
+            let named = || inner.peers.values().filter(|peer| runs(peer) || !one_runs);
+            let (mut handles, mut labels) = (named().filter(is_handle), named().filter(is_label));
             match (handles.next(), handles.next(), labels.next(), labels.next()) {
                 (Some(peer), None, ..) | (None, _, Some(peer), None) => NamedPeer::Found(peer.address.clone()),
                 (None, _, None, _) => NamedPeer::Unknown,

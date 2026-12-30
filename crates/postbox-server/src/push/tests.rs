@@ -209,7 +209,7 @@ impl Fixture {
     /// The pushes since the last look. The tests have one thread: a post that waits no more is sent.
     async fn sent(&mut self) -> Vec<(Value, String)> {
         while !self.state.push.as_ref().unwrap().waiting_posts.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
         self.drain().await;
         std::iter::from_fn(|| self.sent.try_recv().ok())
@@ -267,12 +267,70 @@ async fn a_person_chooses_which_posts_of_a_channel_send_a_push() {
     f.ok("DELETE", "/api/push/channels", Value::Null).await;
     assert_eq!(f.ok("GET", "/api/channels", Value::Null).await["views"][0]["push"], "questions");
     f.form(Some(&f.tid), None).await;
-    assert_eq!(f.sent().await, [question.clone()]);
+    assert_eq!(f.sent().await, [question]);
 
     // A question has its own push, so the posts around it send none.
     f.choose("all").await;
     f.post(&f.agent, "message").await;
     assert_eq!(f.sent().await, []);
+}
+
+/// A post waits for its place, and its thread sends nothing until it has one.
+async fn until_posts_are_sent(f: &Fixture) {
+    let service = f.state.push.as_ref().unwrap();
+    while !service.waiting_posts.lock().unwrap().is_empty() || service.post_slots.available_permits() < MAX_POST_BATCHES as usize {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn posts_that_wait_for_their_place_do_not_hold_back_a_question() {
+    let mut f = Fixture::in_channel(StatusCode::CREATED).await;
+    let state = f.state.clone();
+    let _busy = state.push.as_ref().unwrap().post_slots.acquire_many(MAX_POST_BATCHES).await.unwrap();
+    f.post(&f.agent, "message").await;
+    f.ask().await;
+    let sent = f.sent().await;
+    assert_eq!(sent.iter().map(|(_, urgency)| urgency.as_str()).collect::<Vec<_>>(), ["high"]);
+}
+
+#[tokio::test]
+async fn a_post_that_is_out_of_date_before_its_send_does_not_silence_the_thread() {
+    let mut f = Fixture::in_channel(StatusCode::CREATED).await;
+    let state = f.state.clone();
+    let service = state.push.as_ref().unwrap();
+    let busy = service.post_slots.acquire_many(MAX_POST_BATCHES).await.unwrap();
+    f.post(&f.agent, "message").await;
+    assert_eq!(f.sent().await, []);
+    f.choose("questions").await;
+    drop(busy);
+    until_posts_are_sent(&f).await;
+    assert_eq!(f.sent().await, []);
+    f.choose("all").await;
+    f.post(&f.agent, "message").await;
+    assert_eq!(f.sent().await.len(), 1);
+}
+
+/// The first request saved the post and ended before it asked for the push, for example with its connection.
+#[tokio::test]
+async fn a_second_try_with_a_key_sends_the_push_that_the_first_one_did_not() {
+    let mut f = Fixture::in_channel(StatusCode::CREATED).await;
+    let post = (format!("/api/threads/{}/messages", f.tid), json!({"kind": "message", "body": "private", "key": "1"}));
+    let thread = ("/api/threads".to_string(), json!({"slug": "run", "title": "Run", "body": "private", "key": "1"}));
+    for (path, body) in [post, thread] {
+        for channel in ["infra", "general"] {
+            f.ok("PUT", &format!("/api/channels/{channel}/view"), json!({"push": "questions"})).await;
+        }
+        assert_eq!(f.req(&f.agent, "POST", &path, body.clone()).await.0, StatusCode::CREATED);
+        assert_eq!(f.sent().await, []);
+        for channel in ["infra", "general"] {
+            f.ok("PUT", &format!("/api/channels/{channel}/view"), json!({"push": "all"})).await;
+        }
+        for pushes in [1, 0] {
+            assert_eq!(f.req(&f.agent, "POST", &path, body.clone()).await.0, StatusCode::OK);
+            assert_eq!(f.sent().await.len(), pushes, "{path}");
+        }
+    }
 }
 
 #[tokio::test]

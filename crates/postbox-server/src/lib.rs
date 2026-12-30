@@ -713,6 +713,9 @@ struct CreateThreadBody {
     body: Option<String>,
     #[serde(default)]
     initial_phase: Option<String>,
+    /// A second request of the same author with the same key makes no second thread.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -907,8 +910,10 @@ async fn create_thread(
         ThreadState::Inbox => "inbox",
         _ => "waiting_agent",
     };
+    let named = WorkerPost::parse(None, body.key.as_deref()).map_err(map_store_err)?;
     let at = now_secs();
     let msg_principal = forum_api::effective_message_principal(&principal, &headers);
+    let author_and_key = principal_actor(&msg_principal).zip(named.key());
     let preferred_name = extract_preferred_name(&headers, None);
     let peer_header = headers
         .get("x-postbox-peer")
@@ -930,6 +935,18 @@ async fn create_thread(
             .store
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
+        if let Some((author, key)) = &author_and_key
+            && let Some(before) = store.earlier_thread(author, key).map_err(map_store_err)?
+        {
+            drop(store);
+            // The first request can end before it asks for a push. A person gets a post one time in each case.
+            if before.message_count > 0 {
+                state.notify_post(&msg_principal, &before.id);
+            }
+            let mut out = serde_json::to_value(&before).unwrap_or_default();
+            out["event_seq"] = state.event_journal.head_seq().into();
+            return Ok((StatusCode::OK, Json(out)));
+        }
         let synced_handle = if let Principal::Agent { ref id } = msg_principal
             && preferred_name.is_some()
         {
@@ -944,6 +961,9 @@ async fn create_thread(
         let mut created = store
             .create_thread(&body.slug, &body.title, init, subscribers, at)
             .map_err(map_store_err)?;
+        if let Some((author, key)) = &author_and_key {
+            store.name_thread(&created.id, author, key).map_err(map_store_err)?;
+        }
         if let Some(opening_body) = body.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = store
                 .append_message(&created.id, &msg_principal, "comment", opening_body, at)
@@ -1295,8 +1315,8 @@ async fn post_message(
     }
     let effective = forum_api::effective_message_principal(&principal, &headers);
     let of_worker = WorkerPost::parse(body.worker.as_deref(), body.key.as_deref()).map_err(map_store_err)?;
-    if !of_worker.is_empty() && !matches!(principal, Principal::Agent { .. }) {
-        return Err((StatusCode::BAD_REQUEST, "as and key are for agents".into()));
+    if body.worker.is_some() && !matches!(principal, Principal::Agent { .. }) {
+        return Err((StatusCode::BAD_REQUEST, "as is for agents".into()));
     }
     let preferred_name = extract_preferred_name(&headers, None);
     let peer_header = headers
@@ -1317,8 +1337,7 @@ async fn post_message(
     let msg_kind = body.kind;
     let msg_body = body.body;
     let effective_c = effective.clone();
-    let named = of_worker.clone();
-    let ((mut msg, status, delivery_update, notified, not_woken), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+    let ((mut msg, of_worker, status, delivery_update, notified, not_woken), events) = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
         state_c
             .event_journal
             .commit_with_events(at, move |store| -> Result<_, (StatusCode, String)> {
@@ -1329,15 +1348,17 @@ async fn post_message(
                         .upsert_agent_handle(id, preferred_name.as_deref(), at)
                         .map_err(map_store_err)?;
                 }
-                if let Principal::Agent { ref id } = effective_c
-                    && let Some(before) = store.earlier_post(&tid, id, &named).map_err(map_store_err)?
+                if let Principal::Agent { ref id } | Principal::Human { ref id } = effective_c
+                    && let Some(before) = store.earlier_post(&tid, id, &of_worker).map_err(map_store_err)?
                 {
-                    return Ok(((before, StatusCode::OK, None, Vec::new(), Vec::new()), Vec::new()));
+                    let (before, of_worker) = before;
+                    let notified = wakes.repeat(store, &before).map_err(map_store_err)?;
+                    return Ok(((before, of_worker, StatusCode::OK, None, notified, wakes.not_woken), Vec::new()));
                 }
                 let msg = store
                     .append_message(&tid, &effective_c, &msg_kind, &msg_body, at)
                     .map_err(map_store_err)?;
-                store.name_post(&msg, &named).map_err(map_store_err)?;
+                store.name_post(&msg, &of_worker).map_err(map_store_err)?;
                 let delivery_update = if let Principal::Agent { ref id } = effective_c {
                     let _ = store.record_principal_activity(id, at);
                     store
@@ -1355,7 +1376,7 @@ async fn post_message(
                         delivery: delivery.clone(),
                     });
                 }
-                Ok(((msg, StatusCode::CREATED, delivery_update, notified, wakes.not_woken), kinds))
+                Ok(((msg, of_worker, StatusCode::CREATED, delivery_update, notified, wakes.not_woken), kinds))
             })
             .map_err(map_store_err)?
     })
@@ -1369,7 +1390,8 @@ async fn post_message(
     if let Principal::Agent { ref id } = principal {
         state.sync_registered_peer_handle(peer_header.as_deref(), id, &msg.author_handle, at);
     }
-    if msg.kind != "progress" && status == StatusCode::CREATED {
+    // Also for a second try: the first request can end before it gets here. A person gets a post one time in each case.
+    if msg.kind != "progress" {
         state.notify_post(&principal, &msg.thread_id);
     }
     if delivery_update.is_some() {

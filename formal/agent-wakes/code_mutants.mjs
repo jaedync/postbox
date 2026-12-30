@@ -2,7 +2,7 @@
 // A build error or a failure outside the replay does not count.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,6 +60,12 @@ function replay(work, target, file, label, control = false) {
   console.log(label + ": " + (control ? "pass" : mismatch[0].slice(0, 120)));
 }
 
+function replaceSource(path, source) {
+  const tmpPath = path + ".tmp";
+  writeFileSync(tmpPath, source, { flag: "wx" });
+  renameSync(tmpPath, path);
+}
+
 const parent = process.env.CARGO_TARGET_DIR ?? tmpdir();
 mkdirSync(parent, { recursive: true });
 const work = mkdtempSync(join(parent, "agent-wakes-mutants-"));
@@ -74,9 +80,9 @@ try {
     const lines = clean.split("\n");
     assert.equal(lines[line - 1]?.split(from).length, 2, name + ": read the changed code at " + file + ":" + line);
     lines[line - 1] = lines[line - 1].replace(from, () => to);
-    writeFileSync(path, lines.join("\n"));
+    replaceSource(path, lines.join("\n"));
     replay(work, target, file, name);
-    writeFileSync(path, clean);
+    replaceSource(path, clean);
   }
   for (const file of [LIMIT, PI]) replay(work, target, file, "control of " + file, true);
   console.log(changes.length + " of " + changes.length + " changes caught");

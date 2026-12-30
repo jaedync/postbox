@@ -171,7 +171,10 @@ pub(crate) fn channel_of_thread(conn: &Connection, thread_id: &str) -> rusqlite:
 /// What a person chose for a channel, and how far this person is in it.
 pub(crate) fn push_view(conn: &Connection, principal_id: &str, channel: &str) -> rusqlite::Result<(PushChoice, i64)> {
     let view = conn
-        .prepare_cached("SELECT push, seen_at FROM channel_views WHERE principal_id = ?1 AND channel = ?2")?
+        .prepare_cached(
+            "SELECT CASE WHEN muted AND push = 'all' THEN 'questions' ELSE push END, seen_at
+             FROM channel_views WHERE principal_id = ?1 AND channel = ?2",
+        )?
         .query_row(params![person_key(principal_id), channel], |row| Ok((PushChoice::parse(&row.get::<_, String>(0)?)?, row.get(1)?)))
         .optional()?;
     Ok(view.unwrap_or_default())
