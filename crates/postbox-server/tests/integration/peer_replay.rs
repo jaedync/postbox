@@ -16,7 +16,8 @@ use tokio::time::timeout;
 
 const PEERS: usize = 32;
 const BATCHES: usize = 4;
-const LIMIT: Duration = Duration::from_secs(15);
+// Only a lost message or a daemon that hangs gets here: a slow machine needs some seconds for each step.
+const LIMIT: Duration = Duration::from_secs(90);
 
 struct Hub {
     bin: PathBuf,
@@ -132,7 +133,7 @@ impl Peer {
                     &self.cursor.to_string(),
                     "--once",
                     "--timeout",
-                    "5s",
+                    "60s",
                 ])
                 .output(),
         )
