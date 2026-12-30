@@ -22,7 +22,8 @@
     "pickupAcrossSwitch",
     "withdrawalAfterRestore",
     "sameSecondReask",
-    "revisionClearsApproval"
+    "revisionClearsApproval",
+    "wordsClose"
   ],
   "syncCommit": "3aae55ccb4f3e20f5a61ac8d1044060c2d0448d8",
   "covers": [
@@ -78,7 +79,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Check all 21 safety invariants on the synchronized store and server.",
+      "why": "Check all 22 safety invariants on the synchronized store and server.",
       "expect": "pass"
     },
     {
@@ -620,6 +621,48 @@
       "expect": {
         "violates": "pickupAcrossSwitch"
       }
+    },
+    {
+      "name": "mutant-words-over-form",
+      "base": "at-sync",
+      "mirrors": "lib.rs answer_in_words ignores a form that waits",
+      "replace": [
+        {
+          "from": "val closes = not(formWaits(s))",
+          "to": "val closes = true"
+        }
+      ],
+      "expect": {
+        "violates": "wordsClose"
+      }
+    },
+    {
+      "name": "mutant-words-grant",
+      "base": "at-sync",
+      "mirrors": "lib.rs answer_in_words approves in place of answers",
+      "replace": [
+        {
+          "from": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate",
+          "to": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false, approved: true } else s.gate"
+        }
+      ],
+      "expect": {
+        "violates": "wordsClose"
+      }
+    },
+    {
+      "name": "mutant-words-keep-gate",
+      "base": "at-sync",
+      "mirrors": "lib.rs answer_in_words leaves the question open",
+      "replace": [
+        {
+          "from": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate",
+          "to": "s.gate"
+        }
+      ],
+      "expect": {
+        "violates": "wordsClose"
+      }
     }
   ],
   "traces": {
@@ -668,7 +711,9 @@
       "witnessLegacyMalformed",
       "witnessOldWrite",
       "witnessRestoredPickup",
-      "witnessEqualVersions"
+      "witnessEqualVersions",
+      "witnessWords",
+      "witnessWordsFormWaits"
     ]
   }
 }

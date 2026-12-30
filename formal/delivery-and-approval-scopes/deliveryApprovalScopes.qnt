@@ -24,7 +24,7 @@ module deliveryApprovalScopes {
   type Result = Start | Published | Revised | Claimed | Asked | Approved | Declined | Answered
               | Unchanged | Withdrawn | Conflict | NotFound | HiddenForm | RestoredForm
               | HiddenThread | RestoredThread | Advanced | Same | Stale | Invalid | Missing
-              | Marked | Ignored | Seeded | Migrated | Skipped | Observed
+              | Marked | Ignored | Seeded | Migrated | Skipped | Observed | Worded
   type Form = { life: Life, rev: int, server: int, first: int }
   type Receipt = { id: int, server: int, stage: Stage, delivered: int, picked: int }
   type Gate = { phase: Phase, pending: bool, approved: bool, floor: int, id: int, rev: int }
@@ -36,18 +36,18 @@ module deliveryApprovalScopes {
   pure val NONE = { id: 0, server: 0, stage: WaitingHuman, delivered: 0, picked: 0 }
   pure val CLOSED = { phase: WaitingAgent, pending: false, approved: false, floor: -1, id: 0, rev: 0 }
   // Independent edge monitors. They never enable operations or supply a database value.
-  type Probe = Plain | Reopened | Superseded | RevisionCleared | OtherForm | HiddenOlder | Switched | Unbound | Omission | Stamped | OlderEdit | HiddenRevoke | RestoredRevoke
+  type Probe = Plain | Reopened | Superseded | RevisionCleared | OtherForm | HiddenOlder | Switched | Unbound | Omission | Stamped | OlderEdit | HiddenRevoke | RestoredRevoke | FormWaits
   type Checks = {
     probe: Probe, aimed: Target,
     fresh: bool, superseded: bool, trash: bool, opened: bool, scope: bool, consent: bool,
     closure: bool, withdrawal: bool, otherVersion: bool, rejected: bool, target: bool,
-    advance: bool, pickup: bool, migration: bool, repeat: bool, revisionCleared: bool
+    advance: bool, pickup: bool, migration: bool, repeat: bool, revisionCleared: bool, words: bool
   }
   pure val OK = {
     probe: Plain, aimed: Current,
     fresh: true, superseded: true, trash: true, opened: true, scope: true, consent: true,
     closure: true, withdrawal: true, otherVersion: true, rejected: true, target: true,
-    advance: true, pickup: true, migration: true, repeat: true, revisionCleared: true
+    advance: true, pickup: true, migration: true, repeat: true, revisionCleared: true, words: true
   }
   var s: World
   var result: Result
@@ -259,6 +259,22 @@ module deliveryApprovalScopes {
       commit(w, d, tests, revoke),
     }
   }
+  // lib.rs, answer_in_words. Server lib.rs, post_message and notifications.rs, prepare_notifications. A person writes
+  // in a thread that asks. The post closes a question in words. It is not consent, and a form that waits keeps its question.
+  pure def formWaits(w: World): bool = load(w).id != 0 and load(w).stage == WaitingHuman
+  action words = {
+    val closes = not(formWaits(s))
+    val g = if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate
+    // Independent of the receipts: the newest active form has no answer on its current revision.
+    val top = if (s.forms.get(2).life == Active) 2 else 1
+    val open = s.forms.get(top).life == Active and s.forms.get(top).first == 0
+    all {
+      s.thread == Active, s.gate.pending,
+      commit({ ...s, gate: g }, if (closes) Worded else Unchanged,
+        { ...OK, probe: if (closes) Plain else FormWaits,
+          words: if (open) g == s.gate else (not(g.pending) and g.phase == WaitingAgent and not(g.approved) and g.id == 0) }, false),
+    }
+  }
   // artifacts/forms.rs:69-169. Reject writes to trash and obsolete client versions before any change.
   action reject(id: int, staleRev: bool): bool = {
     val f = s.forms.get(id)
@@ -366,7 +382,7 @@ module deliveryApprovalScopes {
       publish(pubId),
       nondet trashId = trashIds.oneOf()
       changeTrash(trashId),
-      all { s.fixture != Receipts, any { claim, ask } },
+      all { s.fixture != Receipts, any { claim, ask, words } },
       nondet form = slots.oneOf()
       nondet input = inputs.oneOf()
       answer(form, input),
@@ -414,6 +430,8 @@ module deliveryApprovalScopes {
   val revisionClearsApproval = check.revisionCleared and
     (not(s.gate.approved) or s.gate.rev == s.forms.get(s.gate.id).rev)
 
+  val wordsClose = check.words
+
   // Negated reachability goals. Rust checks the last edge of each named walk.
   val witnessRevise = result != Revised
   val witnessClaim = result != Claimed
@@ -455,5 +473,7 @@ module deliveryApprovalScopes {
   val witnessRestoredPickup = not(check.probe == Switched and view.picked != 0)
   val witnessEqualVersions = not(view.id == 2 and view.stage == Sent and s.reserve.id == 1 and
     s.reserve.server == view.server and s.reserve.picked != 0)
+  val witnessWords = result != Worded
+  val witnessWordsFormWaits = check.probe != FormWaits
   val witnessLegacyMalformed = not(result == Migrated and s.data == Malformed and s.request == Earlier)
 }
