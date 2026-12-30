@@ -1765,8 +1765,8 @@ export default function registerPostboxExtension(pi, options = {}) {
         : (watcher && typeof watcher.cursor === "string" ? watcher.cursor : null);
     pendingSubscriptions.length = 0;
     watcherIdToKey.clear();
-    await eventPosts.close(); // Before the disconnect, so the hub still knows who posts.
     stopWatcher();
+    await eventPosts.close(); // Before the disconnect, so the hub still knows who posts.
 
     const isHttpHub = usesHttpPresence(client);
     let releasedAt = null;

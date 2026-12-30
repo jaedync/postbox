@@ -389,8 +389,9 @@ test("extension lifecycle hooks register peer, start/stop watcher, and invoke /i
   await inboxHandler("", { ui: { notify: (msg) => notices.push(msg) } });
   assert.equal(notices.length, 1);
 
-  hooks.get("session_shutdown")();
+  const ended = hooks.get("session_shutdown")();
   assert.equal(watcherStopped, true);
+  await ended;
   assert.equal(clientClosed, true);
 });
 

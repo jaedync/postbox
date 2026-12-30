@@ -284,7 +284,7 @@ test("an immediate HTML 408 backs off instead of starting a hot request loop", a
   assert.deepEqual(
     toolData(result),
     {
-      summary: "No matching Postbox event arrived before timeout (last_seq: 5).",
+      summary: "No matching Postbox event arrived before timeout (last_seq: 5). Start the next watch with since: 5, so that it also brings the events of the time between.",
       matched: false,
       timeout: true,
       last_seq: 5,
