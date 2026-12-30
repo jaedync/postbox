@@ -973,3 +973,67 @@ test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock 
   );
   await third.stop();
 });
+
+test("kill -9 with a real hub: the next process takes the address that the hub still shows as online", async (t) => {
+  const binPath = findOrBuildPostboxBinary();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-kill9-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const boot = spawnSync(
+    binPath,
+    ["--data-dir", tempDir, "token", "bootstrap", "--principal", "owner", "--label", "kill9"],
+    { encoding: "utf8" },
+  );
+  assert.equal(boot.status, 0, boot.stderr);
+  const { baseUrl } = await spawnPostboxDaemon(t, binPath, tempDir, ["--mode", "local"]);
+  const dbPath = path.join(tempDir, "postbox.db");
+  const token = seedToken(dbPath, "agent", "local-agent", "pi-kill9");
+  const owner = new PostboxClient({
+    baseUrl, token: seedToken(dbPath, "human", "owner", "owner-kill9"), principal: "owner", transport: "http",
+  });
+  t.after(() => owner.close());
+
+  const file = path.join(tempDir, "session.jsonl");
+  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "sess-kill9" }) + "\n");
+  const start = async () => {
+    const options = { file, client: { baseUrl, token, transport: "http", homedir: tempDir, cwd: path.join(tempDir, "repo") } };
+    const child = spawn(
+      process.execPath,
+      [path.join(import.meta.dirname, "helpers", "session_process.mjs"), JSON.stringify(options)],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    t.after(() => child.kill("SIGKILL"));
+    const said = [];
+    let rest = "";
+    child.stdout.on("data", (chunk) => {
+      const lines = (rest + chunk).split("\n");
+      rest = lines.pop();
+      for (const line of lines) said.push(JSON.parse(line));
+    });
+    await waitUntil(() => said.some((s) => s.peer));
+    return {
+      peer: said.find((s) => s.peer).peer,
+      texts: () => said.filter((s) => s.text).map((s) => s.text),
+      errors: () => said.filter((s) => s.error),
+      kill: () => new Promise((resolve) => { child.once("exit", resolve); child.kill("SIGKILL"); }),
+    };
+  };
+
+  const first = await start();
+  await owner.send({ to: first.peer, text: "before the crash" });
+  await waitUntil(() => first.texts().length === 1);
+  await first.kill();
+  await owner.send({ to: first.peer, text: "while away" });
+  assert.equal((await owner.listPeers()).find((p) => p.address === first.peer).status, "online");
+
+  const second = await start();
+  assert.equal(second.peer, first.peer);
+  await owner.send({ to: first.peer, text: "after the restart" });
+  await waitUntil(() => second.texts().length === 2);
+  assert.deepEqual(second.texts(), ["while away", "after the restart"]);
+  assert.deepEqual(second.errors(), []);
+
+  const third = await start();
+  assert.notEqual(third.peer, first.peer, "the second process is alive");
+  await third.kill();
+  await second.kill();
+});

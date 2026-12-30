@@ -91,6 +91,14 @@ export interface RegisterPostboxOptions {
   /** Clock in ms for forum windows and peer release time (tests). Default Date.now. */
   readonly now?: () => number;
   /**
+   * Identity of this process and a look at the process table (tests). They decide if a session
+   * takes its address again after a crash. Default: /proc on Linux, ps on macOS.
+   */
+  readonly processes?: {
+    self(): { machine: string; boot: string; space: string; pid: number; start: string };
+    probe(pid: number): { phase: "Gone" | "Unknown" } | { phase: "Running"; start: string };
+  };
+  /**
    * Reads this session's terminal tab name (tests). Resolves to the name, null for none,
    * or undefined when it cannot tell (the last name stays). Default: the Rex tab label.
    */

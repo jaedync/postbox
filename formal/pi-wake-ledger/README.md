@@ -207,6 +207,9 @@ TLC checks 13 separate bounded fixtures:
 
 The model checks bounded safety only.
 It excludes eventual progress, arbitrary sequence gaps, storage failures, live model providers, and combinations across fixtures.
+It also excludes the address that a session takes again after a crash ([address.mjs](../../pi/src/address.mjs)).
+`PeerReplayFailClosed` covers only a start after a clean release.
+The [event-order test](../../pi/test/keep_address.test.mjs) runs crash, restart, second process, fork and reboot orders against the extension.
 Separate Node tests cover `Keep` retries after Esc, promise rejections at `turn_end` and HTTP errors during a spill.
 The Esc fixture uses the aborted `turn_end` callback as the cutoff for fresh posts.
 A wake requires a matching request before completion, because a send attempt alone does not establish completion.

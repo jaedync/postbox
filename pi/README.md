@@ -48,6 +48,10 @@ A persistent Pi session can listen after Pi saves its first prompt. A session th
 Another extension in the same Pi session can emit `postbox:post` on the Pi event bus without a client or a token.
 See [Posting from Another Extension](../docs/HARNESSES.md#posting-from-another-extension) for fields, retries, and shutdown behavior.
 
+## Address after a restart
+
+After a crash or power loss, a session takes its last address again and gets the peer messages it missed. This needs proof that the old process is gone (Linux and macOS). Without proof, and for a fork, a copied session file or a second process, the address is new.
+
 ## Install
 
 ```bash

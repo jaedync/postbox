@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
+import { currentHolder, probeProcess, reclaimAddress } from "./address.mjs";
 import {
   PostboxClient,
   deriveSessionDisplayName,
@@ -281,6 +282,27 @@ const DURABLE_LEDGER_OPS = new Set([
   "cancel",
   "cursor",
 ]);
+
+/** The ledger records of one session, for the address folds in address.mjs. */
+function sessionRecords(entries, sessionId) {
+  return entries
+    .filter((e) => e?.type === "custom" && e.customType === SUBSCRIPTION_ENTRY_TYPE && e.data?.sessionId === sessionId)
+    .map((e) => e.data);
+}
+
+/** Read the records that other processes wrote after this process loaded the session file. */
+function readSessionRecords(file, sessionId) {
+  const entries = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line.includes(SUBSCRIPTION_ENTRY_TYPE)) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err; // A power loss can cut a line. Pi skips it too.
+    }
+  }
+  return sessionRecords(entries, sessionId);
+}
 
 function createVolatileWakeState() {
   return {
@@ -715,7 +737,7 @@ function askerMatchesPrincipal(asker, principal) {
  * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and message delivery.
  *
  * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage: Function, appendEntry?: Function }} pi
- * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number, directory?: ReturnType<typeof createDirectory>, markdown?: { kind: string, lines: Function } | null }} [options]
+ * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number, processes?: { self: () => object, probe: (pid: number) => object }, directory?: ReturnType<typeof createDirectory>, markdown?: { kind: string, lines: Function } | null }} [options]
  */
 export default function registerPostboxExtension(pi, options = {}) {
   const client = options.client ?? new PostboxClient();
@@ -744,6 +766,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   const watcherIdToKey = new Map();
   let sessionId = null;
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
+  const processes = options.processes ?? { self: currentHolder, probe: probeProcess };
   const readTabLabel = typeof options.readTabLabel === "function" ? options.readTabLabel : () => readRexTabLabel();
   /** The terminal tab name, as of the last read that got an answer. */
   let tabLabel = null;
@@ -804,6 +827,39 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
     transitionLedger(ledger, entry);
     return true;
+  };
+
+  // An explicit name needs no hold: the next start gets the same name.
+  const identifyHolder = () => {
+    if (client.hasExplicitPeer !== false || typeof client.setPeer !== "function" || sessionId === null) return null;
+    try {
+      return processes.self();
+    } catch (err) {
+      if (process.env.POSTBOX_DEBUG === "1") {
+        process.stderr.write(`[postbox] address hold unavailable: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+      return null;
+    }
+  };
+
+  // After a crash the hub can show the old address as online for a minute. Do not ask the hub:
+  // the process table tells if the holder is gone.
+  const reclaimLastAddress = (sm, holder, file, claim) => {
+    try {
+      const all = () => sessionRecords(sm.getEntries?.() ?? sm.getBranch(), sessionId);
+      return reclaimAddress({
+        branch: sessionRecords(sm.getBranch?.() ?? sm.getEntries(), sessionId),
+        all: all(),
+        file,
+        self: holder,
+        probe: processes.probe,
+        claim,
+        reread: () => (file ? readSessionRecords(file, sessionId) : all()),
+      });
+    } catch (err) {
+      reportError(err);
+      return null;
+    }
   };
 
   const attachToWatcher = (spec) => {
@@ -1500,6 +1556,19 @@ export default function registerPostboxExtension(pi, options = {}) {
       client.setHarness("pi");
     }
 
+    const holder = identifyHolder();
+    const sessionFile = nonEmptyString(sm?.getSessionFile?.());
+    let heldPeer = null;
+    // Not an environment variable: child processes would inherit it. Only address.mjs folds this entry.
+    const hold = (peer) => {
+      if (!holder || !peer || peer === heldPeer) return true;
+      if (!persist("hold", { peer, file: sessionFile, holder })) return false;
+      heldPeer = peer;
+      return true;
+    };
+    const reclaimed = holder && !release ? reclaimLastAddress(sm, holder, sessionFile, hold) : null;
+    if (reclaimed) client.setPeer(reclaimed.peer);
+
     // Read the peer list before this session registers, so its own new registration does not count.
     let peersBeforeRegister = null;
     if (release && typeof client.listPeers === "function") {
@@ -1523,6 +1592,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
 
     const currentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    hold(currentPeer);
     const peerReplay = decidePeerReplay({
       release,
       currentPeer,
@@ -1563,6 +1633,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
 
     if (closed) return;
+    hold(nonEmptyString(client.peer));
     exportParentPeerEnv();
     sessionStarted = true;
 
@@ -1630,7 +1701,9 @@ export default function registerPostboxExtension(pi, options = {}) {
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
       if (closed) return;
       let peerSince = initialCursor === null ? head : Number(initialCursor);
-      if (peerReplay === "replay") {
+      if (reclaimed) {
+        peerSince = reclaimed.since ?? peerSince;
+      } else if (peerReplay === "replay") {
         const cursorSeq = cursor ? Number(cursor) : null;
         const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
         peerSince = maxSeq(prev?.lastSeq ?? null, cursorSeq);

@@ -56,7 +56,7 @@ module piWakeLedger {
   var s: State
   var op: Op
 
-  // index.mjs:254-265,568-587,988-1003,1121-1127,1286-1329. Busy and Collision seed an empty request.
+  // index.mjs:255-266,590-609,1044-1059,1177-1183,1342-1385. Busy and Collision seed an empty request.
   pure def initialWake(busy: bool, compact: bool): Wake = {
     n: 0, epoch: 0, last: 0, pending: Set(), archive: Set(), marked: Set(), completed: [],
     ready: false, overlay: Absent, held: [], history: [], turn: Set(), runState: if (busy) Running else Idle,
@@ -69,7 +69,7 @@ module piWakeLedger {
     count: if (full) MAX_PENDING - 1 else 0, head: if (full) MAX_PENDING - 1 else 0,
     spilled: false, debt: 0, lo: 0, hi: 0, rebased: false, checks: 0, first: 0, firstTimeout: false, exact: true
   }
-  // index.mjs:1129-1135,1160-1189,1431-1454,1608-1631; connection.mjs:25-30.
+  // index.mjs:1185-1191,1216-1245,1487-1510,1679-1702; connection.mjs:25-30.
   // Pickup seeds two separate branches, each with an outstanding RPC for one delivery ID.
   action init = {
     nondet f = Set(Topic, Busy, Collision, Compact, Pickup, EscGap, Spill, Pages, Transport, Access, Identity, Ahead, SendRetry).oneOf()
@@ -98,10 +98,10 @@ module piWakeLedger {
   val forumFirst = s.fixture == Topic or s.fixture == Busy
   val live = w.pending.union(w.archive)
   pure def members(xs: List[int]): Set[int] = xs.indices().map(i => xs.nth(i))
-  // index.mjs:766-776,1025-1086. Observe the durable and volatile changes together.
+  // index.mjs:789-799,1081-1142. Observe the durable and volatile changes together.
   action wake(x: Wake, e: Op): bool = record({ ...s, w: x }, e)
 
-  // index.mjs:482-485,1016-1086,1090-1119. AS:2040-2077. Only the last held message starts a run.
+  // index.mjs:504-507,1072-1142,1146-1175. AS:2040-2077. Only the last held message starts a run.
   // A refusal targets the first (forum) item. Other successful sends can reach Pi first.
   pure def dispatch(x: Wake, start: bool, refuse: bool): Wake = {
     val items = x.held
@@ -117,43 +117,43 @@ module piWakeLedger {
       timer: trigger or (retry.length() > 0 and running == Idle),
       unread: x.unread or (not(start) and sent.length() > 0), fault: if (refuse) Throw else x.fault }
   }
-  // index.mjs:1005,1114-1119. AS:1173-1180,1564-1577. Preparation already makes Pi busy.
+  // index.mjs:1061,1170-1175. AS:1173-1180,1564-1577. Preparation already makes Pi busy.
   pure def enqueue(x: Wake, id: int, refuse: bool): Wake = {
     val y = { ...x, held: x.held.append(id) }
     if (x.stage == Rest) dispatch(y, true, refuse)
     else { ...y, timer: x.runState == Idle or x.runState == Starting or x.runState == Preparing }
   }
-  // index.mjs:295-311,1254-1284. The first post in a forum waits for the quiet timer.
+  // index.mjs:317-333,1310-1340. The first post in a forum waits for the quiet timer.
   action receive = {
     val x = { ...w, n: 1, last: 1, pending: Set(1) }
     all { w.n == 0, wake(if (forumFirst) x else enqueue(x, 1, false), Receive) }
   }
-  // index.mjs:354-366,475-480,1153-1182,1211; forum.mjs:54-79. One unaddressed batch.
+  // index.mjs:376-388,497-502,1209-1238,1267; forum.mjs:54-79. One unaddressed batch.
   action quiet(refuse: bool): bool = all {
     forumFirst, w.n == 1, not(w.ready), w.pending.contains(1), not(refuse) or w.stage == Rest,
     wake(enqueue({ ...w, ready: true, overlay: Queued }, 1, refuse), if (refuse) Refused else Quiet),
   }
-  // index.mjs:1052; AS:1564-1577,2955-2964. Preparation rejects after the void extension call returns.
-  // The idle timer sees a return to idle without agent_start and retries in the same callback (index.mjs:1090-1111).
+  // index.mjs:1108; AS:1564-1577,2955-2964. Preparation rejects after the void extension call returns.
+  // The idle timer sees a return to idle without agent_start and retries in the same callback (index.mjs:1146-1167).
   action reject = {
     val refusedStart = { ...w, fault: Reject, stage: Rest, runState: Idle, history: [], held: [1], overlay: Absent }
     all { (forumFirst and w.stage == Preparation) or (s.fixture == Collision and w.stage == Deferred),
       w.n == 1, w.fault == Clean,
       wake(dispatch(refusedStart, true, false), Rejected) }
   }
-  // index.mjs:1674-1680,1121-1127; AS:1621-1632. A different trigger starts after our own preparation failed.
+  // index.mjs:1747-1753,1177-1183; AS:1621-1632. A different trigger starts after our own preparation failed.
   action preempt = all {
     (forumFirst and w.stage == Preparation) or (s.fixture == Collision and w.stage == Deferred),
     w.n == 1, w.fault == Clean,
     wake({ ...w, fault: OtherTrigger, stage: BeforeRequest, runState: Running, timer: false,
            history: [], overlay: Absent, held: [1] }, Preempt),
   }
-  // index.mjs:1025-1068. A promise adapter can reject immediately. The microtask runs before the idle timer.
+  // index.mjs:1081-1124. A promise adapter can reject immediately. The microtask runs before the idle timer.
   action asyncRefusal = all {
     forumFirst, w.n == 1, not(w.ready), w.pending.contains(1), w.stage == Rest,
     wake({ ...w, fault: PromiseFault, ready: true, held: [1], timer: true, triggers: [1] }, AsyncRefused),
   }
-  // index.mjs:387-409,541-551,1564-1569. The hub rebases the active cursor to zero.
+  // index.mjs:409-431,563-573,1634-1640. The hub rebases the active cursor to zero.
   action reset = all {
     w.n == 1, w.epoch == 0, not(forumFirst) or w.ready,
     val retry = w.ready and w.overlay == Absent and members(w.held).contains(1)
@@ -161,7 +161,7 @@ module piWakeLedger {
               overlay: if (retry) Queued else w.overlay, resetAfterStop: w.stage == Rest and w.overlay == Interrupted }
     wake(if (retry and w.stage == Rest) dispatch(x, true, false) else x, Reset),
   }
-  // index.mjs:332-344,486-504,1220-1223,1271-1283; forum.mjs:61-78. The second post can name a different topic.
+  // index.mjs:354-366,508-526,1276-1279,1327-1339; forum.mjs:61-78. The second post can name a different topic.
   action another(same: bool): bool = {
     val interrupted = w.overlay == Interrupted
     val retain = same and interrupted and (w.pending.contains(1) or w.archive.contains(1))
@@ -176,34 +176,34 @@ module piWakeLedger {
         if (s.fixture != Topic) Second else if (same) Same else Other),
     }
   }
-  // index.mjs:1262-1274. A delayed auto-peer copy must not schedule an already consumed wake.
+  // index.mjs:1318-1330. A delayed auto-peer copy must not schedule an already consumed wake.
   action duplicate = all {
     w.n == 1, w.epoch == 0, not(w.duplicate), w.marked.contains(1),
     wake({ ...w, duplicate: true }, Reoffer),
   }
-  // index.mjs:1094-1110. This timer fires after compaction, or after a repaired send failure.
+  // index.mjs:1150-1166. This timer fires after compaction, or after a repaired send failure.
   action idleCheck = all {
     w.timer, w.held.length() > 0, Set(Rest, Compaction).contains(w.stage),
     wake(dispatch({ ...w, stage: Rest }, true, false), CheckIdle),
   }
-  // index.mjs:1121-1127. AS:797-806,1005-1008. Deferred actions run after settlement.
+  // index.mjs:1177-1183. AS:797-806,1005-1008. Deferred actions run after settlement.
   action start = all {
     Set(Preparation, Deferred).contains(w.stage),
     wake({ ...w, stage: BeforeRequest, runState: Running, timer: false }, Start),
   }
-  // index.mjs:1214-1218; AS:1707-1726. A later handler can cancel the first continuation.
+  // index.mjs:1270-1274; AS:1707-1726. A later handler can cancel the first continuation.
   action beforeSettle = all {
     w.stage == BeforeRequest, w.unread, not(w.rescued),
     wake({ ...w, rescued: w.unread }, BeforeSettle),
   }
-  // index.mjs:1285-1329. Matching history includes archived IDs, not just current sequence numbers.
+  // index.mjs:1341-1385. Matching history includes archived IDs, not just current sequence numbers.
   action request = all {
     w.stage == BeforeRequest,
     wake({ ...w, stage: Reading, unread: false, more: false, rescued: false,
            visible: members(w.history).size(),
            turn: members(w.history).intersect(w.pending.union(w.archive)) }, Request),
   }
-  // index.mjs:312-326,509-524,553-563,1331-1362. AS:593-617,899-903.
+  // index.mjs:334-348,531-546,575-585,1387-1418. AS:593-617,899-903.
   action turn(abort: bool, refuse: bool): bool = {
     val ids = if (abort) Set() else w.turn
     val current = ids.intersect(w.pending)
@@ -225,7 +225,7 @@ module piWakeLedger {
            if (abort) Abort else if (refuse) FailedSend else Complete),
     }
   }
-  // index.mjs:525-540,1225-1246. Esc keeps the text but cannot start a run.
+  // index.mjs:547-562,1281-1302. Esc keeps the text but cannot start a run.
   action settle = {
     val startRun = w.stage == Finished
     val queued = w.overlay == Queued or (w.ready and members(w.held).contains(1))
@@ -234,8 +234,8 @@ module piWakeLedger {
     val y = dispatch(x, startRun, false)
     all { Set(Finished, Stopped).contains(w.stage), wake({ ...y, unread: false, more: false }, Settle) }
   }
-  // index.mjs:1431-1454,1587-1629,1178-1205. Replay the branch, not the volatile overlay.
-  // index.mjs:332-344,1220-1223; forum.mjs:41-44. Only the ID of the superseding post survives reload.
+  // index.mjs:1487-1510,1658-1700,1234-1261. Replay the branch, not the volatile overlay.
+  // index.mjs:354-366,1276-1279; forum.mjs:41-44. Only the ID of the superseding post survives reload.
   action reload = {
     val keep = w.resumed
     val x = { ...w, reboot: true, held: [], overlay: if (keep) Retained else Queued, last: w.last }
@@ -244,7 +244,7 @@ module piWakeLedger {
       wake(if (keep) x else enqueue(x, 1, false), Reload),
     }
   }
-  // index.mjs:1129-1151. Keep the owner and both request phases across each await.
+  // index.mjs:1185-1207. Keep the owner and both request phases across each await.
   action race(x: Race, e: Op): bool = record({ ...s, c: x }, e)
   // crates/postbox-store/src/notifications.rs:173-258. The first normal transaction wins.
   // Recovery can read a saved result. It cannot claim a new notification for an old address.
@@ -258,17 +258,17 @@ module piWakeLedger {
     c.b == Calling,
     race({ ...c, b: Committed, owner: if (c.owner == Free) B else c.owner }, CommitB),
   }
-  // index.mjs:368-385,1134-1141,1178-1182; forum.mjs:17-22. An empty receipt retires the loser.
+  // index.mjs:390-407,1190-1197,1234-1238; forum.mjs:17-22. An empty receipt retires the loser.
   action replyA = {
     val won = c.owner == A
     all { c.a == Committed,
       race({ ...c, a: if (won) Won else Denied, accepted: won, recorded: c.recorded + 1 }, ReplyA) }
   }
-  // index.mjs:368-385,1134-1141,1178-1182. Independent response order for B.
+  // index.mjs:390-407,1190-1197,1234-1238. Independent response order for B.
   action replyB = all {
     c.b == Committed, race({ ...c, b: if (c.owner == B) Won else Denied }, ReplyB),
   }
-  // index.mjs:460-473,1136-1150; forum.mjs:17-22,48-50. A foreign ID is not an empty receipt.
+  // index.mjs:482-495,1192-1206; forum.mjs:17-22,48-50. A foreign ID is not an empty receipt.
   action failed(malformed: bool): bool = {
     val acceptsForeign = false
     val retryable = not(malformed and acceptsForeign)
@@ -276,11 +276,11 @@ module piWakeLedger {
       race({ ...c, a: if (retryable) Delay else Denied, errors: c.errors + 1, invalid: malformed },
            if (malformed) Malformed else Lost) }
   }
-  // index.mjs:448-458,1183-1189. Expiry of the backoff preserves the frozen batch.
+  // index.mjs:470-480,1239-1245. Expiry of the backoff preserves the frozen batch.
   action retry = all {
     c.a == Delay, race({ ...c, a: Calling, calls: c.calls + 1, invalid: false }, Retry),
   }
-  // index.mjs:1132-1135,1439-1440,1588-1591,1627-1629,1698-1730,1760. A reload discards volatile backoff.
+  // index.mjs:1188-1191,1495-1496,1659-1662,1698-1700,1771-1803,1833. A reload discards volatile backoff.
   action rename = all {
     c.calls == 1, Set(Delay, Calling, Committed).contains(c.a),
     race({ ...c, a: Calling, calls: c.calls + 1, renamed: true, recover: true, invalid: false,
@@ -291,28 +291,28 @@ module piWakeLedger {
     c.old == OnWire,
     race({ ...c, old: Answered, owner: if (c.owner == Free and not(c.veto)) A else c.owner }, CommitOld),
   }
-  // index.mjs:1135,1439-1450. The extension now holds a different ledger object, even at the same epoch.
+  // index.mjs:1191,1495-1506. The extension now holds a different ledger object, even at the same epoch.
   action replyOld = all {
     c.old == Answered, race({ ...c, old: Ignored }, ReplyOld),
   }
-  // index.mjs:387-409,541-551,1564-1569. The old owner loses its unfinished batch.
+  // index.mjs:409-431,563-573,1634-1640. The old owner loses its unfinished batch.
   action invalidate = all {
     c.a == Committed, race({ ...c, a: Stale }, Invalidate),
   }
-  // index.mjs:1134-1136. A late receipt cannot append to the new epoch.
+  // index.mjs:1190-1192. A late receipt cannot append to the new epoch.
   action late = all {
     c.a == Stale, race({ ...c, a: Retired, recorded: c.recorded }, Late),
   }
 
-  // index.mjs:1225-1246,1331-1362. Preserve the interval between the two callbacks.
+  // index.mjs:1281-1302,1387-1418. Preserve the interval between the two callbacks.
   action gap(x: Gap, e: Op): bool = record({ ...s, g: x }, e)
-  // index.mjs:1129-1141,1178-1189. The busy session receives its first valid pickup receipt.
+  // index.mjs:1185-1197,1234-1245. The busy session receives its first valid pickup receipt.
   action firstReceipt = all {
     g.phase == FirstRPC, gap({ ...g, phase: Held, overlay: Queued }, FirstReceipt),
   }
-  // index.mjs:1331-1358. The pending batch was not in the aborted request.
+  // index.mjs:1387-1414. The pending batch was not in the aborted request.
   action escape = all { g.phase == Held, gap({ ...g, phase: Between }, Escape) }
-  // index.mjs:486-504,1280-1284. Only an interrupted batch becomes retained.
+  // index.mjs:508-526,1336-1340. Only an interrupted batch becomes retained.
   action followup = {
     val retained = g.overlay == Interrupted
     val nextPhase = if (g.phase == Between) Arrived else Scheduled
@@ -320,8 +320,8 @@ module piWakeLedger {
       gap({ ...g, phase: nextPhase, overlay: if (retained) Retained else g.overlay,
             visible: retained, early: g.phase == Between }, Followup) }
   }
-  // index.mjs:525-540,1225-1246; forum.mjs:61-78. Before set_aside, a queued batch blocks its key.
-  // index.mjs:487-491,522,1241-1246. Only posts observed since abort qualify for this second check.
+  // index.mjs:547-562,1281-1302; forum.mjs:61-78. Before set_aside, a queued batch blocks its key.
+  // index.mjs:509-513,544,1297-1302. Only posts observed since abort qualify for this second check.
   action finishEsc = {
     val fresh = g.phase == Arrived
     val resume = fresh
@@ -329,13 +329,13 @@ module piWakeLedger {
       gap({ ...g, phase: if (fresh) Scheduled else Aside, overlay: if (resume) Retained else Interrupted,
             visible: resume }, FinishEsc) }
   }
-  // index.mjs:1153-1189,1206-1211. A timer cannot start a pickup for a hidden window.
+  // index.mjs:1209-1245,1262-1267. A timer cannot start a pickup for a hidden window.
   action deadline = all {
     g.phase == Scheduled,
     gap({ ...g, phase: if (g.visible) SecondRPC else Blocked, visible: false,
           calls: if (g.visible) 2 else 1 }, Deadline),
   }
-  // index.mjs:1135-1140,1178-1182,1211. The second acceptance reaches an idle dispatcher.
+  // index.mjs:1191-1196,1234-1238,1267. The second acceptance reaches an idle dispatcher.
   action secondReceipt = all {
     g.phase == SecondRPC, gap({ ...g, phase: Sent }, SecondReceipt),
   }
@@ -453,9 +453,9 @@ module piWakeLedger {
     link({ ...k, kind: Disconnected, attempt: 0, delay: 0, effect: Shut }, Disconnect),
   }
 
-  // index.mjs:606-626,636-668. Keep release decisions separate from live identity checks.
+  // index.mjs:628-648,658-690. Keep release decisions separate from live identity checks.
   action peer(x: Peer, e: Op): bool = record({ ...s, p: x }, e)
-  // index.mjs:606-626. Local releases tolerate two seconds; the hub clock has no allowance.
+  // index.mjs:628-648. Local releases tolerate two seconds; the hub clock has no allowance.
   action decide(example: Case): bool = {
     val seen = if (example == Local) RELEASE + SLACK else if (example == Later) RELEASE + 1 else RELEASE
     val slack = if (example == Local) SLACK else 0
@@ -463,13 +463,13 @@ module piWakeLedger {
       and example != Online and example != NoClock and example != ShortName and seen <= RELEASE + slack
     peer({ ...p, example: example, replay: ok }, Decide)
   }
-  // index.mjs:931-947,1254-1284; client.mjs:949-958. Direct and forum events remain active.
+  // index.mjs:987-1003,1310-1340; client.mjs:949-958. Direct and forum events remain active.
   action receivePeer(isForum: bool): bool = all {
     not(p.verified), if (isForum) not(p.forum) else not(p.direct),
     peer({ ...p, seen: p.seen + 1, direct: p.direct or not(isForum), forum: p.forum or isForum },
          if (isForum) Forum else Direct),
   }
-  // index.mjs:636-668,931-947. An identity event can win before whoami resolves.
+  // index.mjs:658-690,987-1003. An identity event can win before whoami resolves.
   action verify(wrong: bool): bool = {
     val accept = not(wrong)
     all { not(p.verified), not(wrong) or not(p.wrong),
@@ -477,31 +477,31 @@ module piWakeLedger {
         since: if (accept) p.seen else p.since, rewind: if (accept) p.since else p.rewind },
         if (wrong) Wrong else Verified) }
   }
-  // index.mjs:641-646,664-668. The original request resolves after the identity event.
+  // index.mjs:663-668,686-690. The original request resolves after the identity event.
   action obsolete = all { p.verified, not(p.late), peer({ ...p, late: true }, Obsolete) }
 
-  // index.mjs:568-587. Read-only inspection lets TLC check terminal states without deadlock.
+  // index.mjs:590-609. Read-only inspection lets TLC check terminal states without deadlock.
   action inspect = record(s, Inspect)
-  // index.mjs:1090-1112,1562-1585; client.mjs:1246-1334. Timers, replies and callbacks can interleave.
-  // AS:785-808,1773-1777,2059-2064; index.mjs:1674-1680,1121-1127.
+  // index.mjs:1146-1168,1632-1656; client.mjs:1246-1334. Timers, replies and callbacks can interleave.
+  // AS:785-808,1773-1777,2059-2064; index.mjs:1747-1753,1177-1183.
   // The earlier action may start a complete run while Pi still holds our trigger.
   action priorStart = all {
     s.queue == PendingStart,
     record({ ...s, queue: PriorRunning }, PriorStart),
   }
-  // index.mjs:1226-1240. The end of the earlier action arms the deferred watchdog again.
+  // index.mjs:1282-1296. The end of the earlier action arms the deferred watchdog again.
   action priorSettle = all {
     s.queue == PriorRunning, record({ ...s, queue: AwaitOwn }, PriorSettle),
   }
-  // index.mjs:1674-1680,1121-1127. Pi now invokes the original Postbox callback.
+  // index.mjs:1747-1753,1177-1183. Pi now invokes the original Postbox callback.
   action ownStart = all {
     s.queue == AwaitOwn, record({ ...s, queue: OwnRunning }, OwnStart),
   }
-  // index.mjs:1329-1363. Exactly one request accounts for the queued batch.
+  // index.mjs:1385-1419. Exactly one request accounts for the queued batch.
   action ownComplete = all {
     s.queue == OwnRunning, record({ ...s, queue: Consumed }, OwnComplete),
   }
-  // index.mjs:1025-1040,1090-1112; connection.mjs:37-49. A repeated refusal has one diagnostic.
+  // index.mjs:1081-1096,1146-1168; connection.mjs:37-49. A repeated refusal has one diagnostic.
   action sendAgain = {
     val prev = s.retryState
     val nextWait = if (prev.failures == 0) BASE_DELAY else if (prev.waitMs >= 15000) 30000 else 2 * prev.waitMs
