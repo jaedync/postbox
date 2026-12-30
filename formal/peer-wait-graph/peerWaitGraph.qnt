@@ -1,4 +1,4 @@
-// Paths below start at crates/postbox-server/src unless noted. Line numbers: e521184.
+// Paths below start at crates/postbox-server/src unless noted. Line numbers: e78716e.
 module peerWaitGraph {
   // Disjoint fixtures share one engine. Graph includes two independent A -> B IDs.
   type Fixture = Graph | Self | Timers | OfflineGap | StaleGap | Local | Remote | Missing | Clash | Inbound | ReturnGap
@@ -11,7 +11,7 @@ module peerWaitGraph {
   pure val PRUNE = 300
   pure val DEFAULT_MS = 30000 // liveness.rs:21-22,330-341
   pure val LONG_MS = 600000 // > 5 minutes; ask timeouts have no 5-minute ceiling
-  // Live protocol defaults at syncCommit (e521184). Mutants toggle these flags.
+  // Live protocol defaults at syncCommit (e78716e). Mutants toggle these flags.
   pure val RETURN_OK = false // Success uses the same lock boundary as refusal.
   pure val RESERVE_RETURN = true // F5: federation/relay.rs:1131-1146,1160-1174
   pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:701-782

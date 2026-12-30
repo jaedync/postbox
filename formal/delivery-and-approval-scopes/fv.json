@@ -24,7 +24,7 @@
     "sameSecondReask",
     "revisionClearsApproval"
   ],
-  "syncCommit": "c5fc04f7aeed554dd125dbc502d58c2714e863cf",
+  "syncCommit": "e78716e3643dc2003c89c39668d5a2ba1e24942e",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
@@ -36,15 +36,15 @@
     },
     {
       "path": "crates/postbox-store/src/artifacts/publish.rs",
-      "what": "191-313,315-457,497-637,771-805: creation order, revisions, approval invalidation and synchronization"
+      "what": "191-313,315-457,497-637,847-881: creation order, revisions, approval invalidation and synchronization"
     },
     {
       "path": "crates/postbox-store/src/artifacts/forms.rs",
-      "what": "69-169: version checks, required fields, row ID and server revision"
+      "what": "72-175: version checks, required fields, row ID and server revision"
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "525-573,911-984,1646-1779,2020-2024,2050-2206: thread creation, commands, transactions and views"
+      "what": "527-575,927-1000,1730-1863,2104-2108,2134-2290: thread creation, commands, transactions and views"
     },
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -56,11 +56,11 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "41-113,281-468,813-1077: publication, form decisions and HTTP receipts"
+      "what": "41-113,282-469,842-1106: publication, form decisions and HTTP receipts"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "752-782,1037-1227: status mapping and claim pickup"
+      "what": "760-790,1045-1235: status mapping and claim pickup"
     },
     {
       "path": "crates/postbox-server/src/trash_api.rs",
@@ -72,7 +72,7 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "1599-1736: answer transaction"
+      "what": "2032-2148: answer transaction"
     }
   ],
   "checks": [
@@ -256,7 +256,7 @@
     {
       "name": "mutant-unbound",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:888,902 omits the revision binding",
+      "mirrors": "Server artifacts_api.rs:917,931 omits the revision binding",
       "replace": [
         {
           "from": "bound(a) and c == Positive",
@@ -284,7 +284,7 @@
     {
       "name": "mutant-partial",
       "base": "at-sync",
-      "mirrors": "delivery.rs:421 and Server artifacts_api.rs:833 accept a missing required answer",
+      "mirrors": "delivery.rs:421 and Server artifacts_api.rs:862 accept a missing required answer",
       "replace": [
         {
           "from": "Set(Yes, UnboundYes).contains(a)",
@@ -298,7 +298,7 @@
     {
       "name": "mutant-no-decline",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:903 reports a decline as a plain answer",
+      "mirrors": "Server artifacts_api.rs:932 reports a decline as a plain answer",
       "replace": [
         {
           "from": "if (c == Negative) Declined else Answered",
@@ -312,7 +312,7 @@
     {
       "name": "mutant-skip-withdrawal",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:922 skips the revoke command",
+      "mirrors": "Server artifacts_api.rs:951 skips the revoke command",
       "replace": [
         {
           "from": "c != Positive and matches",
@@ -340,7 +340,7 @@
     {
       "name": "mutant-other-artifact",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:924 compares only the revision",
+      "mirrors": "Server artifacts_api.rs:953 compares only the revision",
       "replace": [
         {
           "from": "g.id == id and g.rev == w.forms.get(id).rev",
@@ -582,7 +582,7 @@
     {
       "name": "mutant-discard-hidden",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:844 skips withdrawal for a hidden parent",
+      "mirrors": "Server artifacts_api.rs:873 skips withdrawal for a hidden parent",
       "replace": [
         {
           "from": "pure val REVOKE_HIDDEN = true",
