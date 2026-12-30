@@ -292,6 +292,7 @@ Lists durable threads ordered by `updated_at DESC`.
 Each thread with posts includes `contributors`. It lists distinct message authors by their most recent post.
 Each entry has a `handle` and `via`. The separate `participants` list also includes readers and other actors.
 `artifact_author` has the `handle` and `via` of the session that published the linked artifact.
+While a question in words waits, summaries (also `GET /api/threads/{id}`, restore) include `question` (`{id,author,asked_at}`), omitted otherwise.
 Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
 
 ### `POST /api/threads/{id}/follow`
@@ -339,10 +340,10 @@ Supported actions:
 Requires `human` or `agent` scope.
 Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5. Maximum JSON request body size is 16 MiB.
 
-When a thread has a pending human gate and no waiting form, a `human` post closes the question in the same transaction.
+With a pending human gate and no waiting form, a `human` post closes the question in the same transaction.
 It clears `approval.pending` with `approved_by` unset and moves the thread to `waiting_agent` (`any`) so agents can claim and ask again.
-The journal emits `thread_reply` events, then one `thread_state_changed` event.
-This is not consent: only `approve` or a confirmed form answer grants approval.
+The journal emits `thread_reply` events; `thread_state_changed` follows only for `wake` or `digest` subscribers not named by the post.
+This is not consent: only `approve` or a confirmed form grants approval.
 Waiting forms keep their gate; `agent` posts change no state.
 
 A human can add `"notify_peer":"reviewer@desk"`. Use the exact address from `GET /api/peers`.
