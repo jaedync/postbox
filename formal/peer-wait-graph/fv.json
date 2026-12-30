@@ -15,15 +15,15 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "fbdd55bffbd54341ea55b17401c2584aac5e2b65",
+  "syncCommit": "e78716e3643dc2003c89c39668d5a2ba1e24942e",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
-      "what": "21-59,88-253,285-511,559-862,890-1019: transition, graph, deadlines, FIFO, oneshot, guarded remote writers (412-432,461-511), route failure, sweep, journal, handles"
+      "what": "21-57,86-251,283-508,556-859,887-1016: transition, graph, deadlines, FIFO, oneshot, guarded remote writers (409-429,458-508), route failure, sweep, journal, handles"
     },
     {
       "path": "crates/postbox-server/src/federation/types.rs",
-      "what": "247-284,387-403,483-509,557-580: presence and remote transport"
+      "what": "247-284,387-403,483-509,558-583: presence and remote transport"
     },
     {
       "path": "crates/postbox-server/src/federation/peers.rs",
@@ -31,11 +31,11 @@
     },
     {
       "path": "crates/postbox-server/src/federation/state.rs",
-      "what": "243-312,665-715: peer resolution, clock snapshots, active keys"
+      "what": "258-327,680-730: peer resolution, clock snapshots, active keys"
     },
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
-      "what": "140-184,305-416,438-474,612-1020,1067-1225,1260-1330: caller, atomic presence and admission, dispatch, reply, reserved remote completion, and terminal handling"
+      "what": "140-184,305-416,438-474,612-1041,1092-1250,1285-1364: caller, atomic presence and admission, dispatch, reply, reserved remote completion, and terminal handling"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -43,11 +43,11 @@
     },
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "115-117,540-557,1118-1170,1212-1265,1940-2014: ask filters and reply events"
+      "what": "121-123,546-563,1358-1506,1548-1601,2362-2464: ask filters and reply events"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "91-121,371-382: AppState and handle lookup"
+      "what": "98-128,378-389: AppState and handle lookup"
     },
     {
       "path": "crates/postbox-store/src/forum.rs",
@@ -55,7 +55,7 @@
     },
     {
       "path": "crates/postbox-server/src/federation/forward.rs",
-      "what": "519-703: inbound return routes and receipt of remote replies"
+      "what": "521-710: inbound return routes and receipt of remote replies"
     }
   ],
   "checks": [
@@ -135,7 +135,7 @@
     {
       "name": "mutant-skip-hop",
       "base": "at-sync",
-      "mirrors": "liveness.rs:191-213 skips the second BFS hop",
+      "mirrors": "liveness.rs:189-211 skips the second BFS hop",
       "replace": [
         {
           "from": "| CA => ab and bc",
@@ -149,7 +149,7 @@
     {
       "name": "mutant-skip-self",
       "base": "at-sync",
-      "mirrors": "liveness.rs:179-181 accepts a self wait",
+      "mirrors": "liveness.rs:177-179 accepts a self wait",
       "replace": [
         {
           "from": "| AA => true",
@@ -163,7 +163,7 @@
     {
       "name": "mutant-collapse-parallel",
       "base": "at-sync",
-      "mirrors": "liveness.rs:230 overwrites the count",
+      "mirrors": "liveness.rs:228 overwrites the count",
       "replace": [
         {
           "from": "p, n => n + 1",
@@ -177,7 +177,7 @@
     {
       "name": "mutant-drop-both",
       "base": "at-sync",
-      "mirrors": "liveness.rs:241-245 removes both references",
+      "mirrors": "liveness.rs:239-243 removes both references",
       "replace": [
         {
           "from": "edge, n => n - 1",
@@ -191,7 +191,7 @@
     {
       "name": "mutant-leak-edge",
       "base": "at-sync",
-      "mirrors": "liveness.rs:584,647,713,795 keeps the ID",
+      "mirrors": "liveness.rs:581,644,710,792 keeps the ID",
       "replace": [
         {
           "from": "edges: w.edges.set(i, Empty)",
@@ -205,7 +205,7 @@
     {
       "name": "mutant-allow-reuse",
       "base": "at-sync",
-      "mirrors": "F3: liveness.rs:362-364 only rejects pending duplicates",
+      "mirrors": "F3: liveness.rs:359-361 only rejects pending duplicates",
       "replace": [
         {
           "from": "pure val REJECT_TERMINAL_REUSE = true",
@@ -219,7 +219,7 @@
     {
       "name": "mutant-allow-reuse-fifo",
       "base": "at-sync",
-      "mirrors": "F3: liveness.rs:362-364 leaves a reopened pending ID inside terminal_order",
+      "mirrors": "F3: liveness.rs:359-361 leaves a reopened pending ID inside terminal_order",
       "replace": [
         {
           "from": "pure val REJECT_TERMINAL_REUSE = true",
@@ -233,7 +233,7 @@
     {
       "name": "mutant-uncapped-history",
       "base": "at-sync",
-      "mirrors": "liveness.rs:310 retains an extra terminal",
+      "mirrors": "liveness.rs:308 retains an extra terminal",
       "replace": [
         {
           "from": "queue.length() > CAP",
@@ -247,7 +247,7 @@
     {
       "name": "mutant-wrong-victim",
       "base": "at-sync",
-      "mirrors": "liveness.rs:311-315 drops the newest ID",
+      "mirrors": "liveness.rs:309-313 drops the newest ID",
       "replace": [
         {
           "from": "val oldest = queue.head()",
@@ -261,7 +261,7 @@
     {
       "name": "mutant-ignore-stale",
       "base": "at-sync",
-      "mirrors": "liveness.rs:767-772 ignores a stale target",
+      "mirrors": "liveness.rs:764-769 ignores a stale target",
       "replace": [
         {
           "from": "status == Offline or status == Stale",
@@ -275,7 +275,7 @@
     {
       "name": "mutant-ignore-offline",
       "base": "at-sync",
-      "mirrors": "liveness.rs:761-766 ignores a disconnect",
+      "mirrors": "liveness.rs:758-763 ignores a disconnect",
       "replace": [
         {
           "from": "status == Offline or status == Stale",
@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1755-1763 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1766-1774 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",
@@ -303,7 +303,7 @@
     {
       "name": "mutant-foreign-reply",
       "base": "at-sync",
-      "mirrors": "federation/relay.rs:1074 skips the recorded owner check",
+      "mirrors": "federation/relay.rs:1099 skips the recorded owner check",
       "replace": [
         {
           "from": "if (not(allowed)) commit",
@@ -345,7 +345,7 @@
     {
       "name": "mutant-late-deadline",
       "base": "at-sync",
-      "mirrors": "liveness.rs:752 skips the exact deadline",
+      "mirrors": "liveness.rs:749 skips the exact deadline",
       "replace": [
         {
           "from": "w.now >= a.deadline",
@@ -357,13 +357,13 @@
       }
     },
     {
-      "name": "mutant-uncapped-timeout",
+      "name": "mutant-recapped-timeout",
       "base": "at-sync",
-      "mirrors": "liveness.rs:334-342 omits the maximum clamp",
+      "mirrors": "liveness.rs:330-341 re-introduces a 300_000 ms maximum ask timeout clamp",
       "replace": [
         {
-          "from": "if (ms > MAX_MS) MAX_MS",
-          "to": "if (ms > MAX_MS) ms"
+          "from": "val bounded = if (ms < 1) 1 else ms",
+          "to": "val bounded = if (ms > 300000) 300000 else if (ms < 1) 1 else ms"
         }
       ],
       "expect": {
@@ -373,7 +373,7 @@
     {
       "name": "mutant-skip-notification",
       "base": "at-sync",
-      "mirrors": "liveness.rs:589,652,726,808 omits the send",
+      "mirrors": "liveness.rs:586,649,723,805 omits the send",
       "replace": [
         {
           "from": "w.notified.union(Set(i))",
@@ -387,7 +387,7 @@
     {
       "name": "mutant-local-remote",
       "base": "strict-unknown-policy",
-      "mirrors": "federation/state.rs:250-260 selects local delivery for a remote route",
+      "mirrors": "federation/state.rs:265-275 selects local delivery for a remote route",
       "replace": [
         {
           "from": "if (w.fixture == Remote) Forward",
@@ -401,7 +401,7 @@
     {
       "name": "mutant-stuck-forward",
       "base": "strict-unknown-policy",
-      "mirrors": "federation/relay.rs:1152 leaves an HTTP 503 in flight",
+      "mirrors": "federation/relay.rs:1177 leaves an HTTP 503 in flight",
       "replace": [
         {
           "from": "inbound: Waiting }, Retriable",
@@ -429,7 +429,7 @@
     {
       "name": "mutant-release-before-cancel",
       "base": "at-sync",
-      "mirrors": "F5: federation/relay.rs:1131-1146 releases pending_remote_replies before recording refusal",
+      "mirrors": "F5: federation/relay.rs:1156-1171 releases pending_remote_replies before recording refusal",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
@@ -443,7 +443,7 @@
     {
       "name": "mutant-release-before-cancel-wake",
       "base": "at-sync",
-      "mirrors": "F5: federation/relay.rs:1131-1146 drops a pending local waiter when releasing before refusal",
+      "mirrors": "F5: federation/relay.rs:1156-1171 drops a pending local waiter when releasing before refusal",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
@@ -457,7 +457,7 @@
     {
       "name": "mutant-release-before-replied",
       "base": "at-sync-return-success",
-      "mirrors": "F5: federation/relay.rs:1160-1174 releases pending_remote_replies before record_remote_replied",
+      "mirrors": "F5: federation/relay.rs:1185-1199 releases pending_remote_replies before record_remote_replied",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",

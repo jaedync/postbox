@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 #[tokio::test]
-#[ignore = "manual probe: real 300 second route TTL"]
+#[ignore = "manual probe: real 7-day route TTL"]
 async fn compare_expiry_paths() {
     let repeat = Hub::new();
     let answer = Hub::new();
@@ -13,7 +13,7 @@ async fn compare_expiry_paths() {
         assert_eq!(hub.post(FORWARD, incoming()).await.0, 200);
     }
     // lib.rs:53-58 uses whole wall-clock seconds. Allow one extra second for clock skew.
-    let ttl = Duration::from_secs(300);
+    let ttl = Duration::from_secs(postbox_server::federation::REMOTE_REPLY_TTL_SECS);
     sleep_until(Instant::now() + ttl + Duration::from_secs(1)).await;
     let reply = json!({"from":LOCAL,"correlation_id":"q","text":"answer"});
     println!(

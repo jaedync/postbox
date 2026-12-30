@@ -51,6 +51,7 @@ impl EventJournal {
             unreachable!("AppState journals are backed by the store")
         };
         let mut store = store.lock().expect("store mutex poisoned");
+        self.sync_sqlite_window_with_store(&store);
         let rerouted = matches!(request, NotificationRequest::Reroute { .. });
         let batch = store.prepare_notifications(
             thread,
@@ -84,19 +85,26 @@ impl EventJournal {
             replay.push(json);
             events.push(Arc::new(event));
         }
-        let keep_from = {
+        let keep_froms = {
             let inner = self.inner.lock().expect("journal mutex poisoned");
             if events.len() > inner.capacity {
                 return Err(StoreError::NotificationBatchTooLarge);
             }
-            inner.keep_from(first_seq, events.len(), bytes)
+            inner.simulate_retention_keep_froms(
+                events.iter().zip(&replay).map(|(ev, json)| (ev.seq, json.len())),
+            )
         };
-        let replies = batch.commit(first_seq, keep_from, &replay)?;
+        let sqlite_keep_froms: Vec<u64> = keep_froms.iter().map(|(_, sql)| *sql).collect();
+        let replies = batch.commit_with_keep_froms(first_seq, &sqlite_keep_froms, &replay)?;
         let mut inner = self.inner.lock().expect("journal mutex poisoned");
-        for (event, json) in events.into_iter().zip(replay) {
+        for ((event, json), (ram_keep_from, sqlite_keep_from)) in
+            events.into_iter().zip(replay).zip(keep_froms)
+        {
             debug_assert!(event.seq >= inner.next_seq);
             inner.next_seq = event.seq.saturating_add(1);
-            inner.retain_event(Arc::clone(&event), json.len(), keep_from);
+            let json_len = json.len();
+            inner.retain_event(Arc::clone(&event), json_len, ram_keep_from);
+            inner.retain_sqlite_event(event.seq, json_len, sqlite_keep_from);
             // No subscribers is normal. The transaction already committed replay.
             let _ = self.tx.send(event);
         }

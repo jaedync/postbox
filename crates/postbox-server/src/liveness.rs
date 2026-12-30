@@ -18,10 +18,8 @@ use crate::federation::{
 };
 use crate::AppState;
 
-/// Default hard server deadline for an agent ask (30 seconds).
+/// Default server deadline for an agent ask (30 seconds).
 pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 30_000;
-/// Maximum hard server deadline for an agent ask (5 minutes, never infinite).
-pub const MAX_ASK_TIMEOUT_MS: u64 = 300_000;
 /// Periodic interval for sweeping dead unreferenced ephemeral handles when no peer expires.
 pub const HANDLE_SWEEP_INTERVAL_SECS: u64 = 60;
 /// Maximum retained terminal ask records in memory to keep hub usage bounded.
@@ -329,15 +327,14 @@ impl Default for LivenessEngine {
     }
 }
 
-/// Clamp ask timeouts to a bounded server-enforced window (`1..=300_000` ms).
+/// Normalize ask timeouts to a positive duration in milliseconds with no upper cap.
 pub fn clamp_ask_timeout_ms(raw: Option<u64>) -> u64 {
-    raw.unwrap_or(DEFAULT_ASK_TIMEOUT_MS)
-        .clamp(1, MAX_ASK_TIMEOUT_MS)
+    raw.unwrap_or(DEFAULT_ASK_TIMEOUT_MS).max(1)
 }
 
 /// Compute server-enforced Unix-second deadline from `created_at` and `timeout_ms`.
 pub fn compute_deadline_secs(created_at: u64, timeout_ms: u64) -> u64 {
-    let clamped = timeout_ms.clamp(1, MAX_ASK_TIMEOUT_MS);
+    let clamped = timeout_ms.max(1);
     let secs = clamped.div_ceil(1000).max(1);
     created_at.saturating_add(secs)
 }

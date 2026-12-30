@@ -3,7 +3,7 @@
 use crate::consent_semantics::req;
 use axum::http::StatusCode;
 use postbox_core::Config;
-use postbox_server::events::{ResponseEventKind, DEFAULT_RING_CAPACITY};
+use postbox_server::events::{ResponseEventKind, DEFAULT_RING_CAPACITY, MAX_REPLAY_BYTES};
 use postbox_server::{router, AppState};
 use postbox_store::{rusqlite::Connection, Store};
 use serde_json::{json, Value};
@@ -101,6 +101,33 @@ async fn an_unreadable_history_is_a_retry_and_not_an_empty_page() {
         format!("/api/events/replay?artifact_id={artifact}&since={since}"),
         format!("/api/events/replay?thread_id={tid}&since={since}&replies_only=true"),
     ];
+    // Phase 1: Evicted from the RAM ring but retained in SQLite `event_replay`.
+    // An unreadable `event_replay` table must return 503 and never advance the cursor.
+    hub.db.lock().unwrap().execute_batch("ALTER TABLE event_replay RENAME TO event_replay_away;").unwrap();
+    for path in paths.iter().chain([&format!("/api/events?artifact_id={artifact}&since={since}")]) {
+        let (status, body) = hub.call("GET", path, &hub.agent, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert!(body.get("last_seq").is_none(), "{path} gave a new cursor: {body}");
+        assert!(!body.to_string().contains("event_replay"), "{path} shows database detail: {body}");
+    }
+    hub.db.lock().unwrap().execute_batch("ALTER TABLE event_replay_away RENAME TO event_replay;").unwrap();
+    for path in &paths {
+        let (status, body) = hub.call("GET", path, &hub.agent, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let event = body.get("event").unwrap_or(&body["events"][0]);
+        assert_eq!(event["seq"], seq, "{path}: {body}");
+    }
+
+    // Phase 2: Also evicted from SQLite `event_replay` -> falls back to `form_answer_events`.
+    hub.state
+        .event_journal
+        .set_sqlite_replay_limits(DEFAULT_RING_CAPACITY, MAX_REPLAY_BYTES);
+    hub.state.event_journal.publish(
+        ResponseEventKind::AskReplied {
+            ask_id: "other".into(), from: "peer".into(), from_handle: None, from_label: None, reply: "evict-sqlite".into(),
+        },
+        11,
+    );
     hub.db.lock().unwrap().execute_batch("ALTER TABLE form_answer_events RENAME TO form_answer_events_away;").unwrap();
     for path in paths.iter().chain([&format!("/api/events?artifact_id={artifact}&since={since}")]) {
         let (status, body) = hub.call("GET", path, &hub.agent, None).await;

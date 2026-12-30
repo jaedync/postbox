@@ -106,18 +106,46 @@ impl NotificationBatch<'_> {
         keep_from: u64,
         replay: &[String],
     ) -> Result<Vec<(StoredMessage, ForumNotification)>, StoreError> {
-        if replay.len() != self.replies.len() || keep_from > first_seq {
+        if keep_from > first_seq {
             return Err(StoreError::InvalidInput(
                 "incomplete notification replay".into(),
             ));
         }
-        for (i, (json, (_, receipt))) in replay.iter().zip(&self.replies).enumerate() {
+        let keep_froms = vec![keep_from; replay.len()];
+        self.commit_with_keep_froms(first_seq, &keep_froms, replay)
+    }
+
+    /// Commit a notification batch with per-event SQLite `event_replay` retention floors.
+    pub fn commit_with_keep_froms(
+        self,
+        first_seq: u64,
+        keep_froms: &[u64],
+        replay: &[String],
+    ) -> Result<Vec<(StoredMessage, ForumNotification)>, StoreError> {
+        if replay.len() != self.replies.len() || keep_froms.len() != self.replies.len() {
+            return Err(StoreError::InvalidInput(
+                "incomplete notification replay".into(),
+            ));
+        }
+        for (i, ((json, &keep_from), (_, receipt))) in replay
+            .iter()
+            .zip(keep_froms)
+            .zip(&self.replies)
+            .enumerate()
+        {
+            let seq = first_seq + i as u64;
+            if keep_from > seq.saturating_add(1) {
+                return Err(StoreError::InvalidInput(
+                    "incomplete notification replay".into(),
+                ));
+            }
             if !Store::persist_publication_on_tx(
                 &self.tx,
-                first_seq + i as u64,
+                seq,
                 receipt.requested_at,
                 json,
                 keep_from,
+                None,
                 None,
             )? {
                 return Err(StoreError::StaleNotification);

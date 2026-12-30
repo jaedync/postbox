@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -232,6 +232,7 @@ struct ListArtifactsQuery {
     kind: Option<String>,
     q: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
     /// Only the artifacts linked to this thread: its attachments.
     thread_id: Option<String>,
 }
@@ -513,6 +514,7 @@ async fn list_artifacts(
     let principal = auth_principal_with(&state, &headers, cached.as_ref())?;
     let include_private = !matches!(principal, Principal::Public);
     let limit = q.limit.unwrap_or(50).min(200);
+    let offset = q.offset.unwrap_or(0);
     // Validate FTS5 queries before acquiring a ReadPool connection so malformed or abusive
     // queries fail fast with HTTP 400 without touching SQLite.
     let thread_filter_pre = q.thread_id.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -544,10 +546,19 @@ async fn list_artifacts(
                             "q and thread_id cannot be combined".to_string(),
                         ));
                     }
-                    let hits = store
-                        .search_artifacts(query, include_private, limit)
+                    let (hits, has_more) = store
+                        .search_artifacts_page(query, include_private, limit, offset)
                         .map_err(map_artifact_err)?;
-                    return Ok(serde_json::json!({ "hits": hits }));
+                    let next_offset = if has_more {
+                        offset.checked_add(hits.len())
+                    } else {
+                        None
+                    };
+                    return Ok(serde_json::json!({
+                        "hits": hits,
+                        "has_more": has_more,
+                        "next_offset": next_offset,
+                    }));
                 }
 
                 let kind = match q.kind.as_deref() {
@@ -555,19 +566,37 @@ async fn list_artifacts(
                     None => None,
                 };
                 if let Some(thread_id) = thread_filter {
-                    let mut items = store
-                        .list_thread_artifacts(thread_id, kind, include_private, limit)
+                    let (mut items, has_more) = store
+                        .list_thread_artifacts_page(thread_id, kind, include_private, limit, offset)
                         .map_err(map_artifact_err)?;
                     items.iter_mut().for_each(|item| hide_session(&principal, item));
+                    let next_offset = if has_more {
+                        offset.checked_add(items.len())
+                    } else {
+                        None
+                    };
                     let items = records_with_views(&state_c, store, items).map_err(map_view_err)?;
-                    return Ok(serde_json::json!({ "artifacts": items }));
+                    return Ok(serde_json::json!({
+                        "artifacts": items,
+                        "has_more": has_more,
+                        "next_offset": next_offset,
+                    }));
                 }
-                let mut items = store
-                    .list_artifacts(kind, include_private, limit)
+                let (mut items, has_more) = store
+                    .list_artifacts_page(kind, include_private, limit, offset)
                     .map_err(map_artifact_err)?;
                 items.iter_mut().for_each(|item| hide_session(&principal, item));
+                let next_offset = if has_more {
+                    offset.checked_add(items.len())
+                } else {
+                    None
+                };
                 let items = records_with_views(&state_c, store, items).map_err(map_view_err)?;
-                Ok(serde_json::json!({ "artifacts": items }))
+                Ok(serde_json::json!({
+                    "artifacts": items,
+                    "has_more": has_more,
+                    "next_offset": next_offset,
+                }))
             },
         )
         .await?;
@@ -1358,7 +1387,12 @@ async fn get_card(
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/artifacts", get(list_artifacts).post(publish_artifact))
+        .route(
+            "/api/artifacts",
+            get(list_artifacts)
+                .post(publish_artifact)
+                .layer(DefaultBodyLimit::max(crate::ARTIFACT_JSON_BODY_LIMIT)),
+        )
         .route(
             "/api/artifacts/{id}",
             get(get_artifact).delete(crate::trash_api::purge_artifact),
@@ -1368,11 +1402,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/artifacts/{id}/export", get(export_artifact))
         .route(
             "/api/artifacts/{id}/answers",
-            get(get_answers).post(post_answers),
+            get(get_answers)
+                .post(post_answers)
+                .layer(DefaultBodyLimit::max(crate::MESSAGE_JSON_BODY_LIMIT)),
         )
         .route(
             "/api/artifacts/{id}/comments",
-            get(get_comments).post(post_comment),
+            get(get_comments)
+                .post(post_comment)
+                .layer(DefaultBodyLimit::max(crate::MESSAGE_JSON_BODY_LIMIT)),
         )
         .route(
             "/api/artifacts/{id}/hunks/{hunk_id}/review",

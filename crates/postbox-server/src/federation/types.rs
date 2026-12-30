@@ -515,6 +515,7 @@ pub(super) struct RemoteReplyRoute {
     pub(super) reply_endpoint: Option<String>,
     pub(super) reply_token: Option<String>,
     pub(super) created_at: u64,
+    pub(super) ttl_secs: u64,
     pub(super) phase: RemoteReplyPhase,
 }
 
@@ -572,6 +573,8 @@ pub enum ForwardEnvelope {
         reply_endpoint: Option<String>,
         #[serde(default)]
         reply_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     PeerReply {
         correlation_id: String,

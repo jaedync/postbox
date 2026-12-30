@@ -32,19 +32,19 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "00dca9756f105b8401fa2bb7f82ec9641d210ca7",
+  "syncCommit": "e78716e3643dc2003c89c39668d5a2ba1e24942e",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",
-      "what": "28-147,188-213,254-494,499-640,670-818,821-920,956-1002,1052-1171,1270-1306,1370-1537,1578-1597,1738-1805,1807-2014,2044-2133,2180-2188,2204-2380,2384-2419,2516-2528,2601-2745,2821-2851,2869-2945,2958-3017,3059-3107: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
+      "what": "28-153,194-219,260-500,505-646,676-945,948-1047,1083-1129,1291-1507,1606-1657,1803-1970,2011-2030,2150-2217,2219-2464,2494-2614,2661-2669,2685-2861,2865-2900,2997-3009,3082-3226,3302-3332,3350-3426,3439-3498,3540-3588: retention, filters, receiver, reducer, quotas, watcher guards, wait and SSE responses"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
-      "what": "289-312,317-341,385-405,1587-1589: in-memory reads, SSE barrier and routing"
+      "what": "296-319,324-348,392-412,1605-1607: in-memory reads, SSE barrier and routing"
     },
     {
       "path": "crates/postbox-server/src/liveness.rs",
-      "what": "867-888: terminal watcher-only replies clear grace"
+      "what": "864-885: terminal watcher-only replies clear grace"
     },
     {
       "path": "crates/postbox-server/src/federation/validation.rs",
@@ -60,7 +60,7 @@
     {
       "name": "mutant-skip-seq",
       "base": "at-sync",
-      "mirrors": "events.rs:1920: skip seq",
+      "mirrors": "events.rs:2339: skip seq",
       "replace": [
         {
           "from": "head: id, ring:",
@@ -74,7 +74,7 @@
     {
       "name": "mutant-no-count",
       "base": "at-sync",
-      "mirrors": "events.rs:785: no count",
+      "mirrors": "events.rs:819: no count",
       "replace": [
         {
           "from": "ids.length() > CAP",
@@ -88,7 +88,7 @@
     {
       "name": "mutant-no-bytes",
       "base": "at-sync",
-      "mirrors": "events.rs:785: no bytes",
+      "mirrors": "events.rs:819: no bytes",
       "replace": [
         {
           "from": "bytes(ids, sizes) > MAX_BYTES",
@@ -102,7 +102,7 @@
     {
       "name": "mutant-oversize",
       "base": "at-sync",
-      "mirrors": "events.rs:790,814: oversize",
+      "mirrors": "events.rs:824,941: oversize",
       "replace": [
         {
           "from": "if (weight > MAX_BYTES) []",
@@ -116,7 +116,7 @@
     {
       "name": "mutant-early-eviction",
       "base": "at-sync",
-      "mirrors": "events.rs:785: early eviction",
+      "mirrors": "events.rs:819: early eviction",
       "replace": [
         {
           "from": "bytes(ids, sizes) > MAX_BYTES",
@@ -130,7 +130,7 @@
     {
       "name": "mutant-inclusive",
       "base": "at-sync",
-      "mirrors": "events.rs:772: inclusive",
+      "mirrors": "events.rs:806: inclusive",
       "replace": [
         {
           "from": "ids.select(i => i > c",
@@ -144,7 +144,7 @@
     {
       "name": "mutant-ignore-header",
       "base": "at-sync",
-      "mirrors": "events.rs:2183-2187: ignore header",
+      "mirrors": "events.rs:2664-2668: ignore header",
       "replace": [
         {
           "from": "val c = if (m == 4) 0 else url(m, s.head)",
@@ -158,7 +158,7 @@
     {
       "name": "mutant-use-head",
       "base": "at-sync",
-      "mirrors": "events.rs:1985: use head",
+      "mirrors": "events.rs:2422: use head",
       "replace": [
         {
           "from": "val start = if (matches.length() == 0) s.head else c",
@@ -172,7 +172,7 @@
     {
       "name": "mutant-reset-equal",
       "base": "at-sync",
-      "mirrors": "events.rs:1982: reset equal",
+      "mirrors": "events.rs:2419: reset equal",
       "replace": [
         {
           "from": "reset: c > s.head",
@@ -186,7 +186,7 @@
     {
       "name": "mutant-gap-off-one",
       "base": "at-sync",
-      "mirrors": "events.rs:761: gap off one",
+      "mirrors": "events.rs:780: gap off one",
       "replace": [
         {
           "from": "floor - c - 1 else 0",
@@ -200,7 +200,7 @@
     {
       "name": "mutant-late-listener",
       "base": "at-sync",
-      "mirrors": "events.rs:1956-1957: late listener",
+      "mirrors": "events.rs:2391-2392: late listener",
       "replace": [
         {
           "from": "rx: if (live) s.rx.append(id)",
@@ -214,7 +214,7 @@
     {
       "name": "mutant-forget-replay",
       "base": "at-sync",
-      "mirrors": "events.rs:1984: forget replay",
+      "mirrors": "events.rs:2421: forget replay",
       "replace": [
         {
           "from": "pending: if (immediate) [] else matches",
@@ -228,7 +228,7 @@
     {
       "name": "mutant-ignore-lag",
       "base": "at-sync",
-      "mirrors": "events.rs:1151-1154: ignore lag",
+      "mirrors": "events.rs:1421-1490: ignore lag",
       "replace": [
         {
           "from": "val loss = if (behind) gap(s, s.through) else 0",
@@ -242,7 +242,7 @@
     {
       "name": "mutant-lose-recovery",
       "base": "at-sync",
-      "mirrors": "events.rs:1149: lose recovery",
+      "mirrors": "events.rs:1419: lose recovery",
       "replace": [
         {
           "from": "after(if (behind) s.ring else s.rx",
@@ -256,7 +256,7 @@
     {
       "name": "mutant-timeout-zero",
       "base": "at-sync",
-      "mirrors": "events.rs:2717: timeout zero",
+      "mirrors": "events.rs:3198: timeout zero",
       "replace": [
         {
           "from": "phase: TimedOut, pool: release(s.pool, 2)",
@@ -270,7 +270,7 @@
     {
       "name": "mutant-wait-continues",
       "base": "at-sync",
-      "mirrors": "events.rs:2729: wait continues",
+      "mirrors": "events.rs:3210: wait continues",
       "replace": [
         {
           "from": "val once = s.fixture == Poll and batch.length() > 0",
@@ -284,7 +284,7 @@
     {
       "name": "mutant-stale-match",
       "base": "at-sync",
-      "mirrors": "events.rs:736: stale match",
+      "mirrors": "events.rs:742: stale match",
       "replace": [
         {
           "from": "and e == Fresh) Matched",
@@ -298,7 +298,7 @@
     {
       "name": "mutant-skip-cancel",
       "base": "at-sync",
-      "mirrors": "events.rs:720: skip cancel",
+      "mirrors": "events.rs:726: skip cancel",
       "replace": [
         {
           "from": "if (e == Cancel) Closed",
@@ -312,7 +312,7 @@
     {
       "name": "mutant-early-timeout",
       "base": "at-sync",
-      "mirrors": "events.rs:738-740: early timeout",
+      "mirrors": "events.rs:744-746: early timeout",
       "replace": [
         {
           "from": "else if (p == Waiting and e == Timeout)",
@@ -326,7 +326,7 @@
     {
       "name": "mutant-per-cap",
       "base": "at-sync",
-      "mirrors": "events.rs:1415: per cap",
+      "mirrors": "events.rs:1848: per cap",
       "replace": [
         {
           "from": "p.counts.get(principal(i)) >= PER",
@@ -340,7 +340,7 @@
     {
       "name": "mutant-global-cap",
       "base": "at-sync",
-      "mirrors": "events.rs:1415: global cap",
+      "mirrors": "events.rs:1848: global cap",
       "replace": [
         {
           "from": "p.total >= LIMIT",
@@ -354,7 +354,7 @@
     {
       "name": "mutant-leak-principal",
       "base": "at-sync",
-      "mirrors": "events.rs:893: leak principal",
+      "mirrors": "events.rs:1020: leak principal",
       "replace": [
         {
           "from": "counts: p.counts.setBy(principal(i), n => n - 1)",
@@ -368,7 +368,7 @@
     {
       "name": "mutant-leak-slot",
       "base": "at-sync",
-      "mirrors": "events.rs:888: leak slot",
+      "mirrors": "events.rs:1015: leak slot",
       "replace": [
         {
           "from": "total: p.total - 1",
@@ -382,7 +382,7 @@
     {
       "name": "mutant-failed-open",
       "base": "at-sync",
-      "mirrors": "events.rs:1519,2654: failed open",
+      "mirrors": "events.rs:1952,3135: failed open",
       "replace": [
         {
           "from": "pool: release(acquire(p, i), i)",
@@ -396,7 +396,7 @@
     {
       "name": "mutant-watch-cap",
       "base": "at-sync",
-      "mirrors": "events.rs:1518: watch cap",
+      "mirrors": "events.rs:1951: watch cap",
       "replace": [
         {
           "from": "occupied(p).size() >= WATCHERS",
@@ -410,7 +410,7 @@
     {
       "name": "mutant-overwrite",
       "base": "at-sync",
-      "mirrors": "events.rs:1535: overwrite",
+      "mirrors": "events.rs:1968: overwrite",
       "replace": [
         {
           "from": "p.refs.setBy(k, n => n + 1)",
@@ -424,7 +424,7 @@
     {
       "name": "mutant-drop-both",
       "base": "at-sync",
-      "mirrors": "events.rs:913-916: drop both",
+      "mirrors": "events.rs:1040-1043: drop both",
       "replace": [
         {
           "from": "p.refs.setBy(k, n => n - 1)",
@@ -438,7 +438,7 @@
     {
       "name": "mutant-prune-active",
       "base": "at-sync",
-      "mirrors": "events.rs:1439: prune active",
+      "mirrors": "events.rs:1872: prune active",
       "replace": [
         {
           "from": "pool: { ...s.pool, refs: s.pool.refs }",
@@ -452,7 +452,7 @@
     {
       "name": "mutant-skip-grace",
       "base": "at-sync",
-      "mirrors": "events.rs:2715: skip grace",
+      "mirrors": "events.rs:3196: skip grace",
       "replace": [
         {
           "from": "grace: true, phase: TimedOut",
@@ -466,7 +466,7 @@
     {
       "name": "mutant-keep-grace",
       "base": "at-sync",
-      "mirrors": "events.rs:1581: keep grace",
+      "mirrors": "events.rs:2014: keep grace",
       "replace": [
         {
           "from": "grace: false, phase: Closed",
@@ -480,7 +480,7 @@
     {
       "name": "mutant-accept-multiple",
       "base": "at-sync",
-      "mirrors": "events.rs:71: accept multiple",
+      "mirrors": "events.rs:77: accept multiple",
       "replace": [
         {
           "from": "val invalid = t == Blank or t == Multiple",
@@ -494,7 +494,7 @@
     {
       "name": "mutant-accept-blank",
       "base": "at-sync",
-      "mirrors": "events.rs:68: accept blank",
+      "mirrors": "events.rs:74: accept blank",
       "replace": [
         {
           "from": "val invalid = t == Blank or t == Multiple",
@@ -508,7 +508,7 @@
     {
       "name": "mutant-rerouted",
       "base": "at-sync",
-      "mirrors": "events.rs:104: rerouted",
+      "mirrors": "events.rs:110: rerouted",
       "replace": [
         {
           "from": "and k != Reroute",
@@ -522,7 +522,7 @@
     {
       "name": "mutant-no-review",
       "base": "at-sync",
-      "mirrors": "events.rs:110: no review",
+      "mirrors": "events.rs:116: no review",
       "replace": [
         {
           "from": "k == Form or k == Review",
@@ -536,7 +536,7 @@
     {
       "name": "mutant-no-failed",
       "base": "at-sync",
-      "mirrors": "events.rs:117: no failed",
+      "mirrors": "events.rs:123: no failed",
       "replace": [
         {
           "from": "k == Replied or k == Failed",
@@ -550,7 +550,7 @@
     {
       "name": "mutant-wake-digest",
       "base": "at-sync",
-      "mirrors": "events.rs:130: wake digest",
+      "mirrors": "events.rs:136: wake digest",
       "replace": [
         {
           "from": "or k == Wake",
@@ -564,7 +564,7 @@
     {
       "name": "mutant-omit-private-filter",
       "base": "at-sync",
-      "mirrors": "events.rs:462: omit private filter",
+      "mirrors": "events.rs:468: omit private filter",
       "replace": [
         {
           "from": "permits(r, k) and (not(replies)",
@@ -578,7 +578,7 @@
     {
       "name": "mutant-ignore-only",
       "base": "at-sync",
-      "mirrors": "events.rs:465: ignore only",
+      "mirrors": "events.rs:471: ignore only",
       "replace": [
         {
           "from": "not(replies) or not(Set(Wake, Digest).contains(k))",
@@ -592,7 +592,7 @@
     {
       "name": "mutant-admit-without-owner",
       "base": "at-sync",
-      "mirrors": "events.rs:1502-1505,1510-1537: admit without owner",
+      "mirrors": "events.rs:1935-1938,1943-1970: admit without owner",
       "replace": [
         {
           "from": "pure val REQUIRE_OWNER = true",
@@ -606,7 +606,7 @@
     {
       "name": "mutant-unseen-reply",
       "base": "at-sync",
-      "mirrors": "events.rs:1502-1505,1510-1537: accept an ask without room for its reply owner",
+      "mirrors": "events.rs:1935-1938,1943-1970: accept an ask without room for its reply owner",
       "replace": [
         {
           "from": "pure val REQUIRE_OWNER = true",
@@ -620,7 +620,7 @@
     {
       "name": "mutant-lose-owner-reply",
       "base": "at-sync",
-      "mirrors": "events.rs:430-432: lose owner reply",
+      "mirrors": "events.rs:436-438: lose owner reply",
       "replace": [
         {
           "from": "if (s.owners.contains(1)) commit",
@@ -634,7 +634,7 @@
     {
       "name": "mutant-reuse-last",
       "base": "at-sync",
-      "mirrors": "events.rs:1826,1920: reuse last",
+      "mirrors": "events.rs:2238,2339: reuse last",
       "replace": [
         {
           "from": "pure val SAFE_SEQUENCE = true",
@@ -648,7 +648,7 @@
     {
       "name": "mutant-stale-head",
       "base": "at-sync",
-      "mirrors": "events.rs:1374,1826: stale head",
+      "mirrors": "events.rs:1807,2238: stale head",
       "replace": [
         {
           "from": "pure val SAFE_SEQUENCE = true",
@@ -662,7 +662,7 @@
     {
       "name": "mutant-early-cap",
       "base": "at-sync",
-      "mirrors": "events.rs:1415: early cap",
+      "mirrors": "events.rs:1848: early cap",
       "replace": [
         {
           "from": "p.total >= LIMIT",
@@ -676,7 +676,7 @@
     {
       "name": "mutant-stale-grace",
       "base": "at-sync",
-      "mirrors": "events.rs:1433,1459-1462: stale grace",
+      "mirrors": "events.rs:1866,1892-1895: stale grace",
       "replace": [
         {
           "from": "phase: Closed, grace: false }, Elapsed",
@@ -690,7 +690,7 @@
     {
       "name": "mutant-ignore-recorded",
       "base": "at-sync",
-      "mirrors": "events.rs:193-196: ignore recorded",
+      "mirrors": "events.rs:199-202: ignore recorded",
       "replace": [
         {
           "from": "if (r == Human or r == Other) Set(Message)",
@@ -704,7 +704,7 @@
     {
       "name": "mutant-short-sse",
       "base": "at-sync",
-      "mirrors": "events.rs:2915: short sse",
+      "mirrors": "events.rs:3396: short sse",
       "replace": [
         {
           "from": "pending: if (immediate) [] else matches",
@@ -718,7 +718,7 @@
     {
       "name": "mutant-stale-live-cursor",
       "base": "at-sync",
-      "mirrors": "events.rs:1136: stale live cursor",
+      "mirrors": "events.rs:1376: stale live cursor",
       "replace": [
         {
           "from": "cursor: if (once) batch.head() else s.head",

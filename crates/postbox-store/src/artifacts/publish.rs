@@ -652,25 +652,50 @@ impl Store {
         include_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
-        let lim = limit.clamp(1, 200) as i64;
+        self.list_artifacts_page(kind, include_private, limit, 0)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Paginated list of live artifacts ordered deterministically (`updated_at DESC, id DESC`).
+    /// Returns `(page_rows, has_more)`.
+    pub fn list_artifacts_page(
+        &self,
+        kind: Option<ArtifactKind>,
+        include_private: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ArtifactRecord>, bool), ArtifactStoreError> {
+        let lim = limit.clamp(1, 200);
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            return Ok((Vec::new(), false));
+        };
+        let fetch_lim = (lim + 1) as i64;
         let kind_sql = effective_kind_sql("artifacts");
-        let kind_filter = if kind.is_some() { format!("AND {kind_sql} = ?2") } else { String::new() };
+        let kind_filter = if kind.is_some() {
+            format!("AND {kind_sql} = ?3")
+        } else {
+            String::new()
+        };
         let private_filter = if include_private { "" } else { "AND private = 0" };
         let sql = format!(
             "SELECT {} FROM artifacts WHERE trashed_at IS NULL {kind_filter} {private_filter}
-             ORDER BY updated_at DESC LIMIT ?1",
+             ORDER BY updated_at DESC, id DESC LIMIT ?1 OFFSET ?2",
             artifact_columns()
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = match kind {
+        let mut rows = match kind {
             Some(k) => stmt
-                .query_map(params![lim, k.as_str()], row_to_artifact)?
+                .query_map(params![fetch_lim, offset_i64, k.as_str()], row_to_artifact)?
                 .collect::<Result<Vec<_>, _>>()?,
             None => stmt
-                .query_map(params![lim], row_to_artifact)?
+                .query_map(params![fetch_lim, offset_i64], row_to_artifact)?
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        Ok(rows)
+        let has_more = rows.len() > lim;
+        if has_more {
+            rows.truncate(lim);
+        }
+        Ok((rows, has_more))
     }
 
     /// Live artifacts linked to one thread (its attachments), newest first.
@@ -682,21 +707,49 @@ impl Store {
         include_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactRecord>, ArtifactStoreError> {
-        let lim = limit.clamp(1, 200) as i64;
+        self.list_thread_artifacts_page(thread_id, kind, include_private, limit, 0)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Paginated live artifacts linked to one thread (`updated_at DESC, id DESC`).
+    /// Returns `(page_rows, has_more)`.
+    pub fn list_thread_artifacts_page(
+        &self,
+        thread_id: &str,
+        kind: Option<ArtifactKind>,
+        include_private: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ArtifactRecord>, bool), ArtifactStoreError> {
+        let lim = limit.clamp(1, 200);
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            return Ok((Vec::new(), false));
+        };
+        let fetch_lim = (lim + 1) as i64;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {} FROM artifacts WHERE trashed_at IS NULL AND thread_id = ?1 AND (?2 OR private = 0)
                AND (?3 IS NULL OR {} = ?3)
-             ORDER BY updated_at DESC, id DESC LIMIT ?4",
+             ORDER BY updated_at DESC, id DESC LIMIT ?4 OFFSET ?5",
             artifact_columns(),
             effective_kind_sql("artifacts")
         ))?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(
-                params![thread_id, include_private, kind.map(|k| k.as_str()), lim],
+                params![
+                    thread_id,
+                    include_private,
+                    kind.map(|k| k.as_str()),
+                    fetch_lim,
+                    offset_i64,
+                ],
                 row_to_artifact,
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let has_more = rows.len() > lim;
+        if has_more {
+            rows.truncate(lim);
+        }
+        Ok((rows, has_more))
     }
 
     pub fn search_artifacts(
@@ -705,6 +758,19 @@ impl Store {
         include_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactSearchHit>, ArtifactStoreError> {
+        self.search_artifacts_page(query, include_private, limit, 0)
+            .map(|(hits, _)| hits)
+    }
+
+    /// Paginated FTS5 artifact search with deterministic ordering (`bm25`, `updated_at DESC`, `rowid DESC`).
+    /// Returns `(page_hits, has_more)`.
+    pub fn search_artifacts_page(
+        &self,
+        query: &str,
+        include_private: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ArtifactSearchHit>, bool), ArtifactStoreError> {
         // Enforce the unified structural FTS5 validator before any public-row short-circuit so
         // malformed or abusive queries always return 400 without scanning private rows.
         let trimmed = crate::validate_fts5_artifact_query(query)?;
@@ -718,11 +784,15 @@ impl Store {
                 |r| r.get(0),
             )?;
             if !has_public {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
         }
 
-        let lim = limit.clamp(1, 100) as i64;
+        let lim = limit.clamp(1, 100);
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            return Ok((Vec::new(), false));
+        };
+        let fetch_lim = (lim + 1) as i64;
         let kind_sql = effective_kind_sql("a");
         let sql = if include_private {
             format!("SELECT f.artifact_id, a.title, {kind_sql}, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
@@ -730,7 +800,8 @@ impl Store {
              JOIN artifacts a ON a.id = f.artifact_id
              WHERE a.trashed_at IS NULL
                AND fts_artifacts MATCH ?1
-             LIMIT ?2")
+             ORDER BY bm25(fts_artifacts), a.updated_at DESC, f.rowid DESC
+             LIMIT ?2 OFFSET ?3")
         } else {
             format!("SELECT f.artifact_id, a.title, {kind_sql}, f.source_kind, snippet(fts_artifacts, 3, '[', ']', '...', 16)
              FROM fts_artifacts f
@@ -744,11 +815,12 @@ impl Store {
                    WHERE fr.fts_rowid = f.rowid AND r.private = 1
                )
                AND fts_artifacts MATCH ?1
-             LIMIT ?2")
+             ORDER BY bm25(fts_artifacts), a.updated_at DESC, f.rowid DESC
+             LIMIT ?2 OFFSET ?3")
         };
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![trimmed, lim], |r| {
+            .query_map(params![trimmed, fetch_lim, offset_i64], |r| {
                 let kind_raw: String = r.get(2)?;
                 let kind =
                     ArtifactKind::parse(&kind_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -765,7 +837,11 @@ impl Store {
         for row in rows {
             hits.push(row.map_err(map_artifact_fts5_err)?);
         }
-        Ok(hits)
+        let has_more = hits.len() > lim;
+        if has_more {
+            hits.truncate(lim);
+        }
+        Ok((hits, has_more))
     }
 
     pub fn get_artifact(

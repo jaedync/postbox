@@ -85,8 +85,15 @@ pub struct HubEvent {
     pub at: u64,
 }
 
-pub const MAX_INBOX_MESSAGES_PER_PEER: usize = 256;
+pub use federation::MAX_INBOX_MESSAGES_PER_PEER;
 pub const MAX_TOTAL_PEERS: usize = 1024;
+/// Maximum JSON request body size accepted by `POST /api/artifacts` (32 MiB).
+pub const ARTIFACT_JSON_BODY_LIMIT: usize = 32 * 1024 * 1024;
+/// Maximum JSON request body size accepted by thread message, form answer, and comment endpoints (16 MiB).
+pub const MESSAGE_JSON_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Maximum JSON request body size accepted by peer relay, federation forward, and RPC endpoints (4 MiB)
+/// so valid 1 MiB JSON-escaped text bodies reach `validate_text_body` instead of hitting Axum's 2 MiB default.
+pub const RELAY_JSON_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
@@ -677,6 +684,7 @@ fn rpc_code_from_status(status: StatusCode, fallback: &'static str) -> &'static 
         StatusCode::BAD_REQUEST => "bad_request",
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not_found",
+        StatusCode::TOO_MANY_REQUESTS => "inbox_full",
         StatusCode::BAD_GATEWAY => "bad_gateway",
         StatusCode::GATEWAY_TIMEOUT => "timeout",
         StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
@@ -1572,7 +1580,12 @@ pub fn router(state: Arc<AppState>) -> Router {
     let mw_state = Arc::clone(&state);
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/api/threads", get(list_threads).post(create_thread))
+        .route(
+            "/api/threads",
+            get(list_threads)
+                .post(create_thread)
+                .layer(axum::extract::DefaultBodyLimit::max(MESSAGE_JSON_BODY_LIMIT)),
+        )
         .route(
             "/api/threads/{id}",
             get(thread_summary).delete(trash_api::purge_thread),
@@ -1580,10 +1593,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/threads/{id}/command", post(post_command))
         .route(
             "/api/threads/{id}/messages",
-            get(list_messages).post(post_message),
+            get(list_messages)
+                .post(post_message)
+                .layer(axum::extract::DefaultBodyLimit::max(MESSAGE_JSON_BODY_LIMIT)),
         )
         .route("/api/search", get(search_threads))
-        .route("/api/rpc", post(rpc_http))
+        .route(
+            "/api/rpc",
+            post(rpc_http).layer(axum::extract::DefaultBodyLimit::max(RELAY_JSON_BODY_LIMIT)),
+        )
         .route("/api/events", get(events::sse_events_handler))
         .route("/api/events/replay", get(events::replay_handler))
         .route("/api/wait", get(events::wait_handler))

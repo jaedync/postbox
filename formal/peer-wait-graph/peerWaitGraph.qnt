@@ -1,22 +1,22 @@
-// Paths below start at crates/postbox-server/src unless noted. Line numbers: e521184.
+// Paths below start at crates/postbox-server/src unless noted. Line numbers: e78716e.
 module peerWaitGraph {
   // Disjoint fixtures share one engine. Graph includes two independent A -> B IDs.
   type Fixture = Graph | Self | Timers | OfflineGap | StaleGap | Local | Remote | Missing | Clash | Inbound | ReturnGap
   pure val CASES = Set(Graph, Self, Timers, OfflineGap, StaleGap, Local, Remote, Missing, Clash, Inbound, ReturnGap)
   pure val IDS = Set(0, 1, 2, 3)
   pure val CAP = 2 // liveness.rs:28,308-318. Fourth ID can stay pending through eviction.
-  pure val TIMES = Set(30, 60, 180, 300)
+  pure val TIMES = Set(30, 60, 180, 300, 600)
   pure val STALE = 60 // federation/peers.rs:28-33, seconds since last heartbeat
   pure val OFFLINE = 180
   pure val PRUNE = 300
-  pure val DEFAULT_MS = 30000 // liveness.rs:21-24,332-343
-  pure val MAX_MS = 300000
-  // Live protocol defaults at syncCommit (e521184). Mutants toggle these flags.
+  pure val DEFAULT_MS = 30000 // liveness.rs:21-22,330-341
+  pure val LONG_MS = 600000 // > 5 minutes; ask timeouts have no 5-minute ceiling
+  // Live protocol defaults at syncCommit (e78716e). Mutants toggle these flags.
   pure val RETURN_OK = false // Success uses the same lock boundary as refusal.
-  pure val RESERVE_RETURN = true // F5: federation/relay.rs:1131-1146,1160-1174
+  pure val RESERVE_RETURN = true // F5: federation/relay.rs:1157-1170,1186-1198
   pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:701-782
-  pure val REJECT_TERMINAL_REUSE = true // F3: liveness.rs:362-364
-  pure val FAIL_REMOVED_ROUTE = true // F2: federation/peers.rs:1584-1646
+  pure val REJECT_TERMINAL_REUSE = true // F3: liveness.rs:359-361
+  pure val FAIL_REMOVED_ROUTE = true // F2: federation/peers.rs:1735-1798
   pure val REJECT_UNKNOWN = false // F1 policy variant: live hub queues unknown local targets.
 
   type Pair = AB | BC | CA | AA | BA | Empty
@@ -128,10 +128,14 @@ module peerWaitGraph {
     else if (REJECT_UNKNOWN and w.peer == Unknown) NotFound
     else Queue
   pure def rawMs(f: Fixture, i: int): int =
-    if (f == Timers and i == 0) DEFAULT_MS else if (f == Graph) 1001 else MAX_MS + 1
+    if (f == Timers and i == 0) DEFAULT_MS else if (f == Graph) 1001 else LONG_MS
   pure def ttl(ms: int): int = {
-    val bounded = if (ms > MAX_MS) MAX_MS else if (ms < 1) 1 else ms
+    val bounded = if (ms < 1) 1 else ms
     (bounded + 999) / 1000
+  }
+  pure def expectedTtl(ms: int): int = {
+    val pos = if (ms < 1) 1 else ms
+    (pos + 999) / 1000
   }
 
   // One mutex region in register_ask (liveness.rs:353-408,219-232).
@@ -207,7 +211,7 @@ module peerWaitGraph {
     if (s.fixture == Timers) (s.now == 0 or s.now == STALE) and s.peer == Online else s.now == 0,
     admit(i),
   }
-  // Active duplicate and retained terminal ID reuse (liveness.rs:362-364; relay.rs:378-402,671-683).
+  // Active duplicate and retained terminal ID reuse (liveness.rs:359-361; relay.rs:378-402,671-683).
   action duplicate(i: int): bool = all { s.asks.get(i).phase == Pending, admit(i) }
   action reopen = all {
     s.fixture == Local, s.now == 0, s.peer == Online,
@@ -262,7 +266,7 @@ module peerWaitGraph {
       finish(w, i, failure(unavailable(status), w.now))
     else w
   }
-  // federation/state.rs:656-706, peers.rs:77-148, liveness.rs:954-1019.
+  // federation/state.rs:656-706, peers.rs:77-148, liveness.rs:951-1015.
   // Only Local has a SQLite handle under test. Traffic protects both endpoints
   // (crates/postbox-store/src/forum.rs:429-480,1130-1204), even after resolution.
   pure def sweep(w: State, t: int, p: Presence): State = {
@@ -273,7 +277,7 @@ module peerWaitGraph {
     // At most two simultaneous timers. The queue cannot overflow here.
     expire(expire(after, 0, status), 1, status)
   }
-  // liveness.rs:1005-1019. Model one uninterrupted snapshot, sweep and prune.
+  // liveness.rs:1000-1015. Model one uninterrupted snapshot, sweep and prune.
   action advance(t: int): bool = all {
     s.fixture == Timers or s.fixture == Local or s.fixture == Remote,
     t > s.now, commit(sweep(s, t, tickPeer(s, t)), Swept, true),
@@ -292,7 +296,7 @@ module peerWaitGraph {
   action heartbeat = all { s.fixture == Timers or s.fixture == Local, s.peer == Stale or s.peer == Offline,
     revive(s.peer == Offline or s.now - s.touched >= 300) }
   action register = all { s.fixture == Timers or s.fixture == Local, down(s.peer), revive(true) }
-  // federation/peers.rs:1584-1646 and liveness.rs:664-730. Removing a remote
+  // federation/peers.rs:1735-1798 and liveness.rs:664-730. Removing a remote
   // route fails pending asks for that address immediately with PeerOffline.
   action removeRoute = all {
     s.fixture == Remote, s.peer == Online, s.asks.get(0).phase == Pending,
@@ -325,8 +329,8 @@ module peerWaitGraph {
     s.inbound == Sending,
     commit(remember({ ...s, inbound: Delivered }, 0, { ...NONE, phase: Replied, reply: "answer" }), Returned, true),
   }
-  // ReturnGap models the completion lock boundary at federation/relay.rs:1131-1146
-  // (refusal) and :1160-1174 (success). Live code holds federation.inner and
+  // ReturnGap models the completion lock boundary at federation/relay.rs:1157-1170
+  // (refusal) and :1186-1198 (success). Live code holds federation.inner and
   // keeps pending_remote_replies reserved across the liveness terminal write.
   action recordReturn = {
     val outcome = if (RETURN_OK) { ...NONE, phase: Replied, reply: "answer" }
@@ -392,7 +396,7 @@ module peerWaitGraph {
     not(bad_tick),
     pending(s).forall(i => {
       val a = s.asks.get(i)
-      a.at <= s.now and a.deadline > s.now and a.deadline <= a.at + 300
+      a.at <= s.now and a.deadline > s.now and a.deadline == a.at + expectedTtl(rawMs(s.fixture, i))
     }),
   }
   val waiterConservation = not(missed_wake) and s.waiters == pending(s)

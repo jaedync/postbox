@@ -9,6 +9,9 @@ use crate::Store;
 
 use super::types::{ArtifactStoreError, FormAnswersEnvelope, StoredFormAnswer, SubmitAnswerInput};
 
+/// Maximum character length accepted for optional form response feedback.
+pub const MAX_FORM_FEEDBACK_CHARS: usize = 64_000;
+
 impl StoredFormAnswer {
     /// History and replay must decode the same immutable row, including legacy answers.
     pub(super) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -119,8 +122,11 @@ impl Store {
         if allow_partial && expected_artifact_rev.is_none() {
             return Err(ArtifactError::Validation("allow_partial requires artifact_rev".into()).into());
         }
-        if feedback.chars().count() > 4000 {
-            return Err(ArtifactError::Validation("feedback exceeds 4000 characters".into()).into());
+        if feedback.chars().count() > MAX_FORM_FEEDBACK_CHARS {
+            return Err(ArtifactError::Validation(format!(
+                "feedback exceeds {MAX_FORM_FEEDBACK_CHARS} characters"
+            ))
+            .into());
         }
         let feedback = (!feedback.trim().is_empty()).then_some(feedback);
         let unanswered = schema.validate_submission(&answers, allow_partial)?;

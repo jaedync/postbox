@@ -1019,6 +1019,7 @@ fn pb_aud_11_ring_eviction_property_test_never_evicts_pending_asks_and_stays_bou
     use std::collections::BTreeSet;
 
     let mut store = Store::open_in_memory(Config::default()).unwrap();
+    store.set_activity_retention_cap(Some(ACTIVITY_RETENTION_CAP));
     store
         .claim_peer_ownership("asker@m1", "owner-asker", false, 1)
         .unwrap();
@@ -1153,9 +1154,10 @@ fn pb_aud_11_ring_eviction_property_test_never_evicts_pending_asks_and_stays_bou
         assert_eq!(reply.to_owner_principal_id.as_deref(), Some("owner-asker"));
     }
 
-    // Property 3: Adversarial flood of > MAX_PROTECTED_PENDING_ASKS + 200 pending asks is also
-    // bounded cleanly so `peer_traffic` can never grow without bound.
+    // Property 3: Pending asks are never pruned even when an explicit retention cap is configured
+    // and open pending asks exceed the historical protected baseline.
     let mut flood_store = Store::open_in_memory(Config::default()).unwrap();
+    flood_store.set_activity_retention_cap(Some(ACTIVITY_RETENTION_CAP));
     let total_flood = (MAX_PROTECTED_PENDING_ASKS + 205) as u64;
     flood_store
         .with_immediate_tx(|s| -> Result<(), StoreError> {
@@ -1179,19 +1181,18 @@ fn pb_aud_11_ring_eviction_property_test_never_evicts_pending_asks_and_stays_bou
         })
         .unwrap();
     let kept = flood_store.list_ask_peers().unwrap();
+    assert_eq!(
+        kept.len() as u64,
+        total_flood,
+        "pending asks must never be pruned from peer_traffic"
+    );
     assert!(
-        kept.len() <= MAX_PROTECTED_PENDING_ASKS + 200,
-        "pending ask flood must be capped (got {}, cap {})",
-        kept.len(),
-        MAX_PROTECTED_PENDING_ASKS
+        kept.contains_key("flood-1"),
+        "oldest pending ask must be retained"
     );
     assert!(
         kept.contains_key(&format!("flood-{total_flood}")),
         "newest pending ask must be retained"
-    );
-    assert!(
-        kept.len() <= ACTIVITY_RETENTION_CAP,
-        "protected pending ask cap must stay below traffic retention cap"
     );
 }
 

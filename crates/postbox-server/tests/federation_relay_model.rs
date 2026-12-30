@@ -273,7 +273,7 @@ impl Replay {
     fn pending(&mut self, st: &Step<'_>, body: &Value) {
         same!(
             *body,
-            json!({"status":"pending","event_seq":st.data,"correlation_id":"q","ask_id":"q","to":REMOTE,"timeout_ms":if st.outbound() { 3000 } else { 300000 }})
+            json!({"status":"pending","event_seq":st.data,"correlation_id":"q","ask_id":"q","to":REMOTE,"timeout_ms":if st.outbound() { 3000 } else { 300001 }})
         );
         self.cursor = body["event_seq"].as_u64().unwrap();
     }
@@ -511,7 +511,9 @@ impl Replay {
                 .event_journal
                 .subscribe(SubscriptionTarget::All, Some(0));
             let born = sub.next_event().now_or_never().unwrap().unwrap().at;
-            state.snapshot_peer_presence(born + 300).await;
+            state
+                .snapshot_peer_presence(born + postbox_server::federation::REMOTE_REPLY_TTL_SECS)
+                .await;
             assert!(
                 matches!(
                     state.liveness.get_lifecycle("q"),
