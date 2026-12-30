@@ -64,12 +64,15 @@ function validId(value) {
   return value;
 }
 
+const KEPT = "The browser kept the subscription";
+
 async function refusalOf(res) {
   const text = await res.json().then((body) => body?.error, () => "");
   return Object.assign(new Error(typeof text === "string" ? text : ""), { status: res.status });
 }
 
-function reasonOf({ status, name, message }) {
+function reasonOf(error) {
+  const { status, name, message } = error ?? {};
   const text = String(message ?? "").slice(0, 160).replace(/[.\s]+$/, "");
   if (status) return `The hub answered ${status}${text && `: ${text}`}.`;
   return `${text || name || "The browser gave no reason"}.`;
@@ -234,12 +237,17 @@ function createController(api, env) {
       return "On";
     } catch (error) {
       failed(error);
+      const why = reason;
+      step = "unsubscribe";
       try {
         await subscription.unsubscribe();
-        return (await manager.getSubscription()) ? "DisableFailed" : "EnableFailed";
-      } catch {
-        return "DisableFailed";
+        if (!(await manager.getSubscription())) return "EnableFailed";
+        failed(new Error(KEPT));
+      } catch (error) {
+        failed(error);
       }
+      reason = why; // The reader wants to know why it did not turn on.
+      return "DisableFailed";
     }
   }
 
@@ -248,7 +256,10 @@ function createController(api, env) {
     const subscription = await manager.getSubscription();
     if (subscription) {
       await subscription.unsubscribe();
-      if (await manager.getSubscription()) return "DisableFailed";
+      if (await manager.getSubscription()) {
+        failed(new Error(KEPT));
+        return "DisableFailed";
+      }
     }
     try {
       await cleanUp();

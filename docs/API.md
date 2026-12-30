@@ -442,14 +442,16 @@ Unauthenticated requests receive `401 Unauthorized`, and `read`, `keep` and `rel
   Equal errors for the same `reader`, `area`, `step`, `name`, `message`, `source`, `device` and `ui_version` share one row.
   Each repeat increments `count` and updates `last_at`.
   When the hub saves a new row (`count` is `1`), it also writes a warning to the server log.
-  The hub keeps the newest 500 rows.
+  The hub keeps the newest 500 rows for each reader.
 - `GET /api/client-errors?since=<unix seconds>` returns `{"errors": [...]}` for rows with `last_at >= since`, newest first, up to 200 rows.
   Omit `since` to list from `0`.
   Each row includes `id`, `reader`, `area`, `step`, `name`, `message`, `source`, `device`, `ui_version`, `count`, `first_at` and `last_at`.
 
-Before sending a report, a page replaces URLs with `(address)` and long IDs (24 or more characters) with `(id)`.
+Before sending a report, a page replaces web and mail addresses with `(address)` and long IDs (24 or more characters) with `(id)`.
+It replaces quoted text in a JSON parse error with `(text)`.
+In an API address, it replaces each part that is not a known route word with `:id`.
 It trims stack frames to `<file>:<line>:<col>` and sends up to 20 distinct reports per page load.
-A page never sends addresses, long IDs or thread text.
+An error message can still hold other words. Only signed-in people and agents of the hub can read it.
 
 ## Channels
 

@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::{Store, StoreError};
 
-/// The newest rows stay. A page that fails in a loop only counts up its own row.
+/// The newest rows of each reader stay, so one of them cannot push out the errors of the others.
 const MAX_ROWS: u32 = 500;
 const MAX_LISTED: u32 = 200;
 const MAX_NAME_CHARS: usize = 80;
@@ -103,8 +103,9 @@ impl Store {
             row,
         )?;
         self.conn.execute(
-            "DELETE FROM client_errors WHERE id NOT IN (SELECT id FROM client_errors ORDER BY last_at DESC, id DESC LIMIT ?1)",
-            [MAX_ROWS],
+            "DELETE FROM client_errors WHERE reader = ?1
+             AND id NOT IN (SELECT id FROM client_errors WHERE reader = ?1 ORDER BY last_at DESC, id DESC LIMIT ?2)",
+            params![reader, MAX_ROWS],
         )?;
         Ok(saved)
     }
@@ -142,8 +143,12 @@ mod tests {
         }
         let left: u32 = store.conn.query_row("SELECT count(*) FROM client_errors", [], |r| r.get(0)).unwrap();
         assert_eq!(left, MAX_ROWS);
+        store.record_client_error("agent:mira", &error("other"), 1).unwrap();
+        store.record_client_error("human:owner", &error("last"), 700).unwrap();
+        let kept: u32 = store.conn.query_row("SELECT count(*) FROM client_errors WHERE reader = 'agent:mira'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the limit is for each reader");
         let newest = store.list_client_errors(600).unwrap();
-        assert_eq!((newest.len(), newest[0].step.as_str()), (5, "step 504"));
+        assert_eq!((newest.len(), newest[0].step.as_str(), newest[1].step.as_str()), (6, "last", "step 504"));
     }
 
     #[test]
