@@ -1558,7 +1558,7 @@ function dispatch(action) {
     clearEditors();
   }
   if (action.type === 'VIEWER_LOADED') takeDrafts();
-  if (state.threads !== prev.threads) settleReplies(state.threads, state.viewer?.handle);
+  if (state.threads !== prev.threads || state.viewer !== prev.viewer) settleReplies(state.threads, state.viewer?.handle);
 
   if (state.theme !== prev.theme) {
     writeStoredTheme(state.theme);
@@ -4704,6 +4704,7 @@ function patchMountedThreadDetail(thread) {
   return true;
 }
 
+let replyError = null; // The notice of a reply that failed. It goes when the reply came.
 async function postThreadReply(threadId, text) {
   const current = () => state.threads.find(t => t.id === threadId);
   if (!canReplyToThread(current())) throw new Error('Open the current request before you reply.');
@@ -4861,8 +4862,13 @@ function renderThreadDetailIntoMain(thread, { showBackButton }) {
     bindReply(composer, replyInput, replyBtn, {
       threadId: thread.id,
       send: text => postThreadReply(thread.id, text),
-      onError: err => noticeFailure(err, 'Could not send the reply.'),
-      onSaved: () => uiVersion.flushPendingIfIdle(),
+      onError: err => { noticeFailure(err, 'Could not send the reply.'); replyError = state.notice; },
+      // The list of threads can show the reply in the middle of a dispatch.
+      onSaved: () => queueMicrotask(() => {
+        if (replyError !== null && state.notice === replyError) dispatch({ type: 'NOTICE_CLEAR' });
+        replyError = null;
+        uiVersion.flushPendingIfIdle();
+      }),
     });
     discussion.append(composer);
   }

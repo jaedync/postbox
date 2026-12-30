@@ -436,7 +436,7 @@ export function recipientsFor({ text = '', agents, known = new Map(), thread = n
   if (chosen) return pick([chosen], 'chosen') ?? { tag: 'Away', handles: [chosen], why: 'chosen' };
   // A post that starts with a name is for that agent, also when the hub does not know it any more.
   // A slash comes after the name of a package, not of an agent.
-  const first = /^[\s([{<>"'“‘*_~`¡¿-]*@([a-z0-9](?:[\w.-]*\w)?)(?![\w/])/i.exec(String(text).trim())?.[1];
+  const first = /^(?:\d+[.)])?[\s([{<>"'“‘*_~`¡¿#+•-]*@([a-z0-9](?:[\w.-]*\w)?)(?![\w/])/i.exec(String(text).trim())?.[1];
   if (first) return { tag: 'Away', handles: [first], why: 'named' };
   const wrote = thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
   const near = thread

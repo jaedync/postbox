@@ -32,7 +32,7 @@ export const noAnswer = error => error?.status === undefined || error.status >= 
 
 /** The form answers and replies of `owner`, or else the ones that wait already. A reply without an answer has its first try. */
 function waitingFor(owner) {
-  const texts = [...replies].map(([id, { state }]) => [id, state.text, state.edited ? null : state.tried ?? null]).filter(([, text]) => text.trim());
+  const texts = [...replies].map(([id, { state }]) => [id, state.text, state.tried ?? null]).filter(([, text]) => text.trim());
   const forms = new Map([...drafts].map(([id, draft]) => [id, withoutConsent(draft)]));
   return forms.size + texts.length > 0 && owner != null ? { owner, drafts: forms, texts } : held;
 }
@@ -75,7 +75,12 @@ export function returnDrafts(isWriter) {
   if (!isWriter(waiting.owner)) return false;
   for (const [id, draft] of waiting.drafts) if (!drafts.has(id)) drafts.set(id, draft);
   for (const [id, text, tried] of waiting.texts) {
-    if (!replies.has(id)) replies.set(id, { state: { tag: 'Editing', text, ...(tried && { tried }) } });
+    const now = replies.get(id);
+    if (!now) { replies.set(id, { state: { tag: 'Editing', text, ...(Array.isArray(tried?.known) && { tried }) } }); continue; }
+    // The reader wrote here before the page knew who it is. Both texts stay, and one that goes out now is not in the box.
+    const value = now.state.tag === 'Sending' || now.state.text.trim() === text.trim() ? text : text + '\n\n' + now.state.text;
+    if (now.sync) now.sync({ type: 'input', value });
+    else now.state = transitionReply(now.state, { type: 'input', value });
   }
   return true;
 }
@@ -86,22 +91,39 @@ const CLOCK_SLACK_MS = 120_000;
 /** The topics that the page showed last, and the handle of its reader. */
 let page = { threads: [], me: undefined };
 
-const sameWords = (id, text) => (page.threads.find(thread => thread.id === id)?.messages ?? []).filter(message =>
-  message.via === 'human' && message.author_handle === page.me && message.body.trim() === text.trim());
+const topicOf = id => page.threads.find(thread => thread.id === id);
+const sameWords = (messages, text) => (messages ?? []).filter(message =>
+  message.via === 'human' && message.author_handle === page.me && message.body.trim() === text);
+
+/** The first try of a reply. The messages can load later than the box, so the count of the topic also says what it had. */
+function firstTry(id, value) {
+  const { message_count: count = 0, messages } = topicOf(id) ?? {};
+  const text = value.trim();
+  return { at: Date.now(), text, count, known: sameWords(messages, text).map(message => message.id) };
+}
 
 /**
  * A reply without an answer stays in its box, because nobody knows whether the hub has it. The messages of its topic
  * can show that it came. One that the topic had before the first try is another reply with the same words.
  */
-export function settleReplies(threads = page.threads, me = page.me) {
-  page = { threads, me };
-  for (const [id, { state: { tag, tried, text }, sync, onSaved }] of [...replies]) {
+function settle() {
+  for (const [id, draft] of [...replies]) {
+    const { tag, tried } = draft.state;
     if (tag !== 'Editing' || !tried) continue;
-    if (!sameWords(id, text).some(message => !tried.known.includes(message.id) && message.created_at * 1000 > tried.at - CLOCK_SLACK_MS)) continue;
-    if (!sync) { replies.delete(id); continue; }
-    sync({ type: 'came' });
-    onSaved?.();
+    const later = topicOf(id)?.messages?.slice(tried.count);
+    if (!sameWords(later, tried.text).some(message => !tried.known.includes(message.id) && message.created_at * 1000 > tried.at - CLOCK_SLACK_MS)) continue;
+    if (draft.sync) draft.sync({ type: 'came' });
+    else draft.state = transitionReply(draft.state, { type: 'came' });
+    if (draft.state.text) continue;
+    replies.delete(id);
+    draft.onSaved?.();
   }
+}
+
+/** The page shows these topics to this reader now. */
+export function settleReplies(threads, me) {
+  page = { threads, me };
+  settle();
 }
 
 /**
@@ -179,22 +201,23 @@ export function transitionSubmission(mode, event) {
 // edit survives the send even if the user types the same words a second time.
 export function transitionReply(state, event) {
   const sending = state.tag === 'Sending';
+  const again = state.tried !== undefined && state.tried.text === state.text.trim();
   switch (event.type) {
     case 'mount':
       return sending ? { ...state, editor: event.editor } : state;
     case 'input':
-      return sending ? { ...state, text: event.value, edited: true } : { tag: 'Editing', text: event.value };
+      return sending ? { ...state, text: event.value, edited: true } : { tag: 'Editing', text: event.value, ...(state.tried && { tried: state.tried }) };
     case 'submit':
       if (sending || !state.text.trim()) return state;
-      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor, tried: state.tried ?? event.tried, again: state.tried !== undefined };
+      return { tag: 'Sending', text: state.text, edited: false, editor: event.editor, tried: again ? state.tried : event.tried, again };
     case 'saved':
     case 'failed':
       if (!sending) return state;
       if (event.type === 'saved') return { tag: 'Editing', text: state.edited ? state.text : '' };
       // A second try can get a refusal while the hub has the text of the first one.
-      return { tag: 'Editing', text: state.text, error: event.error, ...(!state.edited && (state.again || noAnswer(event.error)) && { tried: state.tried }) };
+      return { tag: 'Editing', text: state.text, error: event.error, ...((state.again || noAnswer(event.error)) && { tried: state.tried }) };
     case 'came':
-      return sending || !state.tried ? state : { tag: 'Editing', text: '' };
+      return sending ? state : { tag: 'Editing', text: again ? '' : state.text };
     default:
       return state;
   }
@@ -217,7 +240,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
     event.preventDefault();
     if (session !== replies || draft.state.tag !== 'Editing' || !input.value?.trim()) return;
     if (input.value !== draft.state.text) sync({ type: 'input', value: input.value });
-    sync({ type: 'submit', editor, tried: { at: Date.now(), known: sameWords(threadId, draft.state.text).map(message => message.id) } });
+    sync({ type: 'submit', editor, tried: firstTry(threadId, draft.state.text) });
     try {
       await send(draft.state.text.trim());
     } catch (error) {
@@ -225,7 +248,7 @@ export function bindReply(form, input, button, { threadId, send, onError, onSave
       const current = draft.state.editor;
       const failure = error ?? new Error('Could not send the reply.');
       current.sync({ type: 'failed', error:failure });
-      settleReplies(); // The topic can show the reply before its request fails.
+      settle(); // The topic can show the reply before its request fails.
       if (draft.state.error) current.onError(failure);
       return;
     }
