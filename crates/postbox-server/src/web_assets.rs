@@ -20,8 +20,8 @@ use crate::AppState;
 pub const UI_VERSION_HEADER: HeaderName = HeaderName::from_static("x-postbox-ui-version");
 const UI_VERSION_PLACEHOLDER: &str = "__POSTBOX_UI_VERSION__";
 
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
-const CHANNELS_HTML: &str = include_str!("../../../web/channels.html");
+const MAIL_HTML: &str = include_str!("../../../web/index.html");
+const APP_HTML: &str = include_str!("../../../web/channels.html");
 const WORKSPACE_CSP: &str = include_str!("../../../web/workspace.csp");
 const LANDING_HTML: &str = include_str!("../../../web/landing.html");
 const FIRST_PAINT_JS: &str = include_str!("../../../web/first-paint.js");
@@ -108,7 +108,7 @@ pub fn ui_version() -> &'static str {
     static UI_VER: OnceLock<String> = OnceLock::new();
     UI_VER.get_or_init(|| {
         let mut combined = Vec::with_capacity(2 * 1024 * 1024);
-        let pages = [INDEX_HTML, WORKSPACE_CSP, LANDING_HTML, FIRST_PAINT_JS, STYLES_CSS, AGENTS_CSS, SW_JS, CHANNELS_HTML, CHANNELS_CSS];
+        let pages = [MAIL_HTML, WORKSPACE_CSP, LANDING_HTML, FIRST_PAINT_JS, STYLES_CSS, AGENTS_CSS, SW_JS, APP_HTML, CHANNELS_CSS];
         let files = pages.iter().map(|text| text.as_bytes());
         let files = files.chain(MODULES.iter().map(|(_, script)| script.as_bytes()));
         for file in files.chain(FONTS.iter().map(|(_, font)| *font)) {
@@ -133,14 +133,14 @@ fn with_first_paint(html: &str) -> String {
     )
 }
 
-fn rendered_index_html() -> &'static str {
+fn rendered_mail_html() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
-    RENDERED.get_or_init(|| rendered_document(INDEX_HTML))
+    RENDERED.get_or_init(|| rendered_document(MAIL_HTML))
 }
 
-fn rendered_channels_html() -> &'static str {
+fn rendered_app_html() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
-    RENDERED.get_or_init(|| rendered_document(CHANNELS_HTML))
+    RENDERED.get_or_init(|| rendered_document(APP_HTML))
 }
 
 fn rendered_document(html: &str) -> String {
@@ -220,9 +220,18 @@ fn is_web_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
 
 /// The page for a browser without a session. The browser cannot read its `HttpOnly` cookie, so the page
 /// says that `POST /api/auth/lan-session` must come before the first API request.
-fn index_html_without_session() -> &'static str {
+fn without_session(page: &str) -> String {
+    page.replacen("<html ", "<html data-session=\"none\" ", 1)
+}
+
+fn mail_html_without_session() -> &'static str {
     static RENDERED: OnceLock<String> = OnceLock::new();
-    RENDERED.get_or_init(|| rendered_index_html().replacen("<html ", "<html data-session=\"none\" ", 1))
+    RENDERED.get_or_init(|| without_session(rendered_mail_html()))
+}
+
+fn app_html_without_session() -> &'static str {
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    RENDERED.get_or_init(|| without_session(rendered_app_html()))
 }
 
 fn apply_private_auth_cache_headers(resp: &mut Response, cache_control: &'static str) {
@@ -280,19 +289,18 @@ fn workspace_csp() -> &'static HeaderValue {
     })
 }
 
-async fn index_html(
-    State(state): State<Arc<AppState>>,
-    extensions: Extensions,
-    headers: HeaderMap,
+/// A page of the workspace, or the sign-in page, which loads this address again after the sign-in.
+fn workspace_page(
+    state: &AppState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+    page: fn() -> &'static str,
+    without_session: fn() -> &'static str,
 ) -> Response {
-    if !may_open_workspace(&state, &headers, &extensions) {
+    if !may_open_workspace(state, headers, extensions) {
         return landing_html_response();
     }
-    let page = if is_web_authenticated(&state, &headers) {
-        rendered_index_html()
-    } else {
-        index_html_without_session()
-    };
+    let page = if is_web_authenticated(state, headers) { page() } else { without_session() };
     let mut resp = static_response(page, "text/html; charset=utf-8");
     // The same address answers with the sign-in page after a password is set.
     apply_private_auth_cache_headers(&mut resp, "no-store");
@@ -302,22 +310,27 @@ async fn index_html(
     resp
 }
 
-/// Channels show the threads of Mail in a second page, so Mail stays as it is. A browser without a session
-/// gets the sign-in page, which loads this address again after the sign-in.
-async fn channels_html(
+async fn app_html(
     State(state): State<Arc<AppState>>,
     extensions: Extensions,
     headers: HeaderMap,
 ) -> Response {
-    if !may_open_workspace(&state, &headers, &extensions) {
-        return landing_html_response();
-    }
-    let mut resp = static_response(rendered_channels_html(), "text/html; charset=utf-8");
-    apply_private_auth_cache_headers(&mut resp, "no-store");
-    resp.headers_mut()
-        .insert(header::CONTENT_SECURITY_POLICY, workspace_csp().clone());
-    attach_ui_version_header(&mut resp);
-    resp
+    workspace_page(&state, &extensions, &headers, rendered_app_html, app_html_without_session)
+}
+
+/// The front end before the channels. Only Settings names this address, so nobody comes here by accident.
+async fn mail_html(
+    State(state): State<Arc<AppState>>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    workspace_page(&state, &extensions, &headers, rendered_mail_html, mail_html_without_session)
+}
+
+/// The app was at this address until 2026-12-30, and alerts and links of that time name it. A browser keeps
+/// the part after `#` in a redirect.
+async fn channels_moved() -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, "/"), (header::CACHE_CONTROL, "no-store")]).into_response()
 }
 
 /// The files of this release. WebKit can run a script that it holds in memory without a question to
@@ -535,9 +548,10 @@ async fn artifact_deep_link(AxumPath(id): AxumPath<String>) -> Response {
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/", get(index_html))
-        .route("/index.html", get(index_html))
-        .route("/channels", get(channels_html))
+        .route("/", get(app_html))
+        .route("/index.html", get(app_html))
+        .route("/mail", get(mail_html))
+        .route("/channels", get(channels_moved))
         .route("/a/{id}", get(artifact_deep_link))
         .route("/ui/{version}/{*path}", get(release_file))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
@@ -781,24 +795,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_channel_page_is_served_with_the_files_of_this_release() {
+    async fn one_app_is_at_the_main_address_and_mail_has_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("postbox.db"), Config::default()).unwrap();
         let app = crate::router(AppState::new(store));
-        let page = app.clone().oneshot(local_get("/channels")).await.unwrap();
-        assert_eq!(page.status(), StatusCode::OK);
-        assert!(page.headers().contains_key(header::CONTENT_SECURITY_POLICY));
-        let bytes = axum::body::to_bytes(page.into_body(), 1024 * 1024).await.unwrap();
-        let html = std::str::from_utf8(&bytes).unwrap();
-        for path in ["src/channels.js", "channels.css", "styles.css"] {
-            let address = format!("/ui/{}/{path}", ui_version());
-            assert!(html.contains(&format!("\".{address}\"")), "{path}");
-            assert_eq!(app.clone().oneshot(local_get(&address)).await.unwrap().status(), StatusCode::OK, "{path}");
+        for (uri, files) in [
+            ("/", ["src/channels.js", "channels.css", "styles.css"]),
+            ("/index.html", ["src/channels.js", "channels.css", "styles.css"]),
+            ("/mail", ["src/app.js", "agents.css", "styles.css"]),
+        ] {
+            let page = app.clone().oneshot(local_get(uri)).await.unwrap();
+            assert_eq!(page.status(), StatusCode::OK, "{uri}");
+            assert!(page.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{uri}");
+            assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
+            let bytes = axum::body::to_bytes(page.into_body(), 1024 * 1024).await.unwrap();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains("<html data-session=\"none\" "), "{uri} asks for the LAN session first");
+            for path in files {
+                let address = format!("/ui/{}/{path}", ui_version());
+                assert!(html.contains(&format!("\".{address}\"")), "{uri}: {path}");
+                assert_eq!(app.clone().oneshot(local_get(&address)).await.unwrap().status(), StatusCode::OK, "{path}");
+            }
+            let stranger = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let landing = app.clone().oneshot(stranger).await.unwrap();
+            let bytes = axum::body::to_bytes(landing.into_body(), 1024 * 1024).await.unwrap();
+            let html = String::from_utf8_lossy(&bytes);
+            assert!(!html.contains("side-list") && !html.contains("command-palette"), "{uri} is closed to a stranger");
         }
-        let stranger = Request::builder().uri("/channels").body(Body::empty()).unwrap();
-        let landing = app.oneshot(stranger).await.unwrap();
-        let bytes = axum::body::to_bytes(landing.into_body(), 1024 * 1024).await.unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("side-list"));
+        let moved = app.oneshot(local_get("/channels")).await.unwrap();
+        assert_eq!((moved.status(), &moved.headers()[header::LOCATION]), (StatusCode::FOUND, &HeaderValue::from_static("/")));
     }
 
     #[tokio::test]

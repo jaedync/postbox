@@ -84,7 +84,7 @@ async fn opaque_landing_page_and_asset_auth_gates_in_hub_mode() {
     let app = router(state);
 
     // 1. Unauthenticated GET / and GET /index.html serve opaque landing.html with strict headers.
-    for path in ["/", "/index.html"] {
+    for path in ["/", "/index.html", "/mail"] {
         let (st, hdrs, html) = raw_req(&app, "GET", path, &[], None).await;
         assert_eq!(st, StatusCode::OK, "expected 200 landing page for {path}");
         assert_eq!(
@@ -254,16 +254,18 @@ async fn login_sets_httponly_cookie_unlocks_shell_and_logout_revokes_and_restore
         "expected Secure flag under X-Forwarded-Proto: https: {tls_cookie}"
     );
 
-    // 3. Authenticated GET / with session cookie serves full index.html.
-    let (st, _, html) = raw_req(&app, "GET", "/", &[("cookie", &cookie_header)], None).await;
-    assert_eq!(st, StatusCode::OK);
+    // 3. Authenticated GET / with session cookie serves the app, and GET /mail serves Mail.
     let ui = format!("/ui/{}", ui_version());
-    assert!(html.contains(&format!("\".{ui}/src/app.js\"")));
-    for path in ["src/", "styles.css", "agents.css", "fonts/"] {
-        assert!(!html.contains(&format!("\"./{path}")), "{path} has no version");
+    for (address, script, mark) in [("/", "channels.js", "side-list"), ("/mail", "app.js", "command-palette")] {
+        let (st, _, html) = raw_req(&app, "GET", address, &[("cookie", &cookie_header)], None).await;
+        assert_eq!(st, StatusCode::OK, "{address}");
+        assert!(html.contains(&format!("\".{ui}/src/{script}\"")), "{address}");
+        assert!(html.contains(mark), "{address}");
+        assert!(!html.contains("data-session=\"none\""), "{address} has a session");
+        for path in ["src/", "styles.css", "agents.css", "channels.css", "fonts/"] {
+            assert!(!html.contains(&format!("\"./{path}")), "{address}: {path} has no version");
+        }
     }
-    assert!(html.contains("command-palette"));
-    assert!(html.contains("Mail"));
 
     // 4. Authenticated GET /ui/<version>/*, /paintings/*, /api/calm/current, and /api/threads succeed with cookie.
     let immutable = Some("private, max-age=31536000, immutable");
