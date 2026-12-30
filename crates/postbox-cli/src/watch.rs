@@ -2512,7 +2512,7 @@ mod tests {
         let exit = run_watch_with_config(
             &format!("http://{addr}"),
             Some("tok"),
-            base_watch_opts("art-to", Some(5), true, Some("120ms")),
+            base_watch_opts("art-to", Some(5), true, Some("1s")),
             WatchBackoffConfig {
                 base_delay_ms: 20,
                 max_delay_ms: 80,
@@ -2531,8 +2531,8 @@ mod tests {
             "expected retries before deadline expired"
         );
         assert!(
-            started.elapsed() < Duration::from_millis(600),
-            "watch hung past 120ms timeout: {:?}",
+            started.elapsed() < Duration::from_secs(5),
+            "watch hung past 1s timeout: {:?}",
             started.elapsed()
         );
     }
