@@ -111,7 +111,7 @@ export function createPlaces(client, me = {}) {
       const titled = (await threads()).filter((t) => [t.slug, t.title].some((name) => flatText(name).toLowerCase() === wanted));
       if (titled.length === 1) return { kind: "Thread", id: titled[0].id, thread: titled[0] };
       if (titled.length) throw new NameError(`${titled.length} threads have this title. Use the ID of one: ${list(titled.slice(0, MAX_LISTED).map((t) => t.id))}.`);
-      throw new NameError(`No session, channel or thread has the name "${flatText(text).slice(0, MAX_TITLE)}". ${await near(text, "All", extra)}`);
+      throw new NameError(`No agent, channel or thread has the name "${flatText(text).slice(0, MAX_TITLE)}". ${await near(text, "All", extra)}`);
     },
   };
 }

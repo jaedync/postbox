@@ -13,7 +13,7 @@ export const ROUTE_EVENT = "message:route";
 export const HOST_EVENT = "message:host";
 const FALLBACK_NAME = "postbox_message";
 
-export const ROUTE_TARGETS = 'another session ("mira", "dev-33", "mira@mac"), a "#channel" for a new thread, or a thread (ID, link or title). A list such as ["#infra", "mira"] posts there and wakes the sessions';
+export const ROUTE_TARGETS = 'another session ("mira", "dev-33", "mira@mac"), a "#channel" to start a topic there, or a thread (ID, link or title). A list such as ["#infra", "mira"] posts there and wakes the sessions';
 
 /**
  * @param {any} pi
@@ -23,12 +23,14 @@ export const ROUTE_TARGETS = 'another session ("mira", "dev-33", "mira@mac"), a 
 export function shareMessageTool(pi, makeTool, mailbox) {
   const route = { name: "postbox", to: ROUTE_TARGETS, send: mailbox.send };
   let registered = false;
-  const stop = pi.events?.on?.(ROUTE_EVENT, (request) => {
+  const listen = () => pi.events?.on?.(ROUTE_EVENT, (request) => {
     if (Array.isArray(request?.routes)) request.routes.push(route);
-  });
+  }) ?? null;
+  let stop = listen();
   return {
     /** At the start of a session: every extension has loaded then, so a host can answer. */
     register(ctx) {
+      stop ??= listen();
       if (registered) return;
       const asked = { host: null };
       pi.events?.emit?.(HOST_EVENT, asked);
@@ -38,6 +40,9 @@ export function shareMessageTool(pi, makeTool, mailbox) {
       if (taken) ctx?.ui?.notify?.(`Another extension has a tool with the name message. The one of Postbox is ${FALLBACK_NAME}.`, "info");
       pi.registerTool(makeTool(taken ? FALLBACK_NAME : undefined));
     },
-    stop: () => stop?.(),
+    stop() {
+      stop?.();
+      stop = null;
+    },
   };
 }

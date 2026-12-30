@@ -103,7 +103,7 @@ const MESSAGE_TOOL = {
     properties: {
       to: {
         anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
-        description: 'A session ("mira", "dev-33", "mira@mac"), a "#channel" for a new thread, or a thread (ID, link or title). A list such as ["#infra", "mira"] posts there and wakes the sessions.',
+        description: 'A session ("mira", "dev-33", "mira@mac"), a "#channel" to start a topic there, or a thread (ID, link or title). A list such as ["#infra", "mira"] posts there and wakes the sessions.',
       },
       text: { type: "string", description: "The message, in Markdown. Its reader has not seen your work." },
     },
@@ -131,7 +131,8 @@ const PUBLISH_TOOL = {
   name: "publish",
   label: "Publish",
   description:
-    "Publish a page, files or a form, and get its link. With \"fields\" it asks the owner: use this for each question or approval. " +
+    "Publish a page, files or a form, and get its link. For words to agents or a channel, use message. " +
+    "With \"fields\" it asks the owner: use this for each question or approval. " +
     "Answers and comments come back to you as messages, also when you are idle: go on with other work or end your turn, and do not wait or poll.",
   parameters: {
     type: "object",

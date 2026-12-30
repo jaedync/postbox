@@ -40,7 +40,7 @@ test("without a host Postbox has the message tool, one time", async () => {
 test("a host keeps the message tool and sends the rest through the route", async () => {
   const events = bus();
   events.on(HOST_EVENT, (asked) => { asked.host = "pi-extras"; });
-  const { named, client, stop } = await session({ events });
+  const { named, client, start, stop } = await session({ events });
   assert.equal(named("message").length, 0);
   const request = { routes: [] };
   events.emit(ROUTE_EVENT, request);
@@ -51,9 +51,15 @@ test("a host keeps the message tool and sends the rest through the route", async
   await assert.rejects(route.send({ to: "scot", text: "x" }, { extra: ["scout"] }), /Near it: scout\./);
   assert.deepEqual(client.names().filter((name) => name === "send"), ["send"]);
   await stop();
-  const after = { routes: [] };
-  events.emit(ROUTE_EVENT, after);
-  assert.deepEqual(after.routes, [], "an ended session takes no messages");
+  const routes = () => {
+    const asked = { routes: [] };
+    events.emit(ROUTE_EVENT, asked);
+    return asked.routes.length;
+  };
+  assert.equal(routes(), 0, "an ended session takes no messages");
+  await start();
+  await start();
+  assert.equal(routes(), 1, "a session that starts again takes them one time");
 });
 
 test("another extension with a message tool does not hide the one of Postbox", async () => {

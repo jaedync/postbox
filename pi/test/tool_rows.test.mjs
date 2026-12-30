@@ -57,7 +57,7 @@ export const CASES = {
       ],
       attachments: [{ id: REPORT, title: "Test report", kind: "markdown", rev: 1 }] } } },
   error: { name: "message", args: { to: "ghost", text: "Hello." }, isError: true,
-    result: { isError: true, content: text('No session, channel or thread has the name "ghost". Near it: host-2.'), details: { ok: false, code: "unknown_name", message: 'No session, channel or thread has the name "ghost". Near it: host-2.' } } },
+    result: { isError: true, content: text('No agent, channel or thread has the name "ghost". Near it: host-2.'), details: { ok: false, code: "unknown_name", message: 'No agent, channel or thread has the name "ghost". Near it: host-2.' } } },
 };
 
 function rows(name, c, expanded) {

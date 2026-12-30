@@ -1,2 +1,2 @@
 message  → ghost  “Hello.”
-No session, channel or thread has the name "ghost". Near it: host-2.
+No agent, channel or thread has the name "ghost". Near it: host-2.

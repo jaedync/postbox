@@ -25,7 +25,7 @@ test("a wrong name sends nothing and gives the names that are near it", async ()
   const { client, say } = setup();
   await assert.rejects(say("miro"), (err) => {
     assert.equal(err.code, "unknown_name");
-    assert.match(err.message, /^No session, channel or thread has the name "miro"\. Near it: dev-2 \(mira, online, infra, op\); dev-5 \(mira, /);
+    assert.match(err.message, /^No agent, channel or thread has the name "miro"\. Near it: dev-2 \(mira, online, infra, op\); dev-5 \(mira, /);
     return true;
   });
   await assert.rejects(say("zzqqxx"), /Nothing has a name near it\. Sessions: dev-2 \(mira, .*\. Channels: #general #infra #postbox\./);
