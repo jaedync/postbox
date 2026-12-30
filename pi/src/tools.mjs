@@ -2,7 +2,7 @@
  * The tools that an agent sees: `message`, `postbox_read` and `publish`. The work is in mailbox.mjs, reader.mjs and
  * publisher.mjs. The tools of earlier versions answer with the tool to use now, and cost no prompt text.
  */
-import { createMailbox } from "./mailbox.mjs";
+import { messageTargets } from "./message_route.mjs";
 import { createPublisher } from "./publisher.mjs";
 import { createReader } from "./reader.mjs";
 import { toolRenderers } from "./tool_rows.mjs";
@@ -52,6 +52,7 @@ const VALIDATORS = {
     const paths = texts(p.path) ? [p.path].flat() : undefined;
     const text = optionalText(name, p, "text");
     const fields = p.fields === null || (Array.isArray(p.fields) && !p.fields.length) ? undefined : p.fields;
+    if (fields !== undefined && !Array.isArray(fields)) throw new ToolValidationError(name, '"fields" must be a list of questions, such as [{ label: "Ship it?", options: ["Yes", "No"] }]');
     if (!paths && !text && fields === undefined) throw new ToolValidationError(name, 'give "text", "path" or "fields"');
     if (paths && text) throw new ToolValidationError(name, 'give "text" or "path", not both');
     if (paths && fields !== undefined) throw new ToolValidationError(name, 'a form takes its context from "text". Publish the file first, and put its link in that text');
@@ -73,10 +74,10 @@ export function validateToolParams(toolName, params) {
 /** What the tools of earlier versions became. Notes, checklists and other agents still name them. */
 export const RETIRED_TOOLS = Object.freeze({
   postbox_ask: "message({ to, text }). The answer comes to you as a message, so go on or end your turn",
-  postbox_reply: "message({ to, text }), with the name of the agent that asked",
+  postbox_reply: 'message({ to: "ask:<ask id>", text })',
   postbox_post: 'message({ to, text }): "to" is a thread, or a "#channel" for a new thread',
   postbox_handoff: 'message({ to: [thread, name], text }), which wakes that agent on the thread',
-  postbox_claim: "not necessary: message and publish take a thread for you",
+  postbox_claim: 'message({ to: "take:<thread>", text }). A thread that was handed to you needs only a message',
   postbox_settle: "not necessary: say the result with message({ to: thread, text }). A person closes the thread",
   postbox_snooze: "not for agents: a person snoozes a thread in the web app",
   postbox_subscribe: "not necessary: the answers on your threads and pages come to you as messages",
@@ -94,21 +95,25 @@ export const RETIRED_TOOLS = Object.freeze({
 const MESSAGE_TOOL = {
   name: "message",
   label: "Message",
-  description:
-    "Send a message to another agent session, a thread or a channel, by its name. " +
-    "An answer comes back to you as a message, also when you are idle: go on with your work or end your turn, and do not wait or poll for it.",
+};
+
+const messageTexts = (listening) => ({
+  description: listening
+    ? "Send a message to another agent session, a thread or a channel, by its name. " +
+      "An answer comes back to you as a message, also when you are idle: go on with your work or end your turn, and do not wait or poll for it."
+    : "Send a message to a thread or a channel, by its name. This run cannot receive an answer.",
   parameters: {
     type: "object",
     properties: {
       to: {
         anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
-        description: 'A session ("mira", "dev-33", "mira@mac"), a "#channel" to start a topic there, or a thread (ID, link or title). A list such as ["#infra", "mira"] posts there and wakes the sessions.',
+        description: `${messageTargets(listening).replace(/^./, (first) => first.toUpperCase())}.`,
       },
       text: { type: "string", description: "The message, in Markdown. Its reader has not seen your work." },
     },
     required: ["to", "text"],
   },
-};
+});
 
 const READ_TOOL = {
   name: "postbox_read",
@@ -119,7 +124,7 @@ const READ_TOOL = {
   parameters: {
     type: "object",
     properties: {
-      what: { type: "string", description: 'A thread or a page (ID, link or title), or a "#channel".' },
+      what: { type: "string", description: 'A thread (ID, link or title), a page (ID or link) or a "#channel".' },
       search: { type: "string", description: "Words to find in threads, messages and pages." },
       offset: { type: "integer", minimum: 0, description: "For older entries, as the result says." },
     },
@@ -149,7 +154,7 @@ const PUBLISH_TOOL = {
           type: "object",
           properties: {
             label: { type: "string", description: "The question." },
-            type: { type: "string", enum: ["choice", "multi", "scale", "text", "confirm"], description: "Default: choice with options, else text." },
+            type: { type: "string", enum: ["choice", "multi", "scale", "text", "confirm"], description: 'Default: choice with options, else text. For an approval use "confirm": a yes to any other type approves nothing.' },
             options: { type: "array", items: { type: "string" } },
             description: { type: "string" },
             min: { type: "integer" },
@@ -173,9 +178,6 @@ function errorResult(err) {
 
 const textResult = ({ text, details }) => ({ content: [{ type: "text", text }], details });
 
-/** Models send the fields of a form as an array, an object or JSON text. forms.mjs reads all three. */
-const acceptsLooseFields = (tool) => ({ ...tool, parameters: { ...tool.parameters, additionalProperties: true } });
-
 function defineTool(def, directory, handler) {
   return {
     ...def,
@@ -192,50 +194,69 @@ function defineTool(def, directory, handler) {
 
 /**
  * The `message` tool on its own, for a session where no other extension has a tool with this name.
- * @param {ReturnType<typeof createMailbox>} mailbox
- * @param {{ directory?: any, name?: string }} [options]
+ * @param {ReturnType<typeof import("./mailbox.mjs").createMailbox>} mailbox
+ * @param {{ directory?: any, name?: string, listening?: boolean }} [options]
  */
 export function createMessageTool(mailbox, options = {}) {
-  const tool = defineTool(MESSAGE_TOOL, options.directory ?? null, async (input) => textResult(await mailbox.send(input)));
-  return options.name ? { ...tool, name: options.name } : tool;
+  const tool = defineTool({ ...MESSAGE_TOOL, ...messageTexts(options.listening !== false) }, options.directory ?? null, async (input) => textResult(await mailbox.send(input)));
+  return options.name ? { ...tool, name: options.name, description: `${tool.description} Use it also where a text of Postbox says message(…).` } : tool;
 }
 
 /** `deferred`: a script can call it, and no prompt lists it. */
 const unlisted = (tool) => ({ ...tool, exposure: "deferred", defaultActive: false });
 
 /**
- * One answer for each tool of an earlier version. `postbox_send` has the parameters of `message`, and programs make it
- * their only way to send, so it still sends.
- * @param {ReturnType<typeof createMailbox>} mailbox
- * @param {{ directory?: any }} [options]
+ * The direct send of earlier versions, unchanged: `to` goes to the hub as it is, and names one session. Programs make it
+ * their only way to send, and such a message must never become a post that others can read.
  */
-export function createRetiredTools(mailbox, options = {}) {
+const directSend = (client) => ({
+  name: "postbox_send",
+  label: "Send peer message",
+  description: "Send a message to one session, by its address. The tool message also takes the other names of a session.",
+  parameters: {
+    type: "object",
+    properties: { to: { type: "string" }, text: { type: "string" }, from: { type: "string" }, thread_id: { type: "string" } },
+    required: ["to", "text"],
+  },
+  async execute(_id, params) {
+    try {
+      const { to, text } = params ?? {};
+      if (!isText(to) || !isText(text)) throw new ToolValidationError("postbox_send", '"to" and "text" must be texts');
+      const sent = await client.send({ to, text, from: optionalText("postbox_send", params, "from"), threadId: optionalText("postbox_send", params, "thread_id") });
+      return textResult({ text: `Sent message ${sent.message_id ?? ""} to ${to}.`, details: sent });
+    } catch (err) {
+      return errorResult(err);
+    }
+  },
+});
+
+/** The tools of earlier versions: `postbox_send`, and for each other one a pointer to the tool to use now. */
+export function createRetiredTools(client) {
   const pointers = Object.entries(RETIRED_TOOLS).map(([name, now]) => {
     const text = now.startsWith("not ") ? `${name} is ${now}.` : `${name} is now ${now}.`;
-    return unlisted({
+    return {
       name,
       label: name,
       description: text,
       parameters: { type: "object", properties: {}, additionalProperties: true },
       execute: async () => errorResult(Object.assign(new Error(text), { code: "retired_tool" })),
-    });
+    };
   });
-  return [unlisted(createMessageTool(mailbox, { ...options, name: "postbox_send" })), ...pointers];
+  return [directSend(client), ...pointers].map(unlisted);
 }
 
 /**
- * The Postbox tools of a session.
+ * The Postbox tools of a session, without `message`, which can belong to another extension (message_route.mjs).
  * @param {any} client
  * @param {{ directory?: any, subscribeReply?: (watch: any) => unknown, listening?: () => boolean, channelOf?: (cwd: string) => Promise<string | null>,
- *   attachmentsDir?: string, mailbox?: ReturnType<typeof createMailbox> }} [options]
+ *   attachmentsDir?: string }} [options]
  */
 export function createPostboxTools(client, options = {}) {
   const directory = options.directory ?? null;
   const reader = createReader(client, options);
   const publisher = createPublisher(client, options);
   return [
-    createMessageTool(options.mailbox ?? createMailbox(client, options), { directory }),
     defineTool(READ_TOOL, directory, (input) => reader.read(input)),
-    defineTool(acceptsLooseFields(PUBLISH_TOOL), directory, async (input, ctx) => textResult(await publisher.publish(input, { cwd: typeof ctx?.cwd === "string" ? ctx.cwd : undefined }))),
+    defineTool(PUBLISH_TOOL, directory, async (input, ctx) => textResult(await publisher.publish(input, { cwd: typeof ctx?.cwd === "string" ? ctx.cwd : undefined }))),
   ];
 }

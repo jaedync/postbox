@@ -796,7 +796,8 @@ export function normalizeSubscriptionTarget(raw) {
   if (raw.kind === "human_thread") {
     const thread_id = nonEmptyTrimmed(raw.thread_id);
     if (!thread_id) throw new Error("incomplete subscription target: a human reply wait requires a thread_id");
-    return Object.freeze({ kind: "human_thread", thread_id });
+    const artifact_id = nonEmptyTrimmed(raw.artifact_id);
+    return Object.freeze({ kind: "human_thread", thread_id, ...(artifact_id && { artifact_id }) });
   }
   if (raw.kind === "thread" && typeof raw.thread_id === "string" && raw.thread_id.trim()) {
     return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim() });
@@ -894,7 +895,7 @@ const REPLY_EVENT_KINDS = new Set([
 ]);
 
 // Match the hub's two validated identifier segments. A handle is not a wire address.
-function isWirePeer(value) {
+export function isWirePeer(value) {
   return typeof value === "string" && /^[\w.-]{1,64}@[\w.-]{1,64}$/.test(value);
 }
 
@@ -938,8 +939,9 @@ export function matchesSubscriptionTarget(target, ev) {
     case "all":
       return true;
     case "human_thread":
+      // With a form, the answers to another form on this thread belong to the agent that asked there.
       return ev.thread_id === target.thread_id && ev.via === "human" &&
-        (ev.kind === "thread_reply" || ev.kind === "form_answered");
+        (ev.kind === "thread_reply" || (ev.kind === "form_answered" && (!target.artifact_id || ev.artifact_id === target.artifact_id)));
     case "thread":
       // A direct message can reference a thread, but belongs to the peer inbox.
       return ev.thread_id === target.thread_id &&

@@ -40,7 +40,6 @@ export interface CreatePostboxToolsOptions {
   readonly channelOf?: (cwd: string) => Promise<string | null>;
   readonly attachmentsDir?: string;
   readonly directory?: unknown;
-  readonly mailbox?: Mailbox;
 }
 
 export interface MessageResult {
@@ -51,18 +50,17 @@ export interface MessageResult {
 /** The work of the `message` tool. Other extensions reach it through the event `message:route`. */
 export interface Mailbox {
   send(input: { readonly to: string | readonly string[]; readonly text: string }, context?: { readonly extra?: readonly string[] }): Promise<MessageResult>;
-  note(event: Record<string, unknown>): void;
-  restore(events: readonly Record<string, unknown>[]): void;
 }
 
 export type ToolName = "message" | "postbox_read" | "publish";
 
-/** The tools of earlier versions, and what to use now. */
+/** The tools of earlier versions, and what to use now. `postbox_send` still sends to one address. */
 export const RETIRED_TOOLS: Readonly<Record<string, string>>;
 
 export function validateToolParams(toolName: ToolName, params: unknown): Record<string, unknown>;
-export function createMessageTool(mailbox: Mailbox, options?: { readonly directory?: unknown; readonly name?: string }): PiToolDefinition;
-export function createRetiredTools(mailbox: Mailbox, options?: { readonly directory?: unknown }): PiToolDefinition[];
+export function createMessageTool(mailbox: Mailbox, options?: { readonly directory?: unknown; readonly name?: string; readonly listening?: boolean }): PiToolDefinition;
+export function createRetiredTools(client: PostboxClient): PiToolDefinition[];
+/** `postbox_read` and `publish`. The `message` tool can belong to another extension. */
 export function createPostboxTools(
   client: PostboxClient,
   options?: CreatePostboxToolsOptions,

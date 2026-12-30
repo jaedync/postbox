@@ -1,14 +1,17 @@
 /**
- * The `message` tool: one way to talk to a session, a thread or a channel. The text of the agent goes to the place
- * that it names. This module does the rest: it answers an open ask, wakes the agent that waits for the answer, takes
- * the thread that a handoff gave, and starts a thread in a channel.
+ * The `message` tool: one way to talk to a session, a thread or a channel. The text of the agent goes to the place that
+ * it names, and only there. The hub knows which question is open and whose a thread is, so this module keeps no state.
+ *
+ * Two exact destinations come from the messages that an agent gets, and no other name can hide them:
+ *   ask:<id>       the answer to one question
+ *   take:<thread>  a post that also takes the thread, so one agent does its work
  */
 import { randomBytes } from "node:crypto";
 
 import { putInChannel } from "./channels.mjs";
+import { PostboxRpcError } from "./client.mjs";
 import { sessionLine, sessionName, toSession } from "./names.mjs";
-import { createObligations } from "./obligations.mjs";
-import { createPlaces, NameError, threadTitle } from "./places.mjs";
+import { createPlaces, NameError, threadTitle, UNLISTED } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
 import { sendOneTime } from "./retry.mjs";
 
@@ -17,6 +20,8 @@ const MAX_TITLE = 100;
 /** One line such as "3/8 Run the tests" is a step: the thread shows only the newest one, and it wakes nobody. */
 const STEP = /^\s*\d{1,4}\s*\/\s*\d{1,4}\b[^\n]{0,200}$/;
 const OWNER = /^@?(?:the )?(?:owner|human|user|operator)$/i;
+const ANSWER = /^\s*ask:\s*(\S+)\s*$/i;
+const TAKE = /^\s*take:/i;
 const NOT_WOKEN = {
   unknown: "no agent has this name now",
   ambiguous: "several agents have this name",
@@ -25,7 +30,10 @@ const NOT_WOKEN = {
   limit: "this thread has used its agent wakes for now",
 };
 /** The hub no longer waits for this answer: another one came, or the time is over. */
-const askEnded = (err) => [404, 409, 410].includes(err?.status) || err?.code === "ask_not_found";
+const isClosed = (err) => [404, 409, 410].includes(err?.status) || err?.code === "ask_not_found";
+/** The message can be on the hub, and only its receipt is lost. The hub has no key for a message, so a repeat is a second one. */
+const isLost = (err) => (err instanceof PostboxRpcError ? ["client_timeout", "invalid_json", "socket_closed"].includes(err.code) : !Number.isInteger(err?.status) || err.status >= 500);
+const why = (err) => (err instanceof Error ? err.message : String(err));
 
 /** The first line of a text without its Markdown marks, as a title. */
 export function titleOf(text) {
@@ -37,6 +45,19 @@ export function titleOf(text) {
 
 const slugOf = (title) => `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "") || "thread"}-${randomBytes(3).toString("hex")}`;
 
+/** One message to one session. The `message` and `publish` tools send with it. */
+export async function sendToSession(client, session, text, { listening = true, near } = {}) {
+  const line = sessionLine(session);
+  try {
+    return await client.send({ to: session.address, text });
+  } catch (err) {
+    if (err?.status === 404) throw new NameError(`Not sent: the hub knows no session "${session.address}". ${await near()}`);
+    if (err?.status === 403 && !listening) throw new Error("Not sent: this run has no address on Postbox, so it cannot message a session. Name the session with a channel or a thread, and it gets the post: message({ to: [\"#channel\", \"mira\"], text })", { cause: err });
+    if (isLost(err)) throw new Error(`No receipt for the message to ${line}, so it can be there already: ${why(err)}`, { cause: err });
+    throw new Error(`Not sent to ${line}: ${why(err)}`, { cause: err });
+  }
+}
+
 /**
  * @param {any} client
  * @param {{ directory?: any, subscribeReply?: (watch: { target: Record<string, unknown>, since?: number | null, once?: boolean }) => unknown,
@@ -45,80 +66,57 @@ const slugOf = (title) => `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").rep
 export function createMailbox(client, options = {}) {
   const directory = options.directory ?? null;
   const listening = options.listening ?? (() => true);
-  const obligations = createObligations();
   const answers = () => (listening() ? "An answer comes to you as a message." : "This run cannot receive an answer.");
   const link = (threadId) => `${client.baseUrl}/#/thread/${encodeURIComponent(threadId)}`;
 
-  function targetsOf(to) {
-    const names = [to].flat();
-    if (!names.length || names.some((name) => typeof name !== "string" || !name.trim())) throw new NameError('"to" must be a name, or a list of names');
-    if (names.length > MAX_TARGETS) throw new NameError(`"to" takes up to ${MAX_TARGETS} names. For more readers, post in a channel.`);
-    return names;
+  async function answer(id, text) {
+    try {
+      const reply = await client.reply({ askId: id, text });
+      return { text: "The agent that asked has your answer.", details: { kind: "answer", ask_id: id, message_id: reply?.message_id ?? null } };
+    } catch (err) {
+      if (!isClosed(err)) throw err;
+      throw new Error("Not sent: this question is closed. It has an answer, or its time is over. To say it anyway, send a message to the agent that asked.", { cause: err });
+    }
   }
 
-  /** @returns {Promise<{ kind: "Asks", asks: any[] } | { kind: "Session", session: any } | { kind: "Thread", id: string, title: string } | { kind: "Channel", name: string }>} */
+  /** @returns {Promise<{ kind: "Session", session: any } | { kind: "Thread", id: string, title: string, thread: any, take: boolean } | { kind: "Channel", name: string }>} */
   async function target(places, raw, extra) {
-    const asks = obligations.asksNamed(raw);
-    if (asks.length) return { kind: "Asks", asks };
+    if (ANSWER.test(raw)) throw new NameError("An answer goes to one question. Send the other names a message of their own.");
     if (OWNER.test(raw.trim())) {
       throw new NameError("The owner answers forms: ask with publish({ title, fields }). To tell the owner something, write it in your reply, or post in a channel or a thread.");
     }
-    const place = await places.resolve(raw, extra);
+    const take = TAKE.test(raw);
+    const place = await places.resolve(raw.replace(TAKE, ""), extra);
+    if (take && place.kind !== "Thread") throw new NameError(`"take:" goes with a thread, and "${flatText(raw.replace(TAKE, ""))}" is none.`);
     if (place.kind === "Yourself") throw new NameError(`"${flatText(raw)}" is this session.`);
-    if (place.kind === "Thread") return { kind: "Thread", id: place.id, title: threadTitle(place.thread) };
+    if (place.kind === "Thread") return { ...place, title: threadTitle(place.thread), take };
     if (place.kind !== "Page") return place;
     const { thread_id: id, title } = place.page.artifact;
     if (!id) throw new NameError("This page has no thread to post on. Start one in a channel, with the link of the page in the text.");
-    return { kind: "Thread", id, title: flatText(title) };
+    return { kind: "Thread", id, title: flatText(title), thread: await client.getThread(id), take };
   }
 
-  /** The text answers each open ask of one agent. The hub still waits for the newest one at most, and gets the answer. */
-  async function answer(asks, text) {
-    let reply = null;
-    for (const { id } of asks) {
-      try {
-        reply = await client.reply({ askId: id, text });
-      } catch (err) {
-        if (!askEnded(err)) throw err;
-      }
-      obligations.closeAsk(id);
-    }
-    return reply;
+  async function toSessionPeer(places, session, text) {
+    const sent = await sendToSession(client, session, text, { listening: listening(), near: () => places.near(session.address) });
+    const later = session.status === UNLISTED ? ` No session with this address is on the list now. ${await places.near(session.address)}`
+      : session.status === "offline" ? " It reads the message when it starts again." : "";
+    return { text: `Sent to ${sessionLine(session)}.${later} ${answers()}`, details: { kind: "session", to: session.address, name: sessionName(session), message_id: sent?.message_id ?? null } };
   }
 
-  async function toAgent({ address, name, line, offline }, asks, text) {
-    const reply = await answer(asks, text);
-    const details = { kind: "session", to: address, name, answered: reply !== null };
-    if (reply) return { text: `Answered ${line}.`, details: { ...details, message_id: reply.message_id ?? null } };
-    const sent = await client.send({ to: address, text });
-    const later = offline ? " It reads the message when it starts again." : "";
-    return { text: `Sent to ${line}.${later} ${answers()}`, details: { ...details, message_id: sent?.message_id ?? null } };
-  }
-
-  const toSessionPeer = (session, text) =>
-    toAgent({ address: session.address, name: sessionName(session), line: sessionLine(session), offline: session.status === "offline" }, obligations.asksOf(session), text);
-
-  // The agent that asked can be one that does not register, such as a script with the client.
-  const toAsker = (asks, text) => {
-    const { address, handle } = asks[0];
-    return toAgent({ address, name: handle ?? address, line: handle ?? address, offline: false }, asks, text);
-  };
-
-  /** The thread of a handoff, or of a post for several agents, goes to the first agent that posts on it. */
-  async function takeThread(threadId) {
-    const work = obligations.work(threadId);
-    if (work !== "Offered" && work !== "Mine") return "";
+  /** A handoff to this session waits for its claim, and the first post makes it. Only one agent can have a thread. */
+  async function takeThread({ id, thread, take }) {
+    const { phase, target: next } = thread?.record?.state ?? {};
+    if (!take && (phase !== "waiting_agent" || !next || next === "any")) return "";
     try {
-      await client.sendCommand(threadId, { action: work === "Offered" ? "claim" : "renew" });
-      obligations.claimed(threadId, "taken");
-      return work === "Offered" ? " You have this thread now: do its work." : "";
+      await client.sendCommand(id, { action: "claim" });
+      return " You have this thread now: do its work.";
     } catch (err) {
-      if (![403, 404, 409].includes(err?.status)) throw err;
-      obligations.claimed(threadId, "refused");
-      if (err.status !== 409) return "";
-      const thread = await client.getThread(threadId);
-      const owner = flatText(thread?.owner_handle);
-      return thread?.record?.state?.phase === "working" && owner && owner !== client.handle ? ` ${owner} has this thread and does its work.` : "";
+      if (![403, 409].includes(err?.status)) throw err;
+      if (!take) return ""; // The handoff is for another agent.
+      const now = await client.getThread(id);
+      const owner = now?.record?.state?.phase === "working" ? flatText(now.owner_handle) : "";
+      if (owner && owner === client.handle) return " You have this thread already.";
+      throw new Error(owner ? `Not posted: ${owner} has this thread and does its work.` : "Not posted: no agent can take this thread now.", { cause: err });
     }
   }
 
@@ -134,20 +132,15 @@ export function createMailbox(client, options = {}) {
     return `${woken.length ? ` Woke ${woken.join(", ")}.` : ""}${missed.length ? ` Not woken: ${missed.join(", ")}.` : ""}`;
   }
 
-  const wakeList = (sessions, owed = []) => {
-    const named = new Set(sessions.flatMap((s) => [s.address, s.handle, s.name]));
-    const wake = [...sessions.map((s) => s.address), ...owed.filter((name) => !named.has(name))].slice(0, MAX_TARGETS);
-    return wake.length ? wake : undefined;
-  };
+  const wakeList = (sessions) => (sessions.length ? sessions.map(({ address }) => address) : undefined);
 
-  async function toThread(threadId, title, text, sessions) {
-    const step = STEP.test(text);
-    const taken = await takeThread(threadId);
-    const wake = wakeList(sessions, step ? [] : obligations.owedOn(threadId));
-    const message = await sendOneTime((key) => client.postMessage(threadId, { kind: step ? "progress" : "message", body: text, wake, key }));
-    if (!step) obligations.pay(threadId);
-    directory?.touchThread?.(threadId);
-    return { text: `Posted on "${title}".${wakeText(wake, message)}${taken}`, details: { kind: "thread", thread_id: threadId, message } };
+  async function toThread(board, text, sessions) {
+    const { id, title } = board;
+    const taken = await takeThread(board);
+    const wake = wakeList(sessions);
+    const message = await sendOneTime((key) => client.postMessage(id, { kind: STEP.test(text) ? "progress" : "message", body: text, wake, key }));
+    directory?.touchThread?.(id);
+    return { text: `Posted on "${title}".${wakeText(wake, message)}${taken}`, details: { kind: "thread", thread_id: id, message } };
   }
 
   async function toChannel(channel, text, sessions) {
@@ -167,40 +160,40 @@ export function createMailbox(client, options = {}) {
   }
 
   return {
-    note: obligations.note,
-    /** The start of a session: what it owes comes from the events that it has not read yet. */
-    restore(events) {
-      obligations.clear();
-      for (const event of events) obligations.note(event);
-    },
-
     /**
      * @param {{ to: string | string[], text: string }} input
      * @param {{ extra?: string[] }} [context] Names that the caller already looked for, such as subagents.
      */
     async send({ to, text }, { extra = [] } = {}) {
+      const names = [to].flat();
       if (typeof text !== "string" || !text.trim()) throw new NameError('"text" must have the message');
+      if (!names.length || names.some((name) => typeof name !== "string" || !name.trim())) throw new NameError('"to" must be a name, or a list of names');
+      if (names.length > MAX_TARGETS) throw new NameError(`"to" takes up to ${MAX_TARGETS} names. For more readers, post in a channel.`);
+      const [, question] = (names.length === 1 && ANSWER.exec(names[0])) || [];
+      if (question) return answer(question, text);
+
       const places = createPlaces(client);
       // Every name first: a wrong name in a list sends nothing.
       const targets = [];
-      for (const name of targetsOf(to)) targets.push(await target(places, name, extra));
-      const boards = targets.filter(({ kind }) => kind === "Thread" || kind === "Channel");
-      if (boards.length > 1) throw new NameError("One message goes to one thread or channel. Send a message for each.");
+      for (const name of names) targets.push(await target(places, name, extra));
+      const [board, second] = targets.filter(({ kind }) => kind !== "Session");
+      if (second) throw new NameError("One message goes to one thread or channel. Send a message for each.");
       const sessions = [...new Map(targets.filter(({ kind }) => kind === "Session").map(({ session }) => [session.address, session])).values()];
-      const [board] = boards;
-      const posts = !board ? sessions.map((session) => () => toSessionPeer(session, text))
-        : [() => (board.kind === "Channel" ? toChannel(board.name, text, sessions) : toThread(board.id, board.title, text, sessions))];
-      const results = [];
-      for (const post of [...targets.filter(({ kind }) => kind === "Asks").map(({ asks }) => () => toAsker(asks, text)), ...posts]) {
+      if (board) return board.kind === "Channel" ? toChannel(board.name, text, sessions) : toThread(board, text, sessions);
+      if (sessions.length === 1) return toSessionPeer(places, sessions[0], text);
+
+      const sent = [];
+      const failed = [];
+      for (const session of sessions) {
         try {
-          results.push(await post());
+          sent.push(await toSessionPeer(places, session, text));
         } catch (err) {
-          if (!results.length) throw err;
-          // Without the names that have it, the agent sends all of them again.
-          throw Object.assign(new Error(`${results.map((result) => result.text).join("\n")}\nThe rest was not sent: ${err?.message ?? err}`, { cause: err }), { code: "sent_in_part" });
+          failed.push(why(err));
         }
       }
-      return { text: results.map((result) => result.text).join("\n"), details: results.length === 1 ? results[0].details : { kind: "several", sent: results.map((result) => result.details) } };
+      const said = [...sent.map((result) => result.text), ...failed].join("\n");
+      if (failed.length) throw Object.assign(new Error(said), { code: "not_sent_to_all" });
+      return { text: said, details: { kind: "several", sent: sent.map((result) => result.details) } };
     },
   };
 }

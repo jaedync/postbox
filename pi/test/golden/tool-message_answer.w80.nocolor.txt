@@ -1,2 +1,2 @@
-message  → reviewer-bot  “Yes, ship it.”
-answered reviewer-bot@lab
+message  → answer  “Yes, ship it.”
+the agent that asked has it

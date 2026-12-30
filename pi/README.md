@@ -40,7 +40,7 @@ A persistent Pi session can listen after Pi saves its first prompt. A session th
 - On hubs with notification receipts, Pi saves the batch and checks which replies still belong to this address. Pi retries a failed check before it queues the turn. "Picked up" means Pi accepted the replies for dispatch. It does not mean the model finished.
 - A human can redirect a waiting notification to another listener. Only the new inbox gets the reissue. Thread watches still wait for a new comment.
 - Pi queues a turn when the hub sends a Wake for a handoff to this session. The first `message` to that thread takes the work.
-- A comment does not grant approval. A form answer does.
+- Only a `confirm` answer with `gate: approved` grants approval.
 
 ## Posting from another extension
 

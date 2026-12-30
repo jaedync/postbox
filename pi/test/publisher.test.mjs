@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { PostboxHttpError } from "../src/client.mjs";
 import { createPublisher, textKind } from "../src/publisher.mjs";
 import { memoryClient } from "./helpers/memory_client.mjs";
 
@@ -21,7 +22,7 @@ test("a form asks the owner in one call: no claim by the agent, and the answer c
   assert.deepEqual(thread.record, { state: { phase: "inbox" }, approval: { pending: true } });
   assert.deepEqual(actions(client), ["claim", "ask_human"]);
   assert.equal(client.placements[thread.id], "infra");
-  assert.deepEqual(watches, [{ target: { kind: "human_thread", thread_id: thread.id }, since: 40, once: false }]);
+  assert.deepEqual(watches, [{ target: { kind: "human_thread", thread_id: thread.id, artifact_id: details.artifact.id }, since: 40, once: false }]);
   assert.equal(text, `Asked the owner: "Release" in #infra: https://hub.example/a/${details.artifact.id}\nThe answers come to you as a message, also when you are idle.`);
   assert.deepEqual(upload(client).payload, { description: "Two ways.", fields: [{ type: "choice", id: "which_one", label: "Which one?", options: ["A", "B"] }] });
   assert.equal(details.asks, true);
@@ -34,19 +35,38 @@ test("a wrong form is refused before anything is on the hub", async () => {
   assert.deepEqual(client.names().filter((name) => name !== "httpJson" && name !== "listPeers"), []);
 });
 
-test("a form goes on the named thread, unless another agent works on it", async () => {
+test("a form goes on the named thread, or gets its own when that thread takes no question", async () => {
   const { client, publish } = setup();
   const free = client.addThread({ title: "Free" });
   assert.match((await publish({ ...question, to: free.id })).text, /^Asked the owner: "Release" on "Free": /);
   assert.equal(free.record.approval.pending, true);
-  const inbox = client.addThread({ title: "Report", record: { state: { phase: "inbox" }, approval: {} } });
-  const asked = await publish({ ...question, to: inbox.id });
-  assert.equal(upload(client).threadId, inbox.id);
-  assert.doesNotMatch(asked.text, /does not mark/);
-  const busy = client.addThread({ title: "Busy", record: { state: { phase: "working", owner: "pi-dev-0003@op" }, approval: {} } });
-  const { text, details } = await publish({ ...question, to: busy.id });
-  assert.match(text, /Another agent works on "Busy", so the form has its own thread\./);
-  assert.notEqual(details.artifact.thread_id, busy.id);
+  const inbox = { state: { phase: "inbox" }, approval: {} };
+  const asked = { state: { phase: "inbox" }, approval: { pending: true } };
+  const busy = { state: { phase: "working", owner: "pi-dev-0003@op" }, approval: {} };
+  for (const record of [inbox, asked, busy]) {
+    const named = client.addThread({ title: "Named", record });
+    const { text, details } = await publish({ ...question, to: named.id });
+    assert.match(text, /^Asked the owner: "Release" in #infra: .*\n"Named" takes no question now, so the form has its own thread\.\n/);
+    assert.notEqual(details.artifact.thread_id, named.id);
+    assert.equal(client.threads.get(details.artifact.thread_id).record.approval.pending, true, "the question is open");
+    assert.equal(named.record, record);
+  }
+});
+
+test("the result says which answer is an approval", async () => {
+  const { publish } = setup();
+  assert.match((await publish({ fields: [{ label: "Go?", type: "confirm" }] })).text, /\nOnly an answer with "gate: approved" is an approval\.$/);
+  assert.doesNotMatch((await publish(question)).text, /approval/);
+});
+
+test("the link stays in the result when a later step fails", async () => {
+  const { client, publish } = setup();
+  client.send = async () => { throw new TypeError("fetch failed"); };
+  const sent = await publish({ title: "Report", text: "x", to: "dev-2" });
+  assert.equal(sent.text, `Published "Report": https://hub.example/a/${sent.details.artifact.id}\nThe link did not go out: No receipt for the message to dev-2 (mira, online, infra, op), so it can be there already: fetch failed`);
+  client.sendCommand = async () => { throw new PostboxHttpError(500, "disk full"); };
+  const form = await publish(question);
+  assert.match(form.text, /^Published "Release" in #infra: https:.*\nThe question is not open: .*disk full/);
 });
 
 test("a page goes to the inbox of the owner in the channel of the project", async () => {

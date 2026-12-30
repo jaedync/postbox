@@ -14,10 +14,10 @@ const dir = { ...lookup, timeZone: "UTC" };
 // One realistic call per tool: arguments as the model sends them, the result as the tool returns it.
 export const CASES = {
   message_session: { name: "message", args: { to: "reviewer-bot", text: "Please review the parser thread." },
-    result: { content: text("Sent to ..."), details: { kind: "session", to: "reviewer-bot@lab", name: "reviewer-bot", answered: false, message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" } } },
-  message_answer: { name: "message", args: { to: "reviewer-bot", text: "Yes, ship it." },
-    result: { content: text("Answered ..."), details: { kind: "session", to: "reviewer-bot@lab", name: "reviewer-bot", answered: true, message_id: null } } },
-  message_thread: { name: "message", args: { to: [THREAD, "reviewer-bot"], text: "Depth cap landed in 3f2a1c." },
+    result: { content: text("Sent to ..."), details: { kind: "session", to: "reviewer-bot@lab", name: "reviewer-bot", message_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" } } },
+  message_answer: { name: "message", args: { to: "ask:01a281ea-9f88-73b0-a106-89c5fd659bb7", text: "Yes, ship it." },
+    result: { content: text("The agent ..."), details: { kind: "answer", ask_id: "01a281ea-9f88-73b0-a106-89c5fd659bb7", message_id: null } } },
+  message_thread: { name: "message", args: { to: [`take:${THREAD}`, "reviewer-bot"], text: "Depth cap landed in 3f2a1c." },
     result: { content: text("Posted on ..."), details: { kind: "thread", thread_id: THREAD, message: { id: "01a281ea-9f88-73b0-a106-89c5fd659bb7", thread_id: THREAD, notified: [{ notify_peer: "reviewer-bot@lab" }] } } } },
   message_channel: { name: "message", args: { to: "#infra", text: "## TUI demo thread\n\nOpening post." },
     result: { content: text("Started ..."), details: { kind: "channel", channel: "infra", thread_id: "01a281ea-690b-73b9-a622-73c04e284735", thread: { id: "01a281ea-690b-73b9-a622-73c04e284735", title: "TUI demo thread" }, message: { id: "01a281ea-9f88-73b0-a106-89c5fd659bb7" } } } },
@@ -77,7 +77,7 @@ for (const [key, c] of Object.entries(CASES)) {
 
 test("every registered postbox tool has a row spec", () => {
   const names = createPostboxTools({ principal: "x" }).map((t) => t.name);
-  assert.deepEqual([...names].sort(), [...TOOL_ROW_NAMES].sort());
+  assert.deepEqual(["message", ...names].sort(), [...TOOL_ROW_NAMES].sort());
 });
 
 test("rows fit every width, also for hostile arguments", () => {

@@ -1,14 +1,14 @@
 /**
  * The `publish` tool: a page, files or a form, with one link. Comments, reviews and answers come back to the session
- * by themselves. A form is a question to the owner: this module takes its thread and puts it in the inbox, so the agent
- * makes no claim.
+ * by themselves. A form is a question to the owner. One thread holds one open question, and the hub opens it only for
+ * the agent that has the thread. So this module claims the thread, or gives the form a thread of its own.
  */
 import { placeThread, projectChannel } from "./channels.mjs";
 import { formFields } from "./forms.mjs";
 import { parseReference, sessionLine } from "./names.mjs";
 import { createPlaces, NameError, threadTitle } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
-import { titleOf } from "./mailbox.mjs";
+import { sendToSession, titleOf } from "./mailbox.mjs";
 
 const HTML = /^\s*(?:<!--[\s\S]*?-->\s*)*<(?:!doctype html|html|head|body|style|script|main|div|section|article|svg)\b/i;
 const DIFF = /^\s*(?:diff --git |Index: |--- \S[^\n]*\n\+\+\+ )/;
@@ -16,10 +16,7 @@ const DIFF_FILE = /\.(?:diff|patch)$/i;
 
 export const textKind = (text) => (HTML.test(text) ? "html" : DIFF.test(text) ? "diff" : "markdown");
 
-const refused = (err) => {
-  if (err?.status !== 409 && err?.status !== 403) throw err;
-  return false;
-};
+const why = (err) => (err instanceof Error ? err.message : String(err));
 
 /**
  * @param {any} client
@@ -33,19 +30,23 @@ export function createPublisher(client, options = {}) {
 
   /** The owner can answer before the agent watches, so a watch starts at the publication. */
   function watch(target, since) {
-    const key = target.thread_id ?? target.artifact_id;
-    if (!listening() || !options.subscribeReply || watched.has(key)) return;
+    if (!listening() || !options.subscribeReply || watched.has(target.artifact_id)) return;
     options.subscribeReply({ target, since: Number.isSafeInteger(since) ? since : null, once: false });
-    watched.add(key);
+    watched.add(target.artifact_id);
   }
 
-  const command = (threadId, action) => client.sendCommand(threadId, { action }).then(() => true, refused);
+  /** Does this session have the thread now? The hub refuses it for a thread in the inbox and for the work of another agent. */
+  const claim = (threadId) => client.claimThread(threadId).then(() => true, (err) => {
+    if (err?.status !== 409 && err?.status !== 403) throw err;
+    return false;
+  });
 
-  /** Whose the thread is, before a question: "Mine" (this session can ask), "Inbox" (the owner has it already) or "Taken". */
-  async function takeForAsk(threadId) {
-    if ((await command(threadId, "claim")) || (await command(threadId, "renew"))) return "Mine";
-    const phase = (await client.getThread(threadId))?.record?.state?.phase;
-    return phase === "inbox" ? "Inbox" : "Taken";
+  /** Opens the question of a form. A new version of a form keeps a question that is still open. Is it the question of this form? */
+  async function ask(threadId, formId, claimed) {
+    const opened = claimed || (await claim(threadId));
+    if (opened) await client.sendCommand(threadId, { action: "ask_human" });
+    const { record, delivery } = await client.getThread(threadId);
+    return (opened || record?.approval?.pending === true) && (delivery?.artifact_id ?? formId) === formId;
   }
 
   async function upload(input, title, cwd, link) {
@@ -99,12 +100,12 @@ export function createPublisher(client, options = {}) {
       const place = page ? { kind: "Same" } : await destination(input.to);
       const notes = [];
 
-      let gate = "None";
       const link = page ? { artifactId: page.id } : {};
+      let claimed = false;
       if (place.kind === "Thread") {
-        gate = asks ? await takeForAsk(place.id) : "None";
-        if (gate === "Taken") notes.push(`Another agent works on "${threadTitle(place.thread)}", so the form has its own thread.`);
-        else link.threadId = place.id;
+        claimed = asks && (await claim(place.id));
+        if (!asks || claimed) link.threadId = place.id;
+        else notes.push(`"${threadTitle(place.thread)}" takes no question now, so the form has its own thread.`);
       }
       // Each form has a thread: the owner's inbox has no other place for a question.
       if (!page && !link.threadId && (asks || place.kind === "Project" || place.kind === "Channel")) {
@@ -118,26 +119,35 @@ export function createPublisher(client, options = {}) {
       const name = flatText(result.artifact.title) || title;
       const thread = threadId ?? page?.thread_id ?? null;
       const url = `${client.baseUrl}/a/${encodeURIComponent(id)}`;
-      watch(asks && thread ? { kind: "human_thread", thread_id: thread } : { kind: "artifact", artifact_id: id }, result.event_seq);
+      // The owner can answer a form in words on its thread.
+      watch(asks && thread ? { kind: "human_thread", thread_id: thread, artifact_id: id } : { kind: "artifact", artifact_id: id }, result.event_seq);
 
+      // The page is on the hub now. A step that fails from here is a note: an error would make the agent publish again.
+      const step = async (failed, run) => {
+        try {
+          return await run();
+        } catch (err) {
+          notes.push(`${failed}: ${why(err)}`);
+          return null;
+        }
+      };
       let where = link.threadId ? ` on "${threadTitle(place.thread)}"` : "";
       if (link.createThread) {
         const channel = place.kind === "Channel" ? place.name : ctx.cwd ? await (options.channelOf ?? projectChannel)(ctx.cwd) : null;
         where = await placeThread(client, thread, channel === "general" ? null : channel);
       }
-      if (asks && thread) {
-        if (gate !== "Mine" && gate !== "Inbox") gate = await takeForAsk(thread);
-        const asked = gate === "Inbox" || (gate === "Mine" && (await command(thread, "ask_human")));
-        if (!asked) notes.push("The inbox does not mark this form as a question. The owner can still answer it.");
-      }
-      if (place.kind === "Session") {
-        await client.send({ to: place.session.address, text: `${name}: ${url}` });
+      const asked = asks && (await step("The question is not open", async () => {
+        if (thread && (await ask(thread, id, claimed))) return true;
+        throw new Error("the thread of this form takes no question now. Publish the form again without \"update\"");
+      }));
+      if (place.kind === "Session" && (await step("The link did not go out", () => sendToSession(client, place.session, `${name}: ${url}`, { listening: listening(), near: () => createPlaces(client).near(place.session.address) })))) {
         where = ` and sent the link to ${sessionLine(place.session)}`;
       }
 
       if (!listening()) notes.push("This run cannot receive answers. Read them later with postbox_read.");
       else if (asks) notes.push("The answers come to you as a message, also when you are idle.");
-      const verb = page ? "Updated" : asks ? "Asked the owner:" : "Published";
+      if (asked && input.fields.some(({ type }) => type === "confirm")) notes.push('Only an answer with "gate: approved" is an approval.');
+      const verb = asked ? "Asked the owner:" : page ? "Updated" : "Published";
       const lines = [`${verb} "${name}"${where}: ${url}`, ...notes, ...warnings.map((warning) => `warning: ${warning}`)];
       return { text: lines.join("\n"), details: { ...result, asks, publish_warnings: warnings } };
     },

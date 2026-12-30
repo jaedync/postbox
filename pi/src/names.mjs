@@ -50,6 +50,30 @@ export function sessionLine(session) {
 }
 
 const TIERS = [(s) => s.name, (s) => s.handle, (s) => s.label];
+/** `Sally@desk` and `sally@desk` are two sessions. So another case counts only when nothing is exactly equal. */
+function named(sessions, nameOf, wanted) {
+  const same = sessions.filter((s) => nameOf(s) !== null && lower(nameOf(s)) === lower(wanted));
+  const exact = same.filter((s) => nameOf(s) === wanted);
+  return exact.length ? exact : same;
+}
+
+/** A session that ended keeps its names for some minutes. They must not hide the session that runs now. */
+function findIn(sessions, wanted) {
+  const byAddress = named(sessions, (s) => s.address, wanted);
+  if (byAddress.length) return byAddress;
+  const at = wanted.lastIndexOf("@");
+  const name = at > 0 ? wanted.slice(0, at) : wanted;
+  const machine = at > 0 ? lower(wanted.slice(at + 1)) : "";
+  const same = sessions.filter((s) => lower(s.machine) === machine);
+  const here = !machine ? sessions : same.length ? same : sessions.filter((s) => lower(s.machine).includes(machine));
+  for (const ended of [false, true]) {
+    for (const tier of TIERS) {
+      const found = named(here.filter((s) => (s.status === "offline") === ended), tier, name);
+      if (found.length) return found;
+    }
+  }
+  return [];
+}
 
 /**
  * @param {Session[]} sessions
@@ -58,36 +82,14 @@ const TIERS = [(s) => s.name, (s) => s.handle, (s) => s.label];
  * @returns {{ kind: "Found", session: Session } | { kind: "Several", sessions: Session[] } | { kind: "Yourself" } | { kind: "Unknown" }}
  */
 export function findSession(sessions, raw, me = {}) {
-  const wanted = lower(raw.trim().replace(/^@/, ""));
+  const wanted = raw.trim().replace(/^@/, "");
   if (!wanted) return { kind: "Unknown" };
+  if (wanted === me.address || wanted === me.handle) return { kind: "Yourself" };
   const isMe = (s) => s.address === me.address || (s.handle !== null && s.handle === me.handle);
-  const others = sessions.filter((s) => !isMe(s));
-  const exact = others.find((s) => lower(s.address) === wanted);
-  if (exact) return { kind: "Found", session: exact };
-  const at = wanted.lastIndexOf("@");
-  const name = at > 0 ? wanted.slice(0, at) : wanted;
-  const machine = at > 0 ? wanted.slice(at + 1) : "";
-  const onMachine = (list) => {
-    if (!machine) return list;
-    const same = list.filter((s) => lower(s.machine) === machine);
-    return same.length ? same : list.filter((s) => lower(s.machine).includes(machine));
-  };
-  const named = (list) => {
-    // A session that ended keeps its names for some minutes. They must not hide the session that runs now.
-    for (const ended of [false, true]) {
-      for (const tier of TIERS) {
-        const found = list.filter((s) => (s.status === "offline") === ended && tier(s) !== null && lower(tier(s)) === name);
-        if (found.length) return found;
-      }
-    }
-    return [];
-  };
-  const found = named(onMachine(others));
+  const found = findIn(sessions.filter((s) => !isMe(s)), wanted);
   if (found.length === 1) return { kind: "Found", session: found[0] };
   if (found.length) return { kind: "Several", sessions: found };
-  const mine = sessions.filter(isMe);
-  return wanted === lower(me.handle ?? "") || wanted === lower(me.address ?? "") || named(onMachine(mine)).length
-    ? { kind: "Yourself" } : { kind: "Unknown" };
+  return { kind: findIn(sessions.filter(isMe), wanted).length ? "Yourself" : "Unknown" };
 }
 
 /** Letters to add, drop, change or swap between two words. */

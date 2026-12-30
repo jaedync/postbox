@@ -209,6 +209,7 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   });
 
   await hooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  await hooks.get("before_agent_start")({}, { mode: "tui", cwd: tempDir });
   const watcher = ext.getWatcher();
   await waitUntil(() => watcher && watcher.state.kind === "Live");
 
@@ -285,15 +286,14 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   await waitUntil(() => followUps.some((f) => f.content.includes("staging")));
   assert.equal(followUps.filter((f) => f.content.includes("production")).length, 1, "each answer comes one time");
 
-  // 2b. A peer that waits gets its answer from a plain message, and a later message is a message again.
+  // 2b. A peer that waits gets its answer from the call that the question names. A message to its name is a message.
   const asking = new PostboxClient({ socketPath, baseUrl, token: seedToken(dbPath, "agent", "peer-asker", "asker"), principal: "peer-asker" });
   t.after(() => asking.close());
   await asking.register({ name: "peer-asker", machine: "lab", cwd: tempDir });
   const waits = asking.ask({ from: "peer-asker", to: "pi-worker", text: "Which port?", timeoutMs: 5000 });
   await waitUntil(() => followUps.some((f) => f.content.includes("Which port?")));
-  // The text names the call that answers.
-  const [, asker] = /waits for the answer: message\(\{ to: "([^"]+)", text \}\)$/.exec(followUps.find((f) => f.content.includes("Which port?")).content);
-  assert.match((await call("message", { to: asker, text: "8443" })).content[0].text, /^Answered /);
+  const [, question] = /waits for the answer: message\(\{ to: "([^"]+)", text \}\)$/.exec(followUps.find((f) => f.content.includes("Which port?")).content);
+  assert.match((await call("message", { to: question, text: "8443" })).content[0].text, /has your answer/);
   assert.equal((await waits).reply, "8443");
   assert.match((await call("message", { to: "peer-asker", text: "And use TLS." })).content[0].text, /^Sent to /);
 

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createPostboxTools } from "../src/tools.mjs";
+import { createMailbox } from "../src/mailbox.mjs";
+import { createMessageTool, createPostboxTools } from "../src/tools.mjs";
 import { memoryClient } from "./helpers/memory_client.mjs";
 
 // A live subscription handle, as index.mjs returns it: methods and a getter.
@@ -23,9 +24,8 @@ function liveHandle(spec) {
 }
 
 function toolsWith(client) {
-  return Object.fromEntries(
-    createPostboxTools(client, { subscribeReply: (spec) => liveHandle(spec) }).map((t) => [t.name, t]),
-  );
+  const options = { subscribeReply: (spec) => liveHandle(spec) };
+  return Object.fromEntries([createMessageTool(createMailbox(client, options)), ...createPostboxTools(client, options)].map((t) => [t.name, t]));
 }
 
 test("the details of each tool survive structuredClone, and hold no live subscription", async () => {

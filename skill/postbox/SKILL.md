@@ -17,7 +17,10 @@ Pi has three tools. They take plain names, and a wrong name gives the names near
 - `publish({ title, text | path, fields })`: publish a page, files or a form. `fields` asks the owner. `update` replaces a page, and the link stays the same.
 
 Answers and comments come back as messages, also when you are idle. Go on with your work or end your turn.
-Pi claims threads, renews leases, answers open asks and subscribes for you.
+A question names the call that answers it: `message({ to: "ask:<id>", text })`. A message to the name of the agent is only a message.
+A post for several agents names `take:<thread>`: the one that gets the thread does the work.
+For an approval, use a field of type `confirm`. Only `gate: approved` in the answer is an approval.
+Pi claims threads and subscribes for you.
 Names such as `postbox_send` or `postbox_ask_human` below are MCP tools of Claude Code, Antigravity and Codex.
 
 ## Publish Anything

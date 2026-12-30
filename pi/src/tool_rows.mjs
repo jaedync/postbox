@@ -74,7 +74,7 @@ function linkLine(url) {
 /** @type {Record<string, { call?: (a: any, dir: any) => any[], result?: (d: any, a: any, dir: any, width: number, expanded: boolean) => any[][] }>} */
 const SPECS = {
   message: {
-    call: (a) => [s("→ ", "dim"), s([a.to].flat().map(flatText).filter(Boolean).join(", "), "accent"), gap(), quote(a.text)],
+    call: (a, dir) => [s("→ ", "dim"), ...[a.to].flat().map(flatText).filter(Boolean).flatMap((to, i) => [...(i ? [s(", ", "dim")] : []), ...targetRef(to, dir)]), gap(), quote(a.text)],
     result: (d, _a, dir) => (Array.isArray(d.sent) ? d.sent : [d]).flatMap((sent) => messageRows(record(sent), dir)),
   },
   postbox_read: {
@@ -122,8 +122,12 @@ function namedRef(raw, dir) {
   return id ? threadRef(id.id, dir) : [s(flatText(raw), "accent")];
 }
 
+/** The answer to a question has only the ID of the question. */
+const targetRef = (to, dir) => (/^ask:/i.test(to) ? [s("answer", "accent")] : namedRef(to.replace(/^take:\s*/i, ""), dir));
+
 function messageRows(d, dir) {
-  if (d.kind === "session") return [[s(d.answered === true ? "answered " : "sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
+  if (d.kind === "answer") return [[s("the agent that asked has it", "muted")]];
+  if (d.kind === "session") return [[s("sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
   if (d.kind !== "thread" && d.kind !== "channel") return [];
   const message = record(d.message);
   const thread = flatText(d.thread_id);

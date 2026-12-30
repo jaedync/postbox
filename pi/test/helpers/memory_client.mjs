@@ -70,6 +70,9 @@ export function memoryClient({ peers = PEERS, channels = ["infra", "postbox"], m
       else refuse(409, "invalid transition");
       return { next: thread.record };
     },
+    async claimThread(id) {
+      return this.sendCommand(id, { action: "claim" }).catch(() => this.sendCommand(id, { action: "renew" }));
+    },
     async publishArtifact(args) {
       log("publishArtifact", args);
       if (args.threadId) threadOf(args.threadId);

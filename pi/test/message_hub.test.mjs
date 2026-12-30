@@ -1,0 +1,131 @@
+// Where a message, an answer and a form go, on a real hub. A client in memory cannot show these faults: the hub decides
+// who has an address, which question is open, and which form a gate belongs to.
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { startHub, until } from "./helpers/live_hub.mjs";
+
+/** The destination that a question names for its answer. */
+const answerTo = (text) => /message\(\{ to: "(ask:[^"]+)", text \}\)/.exec(text)?.[1];
+const question = (session, words) => until(`the question "${words}"`, () => session.texts().find((text) => text.includes(words)));
+const settled = (promise) => promise.then(({ reply }) => reply, () => null);
+
+test("an address with the same letters and another case is another session", async (t) => {
+  const hub = await startHub(t);
+  const [big, small] = [await hub.peer("Sally@desk"), await hub.peer("sally@desk")];
+  const session = await hub.session("me@desk");
+  assert.match((await session.message("sally@desk", "for small")).text, /^Sent to /);
+  assert.deepEqual([await big.inbox(), await small.inbox()], [[], ["for small"]]);
+  assert.match((await session.message("SALLY@desk")).text, /2 sessions have the name/);
+});
+
+test("an answer goes to the question that it names, and to no other one", async (t) => {
+  const hub = await startHub(t);
+  const [mac, desk] = [await hub.peer("mira@mac"), await hub.peer("mira@desk")];
+  const session = await hub.session("me@desk");
+  const asks = [[mac, "what port?"], [mac, "what project?"], [desk, "what color?"]]
+    .map(([asker, text]) => settled(asker.ask({ to: "me@desk", text, timeoutMs: 4000 })));
+  const port = await question(session, "what port?");
+  await question(session, "what project?");
+  await question(session, "what color?");
+  assert.equal((await session.message(answerTo(port), "8080")).text, "The agent that asked has your answer.");
+  assert.deepEqual(await Promise.all(asks), ["8080", null, null]);
+  assert.deepEqual([await mac.inbox(), await desk.inbox()], [[], []], "an answer is no message as well");
+  const late = await session.message(answerTo(port), "8081");
+  assert.equal(late.error, true);
+  assert.match(late.text, /^Not sent: this question is closed/);
+});
+
+test("a question that the agent read and did not answer stays open after a restart", async (t) => {
+  const hub = await startHub(t);
+  const asker = await hub.peer("mira@mac");
+  const entries = [];
+  const first = await hub.session("me@desk", { entries });
+  const answer = settled(asker.ask({ to: "me@desk", text: "what port?", timeoutMs: 20_000 }));
+  const to = answerTo(await question(first, "what port?"));
+  first.crash();
+  const again = await hub.session("me@desk", { entries });
+  assert.equal((await again.message(to, "8080")).text, "The agent that asked has your answer.");
+  assert.equal(await answer, "8080");
+});
+
+test("a second question on a thread has a gate of its own, and each session gets only its own answers", async (t) => {
+  const hub = await startHub(t);
+  const [ana, ben] = [await hub.session("ana@desk"), await hub.session("ben@desk")];
+  const { thread } = (await ana.message("#general", "Release 5 is ready.")).details;
+  const form = (label) => ({ title: label, to: thread.id, fields: [{ label, type: "confirm" }] });
+  const first = await ana.call("publish", form("Delete the old data?"));
+  const second = await ben.call("publish", form("Publish release 5?"));
+  assert.equal(first.details.artifact.thread_id, thread.id);
+  assert.notEqual(second.details.artifact.thread_id, thread.id);
+  assert.match(second.text, /its own thread/);
+  const decide = async (published, value) => {
+    const { artifact, revision } = published.details;
+    const [field] = revision.payload.fields;
+    return (await hub.owner.httpJson("POST", `/api/artifacts/${artifact.id}/answers`, { expected_rev: 0, artifact_rev: revision.rev, answers: { [field.id]: value } })).gate_decision;
+  };
+  assert.equal(await decide(second, true), "approved");
+  assert.equal(await decide(first, false), "declined");
+  const answers = (session) => session.texts().filter((text) => text.includes("form answered")).map((text) => /gate: (\w+)/.exec(text)[1]);
+  await until("both answers", () => answers(ana).length && answers(ben).length);
+  await new Promise((done) => setTimeout(done, 200));
+  assert.deepEqual([answers(ana), answers(ben)], [["declined"], ["approved"]]);
+});
+
+test("a question on the thread of a report can get an approval", async (t) => {
+  const hub = await startHub(t);
+  const session = await hub.session("me@desk");
+  const report = await session.call("publish", { title: "Plan", text: "# Plan" });
+  const asked = await session.call("publish", { title: "Go?", to: report.details.artifact.thread_id, fields: [{ label: "Go?", type: "confirm" }] });
+  const { artifact, revision } = asked.details;
+  const { gate_decision } = await hub.owner.httpJson("POST", `/api/artifacts/${artifact.id}/answers`, { expected_rev: 0, artifact_rev: revision.rev, answers: { go: true } });
+  assert.equal(gate_decision, "approved");
+  await until("the approval", () => session.texts().some((text) => text.includes("gate: approved")));
+  await hub.owner.postMessage(artifact.thread_id, { kind: "reply", body: "Start on Monday." });
+  await until("the comment of the owner", () => session.texts().some((text) => text.includes("Start on Monday.")));
+});
+
+test("take: gives a shared thread to one session, and the other one learns who has it", async (t) => {
+  const hub = await startHub(t);
+  const [ana, ben] = [await hub.session("ana@desk"), await hub.session("ben@desk")];
+  const { thread } = (await ana.message("#general", "Who runs the tests?")).details;
+  const results = await Promise.all([ana, ben].map((session) => session.message(`take:${thread.id}`, "I take it.")));
+  const [won, lost] = results[0].error ? [results[1], results[0]] : results;
+  assert.match(won.text, /You have this thread now: do its work\.$/);
+  assert.match(lost.text, /^Not posted: .+ has this thread and does its work\.$/);
+  assert.equal((await hub.owner.listMessages(thread.id)).filter(({ body }) => body === "I take it.").length, 1);
+});
+
+test("a run that receives no messages can post, and its tool says so", async (t) => {
+  const hub = await startHub(t);
+  const mira = await hub.session("mira@desk");
+  const run = await hub.session("me@desk", { mode: "print" });
+  const tool = run.tools.get("message");
+  assert.match(tool.description, /This run cannot receive an answer\.$/);
+  assert.doesNotMatch(tool.parameters.properties.to.description, /session \("/);
+  const refused = await run.message("mira@desk", "Hi.");
+  assert.match(refused.text, /^Not sent: this run has no address on Postbox, .* message\(\{ to: \["#channel", "mira"\], text \}\)/);
+  assert.match((await run.message(["#general", "mira@desk"], "The build is green.")).text, / Woke mira\. This run cannot receive an answer\.$/);
+  await until("the post", () => mira.texts().some((text) => text.includes("The build is green.")));
+});
+
+test("postbox_send still sends to one address, whatever its name means elsewhere", async (t) => {
+  const hub = await startHub(t);
+  const [owner, general] = [await hub.peer("owner@desk"), await hub.peer("general@desk")];
+  const session = await hub.session("me@desk");
+  for (const to of ["owner", "general", "owner@desk"]) assert.equal((await session.call("postbox_send", { to, text: `to ${to}` })).error, false);
+  assert.deepEqual([await owner.inbox(), await general.inbox()], [["to owner", "to owner@desk"], ["to general"]]);
+  assert.deepEqual(await session.client.listThreads(), []);
+});
+
+test("an address that the hub knows gets its message also when the session is not on the list", async (t) => {
+  const hub = await startHub(t);
+  await hub.peer("bob@mac");
+  const session = await hub.session("me@desk");
+  await hub.restart();
+  const bob = await until("bob is not listed", async () => (await session.client.listPeers().catch(() => null))?.every((peer) => peer.address !== "bob@mac"));
+  assert.ok(bob);
+  const sent = await until("the session is back", async () => { const result = await session.message("bob@mac", "are you there?"); return !result.error && result; });
+  assert.match(sent.text, /^Sent to bob@mac/);
+  assert.deepEqual(await (await hub.peer("bob@mac")).inbox(), ["are you there?"]);
+});

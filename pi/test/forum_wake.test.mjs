@@ -439,8 +439,8 @@ test("an agent reads who else has the post, and only the names", () => {
   const text = formatReplySummary(several(2, peer, { body: "Who has time?" }));
   assert.match(text, /Who has time\?/);
   assert.match(text, /2 agents have this post: other, worker\./);
-  assert.match(text, /first say on the thread that you take it, with message\(\{ to: ".*", text \}\)/);
-  assert.match(text, /If nobody gets it, other does the work\./, "one agent does it, also in a finished thread");
+  assert.match(text, /take the thread first: message\(\{ to: "take:.*", text \}\)/);
+  assert.match(text, /If nobody can take it, other does the work\./, "one agent does it, also in a finished thread");
   assert.doesNotMatch(formatReplySummary(reply(3)), /agents have this post/);
   assert.match(formatReplySummary(several(2, peer, { via: "agent" })), /2 agents have this post: other, worker\./);
   assert.doesNotMatch(formatReplySummary(several(2, peer, { notified: "all" })), /agents have this post/);

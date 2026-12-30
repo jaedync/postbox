@@ -3,10 +3,12 @@
  * name gives the names that are near it, so an agent has no need of a list first.
  */
 import { channelNameFrom } from "./channels.mjs";
+import { isWirePeer } from "./client.mjs";
 import { findSession, nearNames, parseReference, sessionLine, toSession } from "./names.mjs";
 import { flatText } from "./render_text.mjs";
 
 const MAX_TITLE = 80;
+export const UNLISTED = "not on the list";
 /** Names in an error when nothing is near. */
 const MAX_LISTED = 8;
 
@@ -84,6 +86,7 @@ export function createPlaces(client, me = {}) {
     board,
     threads,
     identity,
+    near: (raw, extra = []) => near(raw, "All", extra),
     /**
      * @param {string} raw
      * @param {string[]} [extra] More names for the list of near names: the subagents of this session.
@@ -103,6 +106,8 @@ export function createPlaces(client, me = {}) {
       const found = findSession(await sessions(), text, identity);
       if (found.kind === "Found") return { kind: "Session", session: found.session };
       if (found.kind === "Yourself") return { kind: "Yourself" };
+      // The hub can keep a message for a session that is not on the list, for example after its own restart.
+      if (found.kind === "Unknown" && isWirePeer(text)) return { kind: "Session", session: toSession({ address: text, status: UNLISTED }) };
       if (found.kind === "Several") {
         throw new NameError(`${found.sessions.length} sessions have the name "${flatText(text)}". Use the first word of one: ${list(found.sessions.slice(0, MAX_LISTED).map(sessionLine))}.`);
       }

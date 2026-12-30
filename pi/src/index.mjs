@@ -167,14 +167,16 @@ export function formatReplySummary(ev) {
       return [header, ...lines].join("\n");
     }
     case "thread_state_changed":
-      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]. Read it: postbox_read({ what: ${jsonLine(thread)} })`;
+      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]. Read it: postbox_read({ what: ${jsonLine(thread)} }). Your first message to it takes the work.`;
     case "thread_reply": {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
       const names = notifiedPeers(ev).map((peer) => label(shortPeerName(peer).split("@")[0]));
       const shared = names.length > 1
-        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, first say on the thread that you take it, with message({ to: ${jsonLine(thread)}, text }): the agent that gets the thread does the work. If nobody gets it, ${names[0]} does the work.`
+        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, take the thread first: message({ to: ${jsonLine(`take:${thread}`)}, text }). One agent gets it. If nobody can take it, ${names[0]} does the work.`
         : "";
-      return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + shared;
+      // The thread and the exact address: a post wakes only the agents that it names.
+      const answer = human || !ev?.actor ? "" : `\nTo answer: message({ to: ${jsonLine([thread, shortPeerName(ev.actor)])}, text })`;
+      return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + answer + shared;
     }
     case "ask_replied": {
       const reply = typeof ev?.reply === "string" ? ev.reply : "";
@@ -198,12 +200,12 @@ export function formatReplySummary(ev) {
     case "peer_message": {
       const text = typeof ev?.text === "string" ? ev.text : "";
       const meta = [];
+      if (ev.from) meta.push(`from: ${label(shortPeerName(ev.from))}`);
       if (thread) meta.push(`thread: ${label(thread)}`);
       meta.push(`#${seq}`);
       const firstLine = `${prefix}Message from ${sender}: ${jsonLine(text)} [${meta.join(", ")}]`;
       if (ask) {
-        const name = label(nonEmptyString(ev.from_handle) ?? shortPeerName(ev.from));
-        return `${firstLine}\n${name} waits for the answer: message({ to: ${jsonLine(name)}, text })`;
+        return `${firstLine}\nThe sender waits for the answer: message({ to: ${jsonLine(`ask:${ask}`)}, text })`;
       }
       return firstLine;
     }
@@ -1373,7 +1375,6 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (!persist("pending", { key, seq, id: randomUUID(), event: ev, ...(forum && { forumAt: nowMs() }) })) return;
     const wake = ledger.pending.get(seq);
     if (!wake) return;
-    mailbox.note(ev);
     if (wake.forum) {
       retainTopic(wake);
       flushForum();
@@ -1514,10 +1515,8 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   const toolOptions = { subscribeReply, directory, listening: () => sessionStarted };
   const mailbox = createMailbox(client, toolOptions);
-  const messageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name }), mailbox);
-  for (const tool of [...createPostboxTools(client, { ...toolOptions, mailbox }), ...createRetiredTools(mailbox, toolOptions)]) {
-    if (tool.name !== "message") pi.registerTool(tool);
-  }
+  const addMessageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name, listening: sessionStarted }), mailbox);
+  for (const tool of [...createPostboxTools(client, toolOptions), ...createRetiredTools(client)]) pi.registerTool(tool);
   if (typeof pi.registerMessageRenderer === "function") {
     pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory, markdown: options.markdown ?? null }));
   }
@@ -1530,7 +1529,6 @@ export default function registerPostboxExtension(pi, options = {}) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    messageTool.register(ctx);
     const live = ctx?.mode !== "print" && ctx?.mode !== "json";
     if (!live) return;
     closed = false;
@@ -1558,7 +1556,6 @@ export default function registerPostboxExtension(pi, options = {}) {
         reportError(err);
       }
     }
-    mailbox.restore(allLedgerWakes(ledger).map((wake) => wake.event));
     const { cursor, release } = ledger;
     // An explicit name needs no hold: the next start gets the same name.
     const automatic = client.hasExplicitPeer === false && typeof client.setPeer === "function";
@@ -1787,6 +1784,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   for (const hookName of ["before_agent_start", "turn_start"]) {
     try {
       pi.on(hookName, (event, ctx) => {
+        if (hookName === "before_agent_start") addMessageTool(ctx);
         // A different trigger can win before the idle check observes a failed start.
         if (hookName === "before_agent_start" && preparing && event?.messageType) {
           const id = preparing.forum?.id ?? preparing.id;
@@ -1813,7 +1811,6 @@ export default function registerPostboxExtension(pi, options = {}) {
   pi.on("session_shutdown", async () => {
     const wasStarted = sessionStarted;
     stopEventPosts?.();
-    messageTool.stop();
     closed = true;
     sessionStarted = false;
     lastCtx = null;

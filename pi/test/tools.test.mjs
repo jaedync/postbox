@@ -7,9 +7,10 @@ import registerPostboxExtension, {
   formatReplySummary,
   shortPeerName,
 } from "../src/index.mjs";
-import { createPostboxTools, RETIRED_TOOLS, validateToolParams } from "../src/tools.mjs";
+import { createMailbox } from "../src/mailbox.mjs";
+import { createMessageTool, createPostboxTools, RETIRED_TOOLS, validateToolParams } from "../src/tools.mjs";
 
-/** The two tools that Postbox always owns. `message` comes at the start of a session (message_route.test.mjs). */
+/** The two tools that Postbox always owns. `message` comes before the first run (message_route.test.mjs). */
 const EXPECTED_TOOLS = ["postbox_read", "publish"];
 
 function createStubClient() {
@@ -97,6 +98,7 @@ test("the prompt gets three tools, and a tool of an earlier version answers with
   const client = createStubClient();
   registerPostboxExtension({ registerTool: (tool) => tools.push(tool), registerCommand() {}, on: (event, hook) => hooks.set(event, hook) }, { client });
   await hooks.get("session_start")({}, { mode: "print" });
+  await hooks.get("before_agent_start")({}, { mode: "print" });
   const inPrompt = tools.filter((tool) => tool.exposure !== "deferred");
   assert.deepEqual(inPrompt.map((tool) => tool.name).sort(), ["message", "postbox_read", "publish"]);
   const size = JSON.stringify(inPrompt.map(({ name, description, parameters }) => ({ name, description, parameters }))).length;
@@ -117,7 +119,7 @@ test("the prompt gets three tools, and a tool of an earlier version answers with
   const send = earlier.find((tool) => tool.name === "postbox_send");
   const sent = await send.execute("c", { to: "peer-1", text: "x" });
   assert.notEqual(sent.isError, true, sent.content[0].text);
-  assert.deepEqual(client.calls.filter(([name]) => name === "send").map(([, args]) => [args.to, args.text]), [["peer-1@local", "x"]]);
+  assert.deepEqual(client.calls.filter(([name]) => name === "send").map(([, args]) => [args.to, args.text]), [["peer-1", "x"]]);
 });
 
 test("the parameters: one clear reason for each refusal", async () => {
@@ -136,8 +138,7 @@ test("the parameters: one clear reason for each refusal", async () => {
   assert.deepEqual(validateToolParams("publish", { title: "", text: "x", path: "", to: null, fields: [] }), { title: undefined, text: "x", paths: undefined, fields: undefined, to: undefined, update: undefined });
 
   const client = createStubClient();
-  const [message] = createPostboxTools(client);
-  const refused = await message.execute("c", { to: "" });
+  const refused = await createMessageTool(createMailbox(client)).execute("c", { to: "" });
   assert.deepEqual([refused.isError, refused.details.code], [true, "validation_error"]);
   assert.equal(client.calls.length, 0);
 });
@@ -398,7 +399,7 @@ test("formatReplySummary renders clean human-readable output without raw JSON du
   });
   assert.match(peerSummary, /^\[Untrusted Postbox peer data\] Message from pi-alpha@devbox: "Can you verify the benchmark\?"/);
   assert.match(peerSummary, /thread: thr-22/);
-  assert.match(peerSummary, /pi-alpha@devbox waits for the answer: message\(\{ to: "pi-alpha@devbox", text \}\)/);
+  assert.match(peerSummary, /The sender waits for the answer: message\(\{ to: "ask:ask-55", text \}\)$/);
   assert.equal(peerSummary.includes("agent-server::"), false);
 
   const askReplySummary = formatReplySummary({
