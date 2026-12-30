@@ -10,7 +10,7 @@ use crate::AppState;
 use super::state::FederationInner;
 use super::types::{AuthContext, PeerTransport, TokenScope};
 
-pub(super) const MAX_RELAY_BODY_BYTES: usize = 64 * 1024;
+pub(super) const MAX_RELAY_BODY_BYTES: usize = 1024 * 1024;
 pub(super) const ALLOW_LOCAL_FEDERATION_ENV: &str = "POSTBOX_ALLOW_LOCAL_FEDERATION";
 pub const MAX_MODEL_LEN: usize = 128;
 pub const MAX_HARNESS_LEN: usize = 32;

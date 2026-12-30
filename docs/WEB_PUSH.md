@@ -95,7 +95,7 @@ The provider can see the delivery time and the size of the encrypted message.
 Delivery is best effort. Postbox records at most one attempt per subscription and request before it sends the message.
 It does not retry a failed attempt or replay old requests at startup.
 A provider status of `404` or `410` removes the subscription. Other failures keep it.
-Each delivery has a 10-second limit. The server accepts up to 128 active and queued requests combined.
+Each delivery has a 10-second request timeout and sets a 7-day push service TTL (604,800 seconds) so sleeping mobile devices receive pending alerts when they reconnect. The server accepts up to 128 active and queued requests combined.
 It processes 4 requests at a time. Each request reaches up to 10 subscriptions.
 At capacity, the server skips additional alerts and logs a warning. The inbox retains the requests.
 The HTTP client follows no redirects, ignores proxy variables and reads no response body.

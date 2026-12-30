@@ -12,8 +12,8 @@ use tokio::net::TcpStream;
 
 use super::validation::parse_port;
 
-/// Maximum bytes read from a remote HTTP response (1 MiB) to bound memory usage (H6/M5).
-pub const MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// Maximum bytes read from a remote HTTP response (32 MiB) to bound memory usage.
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const HEADER_FORWARD_TIMESTAMP: &str = "x-postbox-timestamp";
 pub(super) const HEADER_FORWARD_NONCE: &str = "x-postbox-nonce";
 

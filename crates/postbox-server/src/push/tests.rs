@@ -249,7 +249,7 @@ async fn signed_and_encrypted_only_for_new_human_requests() {
     assert_eq!(request.method(), "POST");
     assert_eq!(request.uri(), ENDPOINT);
     assert_eq!(request.headers()["content-encoding"], "aes128gcm");
-    assert_eq!(request.headers()["ttl"], "60");
+    assert_eq!(request.headers()["ttl"], "604800");
     let auth = request.headers()["authorization"].to_str().unwrap();
     let (jwt, key) = auth.strip_prefix("vapid t=").unwrap().split_once(", k=").unwrap();
     let config = &f.state.push.as_ref().unwrap().keys;

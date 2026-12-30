@@ -40,9 +40,10 @@ pub use activity::{
     ActivityFeed, ActivityFilter, ActivityGraph, ActivityGraphEdge, ActivityGraphNode,
     ActivityItem, ActivityKind, ActivityStatus, ActivityVisibility, ClaimPeerOutcome,
     ConversationSummary, NewActivity, PeerActivity, ReleasePeerOutcome, TransferPeerOutcome,
-    ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, DEFAULT_ACTIVITY_LIMIT,
-    MAX_ACTIVITY_CONVERSATIONS, MAX_ACTIVITY_GRAPH_EDGES, MAX_ACTIVITY_GRAPH_NODES,
-    MAX_ACTIVITY_LIMIT, MAX_CONVERSATION_BODY_BYTES, MAX_PROTECTED_PENDING_ASKS,
+    ACTIVITY_PRUNE_THRESHOLD, ACTIVITY_RETENTION_CAP, ACTIVITY_RETENTION_CAP_ENV,
+    DEFAULT_ACTIVITY_LIMIT, MAX_ACTIVITY_CONVERSATIONS, MAX_ACTIVITY_GRAPH_EDGES,
+    MAX_ACTIVITY_GRAPH_NODES, MAX_ACTIVITY_LIMIT, MAX_CONVERSATION_BODY_BYTES,
+    MAX_PROTECTED_PENDING_ASKS,
 };
 pub use auth_settings::{
     hash_password, pbkdf2_hmac_sha256, verify_password_against, verify_stored_hash, PasswordStatus,
@@ -494,6 +495,7 @@ pub struct Store {
     conn: Connection,
     cfg: Config,
     in_tx: bool,
+    activity_retention_cap: Option<usize>,
     on_purge: Option<ReplayPurgeHandler>,
     on_token_revoked: Option<TokenRevokedHandler>,
     on_token_revoked_ids: Option<TokenRevokedIdsHandler>,
@@ -790,6 +792,7 @@ impl Store {
             conn,
             cfg,
             in_tx: false,
+            activity_retention_cap: activity::env_activity_retention_cap(),
             on_purge: None,
             on_token_revoked: None,
             on_token_revoked_ids: None,
@@ -811,6 +814,7 @@ impl Store {
             conn,
             cfg,
             in_tx: false,
+            activity_retention_cap: None,
             on_purge: None,
             on_token_revoked: None,
             on_token_revoked_ids: None,
@@ -841,11 +845,23 @@ impl Store {
             conn,
             cfg,
             in_tx: false,
+            activity_retention_cap: activity::env_activity_retention_cap(),
             on_purge: None,
             on_token_revoked: None,
             on_token_revoked_ids: None,
             poster_link: None,
         })
+    }
+
+    /// Configured optional retention cap for non-pending rows in `peer_traffic` (`None` = unlimited).
+    pub fn activity_retention_cap(&self) -> Option<usize> {
+        self.activity_retention_cap
+    }
+
+    /// Override the optional retention cap for non-pending rows in `peer_traffic`.
+    /// Pending asks are never pruned regardless of this cap.
+    pub fn set_activity_retention_cap(&mut self, cap: Option<usize>) {
+        self.activity_retention_cap = cap.filter(|&c| c > 0);
     }
 
     /// File path of the underlying SQLite database, or `None` for an in-memory store.
@@ -1040,8 +1056,17 @@ impl Store {
         keep_from: u64,
         traffic: Option<(&str, PeerActivity<'_>)>,
     ) -> Result<bool, StoreError> {
+        let retention_cap = self.activity_retention_cap;
         let tx = self.begin_write()?;
-        let visible = Self::persist_publication_on_tx(&tx, seq, at, event_json, keep_from, traffic)?;
+        let visible = Self::persist_publication_on_tx(
+            &tx,
+            seq,
+            at,
+            event_json,
+            keep_from,
+            traffic,
+            retention_cap,
+        )?;
         tx.commit()?;
         Ok(visible)
     }
@@ -1053,6 +1078,7 @@ impl Store {
         event_json: &str,
         keep_from: u64,
         traffic: Option<(&str, PeerActivity<'_>)>,
+        activity_retention_cap: Option<usize>,
     ) -> Result<bool, StoreError> {
         let advanced = tx.execute(
             "UPDATE event_journal_meta SET last_seq = ?1, updated_at = MAX(updated_at, ?2)
@@ -1100,7 +1126,7 @@ impl Store {
                 Self::insert_answer_event(tx, seq, id, rev, answer.gate_decision)?;
             }
             if let Some((sender, activity)) = traffic {
-                activity.insert(tx, sender, at)?;
+                activity.insert(tx, sender, at, activity_retention_cap)?;
                 forum::record_activity_on_conn(tx, sender, at)?;
             }
             tx.execute(
@@ -1143,6 +1169,55 @@ impl Store {
         }
         events.reverse();
         Ok(events)
+    }
+
+    /// Load `(seq, byte_len)` metadata for all retained `event_replay` rows, oldest first,
+    /// without transferring event JSON payloads across FFI.
+    pub fn replay_metadata(&self) -> Result<Vec<(u64, usize)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, length(CAST(event_json AS BLOB)) FROM event_replay ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let seq = r.get::<_, i64>(0)?.max(0) as u64;
+                let bytes = r.get::<_, i64>(1)?.max(0) as usize;
+                Ok((seq, bytes))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Stream persisted `event_replay` JSON rows strictly in `(after_seq, through_seq]` in ascending
+    /// sequence order, stopping early when `visit` returns `false`.
+    pub fn replay_range_visit<F>(
+        &self,
+        after_seq: u64,
+        through_seq: u64,
+        mut visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if through_seq <= after_seq {
+            return Ok(());
+        }
+        let Ok(after_i64) = i64::try_from(after_seq) else {
+            return Ok(());
+        };
+        let through_i64 = i64::try_from(through_seq).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT event_json FROM event_replay
+             WHERE seq > ?1 AND seq <= ?2
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![after_i64, through_i64])?;
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            if !visit(&json) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Issue a durable scoped bearer token (`human`, `agent`, `read`, `keep`, or `relay`) stored hashed in SQLite.

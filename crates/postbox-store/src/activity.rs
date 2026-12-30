@@ -11,14 +11,32 @@ use uuid::Uuid;
 
 use crate::{Store, StoreError};
 
-/// Maximum number of retained non-pending rows in `peer_traffic` after pruning.
+/// Optional environment variable configuring a non-pending retention cap for `peer_traffic`.
+/// Unset, empty, `0`, `none`, or `unlimited` disables pruning (unlimited default retention).
+pub const ACTIVITY_RETENTION_CAP_ENV: &str = "POSTBOX_ACTIVITY_RETENTION_CAP";
+/// Historical default cap when explicit non-pending pruning is enabled.
 pub const ACTIVITY_RETENTION_CAP: usize = 5_000;
-/// Non-pending row count threshold that triggers pruning down to [`ACTIVITY_RETENTION_CAP`].
+/// Historical non-pending prune trigger threshold for a 5,000-row cap.
 pub const ACTIVITY_PRUNE_THRESHOLD: usize = 5_200;
-/// Maximum number of open pending `ask` rows protected from traffic ring eviction.
+/// Historical protected pending ask baseline (pending asks are never pruned).
 pub const MAX_PROTECTED_PENDING_ASKS: usize = 2_000;
-/// Pending-ask row count threshold that triggers oldest-pending eviction down to [`MAX_PROTECTED_PENDING_ASKS`].
-const PENDING_ASK_PRUNE_THRESHOLD: usize = MAX_PROTECTED_PENDING_ASKS + 200;
+
+/// Parse an optional `POSTBOX_ACTIVITY_RETENTION_CAP` value (`None` = unlimited).
+pub fn parse_activity_retention_cap(raw: Option<&str>) -> Option<usize> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unlimited")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    trimmed.parse::<usize>().ok().filter(|&cap| cap > 0)
+}
+
+pub(crate) fn env_activity_retention_cap() -> Option<usize> {
+    let raw = std::env::var(ACTIVITY_RETENTION_CAP_ENV).ok();
+    parse_activity_retention_cap(raw.as_deref())
+}
 /// Default number of activity items returned by [`Store::query_activity`].
 pub const DEFAULT_ACTIVITY_LIMIT: usize = 100;
 /// Maximum number of activity items returned by [`Store::query_activity`].
@@ -273,6 +291,7 @@ pub struct ActivityFilter {
     pub kind: Option<ActivityKind>,
     pub since: Option<u64>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 /// Summary of all two-party traffic between a canonical sorted peer pair `(peer_a, peer_b)`.
@@ -342,6 +361,10 @@ pub struct ActivityFeed {
     pub items: Vec<ActivityItem>,
     pub conversations: Vec<ConversationSummary>,
     pub graph: ActivityGraph,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_offset: Option<usize>,
 }
 
 pub fn init_activity_schema(conn: &Connection) -> Result<(), StoreError> {
@@ -551,44 +574,37 @@ pub fn parse_pair_filter(raw: &str) -> Result<(String, String), StoreError> {
     }
 }
 
-fn prune_if_needed(conn: &Connection) -> Result<usize, StoreError> {
-    let total: i64 = conn.query_row("SELECT COUNT(*) FROM peer_traffic", [], |r| r.get(0))?;
-    if total <= PENDING_ASK_PRUNE_THRESHOLD as i64 {
+fn prune_if_needed(
+    conn: &Connection,
+    retention_cap: Option<usize>,
+) -> Result<usize, StoreError> {
+    let Some(cap) = retention_cap.filter(|&c| c > 0) else {
         return Ok(0);
-    }
-    let pending: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM peer_traffic WHERE kind = 'ask' AND status = 'pending'",
+    };
+    let threshold = if cap >= 250 {
+        cap.saturating_add(cap / 25)
+    } else {
+        cap
+    };
+    let non_pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM peer_traffic WHERE NOT (kind = 'ask' AND status = 'pending')",
         [],
         |r| r.get(0),
     )?;
-    let non_pending = total.saturating_sub(pending);
-    let mut deleted = 0usize;
-    if non_pending > ACTIVITY_PRUNE_THRESHOLD as i64 {
-        deleted += conn.execute(
-            "DELETE FROM peer_traffic
-             WHERE NOT (kind = 'ask' AND status = 'pending')
-               AND rowid NOT IN (
-                   SELECT rowid FROM peer_traffic
-                   WHERE NOT (kind = 'ask' AND status = 'pending')
-                   ORDER BY created_at DESC, rowid DESC
-                   LIMIT ?1
-               )",
-            params![ACTIVITY_RETENTION_CAP as i64],
-        )?;
+    if non_pending <= threshold as i64 {
+        return Ok(0);
     }
-    if pending > PENDING_ASK_PRUNE_THRESHOLD as i64 {
-        deleted += conn.execute(
-            "DELETE FROM peer_traffic
-             WHERE kind = 'ask' AND status = 'pending'
-               AND rowid NOT IN (
-                   SELECT rowid FROM peer_traffic
-                   WHERE kind = 'ask' AND status = 'pending'
-                   ORDER BY created_at DESC, rowid DESC
-                   LIMIT ?1
-               )",
-            params![MAX_PROTECTED_PENDING_ASKS as i64],
-        )?;
-    }
+    let deleted = conn.execute(
+        "DELETE FROM peer_traffic
+         WHERE NOT (kind = 'ask' AND status = 'pending')
+           AND rowid NOT IN (
+               SELECT rowid FROM peer_traffic
+               WHERE NOT (kind = 'ask' AND status = 'pending')
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT ?1
+           )",
+        params![cap as i64],
+    )?;
     Ok(deleted)
 }
 
@@ -598,6 +614,7 @@ fn insert_activity_row(
     sender_hint: Option<&str>,
     from_stamp: OwnerStamp,
     to_stamp: OwnerStamp,
+    retention_cap: Option<usize>,
 ) -> Result<ActivityItem, StoreError> {
     let id = Uuid::now_v7().to_string();
     let from_owner = match from_stamp {
@@ -642,7 +659,7 @@ fn insert_activity_row(
             to_owner_sql,
         ],
     )?;
-    prune_if_needed(conn)?;
+    prune_if_needed(conn, retention_cap)?;
     Ok(ActivityItem {
         id,
         kind: input.kind,
@@ -801,7 +818,13 @@ pub enum PeerActivity<'a> {
 }
 
 impl PeerActivity<'_> {
-    pub(crate) fn insert(self, conn: &Connection, sender: &str, at: u64) -> Result<(), StoreError> {
+    pub(crate) fn insert(
+        self,
+        conn: &Connection,
+        sender: &str,
+        at: u64,
+        retention_cap: Option<usize>,
+    ) -> Result<(), StoreError> {
         match self {
             Self::Message(activity) => {
                 insert_activity_row(
@@ -810,6 +833,7 @@ impl PeerActivity<'_> {
                     Some(sender),
                     OwnerStamp::Lookup,
                     OwnerStamp::Lookup,
+                    retention_cap,
                 )?;
                 Ok(())
             }
@@ -828,6 +852,7 @@ impl PeerActivity<'_> {
                 latency_ms,
                 Some(sender),
                 at,
+                retention_cap,
             ),
         }
     }
@@ -852,6 +877,7 @@ fn insert_reply(
     latency_ms: Option<u64>,
     sender_hint: Option<&str>,
     now: u64,
+    retention_cap: Option<usize>,
 ) -> Result<(), StoreError> {
     if has_terminal_activity_row(conn, correlation_id)? {
         return Ok(());
@@ -929,6 +955,7 @@ fn insert_reply(
         sender_hint,
         OwnerStamp::Explicit(explicit_from_owner),
         to_stamp,
+        retention_cap,
     )?;
     Ok(())
 }
@@ -1177,17 +1204,26 @@ impl Store {
         activity: PeerActivity<'_>,
         at: u64,
     ) -> Result<(), StoreError> {
+        let retention_cap = self.activity_retention_cap;
         let tx = self.begin_write()?;
-        activity.insert(&tx, sender, at)?;
+        activity.insert(&tx, sender, at, retention_cap)?;
         crate::forum::record_activity_on_conn(&tx, sender, at)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Persist one activity item and enforce the bounded retention cap.
+    /// Persist one activity item and enforce the optional non-pending retention cap.
     pub fn record_activity(&mut self, input: NewActivity) -> Result<ActivityItem, StoreError> {
+        let retention_cap = self.activity_retention_cap;
         let tx = self.begin_write()?;
-        let item = insert_activity_row(&tx, &input, None, OwnerStamp::Lookup, OwnerStamp::Lookup)?;
+        let item = insert_activity_row(
+            &tx,
+            &input,
+            None,
+            OwnerStamp::Lookup,
+            OwnerStamp::Lookup,
+            retention_cap,
+        )?;
         tx.commit()?;
         Ok(item)
     }
@@ -1202,6 +1238,7 @@ impl Store {
         latency_ms: u64,
         now: u64,
     ) -> Result<(), StoreError> {
+        let retention_cap = self.activity_retention_cap;
         let tx = self.begin_write()?;
         insert_reply(
             &tx,
@@ -1212,6 +1249,7 @@ impl Store {
             Some(latency_ms),
             None,
             now,
+            retention_cap,
         )?;
         tx.commit()?;
         Ok(())
@@ -1237,6 +1275,7 @@ impl Store {
         now: u64,
         fallback_peers: Option<(&str, &str, &str, &str)>,
     ) -> Result<(), StoreError> {
+        let retention_cap = self.activity_retention_cap;
         let tx = self.begin_write()?;
 
         if has_terminal_activity_row(&tx, correlation_id)? {
@@ -1315,7 +1354,7 @@ impl Store {
             latency_ms: None,
             created_at: now,
         };
-        insert_activity_row(&tx, &failed_input, None, from_stamp, to_stamp)?;
+        insert_activity_row(&tx, &failed_input, None, from_stamp, to_stamp, retention_cap)?;
         tx.commit()?;
         Ok(())
     }
@@ -1468,6 +1507,7 @@ impl Store {
             .limit
             .unwrap_or(DEFAULT_ACTIVITY_LIMIT)
             .clamp(1, MAX_ACTIVITY_LIMIT);
+        let offset = filter.offset.unwrap_or(0);
 
         let mut base_conditions: Vec<String> = Vec::new();
         let mut bind_values: Vec<SqlValue> = Vec::new();
@@ -1507,6 +1547,8 @@ impl Store {
                         nodes: Vec::new(),
                         edges: Vec::new(),
                     },
+                    has_more: false,
+                    next_offset: None,
                 });
             };
             let ps = bind_values.len() + 1;
@@ -1582,22 +1624,38 @@ impl Store {
             None
         };
 
-        // 1. Fetch only the requested `limit` rows for `items` (never hydrate all 5,200 bodies).
-        let limit_param = bind_values.len() + 1;
-        let items_sql = format!(
-            "SELECT id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
-                    thread_id, thread_title, body, status, latency_ms, created_at,
-                    from_owner_principal_id, to_owner_principal_id
-             FROM peer_traffic{where_sql}
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?{limit_param}"
-        );
-        let mut items_binds = bind_values.clone();
-        items_binds.push(SqlValue::Integer(limit as i64));
-        let items: Vec<ActivityItem> = {
-            let mut stmt = self.conn.prepare(&items_sql)?;
-            stmt.query_map(params_from_iter(items_binds), map_activity_row)?
-                .collect::<Result<Vec<_>, _>>()?
+        // 1. Fetch one extra row (`limit + 1`) at `offset` to determine `has_more` and `next_offset`.
+        let (items, has_more, next_offset) = if let Ok(offset_i64) = i64::try_from(offset) {
+            let limit_param = bind_values.len() + 1;
+            let offset_param = bind_values.len() + 2;
+            let items_sql = format!(
+                "SELECT id, kind, correlation_id, from_peer, from_handle, to_peer, to_handle,
+                        thread_id, thread_title, body, status, latency_ms, created_at,
+                        from_owner_principal_id, to_owner_principal_id
+                 FROM peer_traffic{where_sql}
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?{limit_param} OFFSET ?{offset_param}"
+            );
+            let mut items_binds = bind_values.clone();
+            items_binds.push(SqlValue::Integer((limit + 1) as i64));
+            items_binds.push(SqlValue::Integer(offset_i64));
+            let mut items: Vec<ActivityItem> = {
+                let mut stmt = self.conn.prepare(&items_sql)?;
+                stmt.query_map(params_from_iter(items_binds), map_activity_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let has_more = items.len() > limit;
+            if has_more {
+                items.truncate(limit);
+            }
+            let next_offset = if has_more {
+                offset.checked_add(items.len())
+            } else {
+                None
+            };
+            (items, has_more, next_offset)
+        } else {
+            (Vec::new(), false, None)
         };
 
         // 2. Aggregate bounded peer-pair conversations in SQL and truncate `last_body` previews
@@ -1742,6 +1800,8 @@ impl Store {
             items,
             conversations,
             graph: ActivityGraph { nodes, edges },
+            has_more,
+            next_offset,
         })
     }
 }
@@ -1898,8 +1958,21 @@ mod tests {
     }
 
     #[test]
+    fn parse_activity_retention_cap_supports_unlimited_and_positive_caps() {
+        assert_eq!(parse_activity_retention_cap(None), None);
+        assert_eq!(parse_activity_retention_cap(Some("")), None);
+        assert_eq!(parse_activity_retention_cap(Some("0")), None);
+        assert_eq!(parse_activity_retention_cap(Some("unlimited")), None);
+        assert_eq!(parse_activity_retention_cap(Some("NONE")), None);
+        assert_eq!(parse_activity_retention_cap(Some("not-a-number")), None);
+        assert_eq!(parse_activity_retention_cap(Some("5000")), Some(5000));
+        assert_eq!(parse_activity_retention_cap(Some(" 42 ")), Some(42));
+    }
+
+    #[test]
     fn activity_retention_cap_prunes_oldest_rows() {
         let mut store = Store::open_in_memory(Config::default()).unwrap();
+        store.set_activity_retention_cap(Some(ACTIVITY_RETENTION_CAP));
 
         // Bulk-insert 5,200 rows directly so the test runs in milliseconds, then insert 1 more
         // via `record_activity` to trigger the prune threshold (> 5,200 -> 5,000).

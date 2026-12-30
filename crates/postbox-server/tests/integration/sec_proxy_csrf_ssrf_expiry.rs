@@ -1757,7 +1757,7 @@ async fn s7_f3_thread_handoff_requires_replay_headers_and_runs_once() {
     }
     let (st, body) = hub.forward(&hub.relay, None, handoff("m8", "release", "Release", "ready")).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "the machine check comes first: {body}");
-    let long_text = "x".repeat(64 * 1024 + 1);
+    let long_text = "x".repeat(1024 * 1024 + 1);
     for (body, expected) in [
         (handoff("m9", "bad slug!", "Release", "ready"), StatusCode::BAD_REQUEST),
         (handoff("m9", "release", " ", "ready"), StatusCode::BAD_REQUEST),

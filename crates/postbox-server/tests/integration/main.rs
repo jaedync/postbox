@@ -18,6 +18,7 @@ mod hub_integration;
 mod ism_hub_wave1;
 mod lan_passwordless;
 mod library;
+mod limits_overhaul;
 mod liveness_deadlock;
 mod pb1_auth_inbox_device_limits;
 mod pb2_scanner_and_locks;

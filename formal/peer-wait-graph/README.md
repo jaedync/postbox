@@ -26,7 +26,7 @@ Each mutant starts from `at-sync`, `at-sync-return-success`, or `strict-unknown-
 | `sweepClearsStaleOrOfflineTargets` | After a sweep, no pending ask targets a stale, offline, or removed peer. | `ignore-stale`, `ignore-offline`, `removed-route` |
 | `validResponderOnly` | The target owner or a human can reply. A wrong agent gets a refusal without a state change. | `foreign-reply` |
 | `handleTableConsistent` | Active peers and traffic keep their handles. Cleanup uses the database age. Revival resets presence and the heartbeat clock. | `prune-referenced`, `prune-early` |
-| `deadlineAndReason` | Deadlines are positive and bounded. At a sweep, expiry takes priority over peer failure. | `late-deadline`, `uncapped-timeout` |
+| `deadlineAndReason` | Deadlines are positive and uncapped above 1 ms. At a sweep, expiry takes priority over peer failure. | `late-deadline`, `recapped-timeout` |
 | `waiterConservation` | Only pending asks hold senders. Each transition from pending to terminal sends one resolution. | `skip-notification`, `release-before-cancel-wake` |
 | `targetRouting` | Known routes select the correct transport. Inbound replies use a separate return route. Strict mode rejects unknown targets. | `local-remote`, `stuck-forward` |
 | `checkBeforeWait` | Admission to a stale or offline target exposes no temporary wait edge. | `late-presence` |
@@ -60,7 +60,7 @@ The `strict-unknown-policy` variant sets `REJECT_UNKNOWN = true` and passes all 
 The model uses eleven separate fixtures. TLC explores all enabled orders inside each fixture, not arbitrary combinations across fixtures.
 
 - `Graph` uses four IDs, three peers, and two parallel `AB` asks. `BC` and `CA` complete the possible ring. `Self` checks `AA`.
-- `Timers` uses two parallel asks. The clock starts at zero and can jump to 30, 60, 180, or 300 seconds.
+- `Timers` uses two parallel asks. The clock starts at zero and can jump to 30, 60, 180, 300, or 600 seconds.
 - `OfflineGap` and `StaleGap` test unavailable target admission with a reverse `BA` ask. The stale fixture starts at heartbeat age 60.
 - `Local` checks the recorded owner, a wrong responder, retained ID reuse, disconnects, revival, and handle cleanup.
 - `Missing` has no durable fallback. `Clash` has two peers named `b`. A short address then returns HTTP 409.
@@ -69,7 +69,7 @@ The model uses eleven separate fixtures. TLC explores all enabled orders inside 
 
 ### Time and storage
 
-- The default timeout is 30,000 ms. The maximum is 300,000 ms. Inputs include 1,001 ms and 300,001 ms (`liveness.rs:21-24,332-343`).
+- The default timeout is 30,000 ms, with a 1 ms minimum and no 5-minute ceiling. Inputs include 1,001 ms and 600,000 ms (`liveness.rs:21-22,330-341`).
 - Local peers become stale at 60 seconds and offline at 180 seconds. Pruning starts at 300 seconds (`federation/peers.rs:28-33,77-107`).
 - One sweep takes a snapshot, resolves pending asks, and prunes peers (`liveness.rs:1005-1019`). At 300 seconds the snapshot still holds the offline peer.
 - A fast heartbeat can update presence without touching SQLite (`federation/peers.rs:972-980,1044-1051,1200-1202,1243-1247`). Replay translates both clocks separately.
@@ -96,14 +96,14 @@ At `38a1620`, the manifest defines 29 checks. Four checks pass across all reacha
 
 | TLC variant | Requirement | Distinct states | Depth |
 |---|---|---:|---:|
-| `at-sync` | Eleven live invariants with a refused return | 24,476 | 15 |
-| `at-sync-return-success` | Eleven live invariants with a successful return | 24,476 | 15 |
-| `at-sync-f1-unknown-target` | F1 policy variant breaks `targetRouting` | 40 | 2 |
-| `strict-unknown-policy` | All twelve invariants with strict unknown rejection | 24,475 | 15 |
-| `strict-unknown-policy-return-success` | All twelve invariants on a successful return | 24,475 | 15 |
+| `at-sync` | Eleven live invariants with a refused return | 32,341 | 15 |
+| `at-sync-return-success` | Eleven live invariants with a successful return | 32,341 | 16 |
+| `at-sync-f1-unknown-target` | F1 policy variant breaks `targetRouting` | 43 | 2 |
+| `strict-unknown-policy` | All twelve invariants with strict unknown rejection | 32,340 | 15 |
+| `strict-unknown-policy-return-success` | All twelve invariants on a successful return | 32,340 | 15 |
 
 Quint generated 200 random traces and 23 witnesses from `at-sync` with seed `0x5eed` and at most 16 steps.
-Rust matched 3,304 steps in 223 traces across all 17 live actions. This total includes 1,198 read-only inspections.
+Rust matched 3,306 steps in 223 traces across all 17 live actions.
 The replay checks each witness against the final transition, not only its label.
 
 The [mutation runner](code_mutants.py) applies each Rust mutation in a temporary copy and requires passing controls before and after.
@@ -113,7 +113,7 @@ Replay mutants must fail inside `replay_quint`. Race mutants must fail inside `f
 |---|---|
 | Wait graph and cycles (8) | `skip-self`, `skip-hop`, `collapse-parallel`, `drop-both`, `leak-reply-edge`, `leak-cancel-edge`, `leak-route-edge`, `leak-sweep-edge` |
 | Lifecycle and history (6) | `pending-duplicate`, `allow-terminal-reuse`, `no-history-limit`, `wrong-victim`, `wrong-reply`, `retry-terminal` |
-| Deadlines and sweeps (6) | `round-down`, `default-timeout`, `uncapped-timeout`, `late-deadline`, `ignore-stale`, `ignore-offline` |
+| Deadlines and sweeps (6) | `round-down`, `default-timeout`, `recapped-timeout`, `late-deadline`, `ignore-stale`, `ignore-offline` |
 | Wakes and journal events (4) | `skip-notification`, `skip-reply-wake`, `drop-reply-event`, `drop-failure-event` |
 | Presence, routing, and auth (9) | `prune-early`, `keep-removed-route-asks`, `lose-remote`, `foreign-reply`, `stuck-forward`, `skip-presence-precheck`, `skip-return-reservation`, `late-stale`, `non-sticky-disconnect` |
 | Remote completion guards (4) | `overwrite-immediate-failure`, `overwrite-remote-replied`, `release-before-refusal`, `release-before-replied` |

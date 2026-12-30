@@ -119,6 +119,7 @@ impl NotificationBatch<'_> {
                 json,
                 keep_from,
                 None,
+                None,
             )? {
                 return Err(StoreError::StaleNotification);
             }

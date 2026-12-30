@@ -1,13 +1,13 @@
 // Postbox 2ab352a. Paths start at crates/postbox-server/src/federation/ unless noted.
 module federationRelay {
   type Fixture = Return | Pinned | OutAsk | Blocking | OutSend | Local | Wall
-  pure val WALL_CLOCK = true // Manual 300 s probe in live_expiry.rs, separate from fast CI replay.
+  pure val WALL_CLOCK = true // Manual 7-day probe in live_expiry.rs, separate from fast CI replay.
   pure val FAST = Set(Return, Pinned, OutAsk, Blocking, OutSend, Local)
   pure val CASES = if (WALL_CLOCK) FAST.union(Set(Wall)) else FAST
   pure val MAX_ATTEMPTS = 2 // Caller retries. One POST per attempt (relay.rs:441-476).
-  pure val TTL = 300 // state.rs:179,224-238
+  pure val TTL = 604800 // state.rs:179,224-238 (7-day default remote reply TTL)
   // A sweep can win during the five-second POST (relay.rs:460). Local asks
-  // exercise the 300000 ms cap instead (../liveness.rs:21-24,332-343).
+  // exercise uncapped timeouts above 5 minutes (300001 ms -> 301 s, ../liveness.rs:21-22,330-341).
   pure val ASK_MS = 3000
   pure val RESPONSES = Set(200, 302, 400, 401, 403, 408, 409, 429, 500, 503)
   pure val ACCEPT_REDIRECT = true // relay.rs:464

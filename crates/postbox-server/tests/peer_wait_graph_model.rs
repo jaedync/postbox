@@ -98,7 +98,7 @@ impl Hub {
             "ask",
             &self.a,
             json!({"from":"a", "to":to, "text":"question",
-            "correlation_id":"q", "wait":false, "timeout_ms":300001}),
+            "correlation_id":"q", "wait":false, "timeout_ms":600000}),
             status,
         )
         .await
@@ -116,7 +116,7 @@ impl Hub {
             "ask",
             actor,
             json!({"from":from, "to":to, "text":"question",
-            "correlation_id":id, "wait":false, "timeout_ms":300001}),
+            "correlation_id":id, "wait":false, "timeout_ms":600000}),
             status,
         )
         .await
@@ -218,7 +218,7 @@ async fn removed_route_fails_pending_ask_immediately() {
     else {
         panic!("missing ask")
     };
-    assert_eq!(deadline_at - created_at, 300);
+    assert_eq!(deadline_at - created_at, 600);
     h.request("remove", &h.human, Value::Null, StatusCode::OK)
         .await;
     assert!(matches!(
@@ -498,7 +498,7 @@ impl Engine {
         let raw = match (f, i) {
             ("Timers", 0) => None,
             ("Graph", _) => Some(1001),
-            _ => Some(300001),
+            _ => Some(600000),
         };
         let opened = self.live.register_ask(
             id.into(),
@@ -804,7 +804,7 @@ impl Routes {
                     B
                 };
                 assert_eq!(res["to"], expected_to);
-                assert_eq!(res["timeout_ms"], 300000);
+                assert_eq!(res["timeout_ms"], 600000);
                 let Some(Life::Pending { created_at, .. }) =
                     self.h.state.liveness.get_lifecycle(IDS[step.i])
                 else {
@@ -1041,7 +1041,7 @@ impl Routes {
                         target.as_str(),
                         deadline_at - created_at
                     ),
-                    (id, exp_from, exp_to, 300)
+                    (id, exp_from, exp_to, 600)
                 );
             }
             (Some(Life::Replied { reply, .. }), Some(Life::Replied { reply: text, .. })) => {
@@ -1398,9 +1398,17 @@ async fn replay_quint() {
 fn deadline_boundaries() {
     assert_eq!(clamp_ask_timeout_ms(None), 30000);
     assert_eq!(clamp_ask_timeout_ms(Some(0)), 1);
-    assert_eq!(clamp_ask_timeout_ms(Some(u64::MAX)), 300000);
-    for (ms, duration) in [(0, 1), (1, 1), (1000, 1), (1001, 2), (300001, 300)] {
+    assert_eq!(clamp_ask_timeout_ms(Some(600000)), 600000);
+    assert_eq!(clamp_ask_timeout_ms(Some(u64::MAX)), u64::MAX);
+    for (ms, duration) in [
+        (0, 1),
+        (1, 1),
+        (1000, 1),
+        (1001, 2),
+        (300001, 301),
+        (600000, 600),
+    ] {
         assert_eq!(compute_deadline_secs(47, ms), 47 + duration);
     }
-    assert_eq!(compute_deadline_secs(u64::MAX - 1, 300000), u64::MAX);
+    assert_eq!(compute_deadline_secs(u64::MAX - 1, 600000), u64::MAX);
 }

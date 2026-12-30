@@ -13,7 +13,7 @@ use crate::{now_secs, AppState, HubEvent};
 use super::http_client::{HEADER_FORWARD_NONCE, HEADER_FORWARD_TIMESTAMP};
 use super::peers::{deliver_local_message, enqueue_local_message};
 use super::relay::{ask_target, lookup_remote_target, recorded_ask};
-use super::state::MAX_PENDING_REMOTE_REPLIES;
+use super::state::{MAX_PENDING_REMOTE_REPLIES, REMOTE_REPLY_TTL_SECS};
 use super::types::{
     ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
 };
@@ -298,6 +298,7 @@ pub(super) async fn federation_forward(
             text,
             reply_endpoint,
             reply_token,
+            timeout_ms,
         } => {
             let from = enforce_forward_sender(&state, &caller, &from)?;
             validate_text_body(&text, "text")?;
@@ -316,6 +317,7 @@ pub(super) async fn federation_forward(
                 text,
                 reply_endpoint,
                 reply_token,
+                timeout_ms,
             )
             .await
         }
@@ -525,6 +527,7 @@ async fn forward_peer_ask(
     text: String,
     reply_endpoint: Option<String>,
     reply_token: Option<String>,
+    timeout_ms: Option<u64>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
     let validated_reply_endpoint = match reply_endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
@@ -607,6 +610,9 @@ async fn forward_peer_ask(
             }
             ResolvedPeer::Unknown(norm) => norm,
         };
+        let ttl_secs = timeout_ms
+            .map(|ms| crate::liveness::compute_deadline_secs(0, ms).max(REMOTE_REPLY_TTL_SECS))
+            .unwrap_or(REMOTE_REPLY_TTL_SECS);
         inner.pending_remote_replies.insert(
             correlation_id.clone(),
             RemoteReplyRoute {
@@ -615,6 +621,7 @@ async fn forward_peer_ask(
                 reply_endpoint: safe_endpoint,
                 reply_token: safe_token,
                 created_at: now,
+                ttl_secs,
                 phase: RemoteReplyPhase::Pending,
             },
         );

@@ -53,7 +53,7 @@ impl Replay {
                 same!(target, REMOTE);
                 same!(
                     deadline_at - created_at,
-                    if st.outbound() { 3 } else { 300 }
+                    if st.outbound() { 3 } else { 301 }
                 );
                 "Waiting"
             }

@@ -243,6 +243,46 @@ async fn m1_event_subscriptions_enforce_per_principal_cap_and_release_slots() {
     let state = AppState::new(store);
     let app = router(Arc::clone(&state));
 
+    // Under the raised default (1,024 per principal / 2,048 global), 65 concurrent subscriptions
+    // for one principal succeed cleanly without hitting 429.
+    {
+        let mut probe_handles = Vec::new();
+        for _ in 0..65 {
+            let app_c = app.clone();
+            let tok = agent1.clone();
+            probe_handles.push(tokio::spawn(async move {
+                let req = Request::builder()
+                    .method("GET")
+                    .uri("/api/wait?timeout_ms=4000")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap();
+                app_c.oneshot(req).await.unwrap()
+            }));
+        }
+        let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.event_journal.subscriber_count() < 65 {
+            assert!(
+                tokio::time::Instant::now() < probe_deadline,
+                "expected 65 active subscribers under 1,024 default, got {}",
+                state.event_journal.subscriber_count()
+            );
+            tokio::task::yield_now().await;
+        }
+        for h in probe_handles {
+            h.abort();
+            let _ = h.await;
+        }
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.event_journal.subscriber_count() > 0 {
+            assert!(tokio::time::Instant::now() < drain_deadline);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // Configure an explicit 64-per-principal limit to verify fast-fail 429 + Retry-After and slot release.
+    state.event_journal.set_subscription_limits(128, 64);
+
     // Fill agent1's per-principal subscription limit (64) with active /api/wait handlers.
     let mut handles = Vec::new();
     for _ in 0..64 {

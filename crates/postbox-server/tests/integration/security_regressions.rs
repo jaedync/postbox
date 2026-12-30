@@ -990,8 +990,10 @@ async fn m7_agent_cannot_impersonate_from_on_peer_relay() {
 async fn m5_bounded_inboxes_device_codes_and_sse_ticket_caps() {
     let h = Harness::new();
 
-    // 1. Peer relay inbox caps at 256 messages per peer and evicts oldest on overflow.
-    for i in 0..270u32 {
+    // 1. Peer relay inbox holds MAX_INBOX_MESSAGES_PER_PEER (4,096) and returns 429 on overflow
+    //    without dropping the oldest unread message.
+    let cap = postbox_server::MAX_INBOX_MESSAGES_PER_PEER;
+    for i in 0..cap {
         let (st, _) = h
             .req(
                 "POST",
@@ -1002,18 +1004,28 @@ async fn m5_bounded_inboxes_device_codes_and_sse_ticket_caps() {
             .await;
         assert_eq!(st, StatusCode::OK);
     }
+    let (st, _) = h
+        .req(
+            "POST",
+            "/api/peers/send",
+            Some(&h.agent1),
+            Some(json!({"from":"worker-1@m1","to":"bob@m1","text":"overflow"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
     let (st, inbox) = h
         .req("POST", "/api/peers/inbox/bob@m1", Some(&h.bob), None)
         .await;
     assert_eq!(st, StatusCode::OK);
     let msgs = inbox.as_array().unwrap();
-    assert_eq!(msgs.len(), 256, "federation inbox must cap at 256 messages");
-    assert_eq!(msgs.first().unwrap()["text"], "msg-14");
-    assert_eq!(msgs.last().unwrap()["text"], "msg-269");
+    assert_eq!(msgs.len(), cap, "federation inbox must cap at {cap} messages");
+    assert_eq!(msgs.first().unwrap()["text"], "msg-0");
+    assert_eq!(msgs.last().unwrap()["text"], format!("msg-{}", cap - 1));
 
-    // 2. Local RPC broker inbox caps at 256 messages per peer and evicts oldest on overflow.
-    for i in 0..270u32 {
-        let (st, _) = h
+    // 2. Local RPC broker inbox holds MAX_INBOX_MESSAGES_PER_PEER (4,096) and returns `inbox_full`
+    //    on overflow without dropping the oldest unread message.
+    for i in 0..cap {
+        let (st, body) = h
             .req(
                 "POST",
                 "/api/rpc",
@@ -1022,7 +1034,19 @@ async fn m5_bounded_inboxes_device_codes_and_sse_ticket_caps() {
             )
             .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["status"], "ok", "rpc send #{i}: {body}");
     }
+    let (st, over_rpc) = h
+        .req(
+            "POST",
+            "/api/rpc",
+            Some(&h.agent1),
+            Some(json!({"op":"send","from":"worker-1","to":"bob","text":"rpc-overflow"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(over_rpc["status"], "err", "{over_rpc}");
+    assert_eq!(over_rpc["code"], "inbox_full", "{over_rpc}");
     let (st, drained) = h
         .req(
             "POST",
@@ -1033,9 +1057,9 @@ async fn m5_bounded_inboxes_device_codes_and_sse_ticket_caps() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let rpc_msgs = drained["messages"].as_array().unwrap();
-    assert_eq!(rpc_msgs.len(), 256, "broker inbox must cap at 256 messages");
-    assert_eq!(rpc_msgs.first().unwrap()["text"], "rpc-14");
-    assert_eq!(rpc_msgs.last().unwrap()["text"], "rpc-269");
+    assert_eq!(rpc_msgs.len(), cap, "broker inbox must cap at {cap} messages");
+    assert_eq!(rpc_msgs.first().unwrap()["text"], "rpc-0");
+    assert_eq!(rpc_msgs.last().unwrap()["text"], format!("rpc-{}", cap - 1));
 
     // 3. Device codes cap at 1,024 active sessions across clients and reject the 1,025th with 429.
     use axum::extract::ConnectInfo;
@@ -1119,7 +1143,12 @@ async fn m6_fts5_syntax_error_returns_400_and_sse_emits_resync_on_lag() {
         assert!(!text.contains("sqlite"), "must not leak sqlite internals: {v}");
     }
 
-    // 2. SSE broadcast lag must emit `event: resync` with `{"kind":"resync","missed":n}`.
+    // 2. SSE broadcast lag past retained SQLite replay history must emit `event: resync`
+    //    with `{"kind":"resync","missed":n}`.
+    state.event_journal.set_sqlite_replay_limits(
+        postbox_server::events::DEFAULT_RING_CAPACITY,
+        postbox_server::events::MAX_REPLAY_BYTES,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv_app = app.clone();

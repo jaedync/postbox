@@ -284,7 +284,7 @@ pub(super) fn enqueue_local_message(
         thread_id: msg.thread_id.clone(),
         ask_id,
     };
-    inner.push_inbox(canonical_to, msg);
+    inner.push_inbox(canonical_to, msg)?;
     Ok(event)
 }
 

@@ -837,6 +837,7 @@ pub(crate) async fn execute_peer_ask(
             text: input.text.clone(),
             reply_endpoint,
             reply_token: None,
+            timeout_ms: (timeout_ms.div_ceil(1000) > REMOTE_REPLY_TTL_SECS).then_some(timeout_ms),
         };
         // The remote peer can reply before the forward request returns.
         record_peer_traffic_event(
@@ -893,6 +894,15 @@ pub(crate) async fn execute_peer_ask(
                 let _ = state
                     .liveness
                     .fail_ask(&correlation_id, AskFailureReason::Cancelled, now_secs());
+                if err.0 == StatusCode::TOO_MANY_REQUESTS {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": err.1,
+                            "code": "inbox_full",
+                        })),
+                    ));
+                }
                 return Err(map_text_err(err));
             }
         };
@@ -1014,6 +1024,17 @@ fn ask_failure_http_error(
     (status, Json(payload))
 }
 
+/// Sleep for up to `total_ms` milliseconds in bounded 24-hour slices so very large ask
+/// timeouts (including `u64::MAX`) never overflow Tokio's timer wheel.
+async fn sleep_ms_safe(mut remaining_ms: u64) {
+    const MAX_SLICE_MS: u64 = 24 * 60 * 60 * 1_000;
+    while remaining_ms > 0 {
+        let slice = remaining_ms.min(MAX_SLICE_MS);
+        tokio::time::sleep(Duration::from_millis(slice)).await;
+        remaining_ms = remaining_ms.saturating_sub(slice);
+    }
+}
+
 async fn await_ask_reply_outcome(
     state: &AppState,
     correlation_id: &str,
@@ -1021,7 +1042,11 @@ async fn await_ask_reply_outcome(
     timeout_ms: u64,
     rx: oneshot::Receiver<AskResolution>,
 ) -> Result<PeerAskOutcome, (StatusCode, Json<serde_json::Value>)> {
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+    let outcome = tokio::select! {
+        res = rx => Ok(res),
+        _ = sleep_ms_safe(timeout_ms) => Err(()),
+    };
+    match outcome {
         Ok(Ok(AskResolution::Replied { from, text })) => Ok(PeerAskOutcome::Replied {
             correlation_id: correlation_id.to_string(),
             from,
@@ -1289,13 +1314,22 @@ fn begin_remote_reply_forward(
     let Some(route_phase_and_created) = inner
         .pending_remote_replies
         .get(correlation_id)
-        .map(|r| (r.phase, r.created_at, r.reply_to_peer.clone(), r.reply_endpoint.clone(), r.reply_token.clone()))
+        .map(|r| {
+            (
+                r.phase,
+                r.created_at,
+                r.ttl_secs,
+                r.reply_to_peer.clone(),
+                r.reply_endpoint.clone(),
+                r.reply_token.clone(),
+            )
+        })
     else {
         return Ok(RemoteReplyStart::NotFound);
     };
-    let (phase, created_at, reply_to_peer, reply_endpoint, reply_token) = route_phase_and_created;
-    if phase == RemoteReplyPhase::Pending && now.saturating_sub(created_at) >= REMOTE_REPLY_TTL_SECS
-    {
+    let (phase, created_at, ttl_secs, reply_to_peer, reply_endpoint, reply_token) =
+        route_phase_and_created;
+    if phase == RemoteReplyPhase::Pending && now.saturating_sub(created_at) >= ttl_secs {
         state
             .liveness
             .record_remote_expired(&[correlation_id.to_string()], now);

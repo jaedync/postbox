@@ -5,12 +5,12 @@ module peerWaitGraph {
   pure val CASES = Set(Graph, Self, Timers, OfflineGap, StaleGap, Local, Remote, Missing, Clash, Inbound, ReturnGap)
   pure val IDS = Set(0, 1, 2, 3)
   pure val CAP = 2 // liveness.rs:28,308-318. Fourth ID can stay pending through eviction.
-  pure val TIMES = Set(30, 60, 180, 300)
+  pure val TIMES = Set(30, 60, 180, 300, 600)
   pure val STALE = 60 // federation/peers.rs:28-33, seconds since last heartbeat
   pure val OFFLINE = 180
   pure val PRUNE = 300
-  pure val DEFAULT_MS = 30000 // liveness.rs:21-24,332-343
-  pure val MAX_MS = 300000
+  pure val DEFAULT_MS = 30000 // liveness.rs:21-22,330-341
+  pure val LONG_MS = 600000 // > 5 minutes; ask timeouts have no 5-minute ceiling
   // Live protocol defaults at syncCommit (e521184). Mutants toggle these flags.
   pure val RETURN_OK = false // Success uses the same lock boundary as refusal.
   pure val RESERVE_RETURN = true // F5: federation/relay.rs:1131-1146,1160-1174
@@ -128,10 +128,14 @@ module peerWaitGraph {
     else if (REJECT_UNKNOWN and w.peer == Unknown) NotFound
     else Queue
   pure def rawMs(f: Fixture, i: int): int =
-    if (f == Timers and i == 0) DEFAULT_MS else if (f == Graph) 1001 else MAX_MS + 1
+    if (f == Timers and i == 0) DEFAULT_MS else if (f == Graph) 1001 else LONG_MS
   pure def ttl(ms: int): int = {
-    val bounded = if (ms > MAX_MS) MAX_MS else if (ms < 1) 1 else ms
+    val bounded = if (ms < 1) 1 else ms
     (bounded + 999) / 1000
+  }
+  pure def expectedTtl(ms: int): int = {
+    val pos = if (ms < 1) 1 else ms
+    (pos + 999) / 1000
   }
 
   // One mutex region in register_ask (liveness.rs:353-408,219-232).
@@ -392,7 +396,7 @@ module peerWaitGraph {
     not(bad_tick),
     pending(s).forall(i => {
       val a = s.asks.get(i)
-      a.at <= s.now and a.deadline > s.now and a.deadline <= a.at + 300
+      a.at <= s.now and a.deadline > s.now and a.deadline == a.at + expectedTtl(rawMs(s.fixture, i))
     }),
   }
   val waiterConservation = not(missed_wake) and s.waiters == pending(s)

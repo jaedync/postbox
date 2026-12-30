@@ -357,13 +357,13 @@
       }
     },
     {
-      "name": "mutant-uncapped-timeout",
+      "name": "mutant-recapped-timeout",
       "base": "at-sync",
-      "mirrors": "liveness.rs:334-342 omits the maximum clamp",
+      "mirrors": "liveness.rs:330-341 re-introduces a 300_000 ms maximum ask timeout clamp",
       "replace": [
         {
-          "from": "if (ms > MAX_MS) MAX_MS",
-          "to": "if (ms > MAX_MS) ms"
+          "from": "val bounded = if (ms < 1) 1 else ms",
+          "to": "val bounded = if (ms > 300000) 300000 else if (ms < 1) 1 else ms"
         }
       ],
       "expect": {
