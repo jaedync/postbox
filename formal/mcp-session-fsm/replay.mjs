@@ -121,7 +121,21 @@ export async function races() {
     assert.ok(hub.traffic.every(r => r.kind === "register"));
   });
   const probe = "Initialize Ready Reset Retry ";
-  await run(probe + "Healthy Stopped DialError", { phase: "Failed", timers: 0, idleSpawn: true });
+  await run("Initialize Shutdown Ready", { phase: "Closed", conn: false, last: false, late: false });
+  await run(probe + "Healthy Stopped", { phase: "Backoff", timers: 1, idleSpawn: false });
+  await run(probe + "Healthy Call Call Stopped", { dial: "Connecting", tools: 2, idleSpawn: false });
+  await run(probe + "Healthy Call Call Stopped Ready Accepted", { phase: "Online", gen: 3, tools: 0 });
+  await run(probe + "Healthy Call Shutdown Stopped", { phase: "Closed", dial: "Quiet", tools: 0 });
+  for (const end of ["cancel", "eof"]) await withFixture("Session", async h => {
+    for (const op of (probe + "Healthy").split(" ")) await h.drive(op);
+    const pending = h.handle({ jsonrpc: "2.0", id: 99, method: "tools/call",
+      params: { name: "postbox_watch", arguments: { thread_id: "t", since: 1 } } });
+    if (end === "cancel") await h.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 99 } });
+    else h.handle.cancelWaits();
+    await h.drive("Stopped");
+    compare(h.snapshot(), { phase: "Backoff", dial: "Quiet", timers: 1 }, end + " during idle recheck");
+    assert.equal(await pending, null);
+  });
   for (const prior of [true, false]) await withFixture("Session", async h => {
     for (const op of (probe + "Call Ready Reset Retry").split(" ")) await h.drive(op);
     compare(h.snapshot(), { probe: 3, older: 2, phase: "Registering" }, "two in flight");

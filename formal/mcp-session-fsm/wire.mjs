@@ -46,7 +46,7 @@ export async function openHub() {
     assert.ok(item, "missing request: " + kind);
     const res = await item.arrived.promise;
     if (status === "reset") res.socket.destroy();
-    // daemon.mjs:1199-1201. The live probe also exercises a native deadline.
+    // daemon.mjs:1200-1202. The live probe also exercises a native deadline.
     else if (status === "timeout") item.request.emit("timeout");
     else {
       res.statusCode = status;

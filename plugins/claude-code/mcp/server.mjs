@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -39,9 +40,9 @@ const VALID_ARTIFACT_KINDS = new Set([
   "card",
   "files",
 ]);
-const MAX_WAIT_TIMEOUT_MS = 300_000;
 const MAX_SLICE_TIMEOUT_MS = 25_000;
-const MAX_ASK_TIMEOUT_MS = 300_000;
+// Node converts longer socket timers to 1 ms. The hub still enforces the ask deadline.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const DEFAULT_WATCH_BACKOFF_BASE_MS = 500;
 const SAFE_WATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
@@ -341,7 +342,10 @@ export const TOOL_DEFINITIONS = Object.freeze([
           type: "integer",
           minimum: 1,
           maximum: 200,
-          description: "Maximum threads to return (default: 50).",
+          description: "Threads per page (default: 50).",
+        },
+        offset: {
+          type: "integer", minimum: 0, description: "Start at next_offset from the previous page.",
         },
       },
       additionalProperties: false,
@@ -420,8 +424,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         timeout_ms: {
           type: "integer",
           minimum: 100,
-          maximum: 300000,
-          description: "Wait timeout in milliseconds when `wait` is true (default: 60000).",
+          description: "Total wait in milliseconds when wait is true. Omit to wait until an answer arrives.",
         },
       },
       required: ["title"],
@@ -431,7 +434,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   {
     name: "postbox_watch",
     description:
-      "Wait reactively without polling via `/api/wait` for a form answer, thread reply, ask reply, or peer message using bounded timeouts and monotonic sequence cursors.",
+      "Wait reactively without polling via `/api/wait` for a form answer, thread reply, ask reply, or peer message using short requests and monotonic sequence cursors.",
     inputSchema: {
       type: "object",
       properties: {
@@ -447,8 +450,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         timeout_ms: {
           type: "integer",
           minimum: 100,
-          maximum: 300000,
-          description: "Bounded wait timeout in milliseconds (default: 30000, max: 300000).",
+          description: "Total wait in milliseconds. Omit to wait until a matching event arrives.",
         },
       },
       additionalProperties: false,
@@ -482,7 +484,6 @@ export const TOOL_DEFINITIONS = Object.freeze([
         timeout_ms: {
           type: "integer",
           minimum: 100,
-          maximum: 300000,
           description: "Timeout in milliseconds (default: 30000).",
         },
         wait: {
@@ -662,7 +663,8 @@ export function validateToolArgs(name, rawArgs) {
         );
       }
       const limit = optionalInt(args, "limit", { min: 1, max: 200, fallback: 50 });
-      return { bucket, limit };
+      const offset = optionalInt(args, "offset", { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+      return { bucket, limit, offset };
     }
 
     case "postbox_publish": {
@@ -743,8 +745,8 @@ export function validateToolArgs(name, rawArgs) {
       const wait = optionalBool(args, "wait", false);
       const timeoutMs = optionalInt(args, "timeout_ms", {
         min: 100,
-        max: MAX_WAIT_TIMEOUT_MS,
-        fallback: 60_000,
+        max: Number.MAX_SAFE_INTEGER,
+        fallback: null,
       });
       return {
         title,
@@ -777,8 +779,8 @@ export function validateToolArgs(name, rawArgs) {
       const since = optionalInt(args, "since", { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: null });
       const timeoutMs = optionalInt(args, "timeout_ms", {
         min: 100,
-        max: MAX_WAIT_TIMEOUT_MS,
-        fallback: 30_000,
+        max: Number.MAX_SAFE_INTEGER,
+        fallback: null,
       });
       return { artifact_id: artifactId, thread_id: threadId, ask_id: askId, peer, since, timeout_ms: timeoutMs };
     }
@@ -798,7 +800,7 @@ export function validateToolArgs(name, rawArgs) {
         from: optionalString(args, "from"),
         timeout_ms: optionalInt(args, "timeout_ms", {
           min: 100,
-          max: MAX_ASK_TIMEOUT_MS,
+          max: Number.MAX_SAFE_INTEGER,
           fallback: 30_000,
         }),
         wait: optionalBool(args, "wait", true),
@@ -920,6 +922,7 @@ async function anchorWatchHead(conn, params, deadline, peer = null, displayName 
           peer,
           displayName,
           method: "GET",
+          signal: params.signal,
           routePath: `/api/events/replay?${qs.toString()}`,
           timeoutMs: reqTimeout,
           acceptStatuses: [200, 404, 405],
@@ -941,6 +944,7 @@ async function anchorWatchHead(conn, params, deadline, peer = null, displayName 
         peer,
         displayName,
         method: "GET",
+        signal: params.signal,
         routePath: `/api/wait?${qs.toString()}`,
         timeoutMs: reqTimeout,
         acceptStatuses: [200, 408],
@@ -969,14 +973,37 @@ async function anchorWatchHead(conn, params, deadline, peer = null, displayName 
         `[postbox-mcp] watch head probe transient error (${reason}); retrying in ${delayMs}ms (attempt #${consecutiveErrors})\n`,
       );
       if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await delay(delayMs, undefined, { signal: params.signal });
       }
     }
   }
 }
 
-async function waitSliced(conn, params, peer = null, displayName = null, onCursor = null) {
-  const deadline = Date.now() + params.timeout_ms;
+async function waitSliced(conn, params, peer, displayName) {
+  const deadline = params.deadline ?? (params.timeout_ms == null ? Infinity : Date.now() + params.timeout_ms);
+  const remaining = deadline - Date.now();
+  const timedOut = () => ({ matched: false, timeout: true, last_seq: cursor ?? 0 });
+  let cursor = params.since;
+  if (remaining <= 0) return timedOut();
+  // The last 408 can carry a reset. Allow transit time, but reject matches after the deadline.
+  const timeout = remaining <= MAX_TIMER_MS - 5_000 ? AbortSignal.timeout(remaining + 5_000) : null;
+  const signal = timeout ? AbortSignal.any([params.signal, timeout]) : params.signal;
+  try {
+    const slices = readWaitSlices(conn, { ...params, signal }, peer, displayName, deadline, seq => {
+      cursor = seq;
+      params.onCursor?.(seq);
+    });
+    const result = await untilAborted(slices, signal);
+    if (!result.matched || Date.now() <= deadline) return result;
+    if (result.cursor_reset) cursor = result.event.seq - 1;
+    return timedOut();
+  } catch (err) {
+    if (timeout?.aborted && !params.signal.aborted) return timedOut();
+    throw err;
+  }
+}
+
+async function readWaitSlices(conn, params, peer, displayName, deadline, onCursor) {
   let initialCursor = params.since ?? null;
   if (initialCursor === null) {
     const anchored = await anchorWatchHead(conn, params, deadline, peer, displayName);
@@ -987,9 +1014,7 @@ async function waitSliced(conn, params, peer = null, displayName = null, onCurso
       return anchored.data;
     }
     initialCursor = anchored.seq;
-    if (typeof onCursor === "function") {
-      onCursor(initialCursor);
-    }
+    onCursor(initialCursor);
   }
   let state = Object.freeze({
     phase: "Waiting",
@@ -1000,7 +1025,7 @@ async function waitSliced(conn, params, peer = null, displayName = null, onCurso
   while (state.phase === "Waiting" || state.phase === "Backoff") {
     if (state.phase === "Backoff") {
       if (state.delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, state.delayMs));
+        await delay(state.delayMs, undefined, { signal: params.signal });
       }
       state = transitionWatchState(state, {
         type: "BACKOFF_ELAPSED",
@@ -1013,7 +1038,7 @@ async function waitSliced(conn, params, peer = null, displayName = null, onCurso
     if (remaining <= 0) {
       return { matched: false, timeout: true, last_seq: state.cursor ?? 0 };
     }
-    const sliceMs = Math.max(100, Math.min(remaining, MAX_SLICE_TIMEOUT_MS));
+    const sliceMs = Math.min(remaining, MAX_SLICE_TIMEOUT_MS);
     const qs = new URLSearchParams();
     if (params.artifact_id) qs.set("artifact_id", params.artifact_id);
     if (params.thread_id) qs.set("thread_id", params.thread_id);
@@ -1033,6 +1058,7 @@ async function waitSliced(conn, params, peer = null, displayName = null, onCurso
         peer,
         displayName,
         method: "GET",
+        signal: params.signal,
         routePath: `/api/wait?${qs.toString()}`,
         timeoutMs: sliceMs + 5_000,
         acceptStatuses: [200, 408],
@@ -1072,6 +1098,7 @@ async function waitSliced(conn, params, peer = null, displayName = null, onCurso
     }
     state = transitionWatchState(state, { ...page, expired: Date.now() >= deadline });
     if (state.phase === "Matched") return resp.data;
+    if (state.phase === "Waiting") onCursor(state.cursor);
   }
 
   return { matched: false, timeout: true, last_seq: state.lastSeq ?? 0 };
@@ -1332,7 +1359,8 @@ export function formatEventSummary(ev) {
   }
 }
 
-async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
+async function ackDeliveryBestEffort(conn, peer, event, displayName, signal) {
+  signal.throwIfAborted();
   if (event?.kind !== 'form_answered' || !Number.isSafeInteger(event.server_rev)) return;
   const threadId = nonEmptyText(event.thread_id);
   const artifactId = nonEmptyText(event.artifact_id);
@@ -1344,6 +1372,7 @@ async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
       peer,
       displayName,
       method: "POST",
+      signal,
       routePath: `/api/threads/${encodeURIComponent(threadId)}/delivery/ack`,
       body: { stage: "picked_up", artifact_id: artifactId, server_rev: event.server_rev },
       timeoutMs: 3_000,
@@ -1356,6 +1385,7 @@ async function ackDeliveryBestEffort(conn, peer, event, displayName = null) {
         peer,
         displayName,
         method: "POST",
+        signal,
         routePath: `/api/threads/${encodeURIComponent(threadId)}/read`,
         body: {},
         timeoutMs: 3_000,
@@ -1440,6 +1470,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
       displayName,
       model,
       harness,
+      signal: validated.signal,
       ...opts,
     });
 
@@ -1519,11 +1550,15 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         method: "GET",
         routePath,
       });
-      const allThreads = Array.isArray(resp.data) ? resp.data : [];
-      const sliced = allThreads.slice(0, validated.limit);
+      const allThreads = resp.data;
+      if (!Array.isArray(allThreads)) throw new Error("Invalid thread list");
+      const { offset, limit } = validated;
+      const sliced = allThreads.slice(offset, offset + limit);
       return toolJson({
         bucket: validated.bucket,
         total: allThreads.length,
+        offset,
+        next_offset: offset + limit < allThreads.length ? offset + limit : null,
         threads: sliced,
       });
     }
@@ -1672,13 +1707,14 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
           {
             artifact_id: artifactId,
             since: eventSeq,
+            signal: validated.signal,
             timeout_ms: validated.timeout_ms,
           },
           peer,
           displayName,
         );
         if (watched?.matched && watched?.event) {
-          await ackDeliveryBestEffort(conn, peer, watched.event, displayName);
+          await ackDeliveryBestEffort(conn, peer, watched.event, displayName, validated.signal);
           return toolJson({
             summary: formatEventSummary(watched.event),
             ...baseResult,
@@ -1715,9 +1751,9 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
     }
 
     case "postbox_watch": {
-      const result = await waitSliced(conn, validated, peer, displayName, validated._onCursor ?? null);
+      const result = await waitSliced(conn, validated, peer, displayName);
       if (result?.matched && result?.event) {
-        await ackDeliveryBestEffort(conn, peer, result.event, displayName);
+        await ackDeliveryBestEffort(conn, peer, result.event, displayName, validated.signal);
         return toolJson({
           summary: formatEventSummary(result.event),
           ...result,
@@ -1757,7 +1793,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
         method: "POST",
         routePath: "/api/peers/ask",
         body,
-        timeoutMs: reqTimeout,
+        timeoutMs: reqTimeout > MAX_TIMER_MS ? 0 : reqTimeout,
       });
       return toolJson(resp.data);
     }
@@ -1933,7 +1969,7 @@ async function executeTool(name, validated, conn, session = null, cwd = process.
 }
 
 export function createMcpRequestHandler(options = {}) {
-  const rawEnsureConn = options.ensureConnection ?? (() => ensurePostboxConnection(options));
+  const rawEnsureConn = options.ensureConnection ?? (policy => ensurePostboxConnection({ ...options, ...policy }));
   let inflightConn = null;
   let lastConn = null;
   let reconnectTimer = null;
@@ -1943,14 +1979,26 @@ export function createMcpRequestHandler(options = {}) {
     err?.code === "ECONNREFUSED" ||
     err?.code === "ECONNRESET" ||
     err?.code === "ENOENT";
-  const ensureConn = async () => {
+  const ensureConn = async (allowSpawn = true, signal) => {
     if (session.conn) return session.conn;
-    if (inflightConn) return inflightConn;
-    inflightConn = Promise.resolve().then(() => rawEnsureConn());
+    if (inflightConn) {
+      const lookup = inflightConn;
+      try {
+        return await lookup.promise;
+      } catch (err) {
+        // A tool can join an idle lookup. Only tools may retry it with startup enabled.
+        if (!allowSpawn || lookup.allowSpawn || isClosed() || signal?.aborted) throw err;
+        return ensureConn(true, signal);
+      }
+    }
+    const promise = Promise.resolve().then(() => rawEnsureConn({ allowSpawn }));
+    inflightConn = { promise, allowSpawn };
     try {
-      const resolved = await inflightConn;
-      session.conn = resolved;
-      lastConn = resolved;
+      const resolved = await promise;
+      if (!isClosed()) {
+        session.conn = resolved;
+        lastConn = resolved;
+      }
       return resolved;
     } finally {
       inflightConn = null;
@@ -2054,7 +2102,7 @@ export function createMcpRequestHandler(options = {}) {
       if (!ownsProbe()) return;
     }
     try {
-      const conn = await ensureConn();
+      const conn = await ensureConn(lastConn === null);
       if (preparing()) await ensureRegistered(conn);
     } catch (err) {
       if (preparing()) registrationFailed("ATTEMPT_FAILED", err, attempt.registrationGen);
@@ -2309,7 +2357,13 @@ export function createMcpRequestHandler(options = {}) {
     return promise;
   }
 
+  const waits = new Map();
+  function cancelWaits() {
+    for (const request of waits.values()) request.abort();
+  }
+
   async function shutdown() {
+    cancelWaits();
     const wasOnline = isOnline();
     moveRegistration({ type: "SHUTDOWN" });
     if (session.registerTask) {
@@ -2411,6 +2465,7 @@ export function createMcpRequestHandler(options = {}) {
         return null;
 
       case "notifications/cancelled":
+        if (isNotification) waits.get(msg.params?.requestId)?.abort();
         return null;
 
       case "ping":
@@ -2433,15 +2488,24 @@ export function createMcpRequestHandler(options = {}) {
         } catch (err) {
           return ok(toolError(err));
         }
+        const waiting = toolName === "postbox_watch" || validated.wait === true;
+        if (waiting && (isClosed() || isNotification)) return fail(-32600, "Cannot start a wait");
+        if (waits.has(msg.id)) return fail(-32600, "Request ID is already in use");
+        const request = waiting ? new AbortController() : null;
+        if (request) {
+          waits.set(msg.id, request);
+          validated = { ...validated, signal: request.signal };
+        }
         try {
-          const conn = await ensureConn();
+          const conn = await untilAborted(ensureConn(true, request?.signal), request?.signal);
+          request?.signal.throwIfAborted();
           const prevDisplayName = session.displayName;
           const prevModel = session.model;
           const prevHarness = session.harness;
           const nextDisplayName = resolveSessionDisplayName();
           const { harness: nextHarness, model: nextModel } = resolveSessionMetadata();
           const wasRegistered = isOnline();
-          await ensureRegistered(conn);
+          await untilAborted(ensureRegistered(conn), request?.signal);
           const metaChanged =
             (nextDisplayName && nextDisplayName !== prevDisplayName) ||
             (nextModel && nextModel !== prevModel) ||
@@ -2465,23 +2529,21 @@ export function createMcpRequestHandler(options = {}) {
               timeoutMs: 5_000,
             }).catch((err) => logMcpWarning("metadata update heartbeat failed", err));
           }
-          const watchCursor =
-            toolName === "postbox_watch"
-              ? {
-                  ...validated,
-                  _onCursor: (seq) => {
-                    if (validated.since === null) {
-                      validated = { ...validated, since: seq };
-                    }
-                  },
-                }
-              : validated;
+          request?.signal.throwIfAborted();
+          if (toolName === "postbox_watch") {
+            // A 403 can interrupt any slice, including the one after a cursor reset.
+            validated = {
+              ...validated,
+              deadline: validated.timeout_ms == null ? Infinity : Date.now() + validated.timeout_ms,
+              onCursor: since => { validated = { ...validated, since }; },
+            };
+          }
           const { registrationGen } = session.registration;
           try {
-            const result = await executeTool(toolName, watchCursor, conn, session, effectiveCwd());
-            return ok(result);
+            const result = await executeTool(toolName, validated, conn, session, effectiveCwd());
+            return request?.signal.aborted ? null : ok(result);
           } catch (err) {
-            if (session.conn !== conn) throw err;
+            if (request?.signal.aborted || session.conn !== conn) throw err;
             if (shouldInvalidateConn(err) && session.registration.registrationGen === registrationGen) {
               session.conn = null;
               registrationFailed("CONNECTION_LOST", err, registrationGen);
@@ -2491,14 +2553,27 @@ export function createMcpRequestHandler(options = {}) {
             if (err?.status === 403 && autoRegister && !session.deduplicated && !isClosed() && peerOps.has(toolName)) {
               // A heartbeat may already have re-registered this connection. Reuse that attempt.
               moveRegistration({ type: "FORGOTTEN", registrationGen });
-              await ensureRegistered(conn);
+              const registration = ensureRegistered(conn);
+              const ms = (validated.deadline ?? Infinity) - Date.now();
+              const deadline = ms <= MAX_TIMER_MS ? AbortSignal.timeout(Math.max(0, ms)) : null;
+              const signal = deadline ? AbortSignal.any([validated.signal, deadline]) : validated.signal;
+              try {
+                await untilAborted(registration, signal);
+              } catch (failure) {
+                if (!deadline?.aborted) throw failure;
+                // Reuse the normal timeout result without another HTTP attempt.
+                validated = { ...validated, deadline: 0 };
+              }
+              request?.signal.throwIfAborted();
               const retryResult = await executeTool(toolName, validated, conn, session, effectiveCwd());
-              return ok(retryResult);
+              return request?.signal.aborted ? null : ok(retryResult);
             }
             throw err;
           }
         } catch (err) {
-          return ok(toolError(err));
+          return request?.signal.aborted ? null : ok(toolError(err));
+        } finally {
+          if (request) waits.delete(msg.id);
         }
       }
 
@@ -2507,6 +2582,7 @@ export function createMcpRequestHandler(options = {}) {
     }
   }
 
+  handleMessage.cancelWaits = cancelWaits;
   handleMessage.shutdown = shutdown;
   handleMessage.getSession = () => ({
     peer: session.peer,
@@ -2521,6 +2597,22 @@ export function createMcpRequestHandler(options = {}) {
     registration: session.registration.phase,
   });
   return handleMessage;
+}
+
+// Node can defer the abort error of a queued request until a socket is free.
+// A cancelled caller must also be able to leave a shared registration running.
+function untilAborted(work, signal) {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    const done = callback => value => {
+      signal.removeEventListener("abort", stop);
+      callback(value);
+    };
+    work.then(done(resolve), done(reject));
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  });
 }
 
 function startStdioServer() {
@@ -2655,9 +2747,9 @@ function startStdioServer() {
     const trailing = buffer.trim();
     if (trailing.length > 0) {
       void processLine(trailing);
-    } else {
-      maybeExit();
     }
+    handle.cancelWaits();
+    maybeExit();
   });
 }
 

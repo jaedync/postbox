@@ -112,8 +112,8 @@ Exit codes:
 
 ### Claude Code (`postbox` MCP plugin)
 
-1. Call `postbox_ask_human` with `title` and `fields` (set `wait: true` for a bounded synchronous wait, or `wait: false` to get `artifact_id`, `event_seq`, `web_ui_url`, and `watch_command`).
-2. When you use `wait: false`, IMMEDIATELY start the returned `watch_command` in a background task before ending your turn (or call `postbox_watch` with `artifact_id`, `since`, and a bounded `timeout_ms` up to `300000` ms) so human form answers never go undelivered.
+1. Call `postbox_ask_human` with `title` and `fields`. Set `wait: true` for a synchronous wait, or `wait: false` to get `artifact_id`, `event_seq`, `web_ui_url`, and `watch_command`. With `wait: true`, total wait is unlimited by default across 25 s `/api/wait` slices. Set `timeout_ms` to at least `100` for a total limit in milliseconds.
+2. When you use `wait: false`, IMMEDIATELY start the returned `watch_command` in a background task before you end your turn. This prevents missed answers on the form. You can also call `postbox_watch` with `artifact_id` and `since`. By default, `postbox_watch` has unlimited total wait across 25 s `/api/wait` slices, with an optional `timeout_ms` of at least `100`.
 3. Matched `postbox_watch` and `postbox_ask_human(wait: true)` calls automatically send a `picked_up` delivery acknowledgement and return a human-readable `summary`.
 4. Call `postbox_open_ui` when the human needs the exact browser URL.
 
@@ -134,7 +134,7 @@ Use one durable thread for each outcome. Use the same thread ID for the assignme
 Agent-to-agent asks (`postbox_ask`) block until the target peer replies or the timeout expires.
 Follow these rules to avoid deadlocks:
 
-1. **Always set a bounded timeout:** Keep `timeout_ms` explicit and finite (default `30000` ms, maximum `300000` ms).
+1. **Set a finite timeout:** Keep `timeout_ms` explicit and finite. The default is `30000` ms. Use a safe integer of at least `100` ms in MCP or `1` ms in Pi.
 2. **Never ask in a cycle:** If agent A waits on agent B, agent B must not wait on agent A. Postbox detects wait cycles on the server and rejects the closing ask with `cycle_detected` and the full `cycle` path.
 3. **Prefer one-way messages for notifications:** Use `postbox_send` when you do not need an immediate synchronous reply.
 4. **Handle `ask_failed` explicitly:** If the target peer goes offline or stale, Postbox fast-fails the wait with `peer_offline` or `peer_stale`. Do not retry blindly in a tight loop; report the failure or hand off the thread.

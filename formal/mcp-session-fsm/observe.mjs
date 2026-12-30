@@ -22,7 +22,7 @@ export async function observe({ clock = false } = {}) {
         insert("function createMcpRequestHandler(options = {}) {",
           "const { setTimeout, clearTimeout, setInterval, clearInterval } = options.clock;");
         insert("session.registration = next;", "options.trace.transition(next.phase);");
-        const wait = "const conn = await ensureConn();\n      if (preparing())";
+        const wait = "const conn = await ensureConn(lastConn === null);\n      if (preparing())";
         assert.equal(source.split(wait).length, 2);
         source = source.replace(wait, "options.trace.background();" + wait);
       }

@@ -53,7 +53,7 @@ async function callTool(handler, name, args = {}) {
     method: "tools/call",
     params: { name, arguments: args },
   });
-  return resp.result;
+  return resp?.result;
 }
 
 const toolData = (result) => JSON.parse(result.content[0].text);
@@ -84,6 +84,192 @@ async function watchPages(t, pages, args) {
     await stop(server);
   }
 }
+
+test("sliced waits continue past five minutes unless the caller sets a deadline", async t => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const slices = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    const url = new URL(req.url, "http://localhost");
+    if (url.pathname === "/api/artifacts") return sendJson(res, 201, { artifact: { id: "a" }, event_seq: 1 });
+    const cursor = Number(url.searchParams.get("since"));
+    const slice = Number(url.searchParams.get("timeout_ms"));
+    slices.push(slice);
+    now += slice;
+    if (cursor < 15) return sendJson(res, 408, { timeout: true, last_seq: cursor + 1 });
+    sendJson(res, 200, { matched: true, event: { seq: 16, kind: "ask_failed", reason: "peer_offline" } });
+  });
+  const port = await listen(server);
+  const handler = createMcpRequestHandler({ autoRegister: false, env: {},
+    ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
+  t.after(async () => { await handler.shutdown(); await stop(server); });
+  const watch = timeout_ms => callTool(handler, "postbox_watch", { since: 1, ask_id: "a", timeout_ms }).then(toolData);
+  assert.equal((await watch()).event?.reason, "peer_offline");
+  const asked = toolData(await callTool(handler, "postbox_ask_human", {
+    title: "Choose", fields: [{ type: "confirm", id: "ok", label: "OK" }], wait: true,
+  }));
+  assert.equal(asked.result.matched, true);
+  assert.equal((await watch(330_000)).last_seq, 15);
+  assert.equal(slices.at(-1), 5_000);
+  assert.ok(slices.every(ms => ms > 0 && ms <= 25_000));
+});
+
+test("long ask timeouts pass through, and unsafe integers fail validation", () => {
+  const args = { to: "reader", text: "status", timeout_ms: 900_000 };
+  assert.equal(mcpServer.validateToolArgs("postbox_ask", args).timeout_ms, args.timeout_ms);
+  assert.throws(() => mcpServer.validateToolArgs("postbox_ask", { ...args, timeout_ms: 2 ** 53 }));
+});
+
+test("thread pages retain their filter and cover all rows exactly once", async t => {
+  const rows = Array.from({ length: 431 }, (_, id) => ({ id }));
+  const server = http.createServer((req, res) => {
+    assert.equal(req.url, "/api/threads?phase=inbox");
+    sendJson(res, 200, rows);
+  });
+  const port = await listen(server);
+  const handler = createMcpRequestHandler({ autoRegister: false, env: {},
+    ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
+  t.after(async () => { await handler.shutdown(); await stop(server); });
+  for (const limit of [37, 200]) {
+    const seen = [];
+    while (seen.length < rows.length) {
+      const page = toolData(await callTool(handler, "postbox_threads", { bucket: "inbox", limit, offset: seen.length }));
+      assert.ok(page.threads.length > 0 && page.threads.length <= limit);
+      seen.push(...page.threads);
+      assert.equal(page.next_offset, seen.length < rows.length ? seen.length : null);
+    }
+    assert.deepEqual(seen, rows);
+  }
+});
+
+test("a 403 retry uses the reset cursor and the original deadline", async t => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (!req.url.startsWith("/api/wait?")) return sendJson(res, 200, {});
+    const query = new URL(req.url, "http://localhost").searchParams;
+    seen.push([query.get("since"), query.get("timeout_ms")]);
+    if (seen.length === 1) {
+      now += 25_000;
+      return sendJson(res, 408, { timeout: true, cursor_reset: true, last_seq: 10 });
+    }
+    if (seen.length === 2) {
+      now += 4999;
+      return sendJson(res, 403, {});
+    }
+    now += 80;
+    return sendJson(res, 200, { matched: true, event: { seq: 11, kind: "thread_reply" } });
+  });
+  const port = await listen(server);
+  const handler = createMcpRequestHandler({ env: {}, peer: "reader",
+    ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
+  t.after(async () => { await handler.shutdown(); await stop(server); });
+  const result = toolData(await callTool(handler, "postbox_watch", { thread_id: "t", since: 99, timeout_ms: 30_000 }));
+  assert.deepEqual(seen, [["99", "25000"], ["10", "5000"], ["10", "1"]]);
+  assert.equal(result.timeout, true);
+  assert.equal(result.last_seq, 10);
+});
+
+for (const end of ["cancel", "shutdown"]) {
+  test(end + " stops an open wait before a late answer can trigger pickup", async t => {
+    const waiting = Promise.withResolvers();
+    let acks = 0;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      if (req.url.startsWith("/api/wait?")) return waiting.resolve(res);
+      if (req.url.endsWith("/delivery/ack")) acks++;
+      sendJson(res, 200, { artifact: { id: "art" }, event_seq: 1 });
+    });
+    const port = await listen(server);
+    const handler = createMcpRequestHandler({ autoRegister: false, env: {},
+      ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
+    t.after(async () => { await handler.shutdown(); await stop(server); });
+    const pending = end === "cancel"
+      ? callTool(handler, "postbox_watch", { since: 1, artifact_id: "art" })
+      : callTool(handler, "postbox_ask_human", { title: "Ready?", wait: true, fields: [{ type: "confirm", id: "ok", label: "OK" }] });
+    const response = await waiting.promise;
+    if (end === "shutdown") await handler.shutdown();
+    else await handler({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+    sendJson(response, 200, { matched: true, event: { kind: "form_answered", seq: 2, server_rev: 1, artifact_id: "art", thread_id: "t" } });
+    const result = await pending;
+    assert.equal(acks, 0);
+    assert.equal(result, undefined);
+  });
+}
+
+test("stdio EOF aborts an endless watch without waiting for the next page", { timeout: 10_000 }, async t => {
+  const waiting = Promise.withResolvers();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url.startsWith("/api/wait?")) return waiting.resolve();
+    sendJson(res, 200, {});
+  });
+  const port = await listen(server);
+  const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "../mcp/server.mjs")], {
+    env: { POSTBOX_SERVER: "http://127.0.0.1:" + port, POSTBOX_TOKEN: crypto.randomUUID() },
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  t.after(async () => { if (child.exitCode === null) child.kill(); await stop(server); });
+  const exited = once(child, "exit");
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "postbox_watch", arguments: { since: 0, thread_id: "t" } } }) + "\n");
+  await waiting.promise;
+  child.stdin.end();
+  assert.deepEqual(await exited, [0, null]);
+});
+
+test("a final 408 carries the reset cursor even when its delivery takes extra time", async t => {
+  const server = http.createServer((req, res) => {
+    // Model a hub that waits for the entire slice, then sends its reset page.
+    const ms = Number(new URL(req.url, "http://localhost").searchParams.get("timeout_ms"));
+    setTimeout(() => sendJson(res, 408, { timeout: true, cursor_reset: true, last_seq: 10 }), ms + 5);
+  });
+  const port = await listen(server);
+  const handler = createMcpRequestHandler({ autoRegister: false, env: {},
+    ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
+  t.after(async () => { await handler.shutdown(); await stop(server); });
+  const reply = toolData(await callTool(handler, "postbox_watch", { thread_id: "t", since: 99, timeout_ms: 100 }));
+  assert.equal(reply.last_seq, 10);
+});
+
+test("watch expiry releases its caller without cancelling shared registration", { timeout: 5000 }, async t => {
+  let registrations = 0;
+  const retry = Promise.withResolvers();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === "/api/peers/register" && ++registrations === 2) return retry.resolve(res);
+    if (req.url.startsWith("/api/wait?")) return sendJson(res, 403, {});
+    sendJson(res, 200, {});
+  });
+  const port = await listen(server);
+  const handler = createMcpRequestHandler({ env: {}, peer: "reader",
+    ensureConnection: () => ({ serverUrl: "http://127.0.0.1:" + port }) });
+  t.after(async () => { await stop(server); await handler.shutdown(); });
+  const pending = callTool(handler, "postbox_watch", { since: 10, ask_id: "a", timeout_ms: 100 });
+  const registration = await retry.promise;
+  const result = toolData(await pending);
+  assert.equal(result.timeout, true);
+  assert.equal(result.last_seq, 10);
+  assert.equal(registration.destroyed, false);
+  sendJson(registration, 200, {});
+  await handler.shutdown();
+});
+
+test("a cancelled queued watch completes even before Node assigns a socket", { timeout: 5000 }, async t => {
+  const queued = Promise.withResolvers();
+  t.mock.method(http.Agent.prototype, "addRequest", req => queued.resolve(req));
+  const handler = createMcpRequestHandler({ autoRegister: false, env: {},
+    ensureConnection: () => ({ serverUrl: "http://localhost" }) });
+  const pending = callTool(handler, "postbox_watch", { thread_id: "t", since: 2 });
+  const req = await queued.promise;
+  await handler({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  assert.equal(await pending, undefined);
+  assert.equal(req.destroyed, true);
+  await handler.shutdown();
+});
 
 const HTML = "<html><body>gateway</body></html>";
 

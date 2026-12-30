@@ -11,7 +11,7 @@ export function setup(scenario, addr) {
   fixture = { scenario, addr, stages: [], launches: 0, marker: randomUUID(), now: 0 };
   return fixture;
 }
-// Only the resolver sees this clock. In daemon.mjs:1367-1380 the final
+// Only the resolver sees this clock. In daemon.mjs:1368-1381 the final
 // failed health reply arrives after the early-exit grace period.
 export const time = { now: () => fixture.now };
 export function expireStartup() {
@@ -32,7 +32,7 @@ export function spawn(binary, args, options) {
   assert.deepEqual(args.slice(2), ["serve", "--local", "--addr", fixture.addr]);
   assert.equal(options.env.POSTBOX_TOKEN, undefined);
   fixture.launches++;
-  // daemon.mjs:1357-1365. isProcessAlive runs against this live test process.
+  // daemon.mjs:1358-1366. isProcessAlive runs against this live test process.
   const child = Object.assign(new EventEmitter(), {
     exitCode: null, signalCode: null, pid: process.pid, unref() { this.detached = true; },
   });
