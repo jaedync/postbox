@@ -1598,12 +1598,17 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** Every watch of the session got its events up to here when the last window stopped. */
   const savedCursor = () => validSeq(Number(ledger.cursor ?? NaN));
 
+  const knownEntries = () => manager?.getEntries?.() ?? manager?.getBranch?.() ?? [];
+  /** The records in the file now, also those that other windows of the session wrote. */
+  const savedRecords = () => {
+    const entries = savedEntries(nonEmptyString(manager?.getSessionFile?.()), knownEntries(), SUBSCRIPTION_ENTRY_TYPE);
+    return readRecords(entries, manager?.getBranch?.() ?? knownEntries(), SUBSCRIPTION_ENTRY_TYPE, sessionId);
+  };
+
   /** Pi reads the file at the start. Returns the records that other windows of the session wrote since the last call. */
   const loadRecords = () => {
-    const known = manager?.getEntries?.() ?? manager?.getBranch?.() ?? [];
-    const seen = new Set([...records, ...known].map(({ id }) => id));
-    const entries = savedEntries(nonEmptyString(manager?.getSessionFile?.()), known, SUBSCRIPTION_ENTRY_TYPE);
-    records = readRecords(entries, manager?.getBranch?.() ?? known, SUBSCRIPTION_ENTRY_TYPE, sessionId);
+    const seen = new Set([...records, ...knownEntries()].map(({ id }) => id));
+    records = savedRecords();
     return records.filter(({ id }) => !seen.has(id));
   };
 
@@ -1747,7 +1752,7 @@ export default function registerPostboxExtension(pi, options = {}) {
         ...(hubKey && {
           session: {
             session: hubKey,
-            last: savedAddresses(records, hubKey),
+            last: savedAddresses(savedRecords(), hubKey),
             ...(automatic && { window: client.window, ...(address && { current: address }) }),
           },
         }),

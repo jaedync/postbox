@@ -381,6 +381,24 @@ for (const end of ["sleep", "stop"]) test(`the questions of a session go on when
   assert.deepEqual([b, c].map((window) => window.watches().length), [1, 0]);
 });
 
+test("a window that runs goes on with the questions at an address that an older client took, after its next registration", async (t) => {
+  const world = await setup(t);
+  const way = await world.hub.proxy();
+  // It read the session file before the other window had its address.
+  const b = await world.open({ url: way.url });
+  const a = await world.open();
+  const page = await world.ask(a, "Plan");
+  way.fault = (_method, url) => url.startsWith("/api/peers/heartbeat") ? 503 : null;
+  await a.stop();
+  await takeAddress(world.hub, a.client.peer);
+  let refused = 0;
+  way.fault = (_method, url) => url.startsWith("/api/peers/heartbeat") && !refused && (refused += 1) ? 409 : null;
+  await until("b has the watch", () => b.watches().length === 1);
+  await world.answer(page, "the answer");
+  await until("the answer", () => world.has(b, "the answer"));
+  await world.once([b], "the answer");
+});
+
 test("a window that slept waits for the window that goes on with its questions, also when an older client had its address", async (t) => {
   const world = await setup(t);
   const [wire, way] = [await world.hub.wire(), await world.hub.proxy()];
