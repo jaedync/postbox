@@ -2,13 +2,14 @@
 //   cargo build -p postbox-cli && node --test web/test/lan_passwordless_webkit.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createECDH, randomBytes } from 'node:crypto';
 import { createServer as createHttpServer, request } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { freshBrowser, signInScreens, startServer } from './lan_hub.mjs';
+import { freshBrowser, signInScreens, startServer, startServerWith } from './lan_hub.mjs';
 
 const shots = process.env.LAN_SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
@@ -50,6 +51,28 @@ async function proxyHub(t, upstream) {
   });
   const proxy = { server: `http://127.0.0.1:${tunnel.address().port}` };
   return { origin: `https://${host}`, options: { proxy, ignoreHTTPSErrors: true } };
+}
+
+const PROXY_FLAGS = ['--mode', 'hub', '--passwordless-lan',
+  '--passwordless-lan-trust-proxy-cidrs', '127.0.0.1', '--passwordless-lan-hosts', 'postbox.example.com'];
+
+/** The parts of a device that Playwright does not have: the permission, the worker and a subscription from Apple. */
+async function pushDevice(page) {
+  const device = createECDH('prime256v1');
+  const keys = { p256dh: device.generateKeys('base64url'), auth: randomBytes(16).toString('base64url') };
+  await page.addInitScript(({ keys }) => {
+    let current = null;
+    const subscription = (options) => ({
+      options, toJSON: () => ({ endpoint: 'https://web.push.apple.com/' + keys.auth, keys }),
+      unsubscribe: async () => { current = null; return true; },
+    });
+    const pushManager = { getSubscription: async () => current, subscribe: async (options) => (current = subscription(options)) };
+    const registration = { active: {}, update: async () => {}, pushManager, getNotifications: async () => [] };
+    const serviceWorker = Object.assign(new EventTarget(), { controller: null, ready: Promise.resolve(registration), register: async () => registration, getRegistration: async () => registration });
+    Object.defineProperty(navigator, 'serviceWorker', { value: serviceWorker });
+    window.PushManager = class {};
+    window.Notification = class { static permission = 'default'; static async requestPermission() { return (this.permission = 'granted'); } };
+  }, { keys });
 }
 
 const inWorkspace = (page) => page.locator('.thread-row').first().waitFor();
@@ -208,8 +231,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'iPad Pro 12.9']) {
   });
 
   test(`${profile}: an HTTPS proxy opens the hub until the owner sets a password`, async (t) => {
-    const hub = await startServer(t, '--mode', 'hub', '--passwordless-lan',
-      '--passwordless-lan-trust-proxy-cidrs', '127.0.0.1', '--passwordless-lan-hosts', 'postbox.example.com');
+    const hub = await startServer(t, ...PROXY_FLAGS);
     const { origin, options } = await proxyHub(t, hub.origin);
     const open = () => freshBrowser(t, { origin }, profile, options);
     const owner = await open();
@@ -236,6 +258,25 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'iPad Pro 12.9']) {
     await inWorkspace(reopened.page);
     assert.deepEqual(reopened.lanSessions, [200]);
     assert.deepEqual(await signInScreens(reopened.page), []);
+  });
+
+  // On 2026-12-31 an iPhone got a 403 here. A page with `Referrer-Policy: no-referrer` sent `Origin: null` with a
+  // request in the mode "same-origin", and the hub refuses that. Only the proxy of the live hub sent the policy.
+  test(`${profile}: push notifications turn on and off behind an HTTPS proxy`, async (t) => {
+    const vapid = createECDH('prime256v1');
+    const hub = await startServerWith(t, {
+      POSTBOX_PUSH_PRINCIPAL: 'owner', POSTBOX_VAPID_SUBJECT: 'https://postbox.example.com',
+      POSTBOX_VAPID_PUBLIC_KEY: vapid.generateKeys('base64url'), POSTBOX_VAPID_PRIVATE_KEY: vapid.getPrivateKey('base64url'),
+    }, ...PROXY_FLAGS);
+    const { origin, options } = await proxyHub(t, hub.origin);
+    const { page } = await freshBrowser(t, { origin }, profile, { path: '/#/settings', prepare: pushDevice, ...options });
+    const answers = [];
+    page.on('response', (res) => { if (res.url().includes('/api/push/subscriptions')) answers.push(`${res.request().method()} ${res.status()}`); });
+    await page.getByRole('button', { name: 'Turn on: push notifications on this device' }).tap();
+    await page.getByRole('button', { name: 'Turn off: push notifications on this device' }).tap();
+    await page.getByText('Off on this device.').waitFor();
+    assert.deepEqual(answers, ['POST 201', 'DELETE 200']);
+    assert.equal((await page.request.get(origin + '/')).headers()['referrer-policy'], 'no-referrer');
   });
 
   test(`${profile}: --mode hub without a password refuses every sign-in`, async (t) => {

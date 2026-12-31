@@ -66,8 +66,15 @@ function validId(value) {
 
 const KEPT = "The browser kept the subscription";
 
+/** A route answers with JSON. The check of the login comes before the routes and answers with plain text. */
 async function refusalOf(res) {
-  const text = await res.json().then((body) => body?.error, () => "");
+  const said = await res.text().catch(() => "");
+  let text = "";
+  try {
+    text = JSON.parse(said)?.error;
+  } catch {
+    if (res.status < 500 && res.headers.get("Content-Type")?.startsWith("text/plain")) text = said;
+  }
   return Object.assign(new Error(typeof text === "string" ? text : ""), { status: res.status });
 }
 
@@ -103,9 +110,10 @@ function createController(api, env) {
       const headers = { "Content-Type": "application/json" };
       const token = loadStoredToken();
       if (token) headers.Authorization = `Bearer ${token}`;
+      // Not `mode: "same-origin"`: on a page without a referrer it sends `Origin: null`, and the hub refuses that.
       return env.fetch(path, {
         method, headers, body: JSON.stringify(body), credentials: "same-origin",
-        mode: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000),
+        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000),
       });
     });
     if (method === "DELETE" && res.status === 404) return;

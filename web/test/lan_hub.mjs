@@ -25,10 +25,13 @@ export const profiles = {
 };
 
 /** Starts a server with its own data, no password and one topic that an agent posted. */
-export async function startServer(t, ...flags) {
+export const startServer = (t, ...flags) => startServerWith(t, {}, ...flags);
+
+/** The same with more variables in the environment of the server. */
+export async function startServerWith(t, variables, ...flags) {
   const home = mkdtempSync(join(process.env.TMPDIR || target, 'lan-passwordless-'));
   const data = ['--data-dir', join(home, 'data')];
-  const env = { HOME: home };
+  const env = { HOME: home, ...variables };
   const boot = spawnSync(binary, [...data, 'token', 'bootstrap', '--principal', 'owner', '--label', 'seed'], { env, encoding: 'utf8' });
   assert.equal(boot.status, 0, boot.stderr);
   const socket = createServer().listen(0, '127.0.0.1');

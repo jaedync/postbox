@@ -291,6 +291,7 @@ function browser() {
       const key = `${options.method} ${path}`;
       calls.push(key);
       assert.equal(options.credentials, "same-origin");
+      assert.notEqual(options.mode, "same-origin", "a page without a referrer then sends `Origin: null`");
       assert.equal(options.cache, "no-store");
       assert.equal(options.redirect, "error");
       if (f.fail === key) return f.refusal?.() ?? new Response("sensitive", { status: 503 });
@@ -403,9 +404,13 @@ test("failed registration rolls back browser opt-in and can be retried", async (
 
 test("Settings and the hub get the step that failed and its reason", async () => {
   const refused = () => Response.json({ error: "invalid push subscription" }, { status: 400 });
+  const plain = () => new Response("cross-origin cookie request rejected", { status: 403 });
+  const page = () => new Response("<h1>Forbidden</h1>", { status: 403, headers: { "Content-Type": "text/html" } });
   const stopped = async () => { throw new DOMException("Registration failed - push service error", "AbortError"); };
   for (const [configure, reason, step, message] of [
     [(f) => { f.fail = `POST ${subscriptions}`; f.refusal = refused; }, "The hub answered 400: invalid push subscription.", "save", "400 invalid push subscription push.example"],
+    [(f) => { f.fail = `POST ${subscriptions}`; f.refusal = plain; }, "The hub answered 403: cross-origin cookie request rejected.", "save", "403 cross-origin cookie request rejected push.example"],
+    [(f) => { f.fail = `POST ${subscriptions}`; f.refusal = page; }, "The hub answered 403.", "save", "403 push.example"],
     [(f) => { f.registration.pushManager.subscribe = stopped; }, "Registration failed - push service error.", "subscribe", "Registration failed - push service error"],
     [(f) => { f.id = "../bad"; }, "Invalid subscription ID.", "save", "Invalid subscription ID push.example"],
   ]) {

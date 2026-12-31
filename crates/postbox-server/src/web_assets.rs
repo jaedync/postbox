@@ -312,6 +312,8 @@ fn workspace_page(
     apply_private_auth_cache_headers(&mut resp, "no-store");
     resp.headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, workspace_csp().clone());
+    // As the sign-in page, and as the proxy of docs/DEPLOYMENT.md, so that a test sees what a reader of a live hub gets.
+    resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     attach_ui_version_header(&mut resp);
     resp
 }
@@ -753,6 +755,7 @@ mod tests {
         let (_, script) = html.split_once("<script>").unwrap();
         let (script, _) = script.split_once("</script>").unwrap();
         let hash = Base64::encode_string(&Sha256::digest(script.as_bytes()));
+        assert_eq!(parts.headers[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(
             parts.headers[header::CONTENT_SECURITY_POLICY],
             format!(
