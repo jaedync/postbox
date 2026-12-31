@@ -49,7 +49,7 @@ See [Posting from Another Extension](../docs/HARNESSES.md#posting-from-another-e
 
 ## Address after a restart
 
-The [hub](../docs/SESSION_ADDRESSES.md) keeps the address and the missed messages of a session after a stop, crash or hub outage. A second window, a fork, or a copied or moved file gets another. Update the hub before Pi.
+The [hub](../docs/SESSION_ADDRESSES.md) keeps the address and the missed messages of a session after a stop, crash or hub outage. A second window, a fork or a copied file gets another. Update the hub before Pi.
 
 ## Install
 

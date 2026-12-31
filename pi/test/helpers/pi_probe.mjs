@@ -21,7 +21,8 @@ export default function probe(pi) {
   });
   pi.on("session_shutdown", () => clearInterval(timer));
   pi.on("context_with_system", ({ messages }) => {
-    inTurn = messages.filter((m) => m.customType === "postbox-reply" && !seen.has(m.details.id));
+    // A notice has no events.
+    inTurn = messages.filter((m) => m.customType === "postbox-reply" && m.details.events && !seen.has(m.details.id));
   });
   pi.on("turn_end", ({ outcome }) => {
     if (outcome !== "completed") return;

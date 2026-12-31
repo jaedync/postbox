@@ -32,7 +32,7 @@ import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
 import { createMailbox } from "./mailbox.mjs";
 import { shareMessageTool } from "./message_route.mjs";
-import { WINDOW, olderAddress, readRecords, savedAddresses, savedEntries, sessionKey } from "./session_address.mjs";
+import { WINDOW, fileMark, identify, olderAddress, readRecords, savedAddresses, savedEntries } from "./session_address.mjs";
 import { createMessageTool, createPostboxTools, createRetiredTools } from "./tools.mjs";
 
 export {
@@ -761,9 +761,11 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** Watcher subscription id -> stable ledger key. */
   const watcherIdToKey = new Map();
   let sessionId = null;
-  /** The saved records of this session, and its key at the hub. */
+  /** The saved records of this session, its key at the hub, and what keeps that key when the file moves. */
   let records = [];
   let hubKey = null;
+  /** @type {ReturnType<typeof identify> | null} */
+  let home = null;
   let manager = null;
   /** The address whose records `ledger` has. Null until the hub answers. */
   let address = null;
@@ -1485,6 +1487,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   pi.on("turn_end", ({ outcome }, ctx) => {
     if (!sessionStarted) return;
     work.turn(ctx);
+    savePlace();
     if (outcome === "completed") {
       for (const wake of allLedgerWakes(ledger)) {
         if (
@@ -1646,6 +1649,27 @@ export default function registerPostboxExtension(pi, options = {}) {
     save("take", { from, watches, wakes });
   };
 
+  /** With this record the session keeps its key when its file moves, or when the machine gets another name. */
+  const savePlace = () => {
+    if (!home || !address) return;
+    try {
+      const file = fileMark(nonEmptyString(manager?.getSessionFile?.())); // Pi makes the file with the first prompt.
+      if (file && file !== home.mark && persist("place", { session: hubKey, place: home.place, file })) home.mark = file;
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
+  /** Without a word, the agent of a copy waits for answers that go to the original. The next start knows its own key. */
+  const tellCopy = () => {
+    const { original } = home;
+    home.original = null;
+    if (original) pi.sendMessage?.({
+      customType: REPLY_TYPE, display: true, details: {},
+      content: `[Postbox] Nothing shows that this session file is the original and not a copy, so this session has the address ${address} now. Messages to ${original}, and the answers to what was published from there, go to the original session. If you still need such an answer, publish your question again.`,
+    }, { triggerTurn: false });
+  };
+
   const resetJournal = (head) => {
     lastCtx?.ui?.notify?.("The Postbox hub has a new or restored database.", "warning");
     if (persist("reset", { head })) {
@@ -1798,6 +1822,8 @@ export default function registerPostboxExtension(pi, options = {}) {
           auto: true,
           ...(hold && { session: hubKey, journal: hold.journal }),
         }, selfIdentities);
+        if (hold) savePlace();
+        if (hold && client.window) tellCopy();
       }
       for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.(), head);
       if (closed) return result;
@@ -1829,14 +1855,15 @@ export default function registerPostboxExtension(pi, options = {}) {
     ledger = restoreSubscriptionLedger([], sessionId);
     volatile = createVolatileWakeState();
     records = [];
-    address = hubKey = null;
+    address = hubKey = home = null;
     manager = sm ?? null;
     forumListening = false;
     if (sessionId !== null) {
       try {
         const entries = sm.getEntries?.() ?? sm.getBranch?.();
         loadRecords();
-        hubKey = sessionKey(sessionId, nonEmptyString(sm.getSessionFile?.()));
+        home = identify(records, sessionId, nonEmptyString(sm.getSessionFile?.()));
+        hubKey = home.key;
         // A pickup promises recoverable dispatch, not just an in-memory queue.
         forumListening = Array.isArray(entries) && typeof pi.appendEntry === "function" &&
           typeof pi.sendMessage === "function" &&

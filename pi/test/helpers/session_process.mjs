@@ -32,7 +32,7 @@ registerPostboxExtension({
   },
   sendMessage(message) {
     hooks.context_with_system({ messages: [{ role: "custom", ...message }] });
-    for (const event of message.details.events) say({ text: event.text });
+    for (const event of message.details.events ?? [{ text: message.content }]) say({ text: event.text });
     hooks.turn_end({ outcome: "completed" });
   },
 }, { client, readTabLabel: async () => null, onError: (err) => say({ error: err.message }) });

@@ -133,6 +133,35 @@ check("a copied session file and a fork have addresses of their own", async (wor
   assert.equal(again.peer, copies[0].peer);
 });
 
+check("a session file that moves keeps its address", async (world) => {
+  const file = world.session();
+  const first = await world.open(file);
+  await world.got(first, await world.send(first.peer));
+  await first.kill();
+  const waited = await world.send(first.peer);
+  const moved = path.join(world.dir, "moved.jsonl");
+  fs.renameSync(file, moved);
+  const second = await world.open(moved);
+  assert.equal(second.peer, first.peer);
+  await world.got(second, waited);
+});
+
+if (PI) test("Pi: the file of a new session, which Pi makes with the first prompt, keeps its address when it moves", async (t) => {
+  const world = await startWorld(t, { realPi: true });
+  const [file, moved] = ["new", "moved"].map((name) => path.join(world.dir, `${name}.jsonl`));
+  const first = await world.open(file);
+  assert.equal(fs.existsSync(file), false, "no prompt yet");
+  await world.got(first, await world.send(first.peer));
+  await until(() => fs.readFileSync(file, "utf8").includes('"op":"place"'), "the file says which one it is");
+  await first.kill();
+  const waited = await world.send(first.peer);
+  fs.renameSync(file, moved);
+  const second = await world.open(moved);
+  assert.equal(second.peer, first.peer);
+  await world.got(second, waited);
+  world.check();
+});
+
 check("a hub restart with two windows, and a third one that comes at once", async (world) => {
   const file = world.session();
   const [a, b] = [await world.open(file), await world.open(file)];
