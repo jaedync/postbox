@@ -145,3 +145,9 @@ test("postbox_read one-line message previews strip Markdown syntax", () => {
   assert.doesNotMatch(joined, /\*\*|`|\(https:\/\//);
   assert.match(joined, /Keep thread_id and emphasized and 2 \* 3 \* 4\./);
 });
+
+test("a problem of a publication is the first thing under its line", () => {
+  const { args, result } = CASES.publish_form;
+  const lines = resultLines("publish", { ...result, details: { ...result.details, asks: false, warning: "no answer comes by itself, in #general" } }, { width: 100, paint: plainPaint, directory: dir, args, expanded: false });
+  assert.match(lines[0], /no answer comes by itself, in #general$/);
+});

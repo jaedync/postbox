@@ -111,7 +111,7 @@ const SPECS = {
       if (art.thread_id) facts.push(s("  on ", "dim"), ...threadRef(art.thread_id, dir));
       const problems = Array.isArray(d.publish_warnings) ? d.publish_warnings.length : 0;
       if (problems) facts.push(s(`  ${plural(problems, "page warning")}`, "warning"));
-      return [...linkLine(url), facts, ...warningRows(d)];
+      return [...warningRows(d), ...linkLine(url), facts];
     },
   },
 };

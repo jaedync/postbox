@@ -56,10 +56,12 @@ test("a second question on a thread has a gate of its own, and each session gets
   const { thread } = (await ana.message("#general", "Release 5 is ready.")).details;
   const form = (label) => ({ title: label, to: thread.id, fields: [{ label, type: "confirm" }] });
   const first = await ana.call("publish", form("Delete the old data?"));
-  const second = await ben.call("publish", form("Publish release 5?"));
+  const refused = await ben.call("publish", form("Publish release 5?"));
+  assert.equal(refused.error, true);
+  assert.match(refused.text, /^Nothing was published: ".*" takes no question now\. Leave "to" out/);
+  const second = await ben.call("publish", { ...form("Publish release 5?"), to: undefined });
   assert.equal(first.details.artifact.thread_id, thread.id);
   assert.notEqual(second.details.artifact.thread_id, thread.id);
-  assert.match(second.text, /its own thread/);
   const decide = async (published, value) => {
     const { artifact, revision } = published.details;
     const [field] = revision.payload.fields;
@@ -88,11 +90,14 @@ test("the agent that started a topic gets its posts, and not the approval of ano
   assert.equal(ana.texts().some((text) => text.includes("form answered")), false);
 });
 
-test("a question on the thread of a report can get an approval", async (t) => {
+test("a question about a report has its own thread, and can get an approval", async (t) => {
   const hub = await startHub(t);
   const session = await hub.session("me@desk");
   const report = await session.call("publish", { title: "Plan", text: "# Plan" });
-  const asked = await session.call("publish", { title: "Go?", to: report.details.artifact.thread_id, fields: [{ label: "Go?", type: "confirm" }] });
+  const question = { title: "Go?", fields: [{ label: "Go?", type: "confirm" }] };
+  const refused = await session.call("publish", { ...question, to: report.details.artifact.thread_id });
+  assert.match(refused.text, /^Nothing was published: "Plan" takes no question now/);
+  const asked = await session.call("publish", question);
   const { artifact, revision } = asked.details;
   const { gate_decision } = await hub.owner.httpJson("POST", `/api/artifacts/${artifact.id}/answers`, { expected_rev: 0, artifact_rev: revision.rev, answers: { go: true } });
   assert.equal(gate_decision, "approved");
@@ -149,4 +154,40 @@ test("an address that the hub knows gets its message also when the session is no
   const sent = await until("the session is back", async () => { const result = await session.message("bob@mac", "are you there?"); return !result.error && result; });
   assert.match(sent.text, /^Sent to bob@mac\. /);
   assert.deepEqual(await (await hub.peer("bob@mac")).inbox(), ["are you there?"]);
+});
+
+test("a channel that refuses gets no thread, and its title is in no other place", async (t) => {
+  const hub = await startHub(t);
+  await hub.owner.httpJson("POST", "/api/channels", { name: "secret" });
+  const session = await hub.session("me@desk");
+  const start = session.client.startThreadIn;
+  // The owner archives the channel after this session looked at it.
+  session.client.startThreadIn = async (...input) => {
+    await hub.owner.httpJson("PATCH", "/api/channels/secret", { state: "archived" });
+    return start.apply(session.client, input);
+  };
+  const sent = await session.message("#secret", "The key of the safe is 42.");
+  assert.match(sent.text, /was not sent: .*archived/);
+  await hub.owner.httpJson("PATCH", "/api/channels/secret", { state: "open" });
+  const page = await session.call("publish", { title: "The key of the safe", text: "42", to: "#secret" });
+  assert.deepEqual([sent.error, page.error], [true, true]);
+  assert.deepEqual(await hub.owner.listThreads(), []);
+  await hub.owner.httpJson("PATCH", "/api/channels/secret", { state: "open" });
+  session.client.startThreadIn = start;
+  const { details } = await session.message("#secret", "The key of the safe is 42.");
+  const { placements } = await hub.owner.httpJson("GET", "/api/channels");
+  assert.deepEqual([(await hub.owner.listThreads()).map(({ id }) => id), placements[details.thread_id]], [[details.thread_id], "secret"]);
+});
+
+test("the question of a peer names the tool that this session has", async (t) => {
+  const hub = await startHub(t);
+  const asker = await hub.peer("mira@mac");
+  const session = await hub.session("me@desk", { foreign: ["message"] });
+  const answer = settled(asker.ask({ to: "me@desk", text: "what port?", timeoutMs: 10_000 }));
+  const text = await question(session, "what port?");
+  assert.match(text, /postbox_message\(\{ to: "ask:/);
+  assert.doesNotMatch(text, /(?<!postbox_)message\(/);
+  assert.equal((await session.call("postbox_message", { to: answerTo(text), text: "8080" })).text, "The agent that asked has your answer.");
+  assert.equal(await answer, "8080");
+  assert.match((await session.call("postbox_read", { what: "mira@mac" })).text, /Write to it with postbox_message\(\{ to: "mira@mac"/);
 });

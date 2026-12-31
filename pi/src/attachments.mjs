@@ -442,11 +442,17 @@ export function formatArtifactRead(read) {
     lines.push("", quoted);
     if (more > 0) lines.push(`[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]`);
   }
-  const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
+  const all = (Array.isArray(read.answers?.answers) ? read.answers.answers : []).map(record).filter(Boolean);
+  // An answer belongs to the questions that the person saw: those of its own revision.
+  const answers = all.filter((answer) => answer.artifact_rev === s.rev);
+  if (all.length && !answers.length) {
+    const others = [...new Set(all.map(({ artifact_rev: rev }) => rev).filter(Number.isSafeInteger))];
+    lines.push("", `Revision ${s.rev} has no answer. ${others.length ? `These revisions have one: ${others.join(", ")}.` : "This Postbox server does not say which revision its answers are for."}`);
+  }
   if (answers.length) {
-    const last = record(answers[answers.length - 1]) ?? {};
+    const last = answers[answers.length - 1];
     const rev = Number.isSafeInteger(last.server_rev) ? last.server_rev : "?";
-    lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${rev}):`);
+    lines.push("", `Latest answer to revision ${s.rev} (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${rev}):`);
     // All answer lines and feedback share one MAX_INLINE_CHARS budget.
     let answerBudget = MAX_INLINE_CHARS;
     const takeValue = (v, overhead) => {

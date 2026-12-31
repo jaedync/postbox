@@ -237,7 +237,7 @@ export function encodeTarget(target: string | { agent: string } | null | undefin
 
 export type SubscriptionTarget =
   | { readonly kind: "thread"; readonly thread_id: string; readonly posts_only?: true }
-  | { readonly kind: "human_thread"; readonly thread_id: string }
+  | { readonly kind: "human_thread"; readonly thread_id: string; readonly words_only?: true }
   | { readonly kind: "artifact"; readonly artifact_id: string; readonly artifact_rev?: number; readonly thread_id?: string }
   | { readonly kind: "ask"; readonly ask_id: string }
   | { readonly kind: "peer"; readonly peer: string; readonly wake_agent?: string; readonly forum_listening?: true }
@@ -425,6 +425,7 @@ export declare class PostboxClient extends EventEmitter {
   getArtifact(artifactId: string, opts?: { rev?: number }): Promise<Record<string, unknown>>;
   getArtifactAnswers(artifactId: string): Promise<Record<string, unknown>>;
   fetchHubBytes(routePath: string, opts?: { maxBytes?: number; timeoutMs?: number }): Promise<{ contentType: string; bytes: Buffer }>;
+  startThreadIn(channel: string, thread: { slug: string; title: string; inbox?: boolean; key?: string }): Promise<ThreadSummary>;
   createThread(body: {
     slug: string;
     title: string;

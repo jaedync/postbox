@@ -96,6 +96,9 @@ function fakeClient(hub, principal, watcherOpts = {}) {
     listPeers: async () => [],
     usesHttpTransport: () => false,
     close() {},
+    // No form: these watches have no revision (see page_watch.test.mjs).
+    getArtifact: async (id) => ({ artifact: { id, kind: "html", current_rev: 1 } }),
+    listThreadArtifacts: async () => [],
     ackDelivery: async (threadId, stage, artifactId) => {
       acks.push({ threadId, stage, artifactId });
     },

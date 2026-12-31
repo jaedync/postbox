@@ -139,8 +139,9 @@ function formatFormAnswerLines(answers) {
  * Format a clean, human-readable summary for a matched Postbox reply event.
  *
  * @param {Record<string, unknown>} ev
+ * @param {string} [tool] The name of the message tool in this session.
  */
-export function formatReplySummary(ev) {
+export function formatReplySummary(ev, tool = "message") {
   const kind = nonEmptyString(ev?.kind) ?? "event";
   const seq = validSeq(ev?.seq) ?? "?";
   const human = ev?.via === "human" && ["form_answered", "thread_reply", "artifact_reviewed"].includes(kind);
@@ -168,16 +169,16 @@ export function formatReplySummary(ev) {
       return [header, ...lines].join("\n");
     }
     case "thread_state_changed":
-      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]. Read it: postbox_read({ what: ${jsonLine(thread)} }). Your first message to it takes the work.`;
+      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]. Read it: postbox_read({ what: ${jsonLine(thread)} }). Your first message to it takes the work: ${tool}({ to: ${jsonLine(thread)}, text }).`;
     case "thread_reply": {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
       const names = notifiedPeers(ev).map((peer) => label(shortPeerName(peer).split("@")[0]));
       const shared = names.length > 1
-        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, take the thread first: message({ to: ${jsonLine(`take:${thread}`)}, text }). One agent gets it. If nobody can take it, ${names[0]} does the work.`
+        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, take the thread first: ${tool}({ to: ${jsonLine(`take:${thread}`)}, text }). One agent gets it. If nobody can take it, ${names[0]} does the work.`
         : "";
       // The thread and the exact address: a post wakes only the agents that it names.
       const author = shortPeerName(ev?.actor);
-      const answer = human ? "" : `\nTo answer: message({ to: ${jsonLine(isWirePeer(author) ? [thread, author] : thread)}, text })`;
+      const answer = human ? "" : `\nTo answer: ${tool}({ to: ${jsonLine(isWirePeer(author) ? [thread, author] : thread)}, text })`;
       return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + answer + shared;
     }
     case "ask_replied": {
@@ -207,7 +208,7 @@ export function formatReplySummary(ev) {
       meta.push(`#${seq}`);
       const firstLine = `${prefix}Message from ${sender}: ${jsonLine(text)} [${meta.join(", ")}]`;
       if (ask) {
-        return `${firstLine}\nThe sender waits for the answer: message({ to: ${jsonLine(`ask:${ask}`)}, text })`;
+        return `${firstLine}\nThe sender waits for the answer: ${tool}({ to: ${jsonLine(`ask:${ask}`)}, text })`;
       }
       return firstLine;
     }
@@ -627,6 +628,15 @@ function transitionVolatile(volatile, ledger, d) {
   }
 }
 
+/** The pages that the tools of this session published, oldest first: the results in its transcript. */
+function publications(entries) {
+  return (Array.isArray(entries) ? entries : [])
+    .map((entry) => entry?.type === "message" && entry.message?.role === "toolResult" && !entry.message.isError &&
+      ["postbox_publish", "publish"].includes(entry.message.toolName) ? entry.message.details : null)
+    .filter((details) => details?.artifact && Number.isSafeInteger(details.revision?.rev))
+    .map(({ artifact, revision }) => ({ artifact, rev: revision.rev }));
+}
+
 /** Fold the active branch only. A fork with a copied branch never inherits its parent's waits. */
 export function restoreSubscriptionLedger(entries, sessionId) {
   const state = {
@@ -887,16 +897,59 @@ export default function registerPostboxExtension(pi, options = {}) {
   /**
    * Saves a watch and starts it. A session has one watch for each page: the watch of a new revision takes the place of the
    * ones before it and starts where they were, so a comment on its way is not lost. An earlier version watched the thread.
+   * The newest revision wins, also when the hub's answer for an older one comes later.
    */
   const startWatch = (spec) => {
     const { artifact_id, artifact_rev, thread_id } = spec.target;
     const before = artifact_rev === undefined ? [] : [...ledger.active.values()].filter(({ auto, target }) =>
       !auto && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
+    const newer = before.find(({ target }) => target.artifact_rev > artifact_rev);
+    if (newer) return { id: newer.key };
     const starts = [spec.since, ...before.map(({ lastSeq }) => lastSeq)].filter((seq) => seq !== null);
     spec.since = starts.length ? Math.min(...starts) : null;
     if (!persist("add", spec)) return null;
     for (const { key } of before) if (persist("retire", { key })) detachFromWatcher(key);
     return attachToWatcher(spec);
+  };
+
+  /**
+   * A watch of an earlier version does not say which revision of a form it asked about. It gets that revision when the
+   * transcript shows that this session published it, or when the form has only one. Else another session can have changed
+   * the question, so no approval comes by itself, and the agent hears why.
+   */
+  const bindOldWatch = async (rec, entries) => {
+    const { kind, artifact_id, artifact_rev, thread_id, words_only } = rec.target;
+    if (rec.auto || !ledger.active.has(rec.key) || !(kind === "artifact" ? artifact_rev === undefined : kind === "human_thread" && !words_only)) return;
+    const fits = (page) => page?.kind === "form" && (kind === "artifact" ? page.id === artifact_id : page.thread_id === thread_id);
+    let form = publications(entries).findLast(({ artifact }) => fits(artifact));
+    let asks = true;
+    if (!form) {
+      try {
+        const pages = kind === "artifact" ? [(await client.getArtifact(artifact_id)).artifact] : await client.listThreadArtifacts(thread_id);
+        const forms = pages.filter(fits);
+        asks = forms.length > 0;
+        if (!asks && kind === "artifact") return; // Comments: no revision decides about them.
+        if (forms.length === 1 && forms[0].current_rev === 1) form = { artifact: forms[0], rev: 1 };
+      } catch (err) {
+        reportError(err);
+      }
+    }
+    // An answer that is on its way to the agent has passed no check. The new watch reads it again.
+    const unchecked = !form || allLedgerWakes(ledger).some(({ keys, event }) => keys.has(rec.key) && event.kind === "form_answered" && event.artifact_rev !== form.rev);
+    if (unchecked && !persist("cancel", { key: rec.key })) return;
+    const since = unchecked ? rec.since : rec.lastSeq;
+    if (form) {
+      const { id, thread_id: thread } = form.artifact;
+      startWatch({ key: randomUUID(), target: normalizeSubscriptionTarget({ kind: "artifact", artifact_id: id, artifact_rev: form.rev, thread_id: thread }), since, once: false });
+      return;
+    }
+    if (kind === "human_thread" && !persist("add", { ...rec, target: normalizeSubscriptionTarget({ ...rec.target, words_only: true }), since })) return;
+    if (!asks) return; // This session asked nothing there. A form that comes later is of another session.
+    const place = artifact_id ?? thread_id;
+    pi.sendMessage?.({
+      customType: REPLY_TYPE, display: true, details: {},
+      content: `[Postbox] An earlier version of Postbox watched ${artifact_id ? "the form" : "the thread"} ${label(place)} for you, and it did not save which revision of the question was yours. Another session can have changed the question, so no answer to the form comes to you by itself, and none counts as an approval. Read it with postbox_read({ what: ${jsonLine(place)} }), and publish your question again if you still need the answer.`,
+    }, { triggerTurn: false });
   };
 
   const exportParentPeerEnv = () => {
@@ -1088,7 +1141,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     return {
       customType: REPLY_TYPE,
       display: true,
-      content: members.map((w) => formatReplySummary(w.event)).join("\n"),
+      content: members.map((w) => formatReplySummary(w.event, messageTool.name())).join("\n"),
       // events: what the transcript draws; the model gets only `content`.
       details: {
         sessionId,
@@ -1534,10 +1587,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     };
   };
 
-  const toolOptions = { subscribeReply, directory, listening: () => sessionStarted };
+  const toolOptions = { subscribeReply, directory, listening: () => sessionStarted, messageTool: () => messageTool.name() };
   const mailbox = createMailbox(client, toolOptions);
-  const addMessageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name, listening: sessionStarted }), mailbox);
-  for (const tool of [...createPostboxTools(client, toolOptions), ...createRetiredTools(client)]) pi.registerTool(tool);
+  const messageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name, listening: sessionStarted }), mailbox);
+  for (const tool of [...createPostboxTools(client, toolOptions), ...createRetiredTools(client, toolOptions)]) pi.registerTool(tool);
   if (typeof pi.registerMessageRenderer === "function") {
     pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory, markdown: options.markdown ?? null }));
   }
@@ -1560,6 +1613,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     ledger = restoreSubscriptionLedger([], sessionId);
     volatile = createVolatileWakeState();
     forumListening = false;
+    let branch = null;
     if (sessionId !== null) {
       try {
         const entries =
@@ -1569,6 +1623,7 @@ export default function registerPostboxExtension(pi, options = {}) {
               ? sm.getEntries()
               : null;
         ledger = restoreSubscriptionLedger(entries, sessionId);
+        branch = entries;
         // A pickup promises recoverable dispatch, not just an in-memory queue.
         forumListening = Array.isArray(entries) && typeof pi.appendEntry === "function" &&
           typeof pi.sendMessage === "function" &&
@@ -1750,8 +1805,11 @@ export default function registerPostboxExtension(pi, options = {}) {
           });
         }
       }
+      for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, branch);
+      if (closed) return;
+      const attached = new Set(watcherIdToKey.values());
       for (const rec of ledger.active.values()) {
-        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq ?? cursorSeq });
+        if (!rec.auto && !attached.has(rec.key)) attachToWatcher({ ...rec, since: rec.lastSeq ?? cursorSeq });
       }
       for (const spec of pendingSubscriptions.splice(0)) {
         spec.since ??= head;
@@ -1805,7 +1863,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   for (const hookName of ["before_agent_start", "turn_start"]) {
     try {
       pi.on(hookName, (event, ctx) => {
-        if (hookName === "before_agent_start") addMessageTool(ctx);
+        if (hookName === "before_agent_start") messageTool.add(ctx);
         // A different trigger can win before the idle check observes a failed start.
         if (hookName === "before_agent_start" && preparing && event?.messageType) {
           const id = preparing.forum?.id ?? preparing.id;

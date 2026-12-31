@@ -3,13 +3,14 @@
  * by themselves. A form is a question to the owner. One thread holds one open question, and the hub opens it only for
  * the agent that has the thread. So this module claims the thread, or gives the form a thread of its own.
  */
-import { placeThread, projectChannel } from "./channels.mjs";
+import { projectChannel, putInChannel } from "./channels.mjs";
 import { formFields } from "./forms.mjs";
 import { NameError, parseReference, sessionLine } from "./names.mjs";
 import { createPlaces, threadTitle } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
 import { certain, isLost, why } from "./retry.mjs";
-import { sendToSession, titleOf } from "./mailbox.mjs";
+import { sendToSession, startThread, titleOf, UNWATCHED, warningOf } from "./mailbox.mjs";
+import { draftPaths } from "./publish_files.mjs";
 
 const HTML = /^\s*(?:<!--[\s\S]*?-->\s*)*<(?:!doctype html|html|head|body|style|script|main|div|section|article|svg)\b/i;
 const DIFF = /^\s*(?:diff --git |Index: |--- \S[^\n]*\n\+\+\+ )/;
@@ -20,11 +21,13 @@ export const textKind = (text) => (HTML.test(text) ? "html" : DIFF.test(text) ? 
 /**
  * @param {any} client
  * @param {{ directory?: any, subscribeReply?: (watch: { target: Record<string, unknown>, since?: number | null, once?: boolean }) => unknown,
- *   listening?: () => boolean, channelOf?: (cwd: string) => Promise<string | null> }} [options]
+ *   listening?: () => boolean, messageTool?: () => string, channelOf?: (cwd: string) => Promise<string | null> }} [options]
  */
 export function createPublisher(client, options = {}) {
   const directory = options.directory ?? null;
   const listening = options.listening ?? (() => true);
+  const messageTool = options.messageTool ?? (() => "message");
+  const refuse = (why) => { throw new NameError(`Nothing was published: ${why}.`); };
 
   /** Does this session have the thread now? The hub refuses it for a thread in the inbox and for the work of another agent. */
   const claim = (threadId) => client.claimThread(threadId).then(() => true, (err) => {
@@ -67,14 +70,26 @@ export function createPublisher(client, options = {}) {
     return (await client.getArtifact(reference.id)).artifact;
   }
 
-  /** Where the page goes. `to`: a channel, a thread, a session, or "none" for only a link. The owner sees what is in the channel of the project. */
-  async function destination(to) {
+  /** The revision that took the place of this one, or null. */
+  async function newerThan(id, rev) {
+    const { artifact } = await client.getArtifact(id);
+    return artifact.current_rev > rev ? artifact.current_rev : null;
+  }
+
+  /**
+   * Where the page goes. `to`: a channel, a thread, a session, or "none" for only a link. The owner sees what is in the
+   * channel of the project. A place that does not fit is an error before the upload, and no other place gets the page.
+   */
+  async function destination(to, asks) {
     const place = to ? await createPlaces(client).resolve(to) : { kind: "Owner" };
-    if (place.kind === "Answer" || place.take) throw new NameError(`"${flatText(to)}" is for message. Publish the page first, and put its link in the message.`);
-    if (place.kind === "Yourself") return { kind: "Nowhere" };
+    const name = `"${flatText(to)}"`;
+    if (place.kind === "Answer" || place.take) refuse(`${name} is for ${messageTool()}. Publish the page first, and put its link in the message`);
+    if (place.kind === "Yourself") refuse(`${name} is this session. Leave "to" out for the channel of this project, or use "none" for only a link`);
+    if (place.kind === "Nowhere" && asks) refuse('a form needs a thread, where the owner sees its question. Leave "to" out, or give a "#channel"');
     if (place.kind !== "Page") return place;
     const id = place.page.artifact.thread_id;
-    return id ? { kind: "Thread", id, thread: { id, title: place.page.artifact.title } } : { kind: "Nowhere" };
+    if (!id) refuse('that page has no thread. Leave "to" out, or give a "#channel"');
+    return { kind: "Thread", id, thread: { id, title: place.page.artifact.title } };
   }
 
   return {
@@ -83,31 +98,43 @@ export function createPublisher(client, options = {}) {
      * @param {{ cwd?: string }} [ctx]
      */
     async publish(given, ctx = {}) {
+      if (given.update && given.to) refuse('a new revision stays where its page is. Leave "to" out, or leave "update" out for a new page');
       const input = { ...given, ...(given.fields === undefined ? {} : { fields: formFields(given.fields) }) };
       const page = input.update ? await currentPage(input.update) : null;
       if (page?.kind === "form" && !input.fields) throw new Error('This page is a form. Give all its "fields" again.');
       // A file without a title takes the title in the file.
       const title = input.title ?? (page ? flatText(page.title) : input.fields ? titleOf(input.fields[0].label) : input.text && titleOf(input.text));
       const asks = Boolean(input.fields);
-      const place = page ? { kind: "Same" } : await destination(input.to);
+      const place = page ? { kind: "Same" } : await destination(input.to, asks);
       const notes = [];
+      const problems = [];
+      const placement = {};
 
       const link = page ? { artifactId: page.id } : {};
       let claimed = false;
       if (place.kind === "Thread") {
         claimed = asks && (await claim(place.id));
-        if (!asks || claimed) link.threadId = place.id;
-        else notes.push(`"${threadTitle(place.thread)}" takes no question now, so the form has its own thread.`);
+        if (asks && !claimed) refuse(`"${threadTitle(place.thread)}" takes no question now. Leave "to" out, and the form gets its own thread`);
+        link.threadId = place.id;
+      }
+      let empty = "";
+      const channel = place.kind === "Channel" && place.name !== "general" ? place.name : null;
+      if (channel) {
+        // Files that cannot go up are an error before the channel has a thread for them.
+        const draft = input.paths ? await draftPaths(input.paths, { cwd: ctx.cwd }) : null;
+        link.threadId = (await startThread(client, channel, title ?? draft.title, !asks)).id;
+        empty = ` Its thread is there, and it is empty: publish again with to: "${link.threadId}".`;
       }
       // Each form has a thread: the owner's inbox has no other place for a question.
       if (!page && !link.threadId && (asks || place.kind === "Owner" || place.kind === "Channel")) {
         link.createThread = true;
         if (!asks) link.initialPhase = "inbox";
       }
-      const channel = place.kind === "Channel" ? place.name : link.createThread && ctx.cwd ? await (options.channelOf ?? projectChannel)(ctx.cwd) : null;
+      const project = link.createThread && place.kind === "Owner" && ctx.cwd ? await (options.channelOf ?? projectChannel)(ctx.cwd) : null;
 
       const { result, warnings } = await certain(`The page "${title ?? input.paths.join(", ")}"`, () => upload(input, title, ctx.cwd, link), {
         because: (err) => isLost(err) && `${why(err)}. Look for it with postbox_read({ search: ${JSON.stringify(title ?? "<its title>")} }) before you publish it again`,
+        after: empty,
       });
       directory?.seedArtifact?.(result);
       const { id, thread_id: threadId, current_rev: currentRev } = result.artifact;
@@ -126,28 +153,46 @@ export function createPublisher(client, options = {}) {
       };
       // The owner can answer before the agent watches, so the watch starts at the publication. The owner can answer a form
       // in words on its thread. An answer to a later revision belongs to the session that published that one.
-      const target = { kind: "artifact", artifact_id: id, artifact_rev: result.revision?.rev ?? currentRev, ...(asks && thread && { thread_id: thread }) };
+      const rev = result.revision?.rev ?? currentRev;
+      const target = { kind: "artifact", artifact_id: id, artifact_rev: rev, ...(asks && thread && { thread_id: thread }) };
       const watched = listening() && (await step(() => {
         options.subscribeReply?.({ target, since: Number.isSafeInteger(result.event_seq) ? result.event_seq : null, once: false });
         return true;
       }, (reason) => `No answer comes to you by itself (${reason}). Read the answers later with postbox_read.`));
-      let where = link.threadId ? ` on "${threadTitle(place.thread)}"` : "";
-      if (link.createThread) where = await placeThread(client, thread, channel === "general" ? null : channel);
-      const asked = asks && (await step(() => ask(thread, id, claimed), (reason) => `The owner possibly sees no open question: ${reason}`)) === true;
-      const sent = place.kind === "Session" && (await step(() => sendToSession(client, sessionLine(place.session), place.session.address, `${name}: ${url}`, listening()), (reason) => reason));
+      if (listening() && !watched) problems.push(UNWATCHED);
+      let where = channel ? ` in #${channel}` : link.threadId ? ` on "${threadTitle(place.thread)}"` : "";
+      if (link.createThread) {
+        const placed = await putInChannel(client, thread, project);
+        if (placed.channel) where = ` in #${placed.channel}`;
+        if (placed.channel_note) {
+          placement.placement = placed.channel_note;
+          notes.push(`${placed.channel_note}.`);
+          // A project without a channel is no problem: its pages are in #general.
+          if (!placed.channel_note.includes(" has no channel ")) problems.push("in #general");
+        }
+      }
+      // Another call or session can publish a newer revision at the same time. Its question is the open one then.
+      const newer = () => step(() => newerThan(id, rev), (reason) => `It is not certain that this revision is the newest one: ${reason}`);
+      let replaced = asks || page ? await newer() : null;
+      const open = asks && !replaced && (await step(() => ask(thread, id, claimed), (reason) => `The owner possibly sees no open question: ${reason}`)) === true;
+      if (open) replaced = await newer();
+      const asked = open && !replaced;
+      if (replaced) problems.push(`replaced by revision ${replaced}`);
+      else if (asks && !asked) problems.push("no open question");
+      const sent = place.kind === "Session" && (await step(() => sendToSession(client, place.session, `${name}: ${url}`, { listening, messageTool }), (reason) => reason));
       if (sent?.note) notes.push(`${place.session.address}: ${sent.note}`);
       else if (sent) where = ` and sent the link to ${sessionLine(place.session)}`;
 
-      const linkState = place.kind === "Session" && (!sent ? `the link to ${place.session.address} is not confirmed`
-        : (sent.note || place.session.status === "offline") && `the link waits for ${place.session.address}`);
+      if (place.kind === "Session" && !sent) problems.push(`the link to ${place.session.address} is not confirmed`);
+      else if (sent && (sent.note || place.session.status === "offline")) problems.push(`the link waits for ${place.session.address}`);
 
       if (!listening()) notes.push("This run cannot receive answers. Read them later with postbox_read.");
+      else if (replaced) notes.push(`Revision ${replaced} took the place of this one, revision ${rev}. The owner answers the newest revision, and that answer goes to the session that published it.`);
       else if (asks && watched) notes.push("The answers come to you as a message, also when you are idle.");
       if (asked && input.fields.some(({ type }) => type === "confirm")) notes.push('Only an answer with "gate: approved" is an approval.');
       const verb = asked ? "Asked the owner:" : page ? "Updated" : "Published";
-      const problems = [asks && !asked && "no open question", linkState].filter(Boolean);
       const lines = [`${verb} "${name}"${where}: ${url}`, ...notes, ...warnings.map((warning) => `warning: ${warning}`)];
-      return { text: lines.join("\n"), details: { ...result, asks: asked, publish_warnings: warnings, ...(problems.length && { warning: problems.join(", ") }) } };
+      return { text: lines.join("\n"), details: { ...result, asks: asked, publish_warnings: warnings, ...placement, ...warningOf(problems) } };
     },
   };
 }

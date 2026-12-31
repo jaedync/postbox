@@ -1,6 +1,7 @@
 //! Channels over the threads of today:
 //! - `GET /api/channels`: the channels, the channel of each thread, and what each agent reports as its work
 //! - `POST /api/channels`, `PATCH /api/channels/{name}`: a person makes, describes or archives a channel
+//! - `POST /api/channels/{name}/threads`: start a thread in this channel, or write nothing
 //! - `PUT /api/threads/{id}/channel`: put a thread in a channel. An agent does it one time, and a person moves it
 //! - `PUT /api/channels/{name}/view`: how far this reader is in a channel, a mute, and which posts send a push
 //! - `DELETE /api/push/channels`: each channel sends a push only for a question again
@@ -13,15 +14,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get, patch, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
-use postbox_core::Principal;
+use postbox_core::{Principal, ThreadState};
 use postbox_store::channels::{clean_channel_name, nearest_channel, person_key, Channel, ChannelChange, ChannelView, ChannelViewChange, Mover, Placement};
+use postbox_store::{workers::WorkerPost, Store};
 use serde::{Deserialize, Serialize};
 
+use crate::events::ResponseEventKind;
 use crate::federation::CachedAuth;
 use crate::forum_api::effective_message_principal;
-use crate::{map_store_err, now_secs, AppState, HubEvent};
+use crate::{map_store_err, now_secs, principal_actor, AppState, HubEvent};
 
 type ApiError = (StatusCode, String);
 
@@ -275,6 +278,43 @@ async fn place(
     Ok(Json(placed))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewThread {
+    slug: String,
+    title: String,
+    /// The thread is for a person to read. Without it, the thread waits for an agent.
+    #[serde(default)]
+    inbox: bool,
+    /// A second request of the same author with the same key makes no second thread.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+async fn start_thread(
+    State(state): State<Arc<AppState>>,
+    auth: CachedAuth,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<NewThread>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let actor = principal_actor(&effective_message_principal(&caller(&state, &headers, &auth)?, &headers));
+    let named = WorkerPost::parse(None, body.key.as_deref()).map_err(map_store_err)?;
+    let (first, phase) = if body.inbox { (ThreadState::Inbox, "inbox") } else { (Store::target_any(), "waiting_agent") };
+    let at = now_secs();
+    let (thread, new) = state.store.lock().map_err(poisoned)?
+        .create_thread_in(&name, &body.slug, &body.title, first, actor.as_deref().zip(named.key()), at)
+        .map_err(map_store_err)?;
+    if new {
+        let deliveries = Vec::new();
+        state.event_journal.publish(ResponseEventKind::ThreadStateChanged { thread_id: thread.id.clone(), phase: phase.into(), actor, deliveries }, at);
+        announce(&state, "thread_created", Some(thread.id.clone()), at);
+    }
+    let mut out = serde_json::to_value(&thread).map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    out["event_seq"] = state.event_journal.head_seq().into();
+    Ok((if new { StatusCode::CREATED } else { StatusCode::OK }, Json(out)))
+}
+
 async fn change_view(
     State(state): State<Arc<AppState>>,
     auth: CachedAuth,
@@ -337,6 +377,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/channels", get(directory).post(create))
         .route("/api/channels/{name}", patch(change))
+        .route("/api/channels/{name}/threads", post(start_thread))
         .route("/api/channels/{name}/view", put(change_view))
         .route("/api/push/channels", delete(reset_push))
         .route("/api/threads/{id}/channel", put(place))

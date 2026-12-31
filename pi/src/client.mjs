@@ -796,7 +796,7 @@ export function normalizeSubscriptionTarget(raw) {
   if (raw.kind === "human_thread") {
     const thread_id = nonEmptyTrimmed(raw.thread_id);
     if (!thread_id) throw new Error("incomplete subscription target: a human reply wait requires a thread_id");
-    return Object.freeze({ kind: "human_thread", thread_id });
+    return Object.freeze({ kind: "human_thread", thread_id, ...(raw.words_only === true && { words_only: true }) });
   }
   if (raw.kind === "thread" && typeof raw.thread_id === "string" && raw.thread_id.trim()) {
     return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim(), ...(raw.posts_only === true && { posts_only: true }) });
@@ -943,7 +943,7 @@ export function matchesSubscriptionTarget(target, ev) {
     case "all":
       return true;
     case "human_thread":
-      return ev.thread_id === target.thread_id && ev.via === "human" && (ev.kind === "thread_reply" || ev.kind === "form_answered");
+      return ev.thread_id === target.thread_id && ev.via === "human" && (ev.kind === "thread_reply" || (!target.words_only && ev.kind === "form_answered"));
     case "thread":
       // A direct message can reference a thread, but belongs to the peer inbox.
       return ev.thread_id === target.thread_id &&
@@ -2318,6 +2318,15 @@ export class PostboxClient extends EventEmitter {
       target: encodeTarget(target),
       ...(key !== undefined && { key }),
     });
+  }
+
+  /**
+   * Starts a thread in a channel, or nothing: a hub that refuses, or that is too old for it, gets no text to show.
+   * @param {string} channel
+   * @param {{ slug: string, title: string, inbox?: boolean, key?: string }} thread
+   */
+  async startThreadIn(channel, { slug, title, inbox = false, key }) {
+    return this.httpJson("POST", `/api/channels/${encodeURIComponent(channel)}/threads`, { slug, title, inbox, ...(key !== undefined && { key }) });
   }
 
   /**

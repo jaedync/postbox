@@ -23,7 +23,7 @@ const threadLine = (t) => `- "${threadTitle(t)}" (${[flatText(t.record?.state?.p
 
 /**
  * @param {any} client
- * @param {{ directory?: any, attachmentsDir?: string }} [options]
+ * @param {{ directory?: any, attachmentsDir?: string, messageTool?: () => string }} [options]
  */
 export function createReader(client, options = {}) {
   const directory = options.directory ?? null;
@@ -140,7 +140,7 @@ export function createReader(client, options = {}) {
         case "Thread": return thread(place.id, input.offset);
         case "Page": return page(place.id, place.rev);
         case "Channel": return channel(places, place.name, input.offset);
-        case "Session": return { content: [{ type: "text", text: `${sessionLine(place.session)} is a session. Talk to it with message.` }], details: { kind: "session", session: place.session } };
+        case "Session": return { content: [{ type: "text", text: `${sessionLine(place.session)} is a session. Write to it with ${options.messageTool?.() ?? "message"}({ to: ${JSON.stringify(place.session.address)}, text }).` }], details: { kind: "session", session: place.session } };
         case "Yourself": return overview(places);
         default: throw new NameError(`"${flatText(input.what)}" is nothing to read.`);
       }

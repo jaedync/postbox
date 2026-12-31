@@ -231,7 +231,7 @@ const directSend = (client) => ({
 });
 
 /** The tools of earlier versions: `postbox_send`, and for each other one a pointer to the tool to use now. */
-export function createRetiredTools(client) {
+export function createRetiredTools(client, { messageTool = () => "message" } = {}) {
   const pointers = Object.entries(RETIRED_TOOLS).map(([name, now]) => {
     const text = now.startsWith("not ") ? `${name} is ${now}.` : `${name} is now ${now}.`;
     return {
@@ -239,7 +239,7 @@ export function createRetiredTools(client) {
       label: name,
       description: text,
       parameters: { type: "object", properties: {}, additionalProperties: true },
-      execute: async () => errorResult(Object.assign(new Error(text), { code: "retired_tool" })),
+      execute: async () => errorResult(Object.assign(new Error(text.replaceAll("message({", `${messageTool()}({`)), { code: "retired_tool" })),
     };
   });
   return [directSend(client), ...pointers].map(unlisted);
@@ -248,7 +248,7 @@ export function createRetiredTools(client) {
 /**
  * The Postbox tools of a session, without `message`, which can belong to another extension (message_route.mjs).
  * @param {any} client
- * @param {{ directory?: any, subscribeReply?: (watch: any) => unknown, listening?: () => boolean, channelOf?: (cwd: string) => Promise<string | null>,
+ * @param {{ directory?: any, subscribeReply?: (watch: any) => unknown, listening?: () => boolean, messageTool?: () => string, channelOf?: (cwd: string) => Promise<string | null>,
  *   attachmentsDir?: string }} [options]
  */
 export function createPostboxTools(client, options = {}) {

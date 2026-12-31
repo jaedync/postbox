@@ -38,7 +38,7 @@ test("without a host Postbox has the message tool, one time", async () => {
   await start();
   assert.equal(named("message").length, 1);
   const result = await named("message")[0].execute("c", { to: "dev-2", text: "Hi." });
-  assert.match(result.content[0].text, /^Sent to dev-2/);
+  assert.match(result.content[0].text, /^Sent to pi-infra-0002@op/);
   assert.equal(client.names().at(-1), "send");
   assert.equal((await session({ events: undefined })).named("message").length, 1, "a Pi without the bus");
 });
@@ -56,7 +56,7 @@ test("a host keeps the message tool and sends the rest through the route", async
   const quiet = { routes: [], listening: false };
   events.emit(ROUTE_EVENT, quiet);
   assert.match(quiet.routes[0].to, /^a "#channel"/, "a subagent has no address of its own");
-  assert.match((await route.send({ to: "dev-2", text: "Hi." })).text, /^Sent to dev-2/);
+  assert.match((await route.send({ to: "dev-2", text: "Hi." })).text, /^Sent to pi-infra-0002@op/);
   await assert.rejects(route.send({ to: "scot", text: "x" }, { extra: ["scout"] }), /Names near it: scout\./);
   assert.deepEqual(client.names().filter((name) => name === "send"), ["send"]);
 });

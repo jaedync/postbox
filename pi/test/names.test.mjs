@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { editDistance, findSessions, nearNames, parseDestination, parseReference, sessionLine, sessionName, toSession } from "../src/names.mjs";
+import { editDistance, findSessions, nearNames, parseDestination, parseReference, sessionLine, toSession } from "../src/names.mjs";
 import { PEERS, uuid } from "./helpers/memory_client.mjs";
 
 const sessions = PEERS.map(toSession);
@@ -15,11 +15,11 @@ test("the form of a text decides its kind, and a wrong form is an error", () => 
     [`take: https://hub.example/#/thread/${id}`, { kind: "Reference", of: "Thread", id, take: true }],
     ["Mira@op", { kind: "Address", address: "Mira@op" }], [`${id}@op`, { kind: "Address", address: `${id}@op` }],
     ["#Infra", { kind: "Channel", name: "infra" }],
-    ["mira", { kind: "Name", name: "mira" }], ["@mira", { kind: "Name", name: "mira" }], [`${id}x`, { kind: "Name", name: `${id}x` }],
+    [" mira ", { kind: "Name", name: "mira" }], ["@mira", { kind: "Name", name: "@mira" }], [`${id}x`, { kind: "Name", name: `${id}x` }],
     ["the owner", { kind: "Owner" }], ["None", { kind: "Nowhere" }],
   ];
   for (const [text, kind] of kinds) assert.deepEqual(parseDestination(text), kind, text);
-  for (const text of ["ask:", "take:mira", "take:", "take:#infra", "https://hub.example/", `https://hub.example/a/${id}x`, "a b@op", "a@b@op", "mira@", "@"]) {
+  for (const text of ["ask:", "take:mira", "take:", "take:#infra", "https://hub.example/", `https://hub.example/a/${id}x`, "a b@op", "a@b@op", "mira@"]) {
     assert.throws(() => parseDestination(text), { code: "unknown_name" }, text);
   }
 });
@@ -30,19 +30,18 @@ test("a session answers to its handle, short name and label, and to nothing near
   assert.deepEqual([find("mira"), find("Mira")], [["dev-2", "dev-5"], ["dev-2", "dev-5"]], "a label has no upper case");
   assert.deepEqual(find("otto"), ["dev-6"], "a session that ended can still get a message");
   const named = toSession({ address: "dev-2@mac", handle: "dev-9", label: "dev-2", status: "online" });
-  assert.deepEqual(find("dev-2", [named, ...sessions]), ["dev-2"], "a handle belongs to one session");
+  assert.deepEqual(find("dev-2", [named, ...sessions]), ["dev-9", "dev-2"], "a name of two sessions is a name of none");
 });
 
 test("a running session wins over one that ended", () => {
   assert.deepEqual(find("dev"), ["dev-3", "dev-4"]);
   const ended = sessions.map((s) => (s.handle === "dev-4" ? { ...s, status: "offline" } : s));
   assert.deepEqual(find("dev", ended), ["dev-3"]);
-  assert.equal(sessionName(ended[3]), "pi-dev-0004@op", "its handle can go to another session");
 });
 
-test("the name of a session is its handle only when that names this session", () => {
-  const named = (handle) => toSession({ address: "x@op", handle, status: "online" });
-  assert.deepEqual([sessionName(named("dev-9")), sessionName(named("dev-9"), ["dev-9"]), sessionName(named(uuid(3))), sessionName(named("none"))], ["dev-9", "x@op", "x@op", "x@op"]);
+test("each address of the hub is a session, also one that is longer than a name on the screen", () => {
+  for (const address of [`mira@${"m".repeat(64)}`, `${"m".repeat(64)}@laptop`]) assert.equal(toSession({ address })?.address, address);
+  assert.equal(toSession({ address: `mira@${"m".repeat(65)}` }), null);
 });
 
 test("a label that reads as the owner or the hub is no name", () => {
@@ -66,8 +65,19 @@ test("near names: letters swapped, a part of the name, the same word, and nothin
 });
 
 test("one line tells a session apart", () => {
-  assert.equal(sessionLine(sessions[1]), "dev-2 (mira, online, infra, op)");
+  assert.equal(sessionLine(sessions[1]), "pi-infra-0002@op (dev-2, mira, online, infra)", "its address reaches it, whatever else has its names");
   assert.equal(sessionLine(toSession({ name: "worker", machine: "desk", status: "idle" })), "worker@desk (online)");
+});
+
+test("a link names one thing in a form of the web app, or it is no link", () => {
+  const [a, b] = [uuid(7), uuid(8)];
+  for (const path of [`?artifact=${a}#/thread/${b}`, `a/${a}#/thread/${b}`, `a/${a}?artifact=${b}`, `?artifact=${a}&thread=${a}`, `?artifact=${a}&artifact=${b}`, `a/${a}?back=/a/${b}`,
+    `#/thread/${a}/`, `#/thread/${a}x`, `#//thread/${a}`, `#/thread/${a}?artifact=${b}`, `?Artifact=${a}`, `x/${a}`, `a/${a}/a/${b}`, `a/${a}#${b}`, `a/${a}?rev=0`, `a/${a}?rev=two`]) {
+    assert.equal(parseReference(`https://hub.example/${path}`), null, path);
+    assert.throws(() => parseDestination(`https://hub.example/${path}`), /is not a link to one thread or one page\. Use the ID/, path);
+  }
+  assert.deepEqual(parseReference(`https://hub.example/?artifact=${a}#/artifact/${a}`), { kind: "Reference", of: "Page", id: a }, "the same page two times");
+  assert.deepEqual(parseReference(`https://hub.example/a/${a}?rev=2#details`), { kind: "Reference", of: "Page", id: a, rev: 2 });
 });
 
 test("an ID or a link names a thread or a page, and other text does not", () => {

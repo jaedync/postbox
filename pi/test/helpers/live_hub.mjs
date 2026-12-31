@@ -90,9 +90,9 @@ export async function startHub(t) {
     },
 
     /** A Pi session. `got` are the messages that reached its agent, `call` is a tool call of its agent. */
-    async session(address, { mode = "tui", entries = [], principal = address.replace("@", "-at-") } = {}) {
+    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-") } = {}) {
       const client = connect("agent", principal, address);
-      const tools = new Map();
+      const tools = new Map(foreign.map((name) => [name, { name }])); // Tools of other extensions.
       const hooks = new Map();
       const got = [];
       const pi = {

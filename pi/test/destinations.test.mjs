@@ -29,7 +29,7 @@ async function makeWorld(t, seed) {
   const { artifact: page } = await hub.owner.publishArtifact({ title: "sally", kind: "markdown", body: "x", threadId: threads[1].id });
 
   const addresses = dice.shuffle(NAMES.flatMap((name) => MACHINES.map((machine) => `${name}@${machine}`))).slice(0, 12);
-  addresses.push(`${threads[0].id}@mac`, `${threads[2].id}@desk`);
+  addresses.push(`${threads[0].id}@mac`, `${threads[2].id}@desk`, `mira@${"m".repeat(60)}`);
   for (const address of addresses) await hub.peer(address, dice.pick(NAMES));
   await hub.restart(); // The hub keeps the owner of each address, and its list is empty.
   for (const address of addresses) if (dice.chance(0.6)) await hub.peer(address, dice.pick(NAMES));
@@ -54,10 +54,9 @@ function placeOf(raw, { hub, threads, page, listed, open }) {
   if (named !== text || /^https?:/.test(text)) return null;
   if (text.indexOf("@", 1) > 0) return ADDRESS.test(text) && text !== "me@desk" ? `inbox ${text}` : null;
   if (text.startsWith("#")) return ["general", ...CHANNELS].includes(text.slice(1).toLowerCase()) ? `channel ${text.slice(1).toLowerCase()}` : null;
-  const name = text.replace(/^@/, "");
+  const name = text;
   if (["owner", "none", ""].includes(name.toLowerCase())) return null;
-  const byHandle = listed.filter((peer) => peer.handle === name);
-  const found = byHandle.length ? byHandle : listed.filter((peer) => peer.name === name || (peer.label ?? peer.display_name)?.toLowerCase() === name.toLowerCase());
+  const found = listed.filter((peer) => peer.handle === name || peer.name === name || (peer.label ?? peer.display_name)?.toLowerCase() === name.toLowerCase());
   return found.length === 1 ? `inbox ${found[0].address}` : null;
 }
 
@@ -69,7 +68,7 @@ function textsFor({ hub, threads, page, addresses, listed, asks }) {
     ...addresses, ...addresses.map(swap), ...addresses.map((address) => address.slice(0, -1)), "nobody@mac", "me@desk", "a b@mac", "#infra@desk",
     ...names, ...names.map(swap), ...names.map((name) => name.slice(0, 3)), ...names.map((name) => `#${name}`), "@mira", "@sally@desk",
     ...ids, ids[0].toUpperCase(), ...ids.map((id) => `${id}typo`), ...ids.map((id) => id.slice(0, -1)), `take:${ids[0]}`, "take:mira", "take:", `x ${ids[0]}`,
-    `${hub.baseUrl}/#/thread/${ids[1]}`, `${hub.baseUrl}/a/${page.id}`, `${hub.baseUrl}/a/${page.id}x`, `https://hub.example/${ids[0]}`,
+    `${hub.baseUrl}/#/thread/${ids[1]}`, `${hub.baseUrl}/a/${page.id}`, `${hub.baseUrl}/a/${page.id}x`, `${hub.baseUrl}/?artifact=${page.id}#/thread/${ids[0]}`, `https://hub.example/${ids[0]}`,
     ...[...asks.keys()].flatMap((id) => [`ask:${id}x`, `ask:${id}`, `ask:${id}`]), "ask:", "ask: nobody", "ASK:mira",
   ];
 }
@@ -102,7 +101,7 @@ for (const seed of [1, 2, 3, 4]) {
     const offered = new Set();
     for (const to of world.dice.shuffle(textsFor(world))) {
       const { error, text } = await send(to);
-      if (error) for (const [, list] of text.matchAll(/(?:Names near it|the first word of one): (.*?)\.(?: |$)/g)) for (const entry of list.split("; ")) offered.add(entry.split(" ")[0]);
+      if (error) for (const [, list] of text.matchAll(/(?:Names near it|the address of one): (.*?)\.(?: |$)/g)) for (const entry of list.split("; ")) offered.add(entry.split(" ")[0]);
     }
     assert.ok(offered.size > 5, "errors offer names");
     for (const to of offered) await send(to, true);

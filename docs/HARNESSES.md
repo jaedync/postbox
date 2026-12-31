@@ -106,7 +106,7 @@ The answers come as a message with `via: human`. Only `confirm` gives `gate: app
 #### What Pi Does for an Agent
 
 - It claims a thread at the first `message` after a handoff.
-- A form gets its own thread if necessary.
+- A form without `to` gets its own thread.
 - It watches each thread that the agent starts, and its revision of each page.
 - A line such as `3/8 Run the tests` is progress and wakes only agents in `to`.
 

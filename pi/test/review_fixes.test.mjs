@@ -462,7 +462,7 @@ test("postbox_read caps peer text: each body, all bodies, and each answer value 
   const short = formatThreadRead({ thread: { id: "T", title: "x" }, total: 1, attachments: [], messages: [{ via: "human", created_at: 1, body: "Ship it." }] });
   assert.doesNotMatch(short, /not shown/);
   const answered = formatArtifactRead({ summary: { id: "F", title: "f", kind: "form", rev: 1 }, savedPath: "/home/user/f.json", text: "{}",
-    answers: { answers: [null, { via: "agent", server_rev: "x", answers: { notes: "B".repeat(1_000_000) }, feedback: "C".repeat(1_000_000) }] }, images: [], skipped: [] });
+    answers: { answers: [null, { via: "agent", server_rev: "x", artifact_rev: 1, answers: { notes: "B".repeat(1_000_000) }, feedback: "C".repeat(1_000_000) }] }, images: [], skipped: [] });
   assert.ok(answered.length < MAX_ANSWER_CHARS * 3 + 2_000, `${answered.length} characters`);
   assert.match(answered, /answer rev \?/);
 });
@@ -628,7 +628,7 @@ test("form answers share one MAX_INLINE_CHARS budget (round 4, M5)", () => {
     summary: { id: "F", title: "Big form", kind: "form", rev: 1 },
     savedPath: "/home/user/f.json",
     text: "{}",
-    answers: { answers: [{ via: "agent", server_rev: 1, answers: answersObj, feedback: "F".repeat(2_000) }] },
+    answers: { answers: [{ via: "agent", server_rev: 1, artifact_rev: 1, answers: answersObj, feedback: "F".repeat(2_000) }] },
     images: [],
     skipped: [],
   });
@@ -695,4 +695,14 @@ test("reducer caps state.newsAt to 500 entries like state.news (round 4)", () =>
   assert.equal(st.newsAt["t-99"], undefined);
   assert.equal(st.newsAt["t-100"], 1100);
   assert.equal(st.newsAt["t-599"], 1599);
+});
+
+test("a page shows an answer only with the revision that it is for", () => {
+  const read = (rev, answers) => formatArtifactRead({ summary: { id: "F", title: "Go?", kind: "form", rev }, savedPath: "/home/user/f.json", text: "{}", answers: { answers }, images: [], skipped: [] });
+  const [first, third] = [1, 3].map((artifact_rev) => ({ via: "human", server_rev: artifact_rev, artifact_rev, answers: { go: `words ${artifact_rev}` } }));
+  assert.match(read(1, [first, third]), /Latest answer to revision 1 \(owner, human, answer rev 1\):\n- go: "words 1"/);
+  const second = read(2, [first, third]);
+  assert.match(second, /Revision 2 has no answer\. These revisions have one: 1, 3\./);
+  assert.doesNotMatch(second, /words \d|Latest answer/);
+  assert.match(read(1, [{ ...first, artifact_rev: undefined }]), /Revision 1 has no answer\. This Postbox server does not say which revision/);
 });

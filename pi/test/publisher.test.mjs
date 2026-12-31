@@ -36,7 +36,7 @@ test("a wrong form is refused before anything is on the hub", async () => {
   assert.deepEqual(client.names().filter((name) => name !== "httpJson" && name !== "listPeers"), []);
 });
 
-test("a form goes on the named thread, or gets its own when that thread takes no question", async () => {
+test("a form goes on the named thread, or nothing is published when that thread takes no question", async () => {
   const { client, publish } = setup();
   const free = client.addThread({ title: "Free" });
   assert.match((await publish({ ...question, to: free.id })).text, /^Asked the owner: "Release" on "Free": /);
@@ -46,12 +46,62 @@ test("a form goes on the named thread, or gets its own when that thread takes no
   const busy = { state: { phase: "working", owner: "pi-dev-0003@op" }, approval: {} };
   for (const record of [inbox, asked, busy]) {
     const named = client.addThread({ title: "Named", record });
-    const { text, details } = await publish({ ...question, to: named.id });
-    assert.match(text, /^Asked the owner: "Release" in #infra: .*\n"Named" takes no question now, so the form has its own thread\.\n/);
-    assert.notEqual(details.artifact.thread_id, named.id);
-    assert.equal(client.threads.get(details.artifact.thread_id).record.approval.pending, true, "the question is open");
-    assert.equal(named.record, record);
+    const before = client.artifacts.size;
+    await assert.rejects(publish({ ...question, to: named.id }), /^NameError: Nothing was published: "Named" takes no question now\. Leave "to" out, and the form gets its own thread\.$/);
+    assert.deepEqual([client.artifacts.size, named.record], [before, record]);
   }
+});
+
+test("a place that publish cannot use is an error before the upload, and the error says what works", async () => {
+  const { client, publish } = setup();
+  const page = { title: "Report", text: "x" };
+  const { details: { artifact: alone } } = await publish({ ...page, to: "none" });
+  const calls = client.calls.length;
+  for (const [input, error] of [
+    [{ ...page, update: alone.id, to: "#postbox" }, /a new revision stays where its page is\. Leave "to" out, or leave "update" out/],
+    [{ ...page, update: alone.id, to: "dev-2" }, /a new revision stays where its page is/],
+    [{ ...question, to: "none" }, /a form needs a thread, where the owner sees its question\. Leave "to" out, or give a "#channel"/],
+    [{ ...page, to: "me" }, /"me" is this session\. Leave "to" out .*, or use "none" for only a link/],
+    [{ ...page, to: alone.id }, /that page has no thread/],
+    [{ ...page, to: `https://hub.example/?artifact=${alone.id}#/thread/${alone.id}` }, /is not a link to one thread or one page/],
+    [{ ...page, to: "mira" }, /2 sessions have the name/],
+  ]) await assert.rejects(publish(input), (err) => err.code === "unknown_name" && error.test(err.message), JSON.stringify(input.to));
+  assert.ok(!client.calls.slice(calls).some(([name]) => /^publish|Thread$|send/.test(name) && name !== "getThread"), "nothing left");
+});
+
+test("a channel that refuses gets no page, and neither does #general", async () => {
+  const { client, publish } = setup();
+  client.startThreadIn = async () => { throw new PostboxHttpError(409, "channel is archived"); };
+  for (const input of [question, { title: "Report", text: "x" }]) await assert.rejects(publish({ ...input, to: "#postbox" }), /The thread "Re\w+" was not sent: .*channel is archived/);
+  assert.deepEqual([client.threads.size, client.artifacts.size], [0, 0]);
+});
+
+test("a revision that another one replaced does not ask, and says so", async () => {
+  const { client, publish } = setup();
+  const { details } = await publish(question);
+  const upload = client.publishArtifact;
+  const [thread] = client.threads.values();
+  thread.record = { state: { phase: "waiting_agent" }, approval: { pending: false } }; // The owner answered.
+  client.publishArtifact = async (input) => {
+    const mine = await upload.call(client, input);
+    await upload.call(client, input); // Another session was faster than this receipt.
+    return mine;
+  };
+  const late = await publish({ ...question, update: details.artifact.id });
+  assert.match(late.text, /^Updated "Release": \S+\nRevision 3 took the place of this one, revision 2\./);
+  assert.doesNotMatch(late.text, /The answers come to you/);
+  assert.deepEqual([late.details.asks, late.details.warning, thread.record.approval.pending], [false, "replaced by revision 3", false]);
+});
+
+test("a channel of the project that refuses is in the details and in the row", async () => {
+  const { client, publish } = setup();
+  const http = client.httpJson;
+  client.httpJson = async (method, ...rest) => (method === "PUT" ? Promise.reject(new PostboxHttpError(409, "archived")) : http.call(client, method, ...rest));
+  const { text, details } = await publish({ title: "Report", text: "x" });
+  assert.match(text, /\nThe hub did not take the channel \(409\), so the thread is in general\./);
+  assert.deepEqual([details.warning, /did not take/.test(details.placement)], ["in #general", true]);
+  const none = await setup({ channelOf: async () => "shop" }).publish({ title: "Report", text: "x" });
+  assert.deepEqual([none.details.warning, /has no channel #shop/.test(none.details.placement)], [undefined, true], "a project without a channel is no problem");
 });
 
 test("the result says which answer is an approval", async () => {
@@ -64,7 +114,7 @@ test("the link stays in the result when a later step fails", async () => {
   const { client, publish } = setup();
   client.send = async () => { throw new TypeError("fetch failed"); };
   const sent = await publish({ title: "Report", text: "x", to: "dev-2" });
-  assert.equal(sent.text, `Published "Report": https://hub.example/a/${sent.details.artifact.id}\nThe message to dev-2 (mira, online, infra, op) has no receipt, so it can be there already: fetch failed.`);
+  assert.equal(sent.text, `Published "Report": https://hub.example/a/${sent.details.artifact.id}\nThe message to pi-infra-0002@op (dev-2, mira, online, infra) has no receipt, so it can be there already: fetch failed.`);
   const command = client.sendCommand;
   client.sendCommand = async () => { throw new PostboxHttpError(500, "disk full"); };
   const form = await publish(question);
@@ -80,6 +130,7 @@ test("the link stays in the result when the watch fails, and the text promises n
   const { publish } = setup({ subscribeReply: () => { throw new Error("the disk is full"); } });
   const { text, details } = await publish(question);
   assert.equal(text, `Asked the owner: "Release" in #infra: https://hub.example/a/${details.artifact.id}\nNo answer comes to you by itself (the disk is full). Read the answers later with postbox_read.`);
+  assert.equal(details.warning, "no answer comes by itself");
 });
 
 test("an upload without a receipt can be on the hub, and one with a refusal is not", async () => {
@@ -110,7 +161,7 @@ test("to: another channel, a thread, a session, or only a link", async () => {
   const link = await publish({ ...page, to: "none" });
   assert.equal(link.details.artifact.thread_id, null);
   const sent = await publish({ ...page, to: "dev-2" });
-  assert.match(sent.text, /^Published "Report" and sent the link to dev-2 \(mira/);
+  assert.match(sent.text, /^Published "Report" and sent the link to pi-infra-0002@op \(dev-2/);
   assert.deepEqual(client.calls.at(-1), ["send", { to: "pi-infra-0002@op", text: `Report: https://hub.example/a/${sent.details.artifact.id}` }]);
   const note = "No session is registered with this name now.";
   client.send = async () => ({ status: "queued", message_id: "m1", note });

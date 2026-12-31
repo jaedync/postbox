@@ -50,6 +50,13 @@ export function memoryClient({ peers = PEERS, channels = ["infra", "postbox"], m
     async listMessages(id) { return threadOf(id).messages; },
     async listThreadArtifacts(id) { return [...artifacts.values()].map((a) => a.artifact).filter((a) => a.thread_id === id); },
     async createThread({ slug, title }) { log("createThread", { slug, title }); return addThread({ slug, title }); },
+    async startThreadIn(channel, { slug, title, inbox }) {
+      log("startThreadIn", channel, { slug, title, inbox });
+      if (!channels.includes(channel)) refuse(404, "channel not found");
+      const thread = addThread({ slug, title, ...(inbox && { record: { state: { phase: "inbox" }, approval: { pending: false } } }) });
+      placements[thread.id] = channel;
+      return thread;
+    },
     async postMessage(id, body) {
       log("postMessage", id, body);
       const thread = threadOf(id);

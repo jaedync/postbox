@@ -19,7 +19,7 @@ test("without arguments: who I am, who is here, the channels and the threads for
   client.addThread({ title: "Renew the certificate" });
   client.addThread({ title: "For the owner", record: { state: { phase: "inbox" } } });
   const text = await read({});
-  assert.match(text, /^You are dev-1 on https:\/\/hub\.example\.\nSessions \(4\):\n- dev-2 \(mira, online, infra, op\)/);
+  assert.match(text, /^You are dev-1 on https:\/\/hub\.example\.\nSessions \(4\):\n- pi-infra-0002@op \(dev-2, mira, online, infra\)/);
   assert.doesNotMatch(text, /otto|- dev-1|For the owner/);
   assert.match(text, /Channels: #general #infra #postbox\nThreads that wait for an agent \(1\):\n- "Renew the certificate" \(waiting agent/);
 });
@@ -55,7 +55,7 @@ test("a channel lists its threads, and a wrong name gives the near ones", async 
   assert.match(await read({ what: "#infra" }), /^#infra: 1 threads, newest first\n- "Renew the certificate" .*: 01a28000/);
   assert.match(await read({ what: "#general" }), /Elsewhere/);
   await assert.rejects(read({ what: "Renew the certificat" }), /Names near it: 01a28000\S+ \(the thread "Renew the certificate"\)/);
-  assert.match(await read({ what: "dev-2" }), /dev-2 \(mira.* is a session/);
+  assert.match(await read({ what: "dev-2" }), /^pi-infra-0002@op \(dev-2, mira.* is a session\. Write to it with message\(\{ to: "pi-infra-0002@op", text \}\)/);
   await assert.rejects(read({ what: "ask:7" }), /"ask:7" is nothing to read\./);
 });
 
