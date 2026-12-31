@@ -211,9 +211,10 @@ export async function startHub(t) {
         crash() {
           client.heartbeatPeer = async () => {};
           client.register = async () => { throw new Error("the process is gone"); };
-          // A heartbeat on its way must not come after the end of the stream.
-          if (beating) beating.finally(() => extension.getWatcher()?.stop());
-          else extension.getWatcher()?.stop();
+          // A heartbeat on its way must not come after the end of the stream. It can fail.
+          const end = () => extension.getWatcher()?.stop();
+          if (beating) beating.then(end, end);
+          else end();
         },
         async stop() {
           if (live) await fire("session_shutdown", {});
