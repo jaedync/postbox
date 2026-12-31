@@ -181,16 +181,16 @@ In a fixture without an older client, each address with an owner has a record. S
 | TLC, `questions` | All properties hold: 1,021,577 distinct states, depth 49. |
 | TLC, `two-messages` | All properties hold: 3,138,674 distinct states, depth 46. |
 | TLC, `hub-start-order` | All properties hold: 2,478,809 distinct states, depth 41. |
-| TLC, `at-sync` | Open on this version. All properties held before the change: 6,834,493 distinct states, depth 44. |
-| TLC, `older-client-steady-hub` | Open. |
-| TLC, `older-client-takes` | Open. A run before the limit of `NoSpareAddress` had 2,081,618 distinct states up to depth 17, and only this property failed. |
+| TLC, `at-sync` | All properties hold: 6,834,157 distinct states, depth 44. `NoSpareAddress` did not count the older client yet, so it was stricter. |
+| TLC, `older-client-steady-hub` | All properties hold: 991,514 distinct states, depth 75. |
+| TLC, `older-client-takes` | All properties hold: 3,805,392 distinct states, depth 76. |
 | TLC, `shared-old-address` | All properties hold: 491,145 distinct states, depth 33. |
 | TLC, `other-session` | Open on this version. All properties held before the change: 3,692,354 distinct states, depth 25. `NoSpareAddress` leaves out another login after a new database, which is a known limit. |
 | TLC, `three-windows` | Open. No violation in 6,349,051 distinct states up to depth 23. |
 | TLC, `hub-start-order-full` | Open. No violation in 9,665,578 distinct states up to depth 26. |
 | TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
 | Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. Last run at `9c21854`. |
-| TLC, 27 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 22 are open. |
+| TLC, 27 model mutants | `no-wait`, `no-wait-older`, `beat-ends-doubt`, `claim-keeps-stream`, `current-before-doubt` and `older-takes-questions` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 19 are open. |
 | Rust replay | 311 traces and 9,216 steps match. |
 | [Rust mutation runner](code_mutants.mjs) | Open. The runner has 32 changes and has not run on this version yet. |
 
