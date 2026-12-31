@@ -767,8 +767,12 @@ test('a remote Snooze in the same list as a UI update does not reload away from 
   await page.waitForTimeout(1500);
   assert.ok(await page.locator('.linked-post').isVisible(), 'the post stays open');
   assert.deepEqual(writes, [], 'no thread is read or trashed before the reader acts');
+  // The next row opens after the answer of the hub, and a key then acts on that row. So the answer waits for both keys.
+  const keys = Promise.withResolvers();
+  await page.route(url => url.pathname.endsWith('/trash'), async route => { await keys.promise; await route.continue(); });
   await page.keyboard.press('Delete');
   await page.keyboard.press('#');
+  keys.resolve();
   await page.waitForTimeout(500);
   // Both keys act on the open post. The next row then opens, which reads it.
   assert.deepEqual([...new Set(writes.filter(w => w.endsWith('/trash')))], ['POST /api/threads/' + a + '/trash'], 'the keys trash only the open thread');
