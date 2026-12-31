@@ -19,10 +19,11 @@ The last column gives the [manifest](fv.json) names without the `mutant-` prefix
 | `NoLoss` | A connected window has each message to its address, also those from before its start. | `skip-waiting`, `one-journal` |
 | `Patient` | Nobody gets the address of a window that is connected, or that was connected a moment ago. | `hub-start-frees`, `late-close`, `no-stream-grace`, `no-start-grace`, `beat-ignored`, `take-at-once`, `old-client-takes` |
 | `WindowKeepsAddress` | A window that runs keeps its address while nobody else has it. | `forget-own`, `free-before-current` |
-| `NoSpareAddress` | A session has no more addresses than it had windows at one time. The address of an older client comes on top. | `no-wait` |
+| `NoSpareAddress` | A session has no more addresses than it had windows at one time. After a new database, one from an older client or another login can come on top. | `no-wait` |
 | `LatestFirst` | Of two free addresses, a start takes the one in use last. The hub stop is a use of each open stream. | `oldest-first`, `stop-is-no-use` |
 | `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal`, `beat-ends-doubt`, `claim-keeps-stream` |
 | `NoWatchLost` | The only window of a session waits for the answers to all questions of the session. | `work-stays` |
+| `PresentStays` | An address that an older client used goes to the session that had it last. | `record-for-owned`, `any-older` |
 
 ## Faults that the model found
 
@@ -70,9 +71,11 @@ The hub starts with a new database, so it has no record of an address that a win
 1. A start names this address and gets another one. It goes on with the questions of the idle address.
 2. The old window wakes and claims its address. The hub had no record, so it knew nothing about the start that has its questions.
 
-Both windows waited for the same answer. Now the hub writes a record for each idle address that it hands over.
+Both windows waited for the same answer. Now the hub writes a record for each idle address that its database never saw.
 
-## A fault that a review found
+## Faults that a review found
+
+### The end of a doubt
 
 A heartbeat ended the doubt about an answer that was still on its way.
 
@@ -83,6 +86,17 @@ A heartbeat ended the doubt about an answer that was still on its way.
 The first model had no late answers, so it could not show this fault. Now it has them, and the hub keeps the doubt until its time or the stream.
 The check `mutant-beat-ends-doubt` keeps this rule.
 
+### An address in two session files
+
+Older clients chose short random names. Two sessions of one login had the same address X in their files: an old one for session A, the present one for session B.
+
+1. Session A starts first after the update. The hub gave it a record for X, because X was idle.
+2. Session B starts. The hub gave it a new address, and a second window of A got X with the messages for B.
+
+The model had no address with an owner and without a record that a second session names. Now the check `shared-old-address` has one.
+The hub writes no record for such an address, and only the latest address in a file goes to its session.
+The checks `mutant-record-for-owned` and `mutant-any-older` keep these rules. The [test](../../pi/test/older_address.test.mjs) shows them with a real hub.
+
 ## Scope and bounds
 
 Each check runs separately, because all windows and clients together have too many states.
@@ -92,9 +106,12 @@ Each check runs separately, because all windows and clients together have too ma
 | `at-sync` | Two windows of one session, a client from before this rule, one hub start and one message. |
 | `other-session` | One window of the session, a window of another principal or of a copied file, one hub start and one message. |
 | `three-windows` | Three windows of one session with one stream each, without a hub start or a message. |
-| `two-messages` | Two windows of one session, one hub start and two messages. |
-| `hub-start-order` | Three windows of one session with one stream each and one hub start. No message and no lost connection. |
+| `two-messages` | Two windows of one session and two messages, without a hub start. |
+| `hub-start-order` | Three windows of one session with one stream each and one start of the hub with its database. No message, no lost connection and no lost answer. |
+| `shared-old-address` | Two windows of one session and one of another session with a common older address. The rest is as in `hub-start-order`. |
 | `questions` | Two windows of one session, one question to the owner and one hub start. |
+
+`hub-start-order-full` also has lost answers and a new database, and `two-messages-full` has a hub start. They are too large for a normal run.
 
 A hub start keeps the database or has a new one.
 The end of a process, the end of its stream at the hub, and a lost answer are separate steps.
@@ -103,7 +120,9 @@ The graces are 1, 2 and 2 ticks. The hub uses 3, 15 and 35 seconds.
 The model leaves out:
 
 - progress: it does not show that a window gets an address in the end
-- a copy of a session file from before the update, because it names the same address as the original
+- a copy of a session file from before the update that has the same latest address as the original
+- the questions of an older client, and one that takes the address of a window that sleeps
+- after a new database, a login that names the address of another one in its session file: no owner is left
 - a new random name that equals a name of the lost database
 - a new database while two windows count on the same address, because one of them slept past its grace
 - a heartbeat of an older client that comes later than the grace of a hub start
@@ -114,20 +133,23 @@ The [process test](../../pi/test/session_address.test.mjs) runs real hubs and re
 
 ## Verification record
 
-These results are for the code of `5fe0999`.
+The rule for the address of an older client is new in `9c21854`.
+In a fixture without an older client, each address with an owner has a record. So the rule changes nothing there, and a result from before it still counts.
 
 | Check | Result |
 | --- | --- |
-| TLC, `questions` | All 9 properties hold: 1,021,577 distinct states, depth 49. |
-| TLC, the other five fixtures | Open. No complete run on this version of the model yet. |
-| Random runs, all six fixtures | 30,000 random runs of up to 40 steps for each fixture found no violation. |
-| TLC, 22 model mutants | Open. `no-wait` and `beat-ends-doubt` violated their named properties. The other 20 have not run on this version yet. |
-| Rust replay | 311 traces and 9,219 steps match. |
-| [Rust mutation runner](code_mutants.mjs) | Open. The runner has 26 changes and has not run on this version yet. |
-
-An earlier version of the model passed `at-sync`, `other-session`, `three-windows` and `two-messages` completely.
-That version had no late answers, no questions and no records for idle addresses.
-A random run found that `NoSpareAddress` did not count the address of an older client. The property was wrong, not the hub.
+| TLC, `questions` | All properties hold: 1,021,577 distinct states, depth 49. |
+| TLC, `two-messages` | All properties hold: 3,138,674 distinct states, depth 46. |
+| TLC, `hub-start-order` | All properties hold: 2,478,809 distinct states, depth 41. |
+| TLC, `at-sync` | Open for this rule. Before it, all properties held: 6,977,743 distinct states, depth 43. |
+| TLC, `shared-old-address` | Open. |
+| TLC, `other-session` and `three-windows` | Open. `NoSpareAddress` failed in `other-session` for another login after a new database. That is a known limit, and the property leaves it out now. |
+| TLC, `hub-start-order-full` | Open. No violation in 9,665,578 distinct states up to depth 26. |
+| TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
+| Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. |
+| TLC, 24 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 19 are open. |
+| Rust replay | 311 traces and 9,217 steps match. |
+| [Rust mutation runner](code_mutants.mjs) | Open. The runner has 29 changes and has not run on this version yet. |
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.
 It is too large for TLC, so it only makes traces.
