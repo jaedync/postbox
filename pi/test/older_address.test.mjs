@@ -17,7 +17,14 @@ const had = (peer, more) => record(`auto-peer:${peer}`, { kind: "peer", peer }, 
 /** A hub that runs for a while, so it waits for no client from before its start. */
 async function setup(t) {
   const hub = await startHub(t);
-  await new Promise((done) => setTimeout(done, 35_500));
+  // Until then, a session that names an old address must wait.
+  const probe = await hub.peer("probe@desk", undefined, "team");
+  await probe.disconnect();
+  const claim = { name: "probe", machine: "desk", cwd: "/work", session: { session: "probe", window: "probe", last: ["probe@desk"] } };
+  await until("the hub waits for no client from before its start", () => probe.register(claim).then(() => true, (err) => {
+    if (err.status !== 503) throw err;
+    return false;
+  }), 60_000);
   return {
     hub,
     file(name, ...records) {

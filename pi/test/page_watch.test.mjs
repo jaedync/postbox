@@ -276,6 +276,40 @@ test("an approval that an old watch had saved and not shown is checked too", asy
   assert.deepEqual(answers(again), []);
 });
 
+test("of two old watches on one form, neither brings a saved answer to another revision, and no answer gets lost", async (t) => {
+  const { hub, answer, settled } = await setup(t);
+  const ben = await hub.session("ben@desk", { principal: "team" });
+  const saved = [
+    { one: ["right"] }, { two: ["right"] }, { one: ["right"], two: ["right"] },
+    { one: ["wrong"] }, { two: ["wrong"] }, { one: ["wrong"], two: ["wrong"] },
+    { one: ["right"], two: ["wrong"] }, { one: ["wrong"], two: ["right"] }, { one: ["right", "wrong"], two: ["wrong"] },
+  ];
+  for (const [place, wakes] of saved.entries()) {
+    const name = `ana${place}@desk`;
+    const ana = await hub.session(name, { principal: "team" });
+    const first = await ana.call("publish", form);
+    ana.crash();
+    const { id } = first.details.artifact;
+    await answer(first, true);
+    await answer(await ben.call("publish", { ...form, text: "Delete all of it.", update: id }), true);
+    const next = async (since) => (await ben.client.httpJson("GET", `/api/wait?artifact_id=${id}&since=${since}&timeout_ms=1000&kind=form_answered`)).event;
+    const right = await next(0);
+    const events = { right, wrong: await next(right.seq) };
+    assert.deepEqual([events.right.artifact_rev, events.wrong.artifact_rev], [1, 2]);
+    const record = (data) => ({ type: "custom", customType: "postbox-subscription", data: { sessionId: name, ...data } });
+    const entries = [
+      { type: "message", message: { role: "toolResult", toolName: "postbox_publish", isError: false, content: [], details: first.details } },
+      ...["one", "two"].map((key) => record({ op: "add", key, target: { kind: "artifact", artifact_id: id }, since: 0, once: false })),
+      ...Object.entries(wakes).flatMap(([key, which]) => which.map((what) => record({ op: "pending", key, seq: events[what].seq, id: `wake-${what}`, event: events[what] }))),
+    ];
+    const again = await hub.session(name, { principal: "team", entries });
+    await until("the answer", () => answers(again).length);
+    await settled(again);
+    assert.deepEqual([answers(again), again.watches().map(({ artifact_rev: rev }) => rev)], [["1 approved"], [1]], JSON.stringify(wakes));
+    again.crash();
+  }
+});
+
 test("an old watch on a thread without a form brings the words of the owner, and no approval of a later form", async (t) => {
   const { hub, answer, settled } = await setup(t);
   const [ana, ben] = [await hub.session("ana@desk"), await hub.session("ben@desk")];
