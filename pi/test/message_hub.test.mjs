@@ -16,7 +16,8 @@ test("an address with the same letters and another case is another session", asy
   const session = await hub.session("me@desk");
   assert.match((await session.message("sally@desk", "for small")).text, /^Sent to /);
   assert.deepEqual([await big.inbox(), await small.inbox()], [[], ["for small"]]);
-  assert.match((await session.message("SALLY@desk")).text, /2 sessions have the name/);
+  assert.match((await session.message("SALLY@desk", "for nobody")).text, /^SALLY@desk: No session is registered with this name now/);
+  assert.deepEqual([await big.inbox(), await small.inbox()], [[], []], "no session with a name like it gets the message");
 });
 
 test("an answer goes to the question that it names, and to no other one", async (t) => {
@@ -33,7 +34,7 @@ test("an answer goes to the question that it names, and to no other one", async 
   assert.deepEqual([await mac.inbox(), await desk.inbox()], [[], []], "an answer is no message as well");
   const late = await session.message(answerTo(port), "8081");
   assert.equal(late.error, true);
-  assert.match(late.text, /^Not sent: this question is closed/);
+  assert.match(late.text, /^Your answer was not sent: this question is closed/);
 });
 
 test("a question that the agent read and did not answer stays open after a restart", async (t) => {
@@ -119,7 +120,7 @@ test("a run that receives no messages can post, and its tool says so", async (t)
   assert.match(tool.description, /This run cannot receive an answer\.$/);
   assert.doesNotMatch(tool.parameters.properties.to.description, /session \("/);
   const refused = await run.message("mira@desk", "Hi.");
-  assert.match(refused.text, /^Not sent: this run has no address on Postbox, .* message\(\{ to: \["#channel", "mira"\], text \}\)/);
+  assert.match(refused.text, / was not sent: this run has no address on Postbox, .* message\(\{ to: \["#channel", "mira"\], text \}\)/);
   assert.match((await run.message(["#general", "mira@desk"], "The build is green.")).text, / Woke mira\. This run cannot receive an answer\.$/);
   await until("the post", () => mira.texts().some((text) => text.includes("The build is green.")));
 });
@@ -146,6 +147,6 @@ test("an address that the hub knows gets its message also when the session is no
   const session = await hub.session("me@desk");
   await hub.restart();
   const sent = await until("the session is back", async () => { const result = await session.message("bob@mac", "are you there?"); return !result.error && result; });
-  assert.match(sent.text, /^Sent to bob@mac \(not on the list/);
+  assert.match(sent.text, /^Sent to bob@mac\. /);
   assert.deepEqual(await (await hub.peer("bob@mac")).inbox(), ["are you there?"]);
 });

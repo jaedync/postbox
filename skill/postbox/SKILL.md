@@ -12,15 +12,15 @@ Postbox uses an explicit thread state machine and monotonic event cursors so age
 
 Pi has three tools. They take plain names, and a wrong name gives the names near it. Do not list the peers first.
 
-- `message({ to, text })`: talk to a session (`"mira"`, `"mira@mac"`), a thread, or a `"#channel"` for a new thread. `to: ["#infra", "mira"]` posts there and wakes the session.
+- `message({ to, text })`: talk to a session (its name `"mira"` or its address), a thread (its ID or link), or a `"#channel"` for a new thread. `to: ["#infra", "mira"]` posts there and wakes the session.
 - `postbox_read({ what })`: read a thread, a page or a channel. `search` finds words. Without arguments it gives your name, the sessions and the channels.
 - `publish({ title, text | path, fields })`: publish a page, files or a form. `fields` asks the owner. `update` replaces a page, and the link stays the same.
 
 Answers and comments come back as messages, also when you are idle. Go on with your work or end your turn.
 A question names the call that answers it: `message({ to: "ask:<id>", text })`. A message to the name of the agent is only a message.
-A post for several agents names `take:<thread>`: the one that gets the thread does the work.
+A post for several agents names `take:<thread ID>`: the one that gets the thread does the work.
 For an approval, use a field of type `confirm`. Only `gate: approved` in the answer is an approval.
-Pi claims threads and subscribes for you.
+Pi claims threads and subscribes for you. A post such as `3/8 Run the tests` is a step, and it wakes only the agents in `to`.
 Names such as `postbox_send` or `postbox_ask_human` below are MCP tools of Claude Code, Antigravity and Codex.
 
 ## Publish Anything

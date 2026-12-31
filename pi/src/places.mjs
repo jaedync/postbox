@@ -1,26 +1,13 @@
 /**
- * Finds what an agent names: a session, a channel, a thread or a page, by its plain name, its ID or its link. A wrong
- * name gives the names that are near it, so an agent has no need of a list first.
+ * Finds the place that a text names (see parseDestination). A send takes only the exact place. A wrong name gives the
+ * names that are near it, in the form that works, so an agent has no need of a list first.
  */
-import { channelNameFrom } from "./channels.mjs";
-import { isWirePeer } from "./client.mjs";
-import { findSession, nearNames, parseReference, sessionLine, toSession } from "./names.mjs";
+import { findSessions, nearNames, NameError, parseDestination, parseReference, sessionLine, toSession } from "./names.mjs";
 import { flatText } from "./render_text.mjs";
 
 const MAX_TITLE = 80;
-const UNLISTED = "not on the list";
-/** The hub keeps a message for a session in one of these states. */
-export const WAITS = ["offline", UNLISTED];
 /** Names in an error when nothing is near. */
 const MAX_LISTED = 8;
-
-export class NameError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "NameError";
-    this.code = "unknown_name";
-  }
-}
 
 export const threadTitle = (thread) => flatText(thread?.title).slice(0, MAX_TITLE) || flatText(thread?.slug) || flatText(thread?.id);
 const list = (texts) => texts.join("; ");
@@ -58,66 +45,74 @@ export function createPlaces(client, me = {}) {
     const sessionNames = kinds === "Channel" ? [] : [...live, ...peers.filter((s) => s.status === "offline")];
     const candidates = [
       ...extra.map((name) => ({ names: [name], text: name })),
-      ...sessionNames.map((s) => ({ names: [s.handle, s.label, s.name], text: (nearest) => `${sessionLine(s)}${nearest === s.name && s.handle ? `, address ${s.address}` : ""}` })),
+      ...sessionNames.map((s) => ({ names: [s.handle, s.label, s.name], text: (nearest) => `${sessionLine(s, extra)}${nearest === s.name && !sessionLine(s, extra).startsWith(s.address) ? `, address ${s.address}` : ""}` })),
       ...["general", ...names].map((name) => ({ names: [name], text: `#${name}` })),
-      ...topics.map((t) => ({ names: [t.slug, t.title], text: `"${threadTitle(t)}" (thread ${t.id})` })),
+      ...topics.map((t) => ({ names: [t.slug, t.title], text: `${t.id} (the thread "${threadTitle(t)}")` })),
     ];
     const found = nearNames(raw, candidates);
     const missing = loaded.find((result) => result.status === "rejected");
     const partial = missing ? ` A part of the names did not load (${flatText(missing.reason?.message ?? missing.reason).slice(0, 120)}).` : "";
     if (found.length) return `Names near it: ${list(found)}.${partial}`;
     const more = live.length > MAX_LISTED ? ` and ${live.length - MAX_LISTED} more: postbox_read() lists them` : "";
-    const who = kinds === "Channel" ? "" : ` Sessions: ${list([...extra, ...live.slice(0, MAX_LISTED).map(sessionLine)]) || "none"}${more}.`;
+    const who = kinds === "Channel" ? "" : ` Sessions: ${list([...extra, ...live.slice(0, MAX_LISTED).map((s) => sessionLine(s, extra))]) || "none"}${more}.`;
     return `Nothing has a name near it.${who} Channels: ${["general", ...names].map((name) => `#${name}`).join(" ")}.${partial}`;
   }
 
-  async function byReference({ kind, id, rev }) {
+  async function byReference({ of, id, rev, take }) {
     const missing = (err) => {
       if (err?.status !== 404) throw err;
       return null;
     };
-    const thread = kind === "Page" ? null : await client.getThread(id).catch(missing);
-    if (thread) return { kind: "Thread", id, thread };
-    const page = kind === "Thread" ? null : await client.getArtifact(id, { rev }).catch(missing);
-    if (page?.artifact) return { kind: "Page", id, page, rev };
+    const thread = of === "Page" ? null : await client.getThread(id).catch(missing);
+    if (thread) return { kind: "Thread", id, thread, take };
+    const page = of === "Thread" ? null : await client.getArtifact(id, { rev }).catch(missing);
+    if (page?.artifact) return { kind: "Page", id, page, rev, take };
     throw new NameError(`Postbox has no thread and no page with the ID ${id}.`);
   }
 
-  return {
-    sessions,
-    board,
-    threads,
-    identity,
-    /**
-     * @param {string} raw
-     * @param {string[]} [extra] More names for the list of near names: the subagents of this session.
-     * @returns {Promise<{ kind: "Session", session: import("./names.mjs").Session } | { kind: "Yourself" } | { kind: "Channel", name: string }
-     *   | { kind: "Thread", id: string, thread: any } | { kind: "Page", id: string, page: any, rev?: number }>}
-     */
-    async resolve(raw, extra = []) {
-      const text = raw.trim();
-      const reference = parseReference(text);
-      if (reference) return byReference(reference);
-      const channel = channelNameFrom(text);
-      const isChannel = async () => channel !== null && (channel === "general" || (await board()).names.includes(channel));
-      if (text.startsWith("#")) {
-        if (await isChannel()) return { kind: "Channel", name: channel };
-        throw new NameError(`Postbox has no channel "${flatText(text).slice(0, MAX_TITLE)}". ${await near(text, "Channel", [])}`);
+  const isChannel = async (name) => name === "general" || (await board()).names.includes(name);
+
+  /**
+   * The place that a send names, with nothing else in its place.
+   * @param {string} raw
+   * @param {readonly string[]} [extra] More names for the list of near names: the subagents of this session.
+   * @returns {Promise<{ kind: "Session", session: import("./names.mjs").Session } | { kind: "Yourself" } | { kind: "Channel", name: string }
+   *   | { kind: "Thread", id: string, thread: any, take?: true } | { kind: "Page", id: string, page: any, rev?: number, take?: true }
+   *   | { kind: "Answer", id: string } | { kind: "Owner" } | { kind: "Nowhere" }>}
+   */
+  async function resolve(raw, extra = []) {
+    const named = parseDestination(raw);
+    switch (named.kind) {
+      case "Reference": return byReference(named);
+      // The hub knows more addresses than its list shows, for example after its own restart. It says if nobody has this one.
+      case "Address": return named.address === identity.address ? { kind: "Yourself" } : { kind: "Session", session: toSession(named) };
+      case "Channel":
+        if (await isChannel(named.name)) return named;
+        throw new NameError(`Postbox has no channel "#${flatText(named.name).slice(0, MAX_TITLE)}". ${await near(raw, "Channel", [])}`);
+      case "Name": {
+        const { name } = named;
+        const found = findSessions(await sessions(), name);
+        const others = found.filter((s) => s.address !== identity.address);
+        if (name === identity.handle || (found.length && !others.length)) return { kind: "Yourself" };
+        if (others.length === 1) return { kind: "Session", session: others[0] };
+        if (others.length) throw new NameError(`${others.length} sessions have the name "${flatText(name)}". Use the first word of one: ${list(others.slice(0, MAX_LISTED).map((s) => sessionLine(s, extra)))}.`);
+        throw new NameError(`No session has the name "${flatText(name).slice(0, MAX_TITLE)}". ${await near(name, "All", extra)}`);
       }
-      const found = findSession(await sessions(), text, identity);
-      if (found.kind === "Found") return { kind: "Session", session: found.session };
-      if (found.kind === "Yourself") return { kind: "Yourself" };
-      // The hub keeps a message for a session that is not on the list, for example after its own restart, and says if nobody has the name.
-      if (found.kind === "Unknown" && isWirePeer(text)) return { kind: "Session", session: toSession({ address: text, status: UNLISTED }) };
-      if (found.kind === "Several") {
-        throw new NameError(`${found.sessions.length} sessions have the name "${flatText(text)}". Use the first word of one: ${list(found.sessions.slice(0, MAX_LISTED).map(sessionLine))}.`);
-      }
-      if (await isChannel()) return { kind: "Channel", name: channel };
-      const wanted = flatText(text).toLowerCase();
-      const titled = (await threads()).filter((t) => [t.slug, t.title].some((name) => flatText(name).toLowerCase() === wanted));
-      if (titled.length === 1) return { kind: "Thread", id: titled[0].id, thread: titled[0] };
-      if (titled.length) throw new NameError(`${titled.length} threads have this title. Use the ID of one: ${list(titled.slice(0, MAX_LISTED).map((t) => t.id))}.`);
-      throw new NameError(`No session, channel or thread has the name "${flatText(text).slice(0, MAX_TITLE)}". ${await near(text, "All", extra)}`);
-    },
-  };
+      default: return named;
+    }
+  }
+
+  /** The place that a read names. A wrong read harms nothing, so a title, or a channel without its "#", is enough. */
+  async function look(raw) {
+    const reference = parseReference(raw);
+    if (reference) return byReference(reference);
+    const wanted = flatText(raw).toLowerCase();
+    const channel = wanted.replace(/^#/, "");
+    if (await isChannel(channel)) return { kind: "Channel", name: channel };
+    const titled = (await threads()).filter((t) => [t.slug, t.title].some((name) => flatText(name).toLowerCase() === wanted));
+    if (titled.length > 1) throw new NameError(`${titled.length} threads have this title. Use the ID of one: ${list(titled.slice(0, MAX_LISTED).map((t) => t.id))}.`);
+    return titled.length ? { kind: "Thread", id: titled[0].id, thread: titled[0] } : resolve(raw);
+  }
+
+  return { sessions, board, threads, identity, resolve, look };
 }

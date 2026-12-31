@@ -2,7 +2,7 @@
  * The `postbox_read` tool: a thread, a page, a channel, a search, or without arguments what is on this Postbox now.
  */
 import { formatArtifactRead, formatThreadPage, readArtifact, readThread } from "./attachments.mjs";
-import { sessionLine } from "./names.mjs";
+import { NameError, sessionLine } from "./names.mjs";
 import { createPlaces, threadTitle } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
 
@@ -135,13 +135,14 @@ export function createReader(client, options = {}) {
       if (input.search) return search(input.search);
       const places = createPlaces(client);
       if (!input.what) return overview(places);
-      const place = await places.resolve(input.what);
+      const place = await places.look(input.what);
       switch (place.kind) {
         case "Thread": return thread(place.id, input.offset);
         case "Page": return page(place.id, place.rev);
         case "Channel": return channel(places, place.name, input.offset);
         case "Session": return { content: [{ type: "text", text: `${sessionLine(place.session)} is a session. Talk to it with message.` }], details: { kind: "session", session: place.session } };
         case "Yourself": return overview(places);
+        default: throw new NameError(`"${flatText(input.what)}" is nothing to read.`);
       }
     },
   };

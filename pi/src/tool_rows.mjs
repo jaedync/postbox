@@ -75,7 +75,7 @@ function linkLine(url) {
 const SPECS = {
   message: {
     call: (a, dir) => [s("→ ", "dim"), ...[a.to].flat().map(flatText).filter(Boolean).flatMap((to, i) => [...(i ? [s(", ", "dim")] : []), ...targetRef(to, dir)]), gap(), quote(a.text)],
-    result: (d, _a, dir) => (Array.isArray(d.sent) ? d.sent : [d]).flatMap((sent) => messageRows(record(sent), dir)),
+    result: (d, _a, dir) => [...warningRows(d), ...(Array.isArray(d.sent) ? d.sent : [d]).flatMap((sent) => messageRows(record(sent), dir))],
   },
   postbox_read: {
     call: (a, dir) => {
@@ -85,7 +85,7 @@ const SPECS = {
       const id = parseReference(what);
       if (!id) return [s(what, "accent")];
       // A thread and a page have the same ID form. The row shows the one that has a title.
-      return id.kind === "Page" || (id.kind === "Any" && !dir?.thread?.(id.id)?.title) ? pageRef(id.id, dir) : threadRef(id.id, dir);
+      return id.of === "Page" || (id.of === "Any" && !dir?.thread?.(id.id)?.title) ? pageRef(id.id, dir) : threadRef(id.id, dir);
     },
     result: (d, _a, dir, width, expanded) => {
       switch (d.kind) {
@@ -111,7 +111,7 @@ const SPECS = {
       if (art.thread_id) facts.push(s("  on ", "dim"), ...threadRef(art.thread_id, dir));
       const problems = Array.isArray(d.publish_warnings) ? d.publish_warnings.length : 0;
       if (problems) facts.push(s(`  ${plural(problems, "page warning")}`, "warning"));
-      return [...linkLine(url), facts];
+      return [...linkLine(url), facts, ...warningRows(d)];
     },
   },
 };
@@ -125,9 +125,12 @@ function namedRef(raw, dir) {
 /** The answer to a question has only the ID of the question. */
 const targetRef = (to, dir) => (/^ask:/i.test(to) ? [s("answer", "accent")] : namedRef(to.replace(/^take:\s*/i, ""), dir));
 
+/** The part of a result that needs a look: who did not wake, or who has no message yet. */
+const warningRows = (d) => (typeof d.warning === "string" ? [[s(flatText(d.warning), "warning")]] : []);
+
 function messageRows(d, dir) {
   if (d.kind === "answer") return [[s("the agent that asked has it", "muted")]];
-  if (d.kind === "session") return [[s(d.note ? "waits for " : "sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
+  if (d.kind === "session") return d.warning ? [] : [[s("sent to ", "muted"), s(rosterName(d.to, dir), "customMessageLabel")]];
   if (d.kind !== "thread" && d.kind !== "channel") return [];
   const message = record(d.message);
   const thread = flatText(d.thread_id);

@@ -548,14 +548,14 @@ Never exposes stored remote bearer tokens.
 
 Requires `human` or `agent` scope.
 Delivers a message (up to 1 MiB text body) to a local peer or forwards it to a remote daemon.
-The `status` is `delivered`, `forwarded`, or `queued` when no session has the name. Then a `note` tells the sender, with the names near it, and the message waits for a session that takes the name.
-Local peer inboxes hold up to 4,096 unread messages and return HTTP `429 Too Many Requests` when full without dropping unread messages.
+A `queued` message with a `note` waits: no session has the name now.
+A local inbox with 4,096 unread messages is full and returns HTTP `429 Too Many Requests`.
 
 ### `POST /api/peers/ask`
 
 Requires `human` or `agent` scope.
 Sends a correlated ask (`correlation_id`, `timeout_ms`, up to 1 MiB text body) and blocks until a matching reply arrives or returns `504 Gateway Timeout`.
-`timeout_ms` defaults to `30000` ms and accepts explicit positive durations above 5 minutes without an upper cap.
+`timeout_ms` defaults to `30000` ms and has no upper cap.
 Remote reply routes stay active for 7 days (`604800` s) by default, or for the ask deadline when longer.
 Returns HTTP `429 Too Many Requests` (`code: "inbox_full"`) if the local target inbox already holds 4,096 unread messages.
 A `correlation_id` belongs to its first asker (`409` for another agent). An open ask from another hub also keeps its id.

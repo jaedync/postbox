@@ -90,8 +90,8 @@ export async function startHub(t) {
     },
 
     /** A Pi session. `got` are the messages that reached its agent, `call` is a tool call of its agent. */
-    async session(address, { mode = "tui", entries = [] } = {}) {
-      const client = connect("agent", address.replace("@", "-at-"), address);
+    async session(address, { mode = "tui", entries = [], principal = address.replace("@", "-at-") } = {}) {
+      const client = connect("agent", principal, address);
       const tools = new Map();
       const hooks = new Map();
       const got = [];
@@ -131,7 +131,9 @@ export async function startHub(t) {
       };
       let live = true;
       const session = {
-        client, tools, call,
+        client, tools, call, entries,
+        watches: () => extension.getWatcher().listSubscriptions().filter(({ target }) => target.kind !== "peer").map(({ target }) => target),
+        subscribeReply: extension.subscribeReply,
         message: (to, text = "Hello.") => call("message", { to, text }),
         texts: () => got.map(({ content }) => content),
         /** The process is gone, and the hub does not know it yet. */

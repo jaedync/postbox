@@ -471,8 +471,8 @@ function transitionLedger(state, d) {
       break;
     }
     case "retire":
-      // A peer rename stops future matches. Already observed messages belong to this session.
-      if (active.get(key)?.auto) active.delete(key);
+      // A peer rename or a new revision of a page stops future matches. Already observed messages belong to this session.
+      active.delete(key);
       break;
     case "cancel":
       if (!key) return;
@@ -874,6 +874,29 @@ export default function registerPostboxExtension(pi, options = {}) {
     const handle = watcher.subscribe({ target: spec.target, since: spec.since, once: spec.once });
     if (handle && typeof handle.id === "string") watcherIdToKey.set(handle.id, spec.key);
     return handle;
+  };
+
+  const detachFromWatcher = (key) => {
+    for (const [id, other] of watcherIdToKey) {
+      if (other !== key) continue;
+      watcherIdToKey.delete(id);
+      watcher.unsubscribe(id);
+    }
+  };
+
+  /**
+   * Saves a watch and starts it. A session has one watch for each page: the watch of a new revision takes the place of the
+   * ones before it and starts where they were, so a comment on its way is not lost. An earlier version watched the thread.
+   */
+  const startWatch = (spec) => {
+    const { artifact_id, artifact_rev, thread_id } = spec.target;
+    const before = artifact_rev === undefined ? [] : [...ledger.active.values()].filter(({ auto, target }) =>
+      !auto && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
+    const starts = [spec.since, ...before.map(({ lastSeq }) => lastSeq)].filter((seq) => seq !== null);
+    spec.since = starts.length ? Math.min(...starts) : null;
+    if (!persist("add", spec)) return null;
+    for (const { key } of before) if (persist("retire", { key })) detachFromWatcher(key);
+    return attachToWatcher(spec);
   };
 
   const exportParentPeerEnv = () => {
@@ -1476,8 +1499,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (spec.since === null && typeof watcher.fetchHeadSeq === "function") {
         throw new Error("Postbox cannot establish a journal cursor. Specify since or retry.");
       }
-      if (!persist("add", spec)) throw new Error("Postbox could not save the subscription.");
-      const handle = attachToWatcher(spec);
+      const handle = startWatch(spec);
+      if (!handle) throw new Error("Postbox could not save the subscription.");
       return {
         ...handle,
         get state() {
@@ -1505,11 +1528,7 @@ export default function registerPostboxExtension(pi, options = {}) {
           return true;
         }
         if (!cancel()) return false;
-        for (const [id, key] of watcherIdToKey) {
-          if (key !== spec.key) continue;
-          watcherIdToKey.delete(id);
-          watcher.unsubscribe(id);
-        }
+        detachFromWatcher(spec.key);
         return true;
       },
     };
@@ -1736,7 +1755,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
       for (const spec of pendingSubscriptions.splice(0)) {
         spec.since ??= head;
-        if (persist("add", spec)) attachToWatcher(spec);
+        startWatch(spec);
       }
       enqueue(...allLedgerWakes(ledger).filter(wake => !wake.forum));
       flushForum();

@@ -6,7 +6,7 @@ import { fakeClient, startFakeHub, waitUntil } from "./helpers/fake_hub.mjs";
 
 const target = { kind: "artifact", artifact_id: "form-1" };
 const answer = (note) => ({
-  kind: "form_answered", artifact_id: target.artifact_id, thread_id: "thr-1", via: "human",
+  kind: "form_answered", artifact_id: target.artifact_id, artifact_rev: 1, thread_id: "thr-1", via: "human",
   answers: { proceed: false, note },
 });
 
@@ -85,12 +85,35 @@ test("a thread-only human wait survives a restart and skips peer comments before
   hub.emit({ kind: "thread_reply", thread_id: "thr-1", actor: "human", body: "missing via" });
   hub.emit({ kind: "artifact_reviewed", thread_id: "thr-1", via: "human", action: "reviewed" });
   hub.emit({ ...answer("wrong thread"), thread_id: "other" });
+  hub.emit({ ...answer("another revision"), artifact_rev: 2 });
+  hub.emit({ ...answer("no revision"), artifact_rev: undefined });
   const expected = hub.emit(answer("actual answer"));
   const b = await open();
   await waitUntil(() => b.queue.length > 0);
   assert.deepEqual(b.queue.map((f) => f.message.details.seq), [expected.seq]);
   assert.match(b.queue[0].message.content, /actual answer/);
   await b.quit();
+});
+
+test("the watch of a new revision keeps what the old one had and what it still had to read", async (t) => {
+  const { open, hub } = await lab(t);
+  const watch = (session, rev, since) => session.ext.subscribeReply({ target: { kind: "artifact", artifact_id: "form-1", artifact_rev: rev, thread_id: "thr-1" }, since, once: false });
+  const comment = (summary) => hub.emit({ kind: "artifact_reviewed", artifact_id: "form-1", thread_id: "thr-1", via: "human", action: "comment_added", summary });
+  const shown = (session) => session.queue.map(({ message }) => /comment \d/.exec(message.content)?.[0]);
+  const a = await open();
+  watch(a, 1, 0);
+  comment("comment 1");
+  await waitUntil(() => a.queue.length === 1);
+  a.crash(); // The agent did not read the first comment.
+  const later = comment("comment 2");
+  hub.waitDelayMs = 100; // So the update comes before the old watch has its replay.
+  const b = await open();
+  watch(b, 2, later.seq);
+  await waitUntil(() => b.queue.length === 2);
+  b.crash();
+  const c = await open();
+  assert.deepEqual([shown(b), shown(c)], [["comment 1", "comment 2"], ["comment 1", "comment 2"]]);
+  await c.quit();
 });
 
 test("only an addressed wake queues a handoff, without consuming explicit reply watches", async (t) => {

@@ -30,10 +30,10 @@ function toolsWith(client) {
 
 test("the details of each tool survive structuredClone, and hold no live subscription", async () => {
   const client = memoryClient();
-  client.addThread({ title: "Topic" });
+  const topic = client.addThread({ title: "Topic" });
   const tools = toolsWith(client);
   const calls = [
-    ["message", { to: "dev-2", text: "x" }], ["message", { to: "#infra", text: "x" }], ["message", { to: "Topic", text: "x" }], ["message", { to: ["dev-2", "dev-3"], text: "x" }],
+    ["message", { to: "dev-2", text: "x" }], ["message", { to: "#infra", text: "x" }], ["message", { to: topic.id, text: "x" }], ["message", { to: ["dev-2", "dev-3"], text: "x" }],
     ["postbox_read", {}], ["postbox_read", { what: "#infra" }], ["postbox_read", { what: "Topic" }], ["postbox_read", { search: "Topic" }],
     ["publish", { title: "Ship?", fields: [{ label: "Go?" }] }], ["publish", { title: "Page", text: "x" }],
   ];

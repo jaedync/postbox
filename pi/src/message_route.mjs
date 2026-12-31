@@ -15,7 +15,7 @@ export const HOST_EVENT = "message:host";
 const FALLBACK_NAME = "postbox_message";
 
 /** The places that `to` takes, in words. The hub lets only a session that has an address message another one. */
-export const messageTargets = (listening) => `${listening ? 'another session ("mira", "dev-33", "mira@mac"), ' : ""}a "#channel" to start a topic there, or a thread (ID, link or title). A list such as ["#infra", "mira"] posts there and wakes the sessions`;
+export const messageTargets = (listening) => `${listening ? 'another session by its name ("mira", "dev-33") or address, ' : ""}a "#channel" to start a topic there, or a thread (ID or link). A list such as ["#infra", "mira"] posts there and wakes the sessions`;
 
 /**
  * Pi ends the listener when it unloads the extension.

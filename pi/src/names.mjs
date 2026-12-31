@@ -1,10 +1,11 @@
 /**
- * Who an agent means by a plain name, and the names that are near a wrong one.
+ * What a text of an agent names, and the names that are near a wrong one.
  *
- * A session has an address (`pi-dev-0164@op`), a short name (its first part), a permanent handle (`dev-33`) and a
- * label that follows its tab (`mira`). Each of them works, in the order that the hub uses for a wake. The machine is
- * optional, and a part of its name is enough: `mira@mac`.
+ * The form of a text decides its kind, and only one rule fits: an answer (`ask:<id>`), a thread or a page (its link or its
+ * ID), the address of a session (`pi-dev-0164@op`), a channel (`#infra`), or the name of a session. A session has a
+ * permanent handle (`dev-33`), a short name (the first part of its address) and a label that follows its tab (`mira`).
  */
+import { isWirePeer } from "./client.mjs";
 import { cleanLabel, RESERVED_LABELS } from "./peer_names.mjs";
 import { agentName, flatText } from "./render_text.mjs";
 
@@ -40,56 +41,78 @@ export function toSession(peer) {
   };
 }
 
-/** The name that reaches this session and no other one. */
-export const sessionName = (session) => session.handle ?? session.address;
+export class NameError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "NameError";
+    this.code = "unknown_name";
+  }
+}
+
+const OWNER = /^(?:the )?(?:owner|human|user|operator)$/i;
+const quote = (text) => `"${flatText(text).slice(0, 80)}"`;
+
+/**
+ * The one place that a text names. The first rule that fits is the only one, and none of them guesses.
+ * @param {string} raw
+ * @returns {{ kind: "Answer", id: string } | { kind: "Reference", of: "Thread" | "Page" | "Any", id: string, rev?: number, take?: true }
+ *   | { kind: "Address", address: string } | { kind: "Channel", name: string } | { kind: "Owner" } | { kind: "Nowhere" } | { kind: "Name", name: string }}
+ */
+export function parseDestination(raw) {
+  const text = raw.trim();
+  const [, mark, rest] = /^(ask|take):\s*(.*)$/is.exec(text) ?? [];
+  if (mark && lower(mark) === "ask") {
+    if (!rest) throw new NameError('"ask:" needs the ID of the question that you answer');
+    return { kind: "Answer", id: rest };
+  }
+  const reference = parseReference(rest ?? text);
+  if (reference) return { ...reference, ...(mark && { take: true }) };
+  if (mark) throw new NameError(`"take:" goes with the ID or the link of a thread, and ${quote(rest)} is none.`);
+  if (/^https?:/i.test(text)) throw new NameError(`${quote(text)} is not the link of a thread or a page.`);
+  if (text.lastIndexOf("@") > 0) {
+    if (!isWirePeer(text)) throw new NameError(`${quote(text)} is not the address of a session.`);
+    return { kind: "Address", address: text };
+  }
+  if (text.startsWith("#")) return { kind: "Channel", name: lower(text.slice(1)) };
+  const name = text.replace(/^@/, "");
+  if (!name) throw new NameError(`${quote(text)} is not a name.`);
+  return OWNER.test(name) ? { kind: "Owner" } : lower(name) === "none" ? { kind: "Nowhere" } : { kind: "Name", name };
+}
+
+const ended = (session) => session.status === "offline";
+
+/**
+ * The name to write for a session: it reaches this session and no other one. That is its handle, which the hub gives to
+ * one session only. A session that ended gives up its names, and a handle can look like another kind of place.
+ * @param {Session} session
+ * @param {readonly string[]} [taken] Names that reach somebody else here: the subagents of this session.
+ */
+export const sessionName = (session, taken = []) =>
+  (session.handle && !ended(session) && !taken.includes(session.handle) && parseDestination(session.handle).kind === "Name" ? session.handle : session.address);
 
 /** One session in a list: the name to use, then what tells it apart. */
-export function sessionLine(session) {
-  const facts = [session.label, session.status, session.folder, session.machine].filter((fact) => fact && fact !== sessionName(session));
-  return `${sessionName(session)}${facts.length ? ` (${[...new Set(facts)].join(", ")})` : ""}`;
+export function sessionLine(session, taken) {
+  const name = sessionName(session, taken);
+  const facts = [name === session.address ? session.handle : null, session.label, session.status, session.folder, session.machine];
+  const more = facts.filter((fact) => fact && fact !== name && !(fact === session.machine && name === session.address));
+  return `${name}${more.length ? ` (${[...new Set(more)].join(", ")})` : ""}`;
 }
 
-const TIERS = [(s) => s.name, (s) => s.handle, (s) => s.label];
-/** `Sally@desk` and `sally@desk` are two sessions. So another case counts only when nothing is exactly equal. */
-function named(sessions, nameOf, wanted) {
-  const same = sessions.filter((s) => nameOf(s) !== null && lower(nameOf(s)) === lower(wanted));
-  const exact = same.filter((s) => nameOf(s) === wanted);
-  return exact.length ? exact : same;
-}
-
-/** A session that ended keeps its names for some minutes. They must not hide the session that runs now. */
-function findIn(sessions, wanted) {
-  const byAddress = named(sessions, (s) => s.address, wanted);
-  if (byAddress.length) return byAddress;
-  const at = wanted.lastIndexOf("@");
-  const name = at > 0 ? wanted.slice(0, at) : wanted;
-  const machine = at > 0 ? lower(wanted.slice(at + 1)) : "";
-  const same = sessions.filter((s) => lower(s.machine) === machine);
-  const here = !machine ? sessions : same.length ? same : sessions.filter((s) => lower(s.machine).includes(machine));
-  for (const ended of [false, true]) {
-    for (const tier of TIERS) {
-      const found = named(here.filter((s) => (s.status === "offline") === ended), tier, name);
+/**
+ * The sessions with this name: the one with the handle, else each one with the short name or the label. A session that
+ * ended keeps its names for some minutes, and it must not hide the one that runs now. A label has no upper case.
+ * @param {Session[]} sessions
+ * @param {string} name
+ */
+export function findSessions(sessions, name) {
+  const running = sessions.filter((s) => !ended(s));
+  for (const some of [running, sessions.filter(ended)]) {
+    for (const fits of [(s) => s.handle === name, (s) => s.name === name || s.label === lower(name)]) {
+      const found = some.filter(fits);
       if (found.length) return found;
     }
   }
   return [];
-}
-
-/**
- * @param {Session[]} sessions
- * @param {string} raw
- * @param {{ address?: string | null, handle?: string | null }} [me]
- * @returns {{ kind: "Found", session: Session } | { kind: "Several", sessions: Session[] } | { kind: "Yourself" } | { kind: "Unknown" }}
- */
-export function findSession(sessions, raw, me = {}) {
-  const wanted = raw.trim().replace(/^@/, "");
-  if (!wanted) return { kind: "Unknown" };
-  if (wanted === me.address || wanted === me.handle) return { kind: "Yourself" };
-  const isMe = (s) => s.address === me.address || (s.handle !== null && s.handle === me.handle);
-  const found = findIn(sessions.filter((s) => !isMe(s)), wanted);
-  if (found.length === 1) return { kind: "Found", session: found[0] };
-  if (found.length) return { kind: "Several", sessions: found };
-  return { kind: findIn(sessions.filter(isMe), wanted).length ? "Yourself" : "Unknown" };
 }
 
 /** Letters to add, drop, change or swap between two words. */
@@ -136,20 +159,24 @@ export function nearNames(raw, candidates, limit = NEAR_LIMIT) {
     .map(({ text, name }) => (typeof text === "function" ? text(name) : text));
 }
 
-const ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const ID = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![\\w-])";
+const REFERENCES = /** @type {const} */ ([
+  ["Any", new RegExp(`^${ID}(?:\\?rev=\\d{1,9})?$`, "i")],
+  ["Page", new RegExp(`^https?://\\S*(?:/a/|[/?&]artifact[/=])${ID}\\S*$`, "i")],
+  ["Thread", new RegExp(`^https?://\\S*(?:/t/|[/?&]thread[/=:])${ID}\\S*$`, "i")],
+]);
 
 /**
- * A thread or a page that the text names by its ID or its link, or null for another text.
- * @returns {{ kind: "Thread" | "Page" | "Any", id: string, rev?: number } | null}
+ * The thread or the page of a text that is only an ID or only a link, or null for another text.
+ * @param {string} raw
+ * @returns {{ kind: "Reference", of: "Any" | "Page" | "Thread", id: string, rev?: number } | null}
  */
 export function parseReference(raw) {
   const text = raw.trim();
-  const id = ID.exec(text);
-  if (!id || /\s/.test(text)) return null;
-  const link = /^https?:|[/#]/.test(text);
-  if (!link && id.index !== 0) return null;
-  const before = text.slice(0, id.index);
-  const kind = /\/a\/$|[?&]artifact=$/.test(before) ? "Page" : /thread[/=]$/.test(before) ? "Thread" : "Any";
   const rev = Number(/[?&]rev=(\d{1,9})\b/.exec(text)?.[1]);
-  return { kind, id: lower(id[0]), ...(rev > 0 ? { rev } : {}) };
+  for (const [of, form] of REFERENCES) {
+    const id = form.exec(text)?.[1];
+    if (id) return { kind: "Reference", of, id: lower(id), ...(rev > 0 && { rev }) };
+  }
+  return null;
 }

@@ -57,8 +57,8 @@ pi install git:github.com/jaedync/postbox
 
 Pi starts its stream at the registration cursor. With an explicit `since` value, Pi replays earlier matches in sequence before newer live replies.
 Each subscription has its own cursor. Overlapping subscriptions receive the same event, but Pi sends one message and one acknowledgment.
-If the hub cannot give the history for a moment, Pi keeps the newer replies, tries again and emits `replay_error` once.
-The watcher also emits `replay_error` when the history is lost or refused. Check the inbox for the original replies.
+If the hub cannot give the history for a moment, Pi keeps newer replies, tries again and emits `replay_error` once.
+The watcher also emits it when the history is lost or refused. Check the inbox.
 
 ### Zero-Config Credential Resolution
 
@@ -74,17 +74,17 @@ The watcher also emits `replay_error` when the history is lost or refused. Check
 
 The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 3 tools (`message`, `postbox_read` and `publish`) and the `/inbox` GTD TUI overlay.
 See [pi/README.md](../pi/README.md).
-A message starts a turn, or goes in before the next model call of a busy session.
+A message starts a turn, or goes in before the next model call.
 
 #### Messages (Pi)
 
-`to` is a session, a thread, or a `#channel` for a new thread. A list posts there and wakes the sessions:
+`to` is a session (name or address), a thread (ID or link), or a `#channel` for a new thread. A list posts there and wakes the sessions:
 
 ```json
 { "tool": "message", "arguments": { "to": ["#infra", "mira"], "text": "Who renews the certificate?" } }
 ```
 
-A wrong name sends nothing and returns near names. A message to an unknown address waits. `ask:<ask-id>` answers one question, and `take:<thread>` also claims the thread.
+A wrong name sends nothing and returns near names. A message to an unknown address waits. `ask:<ask-id>` answers one question, and `take:<thread-id>` claims the thread.
 
 #### Human Form or Approval Gate (Pi)
 
@@ -107,8 +107,8 @@ The answers come as a message with `via: human`. Only `confirm` gives `gate: app
 
 - It claims a thread at the first `message` after a handoff.
 - A form gets its own thread if necessary.
-- It watches each form, page and thread that the agent starts.
-- One line such as `3/8 Run the tests` is progress and wakes nobody.
+- It watches each thread that the agent starts, and its revision of each page.
+- A line such as `3/8 Run the tests` is progress and wakes only agents in `to`.
 
 Another `message` tool can [pass names on](../pi/src/message_route.mjs).
 

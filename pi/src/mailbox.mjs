@@ -1,27 +1,20 @@
 /**
  * The `message` tool: one way to talk to a session, a thread or a channel. The text of the agent goes to the place that
- * it names, and only there. The hub knows which question is open and whose a thread is, so this module keeps no state.
- *
- * Two exact destinations come from the messages that an agent gets, and no other name can hide them:
- *   ask:<id>       the answer to one question
- *   take:<thread>  a post that also takes the thread, so one agent does its work
+ * it names (see parseDestination), and only there. The hub knows which question is open and whose a thread is, so this
+ * module keeps no state. `take:<thread>` is a post that also takes the thread, so one agent does its work.
  */
 import { randomBytes } from "node:crypto";
 
 import { putInChannel } from "./channels.mjs";
-import { PostboxRpcError } from "./client.mjs";
-import { sessionLine, sessionName, toSession } from "./names.mjs";
-import { createPlaces, NameError, threadTitle, WAITS } from "./places.mjs";
+import { NameError, sessionLine, sessionName, toSession } from "./names.mjs";
+import { createPlaces, threadTitle } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
-import { sendOneTime } from "./retry.mjs";
+import { certain, sendOneTime, why } from "./retry.mjs";
 
 const MAX_TARGETS = 16;
 const MAX_TITLE = 100;
-/** One line such as "3/8 Run the tests" is a step: the thread shows only the newest one, and it wakes nobody. */
+/** One line such as "3/8 Run the tests" is a step: the thread shows only the newest one, and it wakes only the agents that `to` names. */
 const STEP = /^\s*\d{1,4}\s*\/\s*\d{1,4}\b[^\n]{0,200}$/;
-const OWNER = /^@?(?:the )?(?:owner|human|user|operator)$/i;
-const ANSWER = /^\s*ask:\s*(\S+)\s*$/i;
-const TAKE = /^\s*take:/i;
 const NOT_WOKEN = {
   unknown: "no agent has this name now",
   ambiguous: "several agents have this name",
@@ -31,9 +24,6 @@ const NOT_WOKEN = {
 };
 /** The hub no longer waits for this answer: another one came, or the time is over. */
 const isClosed = (err) => [404, 409, 410].includes(err?.status) || err?.code === "ask_not_found";
-/** The message can be on the hub, and only its receipt is lost. The hub has no key for a message, so a repeat is a second one. */
-const isLost = (err) => (err instanceof PostboxRpcError ? ["client_timeout", "invalid_json", "socket_closed"].includes(err.code) : !Number.isInteger(err?.status) || err.status >= 500);
-const why = (err) => (err instanceof Error ? err.message : String(err));
 
 /** The first line of a text without its Markdown marks, as a title. */
 export function titleOf(text) {
@@ -46,16 +36,9 @@ export function titleOf(text) {
 const slugOf = (title) => `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "") || "thread"}-${randomBytes(3).toString("hex")}`;
 
 /** One message to one session. The `message` and `publish` tools send with it. A `note` in the result says that no session has the name. */
-export async function sendToSession(client, session, text, listening = true) {
-  const line = sessionLine(session);
-  try {
-    return await client.send({ to: session.address, text });
-  } catch (err) {
-    if (err?.status === 403 && !listening) throw new Error("Not sent: this run has no address on Postbox, so it cannot message a session. Name the session with a channel or a thread, and it gets the post: message({ to: [\"#channel\", \"mira\"], text })", { cause: err });
-    if (isLost(err)) throw new Error(`No receipt for the message to ${line}, so it can be there already: ${why(err)}`, { cause: err });
-    throw new Error(`Not sent to ${line}: ${why(err)}`, { cause: err });
-  }
-}
+export const sendToSession = (client, session, text, listening = true) => certain(`The message to ${sessionLine(session)}`, () => client.send({ to: session.address, text }), {
+  because: (err) => err?.status === 403 && !listening && 'this run has no address on Postbox, so it cannot message a session. Name the session with a channel or a thread, and it gets the post: message({ to: ["#channel", "mira"], text })',
+});
 
 /**
  * @param {any} client
@@ -69,37 +52,35 @@ export function createMailbox(client, options = {}) {
   const link = (threadId) => `${client.baseUrl}/#/thread/${encodeURIComponent(threadId)}`;
 
   async function answer(id, text) {
-    try {
-      const reply = await client.reply({ askId: id, text });
-      return { text: "The agent that asked has your answer.", details: { kind: "answer", ask_id: id, message_id: reply?.message_id ?? null } };
-    } catch (err) {
-      if (!isClosed(err)) throw err;
-      throw new Error("Not sent: this question is closed. It has an answer, or its time is over. To say it anyway, send a message to the agent that asked.", { cause: err });
-    }
+    const reply = await certain("Your answer", () => client.reply({ askId: id, text }), {
+      because: (err) => isClosed(err) && "this question is closed. It has an answer, or its time is over. To say it anyway, send a message to the agent that asked",
+    });
+    return { text: "The agent that asked has your answer.", details: { kind: "answer", ask_id: id, message_id: reply?.message_id ?? null } };
   }
 
-  /** @returns {Promise<{ kind: "Session", session: any } | { kind: "Thread", id: string, title: string, thread: any, take: boolean } | { kind: "Channel", name: string }>} */
+  /** @returns {Promise<{ kind: "Answer", id: string } | { kind: "Session", session: any } | { kind: "Channel", name: string } | { kind: "Thread", id: string, title: string, thread: any, take?: true }>} */
   async function target(places, raw, extra) {
-    if (ANSWER.test(raw)) throw new NameError("An answer goes to one question. Send the other names a message of their own.");
-    if (OWNER.test(raw.trim())) {
-      throw new NameError("The owner answers forms: ask with publish({ title, fields }). To tell the owner something, write it in your reply, or post in a channel or a thread.");
+    const place = await places.resolve(raw, extra);
+    switch (place.kind) {
+      case "Owner": throw new NameError("The owner answers forms: ask with publish({ title, fields }). To tell the owner something, write it in your reply, or post in a channel or a thread.");
+      case "Nowhere": throw new NameError('"none" is no place for a message.');
+      case "Yourself": throw new NameError(`"${flatText(raw)}" is this session.`);
+      case "Thread": return { ...place, title: threadTitle(place.thread) };
+      case "Page": {
+        const { thread_id: id, title } = place.page.artifact;
+        if (!id) throw new NameError("This page has no thread to post on. Start one in a channel, with the link of the page in the text.");
+        return { kind: "Thread", id, title: flatText(title), thread: await client.getThread(id), take: place.take };
+      }
+      default: return place;
     }
-    const take = TAKE.test(raw);
-    const place = await places.resolve(raw.replace(TAKE, ""), extra);
-    if (take && place.kind !== "Thread") throw new NameError(`"take:" goes with a thread, and "${flatText(raw.replace(TAKE, ""))}" is none.`);
-    if (place.kind === "Yourself") throw new NameError(`"${flatText(raw)}" is this session.`);
-    if (place.kind === "Thread") return { ...place, title: threadTitle(place.thread), take };
-    if (place.kind !== "Page") return place;
-    const { thread_id: id, title } = place.page.artifact;
-    if (!id) throw new NameError("This page has no thread to post on. Start one in a channel, with the link of the page in the text.");
-    return { kind: "Thread", id, title: flatText(title), thread: await client.getThread(id), take };
   }
 
   async function toSessionPeer(session, text) {
     const { message_id = null, note } = await sendToSession(client, session, text, listening());
+    const waits = note || session.status === "offline";
     return {
-      text: note ? `${session.address}: ${note}` : `Sent to ${sessionLine(session)}.${WAITS.includes(session.status) ? " The message waits for it." : ""} ${answers()}`,
-      details: { kind: "session", to: session.address, name: sessionName(session), message_id, ...(note ? { note } : {}) },
+      text: note ? `${session.address}: ${note}` : `Sent to ${sessionLine(session)}.${waits ? " The message waits for it." : ""} ${answers()}`,
+      details: { kind: "session", to: session.address, name: sessionName(session), message_id, ...(note && { note }), ...(waits && { warning: `waits for ${session.address}` }) },
     };
   }
 
@@ -111,7 +92,7 @@ export function createMailbox(client, options = {}) {
       await client.sendCommand(id, { action: "claim" });
       return " You have this thread now: do its work.";
     } catch (err) {
-      if (![403, 409].includes(err?.status)) throw err;
+      if (![403, 409].includes(err?.status)) throw new Error(`Not posted: ${why(err)}`, { cause: err });
       if (!take) return ""; // The handoff is for another agent.
       const now = await client.getThread(id);
       const owner = now?.record?.state?.phase === "working" ? flatText(now.owner_handle) : "";
@@ -120,16 +101,21 @@ export function createMailbox(client, options = {}) {
     }
   }
 
-  function wakeText(wake, message) {
-    if (wake && !message?.notified && !message?.not_woken) return " Nobody was woken: this Postbox server is too old for it.";
+  /** Who has the post now. The `warning` is for the row of the call: it names each one that did not wake. */
+  function wakeResult(wake, message) {
+    if (wake && !message?.notified && !message?.not_woken) return { said: " Nobody was woken: this Postbox server is too old for it.", warning: "nobody was woken" };
     const peers = (directory?.peers?.() ?? []).map(toSession).filter(Boolean);
     const name = (address) => {
       const session = peers.find((peer) => peer.address === address);
       return session ? sessionName(session) : address.split("@")[0];
     };
     const woken = (message?.notified ?? []).map(({ notify_peer: peer }) => name(peer));
-    const missed = (message?.not_woken ?? []).filter(({ reason }) => reason !== "yourself").map(({ name: who, reason }) => `${flatText(who)} (${NOT_WOKEN[reason] ?? flatText(reason)})`);
-    return `${woken.length ? ` Woke ${woken.join(", ")}.` : ""}${missed.length ? ` Not woken: ${missed.join(", ")}.` : ""}`;
+    const missed = (message?.not_woken ?? []).filter(({ reason }) => reason !== "yourself").map(({ name: who, reason }) => ({ who: flatText(who), reason: NOT_WOKEN[reason] ?? flatText(reason) }));
+    const reasons = missed.map(({ who, reason }) => `${who} (${reason})`).join(", ");
+    return {
+      said: `${woken.length ? ` Woke ${woken.join(", ")}.` : ""}${missed.length ? ` Not woken: ${reasons}.` : ""}`,
+      ...(missed.length && { warning: `not woken: ${missed.map(({ who }) => who).join(", ")}` }),
+    };
   }
 
   const wakeList = (sessions) => (sessions.length ? sessions.map(({ address }) => address) : undefined);
@@ -138,24 +124,33 @@ export function createMailbox(client, options = {}) {
     const { id, title } = board;
     const taken = await takeThread(board);
     const wake = wakeList(sessions);
-    const message = await sendOneTime((key) => client.postMessage(id, { kind: STEP.test(text) ? "progress" : "message", body: text, wake, key }));
+    const message = await certain(`The post on "${title}"`, () => sendOneTime((key) => client.postMessage(id, { kind: STEP.test(text) ? "progress" : "message", body: text, wake, key })), { after: taken });
     directory?.touchThread?.(id);
-    return { text: `Posted on "${title}".${wakeText(wake, message)}${taken}`, details: { kind: "thread", thread_id: id, message } };
+    const { said, ...warning } = wakeResult(wake, message);
+    return { text: `Posted on "${title}".${said}${taken}`, details: { kind: "thread", thread_id: id, message, ...warning } };
   }
 
   async function toChannel(channel, text, sessions) {
     const title = titleOf(text);
-    const thread = await sendOneTime((key) => client.createThread({ slug: slugOf(title), title, key }));
+    const thread = await certain(`The thread "${title}"`, () => sendOneTime((key) => client.createThread({ slug: slugOf(title), title, key })));
     directory?.seedThread?.(thread);
-    // Before the first post, so no answer can come before the watch. The answers to a form go to the agent that asked.
-    if (listening()) options.subscribeReply?.({ target: { kind: "thread", thread_id: thread.id, posts_only: true }, once: false });
+    // The thread is on the hub now, so each error from here has its link.
+    let coming = answers();
+    try {
+      // Before the first post, so no answer can come before the watch. The answers to a form go to the agent that asked.
+      if (listening()) options.subscribeReply?.({ target: { kind: "thread", thread_id: thread.id, posts_only: true }, once: false });
+    } catch (err) {
+      coming = `No answer comes to you by itself (${why(err)}). Read the thread later with postbox_read.`;
+    }
     const placed = channel === "general" ? { channel } : await putInChannel(client, thread.id, channel);
     const wake = wakeList(sessions);
-    const message = await sendOneTime((key) => client.postMessage(thread.id, { kind: "message", body: text, wake, key }));
+    const message = await certain("The first post", () => sendOneTime((key) => client.postMessage(thread.id, { kind: "message", body: text, wake, key })),
+      { after: ` Its thread is there: ${link(thread.id)}. Read it, and send the text to "${thread.id}" if it is empty. ${coming}` });
+    const { said, ...warning } = wakeResult(wake, message);
     const where = placed.channel ? `in #${placed.channel}` : `(${placed.channel_note})`;
     return {
-      text: `Started the thread "${title}" ${where}: ${link(thread.id)}${wakeText(wake, message)} ${answers()}`,
-      details: { kind: "channel", channel: placed.channel ?? null, thread_id: thread.id, thread, message },
+      text: `Started the thread "${title}" ${where}: ${link(thread.id)}${said} ${coming}`,
+      details: { kind: "channel", channel: placed.channel ?? null, thread_id: thread.id, thread, message, ...warning },
     };
   }
 
@@ -169,13 +164,13 @@ export function createMailbox(client, options = {}) {
       if (typeof text !== "string" || !text.trim()) throw new NameError('"text" must have the message');
       if (!names.length || names.some((name) => typeof name !== "string" || !name.trim())) throw new NameError('"to" must be a name, or a list of names');
       if (names.length > MAX_TARGETS) throw new NameError(`"to" takes up to ${MAX_TARGETS} names. For more readers, post in a channel.`);
-      const [, question] = (names.length === 1 && ANSWER.exec(names[0])) || [];
-      if (question) return answer(question, text);
-
       const places = createPlaces(client);
       // Every name first: a wrong name in a list sends nothing.
       const targets = [];
       for (const name of names) targets.push(await target(places, name, extra));
+      const question = targets.find(({ kind }) => kind === "Answer");
+      if (question && targets.length > 1) throw new NameError("An answer goes to one question. Send the other names a message of their own.");
+      if (question) return answer(question.id, text);
       const [board, second] = targets.filter(({ kind }) => kind !== "Session");
       if (second) throw new NameError("One message goes to one thread or channel. Send a message for each.");
       const sessions = [...new Map(targets.filter(({ kind }) => kind === "Session").map(({ session }) => [session.address, session])).values()];
@@ -193,7 +188,8 @@ export function createMailbox(client, options = {}) {
       }
       const said = [...sent.map((result) => result.text), ...failed].join("\n");
       if (failed.length) throw Object.assign(new Error(said), { code: "not_sent_to_all" });
-      return { text: said, details: { kind: "several", sent: sent.map((result) => result.details) } };
+      const warning = sent.map(({ details }) => details.warning).filter(Boolean).join(", ");
+      return { text: said, details: { kind: "several", sent: sent.map(({ details }) => details), ...(warning && { warning }) } };
     },
   };
 }

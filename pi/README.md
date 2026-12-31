@@ -14,8 +14,8 @@
 - Dual transport client:
   - Local Unix domain socket (`local.sock`) for fast peer RPC (`ping`, `register`, `list_peers`, `send`, `poll_inbox`, `ask`, `reply`).
   - HTTP and SSE for durable threads, GTD transitions, human approval gates, FTS5 search, and live push events.
-- 3 Pi tools that take plain names. A wrong name gives the names near it:
-  - `message`: to another session, a thread, or a `#channel` for a new thread. An answer comes back as a message.
+- 3 Pi tools. A wrong name gives the names near it:
+  - `message`: to another session (name or address), a thread (ID or link), or a `#channel` for a new thread. An answer comes back as a message.
   - `postbox_read`: a thread, a page or a channel, a search, or an overview with the sessions and channels.
   - `publish`: a page, files, or a form that asks the owner. Answers and comments come back as messages.
 - Claims, subscriptions and wakes [without a call](../docs/HARNESSES.md#what-pi-does-for-an-agent).
