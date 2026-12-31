@@ -84,6 +84,44 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
   });
 }
 
+// A person stops a list at any height. Lines, icons and boxes of a row then go out of view one by one.
+const ROWS = [
+  `<label class="row"><input type="checkbox" style="flex:none;width:22px;height:22px;margin:0"><span class="name" style="width:90px">Two lines of text</span></label>`,
+  `<div class="row">${ICON}<b class="name" style="width:90px">A name that goes over three lines</b><button>More</button></div>`,
+  `<button class="row" style="height:auto;background:none">${ICON}<span class="name" style="width:90px">Two lines of text</span></button>`,
+].join('<p>A line of the list</p>');
+const scrolled = (page) => page.evaluate(async () => {
+  const { describeFault, layoutFaults } = await import('/src/layout-faults.js');
+  const flow = document.querySelector('.flow');
+  const found = [];
+  for (let top = 0; top <= flow.scrollHeight - flow.clientHeight; top++) {
+    flow.scrollTop = top;
+    for (const fault of layoutFaults()) found.push({ top, ...describeFault(fault) });
+  }
+  return { found, end: flow.scrollTop };
+});
+
+for (const profile of ['iPhone 15', 'iPad Pro 11', 'Desktop Safari']) {
+  test(profile + ': a row stays level at each place of its list, and a crooked one is found', async (t) => {
+    const list = (rows, style = '') => `<div style="height:40px">Top</div><div class="flow" style="height:200px;${style}">${rows}<div style="height:300px"></div></div>`;
+    const good = await scrolled(await open(t, profile, list(ROWS)));
+    assert.ok(good.end > 200, 'the list scrolls past its rows');
+    assert.deepEqual(good.found, []);
+    const boxed = (html) => `<div style="height:240px;width:300px;overflow:hidden">${html}</div>`;
+    assert.deepEqual((await scrolled(await open(t, profile, boxed(list(ROWS))))).found, [], 'in a box that cuts');
+    const long = '<p style="margin:0;white-space:nowrap">A line that is much longer than the list and fades out at its side</p>'.repeat(9);
+    assert.deepEqual((await scrolled(await open(t, profile, boxed(list(long, 'overflow-x:hidden;-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)'))))).found, [], 'lines that fade out');
+    const log = `<div class="row"><b>Log</b><div class="flow" style="height:96px;width:200px">${'A long text of a log. '.repeat(60)}</div></div>`;
+    assert.deepEqual((await scrolled(await open(t, profile, log))).found, [], 'a list in a row');
+    const { found } = await scrolled(await open(t, profile, list(ROWS.replace('margin:0', 'margin:0 0 24px'))));
+    assert.deepEqual([...new Set(found.map((fault) => fault.kind))], ['uneven']);
+    assert.ok(found.some(({ top }) => top === 24), 'also with its first line out of view');
+    // A folded text in the list is not part of its row.
+    const folded = '<div class="row"><b>mira</b><div style="height:24px;overflow:hidden">Shown<br>Folded<br>Folded</div></div>';
+    assert.deepEqual((await scrolled(await open(t, profile, list(folded + '<div style="height:200px"></div>')))).found, []);
+  });
+}
+
 test('a page that does not change gets one look', async (t) => {
   const page = await open(t, 'iPhone 15', '<main><p>Quiet</p></main>');
   await page.clock.install();
