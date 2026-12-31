@@ -189,9 +189,11 @@ module sessionAddress {
       | _ => false
     }
   }
-  /// The windows of the session that run, and those whose end the hub can't know yet.
+  /// The windows of the session that run, and those whose end the hub can't know yet. An older client that has "a" counts
+  /// too: the windows can't get this address, so the session needs one more.
   def present: int = WINDOWS.filter(w => w != "other" and (windows.get(w).life == Up or
     (windows.get(w).life == Dead and records.keys().exists(a => records.get(a).window == w and phase(a) == Connected)))).size()
+    + (if (old != Gone and not(records.keys().contains("a"))) 1 else 0)
 
   // ---------------------------------------------------------------- frames
   /// The replay compares each answer. No promise needs it, so the checks leave it out and have fewer states.
@@ -565,7 +567,7 @@ module sessionAddress {
   val Patient = not(stolen)
   /// A window that runs keeps its address, while nobody else has it.
   val WindowKeepsAddress = not(moved)
-  /// A session has no more addresses than it had windows at one time, so a start takes an old one.
+  /// A session has no more addresses than it had clients at one time, so a start takes an old one.
   /// After a new database, nothing tells the hub that an address in the file is from a client before this rule, or that
   /// `d` is from another principal: it writes a record for the session.
   val NoSpareAddress = records.keys().filter(a => records.get(a).id == { principal: "p", session: "s" }

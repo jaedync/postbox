@@ -229,7 +229,7 @@
     {
       "name": "older-client-takes",
       "base": "at-sync",
-      "why": "Two windows of one session with one question to the owner, and an older client that can take the address of a window that sleeps or has ended. One hub start with its database, no message, and one stream for each address.",
+      "why": "Two windows of one session with one question to the owner, and an older client that can take the address of a window that sleeps or has ended. One hub start with its database, no message, and one stream for each address. It leaves out `used` and `saved`: no rule reads them here, so LatestFirst says nothing in this fixture.",
       "replace": [
         {
           "from": "MAX_MESSAGES = 1",
@@ -250,6 +250,30 @@
         {
           "from": "nondet newDatabase = Set(true, false).oneOf()\n",
           "to": "val newDatabase = false\n"
+        },
+        {
+          "from": "list.foldl([], (l, g) => if (g.exclude(now) == Set()) l else l.append(g.exclude(now))).append(now)",
+          "to": "[]"
+        },
+        {
+          "from": "saved' = saved.put((fileOf(w), a), { epoch: epoch, seq: log.length() }),",
+          "to": "saved' = saved,"
+        },
+        {
+          "from": "saved' = saved.put((\"file\", \"a\"), { epoch: epoch, seq: log.length() }),",
+          "to": "saved' = saved,"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "older-client-steady-hub",
+      "base": "older-client-takes",
+      "why": "As older-client-takes, but the hub runs all the time.",
+      "replace": [
+        {
+          "from": "MAX_OUTAGES = 1",
+          "to": "MAX_OUTAGES = 0"
         }
       ],
       "expect": "pass"
@@ -288,6 +312,20 @@
       "name": "mutant-no-wait",
       "base": "two-messages",
       "mirrors": "crates/postbox-core/src/address.rs decide() gives a new name when a holder can still come back.",
+      "replace": [
+        {
+          "from": "else if (doubt > 0) {",
+          "to": "else if (false) {"
+        }
+      ],
+      "expect": {
+        "violates": "NoSpareAddress"
+      }
+    },
+    {
+      "name": "mutant-no-wait-older",
+      "base": "older-client-steady-hub",
+      "mirrors": "As mutant-no-wait, in the fixture with an older client. An older client does not hide an address too many.",
       "replace": [
         {
           "from": "else if (doubt > 0) {",
@@ -538,7 +576,7 @@
     },
     {
       "name": "mutant-older-takes-questions",
-      "base": "older-client-takes",
+      "base": "older-client-steady-hub",
       "mirrors": "crates/postbox-core/src/address.rs idle() leaves out an address that an older client uses, so its questions have no window.",
       "replace": [
         {
@@ -552,7 +590,7 @@
     },
     {
       "name": "mutant-current-before-doubt",
-      "base": "older-client-takes",
+      "base": "older-client-steady-hub",
       "mirrors": "crates/postbox-core/src/address.rs decide() gives a window that slept its address again at once, although another window can go on with its work.",
       "replace": [
         {

@@ -40,8 +40,9 @@ A window that is back within 35 seconds after the hub start keeps its address.
 Messages stay with their address. The questions that a session asked do not: the owner must reach the session also when the window that asked has ended.
 The window that gets `idle` goes on with the questions of these addresses, and Pi writes that in the session file before it opens its event stream.
 Until then, other claims of the session wait. The hub gives each idle address to one window.
+A window that runs hears about one in the answer to its heartbeat (`work_left: true`), ends its event stream and registers again.
 An address that an older client took from a window is in `idle` too, for each window that names it in `last` or `current`. The session file says which window took the questions first.
-A window that runs hears about it in the answer to its heartbeat (`work_left: true`), ends its event stream and registers again.
+The hub has no record of such an address, so no heartbeat tells about it. A window that runs goes on with its questions after the next registration.
 Between a registration and its answer, a window has no event stream.
 
 ## Files That Move, and Copies
@@ -108,6 +109,8 @@ After a crash of such a client, the hub counts it as online for up to 3 minutes.
 The questions of an older client do not stay: the first window with these rules goes on with them, also while the older client runs.
 An older client can take the address of a window that sleeps or has ended. The messages go to that client then, and the questions stay with the session.
 If another window of the session runs at that time and did not take the questions yet, it goes on with them after its next registration.
+If two windows that run register again at the same moment, both can go on with them. Then an answer reaches both.
+While an older client has an address of a session, the session can get one more. That address stays, and a later window of the session can get it with its messages.
 An older client can also count as online for up to 3 minutes after a clean stop, because its last heartbeat can arrive after its disconnect.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
 If you go back to an older version and then forward again, a session gets a free address that this hub recorded before. It does not get an address that the older version gave it, and the messages that wait there stay unread.

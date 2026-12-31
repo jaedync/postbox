@@ -19,7 +19,7 @@ The last column gives the [manifest](fv.json) names without the `mutant-` prefix
 | `NoLoss` | A connected window has each message to its address, also those from before its start. | `skip-waiting`, `one-journal` |
 | `Patient` | Nobody gets the address of a window that is connected, or that was connected a moment ago. | `hub-start-frees`, `late-close`, `no-stream-grace`, `no-start-grace`, `beat-ignored`, `take-at-once`, `old-client-takes` |
 | `WindowKeepsAddress` | A window that runs keeps its address while nobody else has it. | `forget-own`, `free-before-current` |
-| `NoSpareAddress` | A session has no more addresses than it had windows at one time. After a new database, one from an older client or another login can come on top. | `no-wait` |
+| `NoSpareAddress` | A session has no more addresses than it had clients at one time. An older client counts while it has an address of the session. After a new database, one from an older client or another login can come on top. | `no-wait`, `no-wait-older` |
 | `LatestFirst` | Of two free addresses, a start takes the one in use last. The hub stop is a use of each open stream. | `oldest-first`, `stop-is-no-use` |
 | `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal`, `beat-ends-doubt`, `claim-keeps-stream`, `current-before-doubt` |
 | `NoWatchLost` | The only window of a session waits for the answers to all questions of the session. | `work-stays`, `older-takes-questions` |
@@ -84,6 +84,17 @@ An older client can take an address while its window sleeps. The hub then delete
 Both windows waited for the same answer. Now the first window waits until no other window of the session is in doubt.
 The check `mutant-current-before-doubt` keeps this rule. The [watch test](../../pi/test/window_watch.test.mjs) shows it with a real hub.
 
+### An address too many after an older client
+
+An older client can have the address A while two windows run, so the session gets a third address.
+
+1. The first window sleeps, and an older client takes A. The second window has B.
+2. The first window claims. The hub gives it C, but the answer gets lost, and the window sleeps again.
+3. The older client ends. The first window claims A, and the hub gives it.
+
+The property counted the windows only, so it failed. No question or message gets lost: C waits for a later window, as the address of an ended window does.
+The property counts the older client now, and only while it has the address. The version before has the same rule.
+
 ## Faults that a review found
 
 ### The questions at an address that an older client took
@@ -130,6 +141,12 @@ Each check runs separately, because all windows and clients together have too ma
 | `shared-old-address` | Two windows of one session and one of another session with a common older address. The rest is as in `hub-start-order`. |
 | `questions` | Two windows of one session, one question to the owner and one hub start. |
 | `older-client-takes` | As in `questions`, with an older client that can take the address of a window. One stream for each address, and the hub starts with its database. |
+| `older-client-steady-hub` | As in `older-client-takes`, but the hub runs all the time. |
+
+Both fixtures with `older-client` in the name leave out two variables, so they have fewer states and the same steps:
+
+- `used` is the order in which windows used the addresses. Only the check of `LatestFirst` reads it, so this property says nothing there. `at-sync` checks it with an older client.
+- `saved` is the last message that a session file knows. Only a read of messages uses it, and these fixtures have no message.
 
 `hub-start-order-full` also has lost answers and a new database, and `two-messages-full` has a hub start. They are too large for a normal run.
 
@@ -165,14 +182,15 @@ In a fixture without an older client, each address with an owner has a record. S
 | TLC, `two-messages` | All properties hold: 3,138,674 distinct states, depth 46. |
 | TLC, `hub-start-order` | All properties hold: 2,478,809 distinct states, depth 41. |
 | TLC, `at-sync` | Open on this version. All properties held before the change: 6,834,493 distinct states, depth 44. |
-| TLC, `older-client-takes` | Open. |
+| TLC, `older-client-steady-hub` | Open. |
+| TLC, `older-client-takes` | Open. A run before the limit of `NoSpareAddress` had 2,081,618 distinct states up to depth 17, and only this property failed. |
 | TLC, `shared-old-address` | All properties hold: 491,145 distinct states, depth 33. |
 | TLC, `other-session` | Open on this version. All properties held before the change: 3,692,354 distinct states, depth 25. `NoSpareAddress` leaves out another login after a new database, which is a known limit. |
 | TLC, `three-windows` | Open. No violation in 6,349,051 distinct states up to depth 23. |
 | TLC, `hub-start-order-full` | Open. No violation in 9,665,578 distinct states up to depth 26. |
 | TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
 | Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. Last run at `9c21854`. |
-| TLC, 26 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 21 are open. |
+| TLC, 27 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 22 are open. |
 | Rust replay | 311 traces and 9,216 steps match. |
 | [Rust mutation runner](code_mutants.mjs) | Open. The runner has 32 changes and has not run on this version yet. |
 
