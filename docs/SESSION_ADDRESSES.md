@@ -76,6 +76,7 @@ A client that sends no `session` registers as before, but it cannot take an addr
 After a crash of such a client, the hub counts it as online for up to 3 minutes. A session that starts in this time gets a new address, and the messages stay at the old one.
 The questions of an older client do not stay: the first window with these rules goes on with them, also while the older client runs.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
+If you go back to an older version and then forward again, a session gets a free address that this hub recorded before. It does not get an address that the older version gave it, and the messages that wait there stay unread.
 
 Older clients chose short random names, so two session files can have one address. It goes to the session that had it last: only the latest address in a file counts.
 An older address in the file stays without a session, and the messages that wait there stay too.

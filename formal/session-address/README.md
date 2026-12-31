@@ -141,8 +141,8 @@ In a fixture without an older client, each address with an owner has a record. S
 | TLC, `questions` | All properties hold: 1,021,577 distinct states, depth 49. |
 | TLC, `two-messages` | All properties hold: 3,138,674 distinct states, depth 46. |
 | TLC, `hub-start-order` | All properties hold: 2,478,809 distinct states, depth 41. |
-| TLC, `at-sync` | Open for this rule. Before it, all properties held: 6,977,743 distinct states, depth 43. |
-| TLC, `shared-old-address` | Open. |
+| TLC, `at-sync` | All properties hold: 6,834,493 distinct states, depth 44. |
+| TLC, `shared-old-address` | All properties hold: 491,145 distinct states, depth 33. |
 | TLC, `other-session` and `three-windows` | Open. `NoSpareAddress` failed in `other-session` for another login after a new database. That is a known limit, and the property leaves it out now. |
 | TLC, `hub-start-order-full` | Open. No violation in 9,665,578 distinct states up to depth 26. |
 | TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
