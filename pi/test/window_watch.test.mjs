@@ -244,6 +244,28 @@ test("the first window of this version goes on with the watches of an older clie
   await world.once([b], "early", "late");
 });
 
+test("an answer that an older client showed after a step back does not come again", async (t) => {
+  const world = await setup(t);
+  const a = await world.open();
+  const page = await world.ask(a, "Plan");
+  await a.stop();
+  await world.answer(page, "shown by the older client");
+  const { event } = await world.hub.owner.httpJson("GET", `/api/wait?artifact_id=${page.details.artifact.id}&since=0&timeout_ms=1000&kind=form_answered`);
+  // The older client gets another address, and its records do not say which one.
+  const records = [
+    { op: "add", key: "auto-peer:old@desk", target: { kind: "peer", peer: "old@desk" }, since: 0, once: false, auto: true },
+    { op: "pending", key: `auto-artifact:${page.details.artifact.id}`, seq: event.seq, id: "wake", event },
+    { op: "delivered", seq: event.seq, id: "wake", epoch: 0 },
+  ];
+  for (const data of records) fs.appendFileSync(world.file, JSON.stringify({ type: "custom", customType: "postbox-subscription", id: data.op, data: { sessionId: "session", ...data } }) + "\n");
+  await world.answer(page, "after that");
+  const b = await world.open();
+  assert.equal(b.client.peer, a.client.peer);
+  await until("the last answer", () => world.has(b, "after that"));
+  await world.once([b], "after that");
+  assert.equal(world.has(b, "shown by the older client"), 0);
+});
+
 test("a claim waits until the window that goes on with the work of its address has the answer of the hub", async (t) => {
   const world = await setup(t);
   const [wire, way] = [await world.hub.wire(), await world.hub.proxy()];

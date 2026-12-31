@@ -1636,7 +1636,17 @@ export default function registerPostboxExtension(pi, options = {}) {
   const addedAfter = (record, at) => new Set(records.slice(records.indexOf(record) + 1)
     .filter(({ data }) => data.op === "add" && data.at === at).map(({ data }) => data.key));
 
-  const recordsOf = (at, from = records) => from.filter(({ data }) => data.at === at || (data.op === "take" && data.from === at));
+  /**
+   * An older version reads the whole file as one ledger. What it delivered after a window of this version had the address is
+   * done here too. The numbers from before that can be of another database.
+   */
+  const recordsOf = (at, from = records) => {
+    let isKnown = false;
+    return from.filter(({ data }) => {
+      if (data.at === at && !data.isOlder) isKnown = true;
+      return data.at === at || (data.op === "take" && data.from === at) || (isKnown && data.isOlder && data.op === "delivered");
+    });
+  };
 
   /**
    * Go on with what an ended window of this session waited for, and with what it did not finish. One record moves all of
