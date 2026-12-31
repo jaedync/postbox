@@ -146,7 +146,7 @@ test("a file that goes to another machine and back has its first address again, 
   assert.deepEqual(["answer 1", "answer 2", NOTICE, b.client.peer].map((text) => world.has(c, text)), [1, 0, 1, 1]);
 });
 
-test("a file of the version before keeps its address at its place, and after a move its agent hears what stays behind", async (t) => {
+test("a file that has a key but does not say which file it is keeps its address at its place, and counts as a copy after a move", async (t) => {
   const world = await setup(t);
   const { hub, file } = world;
   const a = await hub.window(file);

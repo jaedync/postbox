@@ -73,6 +73,38 @@ test("an older address stays with its session", { concurrency: true }, async (al
     assert.deepEqual(copies.map((other) => other.texts()), [[], []]);
   });
 
+  // Such a file has nothing that tells a move from a copy.
+  all.test("in a file that moved, with its questions, and a copy of it goes on with the questions too", async (t) => {
+    const { hub, file, older, reads } = await setup(t);
+    const publisher = await hub.session("publisher@desk", { principal: "team" });
+    const page = await publisher.call("publish", { title: "Plan", fields: [{ label: "Go?", type: "confirm" }] });
+    const { id, thread_id } = page.details.artifact;
+    await publisher.stop();
+    await (await older(X)).disconnect();
+    // The records that such a client wrote for a session with one question.
+    const entry = (data) => JSON.stringify({ type: "custom", customType: "postbox-subscription", data: { op: "add", sessionId: "session", ...data }, id: randomUUID() }) + "\n";
+    const records = [
+      entry({ key: `auto-peer:${X}`, target: { kind: "peer", peer: X, wake_agent: `team::${X}`, forum_listening: true }, since: 0, once: false, auto: true }),
+      entry({ key: randomUUID(), target: { kind: "artifact", artifact_id: id, thread_id }, since: 0, once: false }),
+      entry({ op: "cursor", cursor: "0", releasedAt: 1, releaseClock: "hub", peer: X }),
+    ];
+    const [original, copy] = [file("original.jsonl", ...records), file("copy.jsonl", ...records)];
+    const moved = path.join(hub.dir, "moved.jsonl");
+    fs.renameSync(original, moved);
+    await hub.owner.send({ to: X, text: "for the session" });
+
+    const window = await hub.window(moved);
+    assert.equal(window.client.peer, X);
+    await reads(window, "for the session");
+    const other = await hub.window(copy);
+    assert.notEqual(other.client.peer, X);
+    const route = `/api/artifacts/${id}/answers`;
+    const { server_rev: rev } = await hub.owner.httpJson("GET", route);
+    await hub.owner.httpJson("POST", route, { expected_rev: rev, artifact_rev: 1, answers: { go: true }, feedback: "the answer" });
+    for (const each of [window, other]) await reads(each, "the answer");
+    assert.equal(other.texts().some((text) => text.includes("for the session")), false);
+  });
+
   // This version ran, then the older one again, and now this one.
   all.test("with the watch that an older client saved after a window of this version", async (t) => {
     const { hub, file, older } = await setup(t);

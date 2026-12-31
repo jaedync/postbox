@@ -58,7 +58,11 @@ A file that moves on its disk keeps both, and a copy gets others.
 | The place changed, and the disk saves no birth of a file | An address of its own |
 
 When a session does not go on with the last address in its file, its agent gets a message. It names the address that has the messages and the answers.
-A file that moved before Pi had this rule counts as a copy.
+
+Files from earlier versions say less:
+
+- A file from the first version with session keys does not say which file it is. If it moved before this rule, it counts as a copy, and its agent gets the message.
+- A file from an older client has no key, so nothing tells a move from a copy. After a move, it keeps its address and its questions. A copy goes on with the same questions, so an answer reaches both sessions. The one that starts first gets the address.
 
 These cases look like a move, and they are copies:
 
