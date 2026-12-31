@@ -426,6 +426,8 @@ function startLiveMockServer(rootDir) {
 
 async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {}) {
   const minTarget = requireTouchSize ? 43.5 : 27.5;
+  // An image that still loads is not broken. A broken one is complete too, without a width.
+  await page.waitForFunction(() => [...document.querySelectorAll("img")].every((img) => img.offsetParent === null || img.complete));
   const report = await page.evaluate((minPx) => {
     const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
     const selectors =
@@ -449,8 +451,9 @@ async function auditLayoutAndTouch(page, label, { requireTouchSize = false } = {
         });
       }
     }
-    const brokenImages = [...document.querySelectorAll("img")].filter(
-      (img) => img.offsetParent !== null && (!img.complete || img.naturalWidth === 0),
+    // The app puts a text in the place of a picture that did not load.
+    const brokenImages = [...document.querySelectorAll("img, .image-unavailable")].filter(
+      (node) => node.offsetParent !== null && (node.tagName !== "IMG" || (node.complete && node.naturalWidth === 0)),
     ).length;
 
     const zeroBadges = [...document.querySelectorAll(".nav-count, .mail-filter-count, .agent-lease-pill")]
