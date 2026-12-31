@@ -65,9 +65,9 @@ MUTANTS = (
     ("one-slot", (D, 698, "form_delivery_receipts", "form_deliveries")),
     ("forget-pickup", (D, 695, "d.picked_up_by_handle,", "CASE WHEN d.artifact_id = (SELECT artifact_id FROM form_deliveries WHERE thread_id = ?1) THEN d.picked_up_by_handle END,")),
     ("discard-hidden", (A, 884, "consent != FormConsent::Approved", "false")),
-    ("words-over-form", (Q, 111, " || delivery::form_waits(tx, thread_id)?", "")),
-    ("words-grant", (Q, 117, "Command::HumanAnswer", "Command::HumanApprove")),
-    ("words-keep-gate", (Q, 111, "!current.approval.pending", "true")),
+    ("words-over-form", (Q, 141, " || delivery::form_waits(tx, thread_id)?", "")),
+    ("words-grant", (Q, 147, "Command::HumanAnswer", "Command::HumanApprove")),
+    ("words-keep-gate", (Q, 141, "!current.approval.pending", "true")),
     ("trust-tie", (D, 546, "at >= ?2", "at > ?2")),
 )
 
