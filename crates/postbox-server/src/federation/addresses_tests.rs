@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, BodyDataStream};
 use axum::http::{Request, StatusCode};
+use postbox_core::address::{AddressBook, Graces};
 use postbox_core::{Config, Principal};
 use futures::StreamExt;
 use postbox_store::Store;
@@ -178,6 +179,30 @@ async fn a_start_gets_the_idle_addresses_of_its_session_and_their_windows_let_th
     assert_eq!(hub.stop(&one, "w1", &first).await, StatusCode::OK);
     assert_eq!(register(&one, "w2", &[&first]).await, (second.clone(), json!([first])));
     assert_eq!(register(&two, "w3", &[&first]).await.1, json!([]), "another login gets nothing");
+}
+
+/// Older clients chose short random names, so two sessions of one login can have the same one in their files.
+#[tokio::test]
+async fn an_address_of_an_older_client_goes_only_to_the_session_that_had_it_last() {
+    let (hub, one, ..) = Hub::new();
+    // The hub does not wait for clients from before its start.
+    *hub.state.federation.addresses.lock().unwrap() = AddressBook::new(Graces::default());
+    for address in ["pi-1@desk", "pi-2@desk"] {
+        assert_eq!(hub.register(&one, json!({ "peer": address })).await.0, StatusCode::OK);
+        assert_eq!(hub.send(&one, "POST", "/api/peers/disconnect", "", Some(json!({ "peer": address }))).await.0, StatusCode::OK);
+    }
+    let register = async |session: &str, window: &str, last: &[&str]| {
+        let body = json!({ "peer": format!("pi-{window}@desk"), "session": session, "window": window, "last": last });
+        let (status, peer) = hub.register(&one, body).await;
+        assert_eq!(status, StatusCode::OK, "{peer}");
+        (peer["address"].as_str().unwrap().to_owned(), peer["hold"]["idle"].clone())
+    };
+    // The questions of a session at its older address are in its own file, so its window goes on with them.
+    let (y, x) = ("pi-2@desk".to_owned(), "pi-1@desk".to_owned());
+    assert_eq!(register("a", "w1", &[&y, &x]).await, (y.clone(), json!([x])));
+    hub.state.federation.addresses.lock().unwrap().open(&y, "one", "w1").unwrap();
+    assert_eq!(register("a", "w2", &[&y, &x]).await.0, "pi-w2@desk");
+    assert_eq!(register("b", "w3", &[&x]).await.0, x);
 }
 
 #[tokio::test]

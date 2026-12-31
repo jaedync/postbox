@@ -25,12 +25,15 @@ module sessionAddress {
   type Stranger = Thief | Copy | OldClient
   pure val STRANGERS = Set(OldClient)
   pure val HAS_OLD = true
+  /// Older clients chose short random names. The file of the session has two of them, and "a", the older one, is also the
+  /// latest address in the file of another session (`Copy`).
+  pure val SHARED = false
   /// A window asks the owner, and waits for the answer.
   pure val WATCHES = false
   type Id = { principal: str, session: str }
-  /// The holder is `Held` or `Released` (address.rs:22-29).
+  /// The holder is `Held` or `Released` (address.rs, `Holder`).
   type Record = { id: Id, window: str, held: bool, since: int }
-  /// address.rs:43-49. A number is the time that is left, so the model needs no clock and no end of time.
+  /// address.rs, `Link`. A number is the time that is left, so the model needs no clock and no end of time.
   type Link = Open(Set[int]) | Beating({ doubt: int, left: int }) | Closed(int)
   type Phase = Free | Connected | InDoubt(int)
   type Answer = Nothing | Granted(str) | Wait(int) | NameTaken | Refused | Accepted
@@ -130,7 +133,10 @@ module sessionAddress {
     def unbound(a) = not(records.keys().contains(a)) and not(taken(a, id.principal))
     def unknown(a) = unbound(a) and not(owners.keys().contains(a))
     val current = windows.get(w).address
-    val last = files.get(fileOf(w)).lastOf(a => unbound(a))
+    // An address with an owner and without a record is from an older client. Only the latest one in the file is ours.
+    val had = files.get(fileOf(w))
+    def ours(a) = unknown(a) or (unbound(a) and had.nth(had.length() - 1) == a)
+    val last = had.lastOf(a => ours(a))
     if (own != "") { answer: Granted(own), since: records.get(own).since }
     else if (current != "" and unbound(current)) {
       if (unknown(current) or back == 0) { answer: Granted(current), since: 0 } else { answer: Wait(back), since: 0 }
@@ -197,16 +203,18 @@ module sessionAddress {
   // ---------------------------------------------------------------- start
   action init = {
     nondet who = STRANGERS.oneOf()
-    // The session file is from an old client that still runs, or it is new. A copy that is older than the update names
-    // the same address, and nothing tells the two files apart: this model leaves that copy out.
+    // The session file is from an old client that still runs, or it is new, or `SHARED`. If both files have the same latest
+    // address, nothing tells them apart: this model leaves that copy out.
     nondet running = Set(true, false).oneOf()
     val upgrade = HAS_OLD and who == OldClient and running
     all {
-      records' = Map(), order' = [], owners' = if (upgrade) Map("a" -> "p") else Map(), log' = [], epoch' = 0,
+      records' = Map(), order' = [], log' = [], epoch' = 0,
       links' = Map(), back' = 0,
       windows' = WINDOWS.mapBy(_ => { life: Off, address: "", stream: 0 }),
       old' = if (upgrade) Known else Gone,
-      files' = if (upgrade) Map("file" -> ["a"], "copy" -> []) else Map("file" -> [], "copy" -> []),
+      owners' = if (SHARED) Map("a" -> "p", "d" -> "p") else if (upgrade) Map("a" -> "p") else Map(),
+      files' = if (SHARED) Map("file" -> ["a", "d"], "copy" -> ["a"])
+        else if (upgrade) Map("file" -> ["a"], "copy" -> []) else Map("file" -> [], "copy" -> []),
       saved' = Map(), stranger' = who, outages' = 0, answer' = Nothing,
       recent' = Set(), most' = 0, stolen' = false, moved' = false, wrongChoice' = false,
       used' = [], watch' = "", watchers' = Set(), watchLost' = false, late' = Map(),
@@ -289,9 +297,9 @@ module sessionAddress {
   }
   action hubClaim(w: str, d: Decision): bool = all {
     match d.answer {
-      | Granted(a) => val free = idle(w, a) val fresh = free.exclude(records.keys()) all {
+      | Granted(a) => val free = idle(w, a) val fresh = free.exclude(records.keys()).exclude(owners.keys()) all {
           // addresses.rs admit(): the windows of the idle addresses must claim again (address.rs hand_over()).
-          // An address without a record gets one, and it comes before the others in `order`.
+          // An address that this database never saw gets a record, and it comes before the others in `order`.
           records' = records.keys().union(fresh).mapBy(b =>
               if (b.in(fresh)) { id: idOf(w), window: w, held: false, since: 0 }
               else if (b.in(free)) { ...records.get(b), held: false, window: w } else records.get(b))
@@ -555,9 +563,13 @@ module sessionAddress {
   /// A window that runs keeps its address, while nobody else has it.
   val WindowKeepsAddress = not(moved)
   /// A session has no more addresses than it had windows at one time, so a start takes an old one.
-  /// The address that a client from before this rule brought comes on top: the hub writes a record for it too.
-  val NoSpareAddress = records.keys().filter(a => records.get(a).id == { principal: "p", session: "s" }).size()
-    <= most + (if (HAS_OLD and stranger == OldClient) 1 else 0)
+  /// After a new database, nothing tells the hub that an address in the file is from a client before this rule, or that
+  /// `d` is from another principal: it writes a record for the session.
+  val NoSpareAddress = records.keys().filter(a => records.get(a).id == { principal: "p", session: "s" }
+      and not(epoch > 0 and stranger == Thief and a == "d" and not(records.get(a).held))).size()
+    <= most + (if (HAS_OLD and stranger == OldClient and epoch > 0) 1 else 0)
+  /// The present address of a session does not go to another one that had it before.
+  val PresentStays = not(SHARED) or not(records.keys().contains("a")) or records.get("a").id.session == "t"
   /// Of two free addresses, a start takes the one in use last.
   val LatestFirst = not(wrongChoice)
   /// An answer of the owner goes to one window.

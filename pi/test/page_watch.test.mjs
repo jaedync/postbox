@@ -236,6 +236,29 @@ for (const op of ["add", "retire", "cancel"]) test(`an old watch gets its revisi
   assert.deepEqual(answers(bound), []);
 });
 
+for (const op of ["add", "cancel"]) test(`an old watch loses no answer when its window stops before the file takes the record "${op}"`, async (t) => {
+  const { hub, answer, settled } = await setup(t);
+  const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];
+  const first = await ana.call("publish", form);
+  const { id, thread_id } = first.details.artifact;
+  ana.crash();
+  await answer(first, true);
+  await answer(await ben.call("publish", { ...form, text: "Delete all of it.", update: id }), true);
+  const record = (data) => ({ type: "custom", customType: "postbox-subscription", data: { sessionId: "ana@desk", key: "old", ...data } });
+  const entries = [
+    { type: "message", message: { role: "toolResult", toolName: "postbox_publish", isError: false, content: [], details: first.details } },
+    record({ op: "add", target: { kind: "artifact", artifact_id: id }, since: 0, once: false }),
+    record({ op: "pending", seq: 999, id: "saved", event: { kind: "form_answered", artifact_id: id, artifact_rev: 2, thread_id, gate_decision: "approved", via: "human", seq: 999 } }),
+  ];
+  const stopped = await hub.session("ana@desk", { principal: "team", entries, wait: false, refuse: (data) => data.op === op && !data.auto });
+  await until("the file refused it", () => stopped.errors.includes("the subscription was not saved"));
+  stopped.crash();
+  const next = await hub.session("ana@desk", { principal: "team", entries });
+  await until("the answer", () => answers(next).length);
+  await settled(next);
+  assert.deepEqual([answers(next), next.watches().map(({ artifact_rev: rev }) => rev)], [["1 approved"], [1]]);
+});
+
 test("an approval that an old watch had saved and not shown is checked too", async (t) => {
   const { hub, answer, settled } = await setup(t);
   const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];

@@ -71,12 +71,14 @@ export function readRecords(entries, branch, type, sessionId) {
 }
 
 /**
- * The address of the records from before that rule, while no window with the rule had it. The hub cannot name it as idle:
- * the older client can still run, and it told the hub no session.
+ * The address of the records from before that rule, when no window with the rule had it after them. The hub cannot name
+ * it as idle: the older client can still run, and it told the hub no session.
  */
 export function olderAddress(records) {
-  const at = records.find(({ data }) => data.isOlder)?.data.at;
-  return at === undefined || records.some(({ data }) => data.at === at && !data.isOlder) ? [] : [at];
+  const last = records.findLastIndex(({ data }) => data.isOlder);
+  if (last < 0) return [];
+  const { at } = records[last].data;
+  return records.slice(last + 1).some(({ data }) => data.at === at) ? [] : [at];
 }
 
 /** The addresses that this session had, the latest first. */

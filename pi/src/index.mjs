@@ -860,9 +860,10 @@ export default function registerPostboxExtension(pi, options = {}) {
   /**
    * Saves a watch and starts it. A session has one watch for each page: the watch of a new revision takes the place of the
    * ones before it and starts where they were, so a comment on its way is not lost. An earlier version watched the thread.
-   * The newest revision wins, also when the hub's answer for an older one comes later.
+   * The newest revision wins, also when the hub's answer for an older one comes later. Nothing that the watch `unproven`
+   * saved reaches the agent.
    */
-  const startWatch = (spec) => {
+  const startWatch = (spec, unproven = null) => {
     const { artifact_id, artifact_rev, thread_id } = spec.target;
     const before = artifact_rev === undefined ? [] : [...ledger.active.values()].filter(({ key, auto, target }) =>
       !auto && key !== spec.key && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
@@ -872,7 +873,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     spec.since = starts.length ? Math.min(...starts) : null;
     save("add", spec);
     for (const { key } of before) {
-      save("retire", { key });
+      save(key === unproven ? "cancel" : "retire", { key });
       detachFromWatcher(key);
     }
     return attachToWatcher(spec);
@@ -883,7 +884,7 @@ export default function registerPostboxExtension(pi, options = {}) {
    * transcript shows that this session published it, or when the form has only one. Else another session can have changed
    * the question, so no approval comes by itself, and the agent hears why.
    */
-  const bindOldWatch = async (rec, entries) => {
+  const bindOldWatch = async (rec, entries, head) => {
     const { kind, artifact_id, artifact_rev, thread_id, words_only } = rec.target;
     if (rec.auto || !ledger.active.has(rec.key) || !(kind === "artifact" ? artifact_rev === undefined : kind === "human_thread" && !words_only)) return;
     const fits = (page) => page?.kind === "form" && (kind === "artifact" ? page.id === artifact_id : page.thread_id === thread_id);
@@ -902,16 +903,16 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
     // An answer that is on its way to the agent has passed no check. The new watch reads it again.
     const unchecked = !form || allLedgerWakes(ledger).some(({ keys, event }) => keys.has(rec.key) && event.kind === "form_answered" && event.artifact_rev !== form.rev);
-    if (unchecked) save("cancel", { key: rec.key });
-    const since = unchecked ? rec.since : rec.lastSeq;
-    if (form) {
-      const { id, thread_id: thread } = form.artifact;
-      // connect() starts it. The next try has it too when the session file takes no record now.
-      pendingSubscriptions.push({ key: randomUUID(), target: normalizeSubscriptionTarget({ kind: "artifact", artifact_id: id, artifact_rev: form.rev, thread_id: thread }), since, once: false });
-      return;
+    const since = (unchecked ? rec.since : rec.lastSeq) ?? head;
+    const start = (target, once) => startWatch({ key: randomUUID(), target: normalizeSubscriptionTarget(target), since, once }, unchecked ? rec.key : null);
+    // The new watch is in the file before the old one ends: a window that stops between them loses no answer.
+    if (form) start({ kind: "artifact", artifact_id: form.artifact.id, artifact_rev: form.rev, thread_id: form.artifact.thread_id }, false);
+    else if (kind === "human_thread") {
+      const has = [...ledger.active.values()].some(({ target }) => target.words_only && target.thread_id === thread_id);
+      if (!has) start({ ...rec.target, words_only: true }, rec.once);
     }
-    if (kind === "human_thread") pendingSubscriptions.push({ key: rec.key, target: normalizeSubscriptionTarget({ ...rec.target, words_only: true }), since, once: rec.once });
-    if (!asks) return; // This session asked nothing there. A form that comes later is of another session.
+    if (ledger.active.has(rec.key)) save(unchecked ? "cancel" : "retire", { key: rec.key });
+    if (form || !asks) return; // This session asked nothing there. A form that comes later is of another session.
     const place = artifact_id ?? thread_id;
     pi.sendMessage?.({
       customType: REPLY_TYPE, display: true, details: {},
@@ -1793,7 +1794,7 @@ export default function registerPostboxExtension(pi, options = {}) {
           ...(hold && { session: hubKey, journal: hold.journal }),
         }, selfIdentities);
       }
-      for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.());
+      for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.(), head);
       if (closed) return result;
       const attached = new Set(watcherIdToKey.values());
       for (const rec of ledger.active.values()) {

@@ -214,7 +214,7 @@ pub(super) async fn admit<'a>(
                     continue; // The last window came back.
                 }
                 idle = book.idle(&claim, &record.address, usage, now);
-                let records = book.hand_over(record.clone(), &idle, now);
+                let records = book.hand_over(record.clone(), &idle, usage, now);
                 store(state)?.save_session_addresses(&records).map_err(internal)?;
                 book.commit(records, now);
             }

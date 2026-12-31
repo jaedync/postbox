@@ -91,7 +91,7 @@ fn step(replay: &mut Replay, old: &Value, new: &Value) -> Option<(String, Option
                 Decision::Grant(record) => {
                     let address = record.address.clone();
                     let idle = book.idle(&claim, &address, facts, now);
-                    book.commit(book.hand_over(record, &idle, now), now);
+                    book.commit(book.hand_over(record, &idle, facts, now), now);
                     ("Granted".into(), Some(address))
                 }
                 Decision::Wait { until } => ("Wait".into(), Some((until - now).to_string())),

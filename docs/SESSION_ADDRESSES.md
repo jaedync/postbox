@@ -24,10 +24,13 @@ The hub uses the first rule that applies:
 1. A window that registers again keeps its address.
 2. A free address of the session comes next. If there are several, the session gets the one in use last.
    A window that ran until the hub stopped was in use later than one that ended before.
-3. When the hub has no record, for example in a new database, the session gets an address from `current` or `last` that nobody uses.
+3. When the hub has no record of an address, the session gets it from `current` or `last` if nobody uses it.
+   From `last`, that is the first entry, or an address that the database never saw.
 4. Otherwise the session gets the proposed name, or a similar name if that one is in use.
 
 An address belongs to its principal and its session. Another principal with the same `session` gets another address.
+A new database has no owners. If two logins used one session file, the first one that registers can get the address of the other one, and the messages that wait there.
+A window that is back within 35 seconds after the hub start keeps its address.
 
 ## What a Window Takes From Another One
 
@@ -74,8 +77,9 @@ After a crash of such a client, the hub counts it as online for up to 3 minutes.
 The questions of an older client do not stay: the first window with these rules goes on with them, also while the older client runs.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
 
-A session file from an older client does not say which file it belongs to.
-If you copied one before the update, the copy that starts first gets the address.
+Older clients chose short random names, so two session files can have one address. It goes to the session that had it last: only the latest address in a file counts.
+An older address in the file stays without a session, and the messages that wait there stay too.
+If you copied a session file before the update, the copy has the same latest address. The session that starts first gets it.
 
 ## Short Names
 

@@ -241,7 +241,10 @@ impl AddressBook {
         if let Some(record) = left.or(free) {
             return grant(&record.address, record.since);
         }
-        if let Some(address) = claim.last.iter().find(|a| open(a)) {
+        // Older clients chose short random names, so two sessions can have one address with an owner and without a record.
+        // It goes to the session that had it last: the latest address in its file.
+        let is_ours = |(place, a): &(usize, &String)| open(a) && (*place == 0 || usage(a) == Usage::Unknown);
+        if let Some((_, address)) = claim.last.iter().enumerate().find(is_ours) {
             return take(address);
         }
         if !self.records.contains_key(claim.name) && usage(claim.name) == Usage::Unknown {
@@ -294,9 +297,16 @@ impl AddressBook {
     }
 
     /// The records to save and to `commit` for a grant: the address, and the idle ones. A holder of an idle one that
-    /// comes back must claim again, and it learns then what it does not have any more. An idle address without a record
-    /// was in use before each address with one.
-    pub fn hand_over(&self, granted: AddressRecord, idle: &[String], now: u64) -> Vec<AddressRecord> {
+    /// comes back must claim again, and it learns then what it does not have any more. An idle address that this
+    /// database never saw gets a record too, and it was in use before each address with one. An address with an owner
+    /// and without a record gets none: it can be the present address of another session.
+    pub fn hand_over(
+        &self,
+        granted: AddressRecord,
+        idle: &[String],
+        usage: impl Fn(&str) -> Usage,
+        now: u64,
+    ) -> Vec<AddressRecord> {
         let window = match &granted.holder {
             Holder::Held { window } => window.clone(),
             Holder::Shared | Holder::Released { .. } => return vec![granted],
@@ -308,10 +318,14 @@ impl AddressBook {
         let mut first = times.min().unwrap_or(now);
         let mut records = vec![granted.clone()];
         for address in idle.iter().rev() {
-            let record = self.records.get(address).cloned().unwrap_or_else(|| {
-                first = first.saturating_sub(1);
-                AddressRecord { address: address.clone(), since: 0, used_at: LastUse::At(first), ..granted.clone() }
-            });
+            let record = match self.records.get(address) {
+                Some(record) => record.clone(),
+                None if usage(address) != Usage::Unknown => continue,
+                None => {
+                    first = first.saturating_sub(1);
+                    AddressRecord { address: address.clone(), since: 0, used_at: LastUse::At(first), ..granted.clone() }
+                }
+            };
             if record.holder != Holder::Shared {
                 records.push(AddressRecord { holder: Holder::Released { window: window.clone() }, ..record });
             }

@@ -33,7 +33,10 @@ const changes = [
   ["hub-stop-is-no-use", "record.used_at = book.next_use(now);", "record.used_at = LastUse::At(0);"],
   ["work-stays", "Holder::Released { .. } | Holder::Held { .. } => self.is_idle(r, now),", "Holder::Released { .. } | Holder::Held { .. } => false,"],
   ["idle-keeps-holder", "AddressRecord { holder: Holder::Released { window: window.clone() }, ..record }", "record"],
-  ["idle-without-record", "if record.holder != Holder::Shared {", "if self.records.contains_key(address) && record.holder != Holder::Shared {"],
+  ["idle-without-record", "None if usage(address) != Usage::Unknown => continue,", "None if usage(address) != Usage::Unknown || true => continue,"],
+  ["record-for-owned", "None if usage(address) != Usage::Unknown => continue,", ""],
+  ["any-older", "(*place == 0 || usage(a) == Usage::Unknown)", "(*place == 0 || usage(a) != Usage::Taken)"],
+  ["none-older", "(*place == 0 || usage(a) == Usage::Unknown)", "(*place == 0)"],
   ["idle-comes-last", "used_at: LastUse::At(first), ..granted.clone()", "used_at: self.later(now), ..granted.clone()"],
   ["idle-from-running", "Holder::Released { window } => !runs(window),", "Holder::Released { window } => { let _ = runs(window); true }"],
 ];

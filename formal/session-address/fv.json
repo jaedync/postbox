@@ -33,7 +33,8 @@
     "NoSpareAddress",
     "LatestFirst",
     "OneWatcher",
-    "NoWatchLost"
+    "NoWatchLost",
+    "PresentStays"
   ],
   "checks": [
     {
@@ -88,7 +89,27 @@
     {
       "name": "two-messages",
       "base": "at-sync",
-      "why": "Two windows and two messages, without the old client.",
+      "why": "Two windows and two messages, without the old client and without a hub start.",
+      "replace": [
+        {
+          "from": "MAX_OUTAGES = 1",
+          "to": "MAX_OUTAGES = 0"
+        },
+        {
+          "from": "HAS_OLD = true",
+          "to": "HAS_OLD = false"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "two-messages-full",
+      "base": "at-sync",
+      "why": "Two windows and two messages, one hub start, without the old client. It has too many states for a daily run.",
       "replace": [
         {
           "from": "HAS_OLD = true",
@@ -104,7 +125,43 @@
     {
       "name": "hub-start-order",
       "base": "at-sync",
-      "why": "Three windows of one session and one hub start, so that a start chooses between an address that was in use at the stop and one that was not. No message, one stream for each address, and no lost connection.",
+      "why": "Three windows of one session and one hub start, so that a start chooses between an address that was in use at the stop and one that was not. No message, one stream for each address, no lost connection, no lost answer and no new database.",
+      "replace": [
+        {
+          "from": "nondet heard = Set(true, false).oneOf()",
+          "to": "val heard = true"
+        },
+        {
+          "from": "nondet newDatabase = Set(true, false).oneOf()\n",
+          "to": "val newDatabase = false\n"
+        },
+        {
+          "from": "WINDOWS = Set(\"w1\", \"w2\")",
+          "to": "WINDOWS = Set(\"w1\", \"w2\", \"w3\")"
+        },
+        {
+          "from": "HAS_OLD = true",
+          "to": "HAS_OLD = false"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 0"
+        },
+        {
+          "from": "STREAMS = 1.to(2)",
+          "to": "STREAMS = 1.to(1)"
+        },
+        {
+          "from": "open(w), breaks(w), beat(w),",
+          "to": "open(w),"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "hub-start-order-full",
+      "base": "at-sync",
+      "why": "Three windows of one session and one hub start, so that a start chooses between an address that was in use at the stop and one that was not. No message, one stream for each address, and no lost connection. It has too many states for a daily run.",
       "replace": [
         {
           "from": "WINDOWS = Set(\"w1\", \"w2\")",
@@ -145,6 +202,26 @@
         {
           "from": "WATCHES = false",
           "to": "WATCHES = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "shared-old-address",
+      "base": "hub-start-order",
+      "why": "Two windows of one session and one of another session of the same login, with files from older clients that have one address in common. One hub start with its database.",
+      "replace": [
+        {
+          "from": "WINDOWS = Set(\"w1\", \"w2\", \"w3\")",
+          "to": "WINDOWS = Set(\"w1\", \"w2\", \"other\")"
+        },
+        {
+          "from": "STRANGERS = Set(OldClient)",
+          "to": "STRANGERS = Set(Copy)"
+        },
+        {
+          "from": "SHARED = false",
+          "to": "SHARED = true"
         }
       ],
       "expect": "pass"
@@ -289,7 +366,7 @@
     },
     {
       "name": "mutant-free-before-current",
-      "base": "two-messages",
+      "base": "two-messages-full",
       "mirrors": "crates/postbox-core/src/address.rs decide() gives a running window a free address before its own one, after the loss of the database.",
       "replace": [
         {
@@ -387,7 +464,7 @@
     },
     {
       "name": "mutant-one-journal",
-      "base": "two-messages",
+      "base": "two-messages-full",
       "mirrors": "pi/src/index.mjs connect() uses the saved position also with another database.",
       "replace": [
         {
@@ -481,6 +558,34 @@
       ],
       "expect": {
         "violates": "OneWatcher"
+      }
+    },
+    {
+      "name": "mutant-record-for-owned",
+      "base": "shared-old-address",
+      "mirrors": "crates/postbox-core/src/address.rs hand_over() writes a record for an idle address of an older client.",
+      "replace": [
+        {
+          "from": ".exclude(owners.keys()) all {",
+          "to": " all {"
+        }
+      ],
+      "expect": {
+        "violates": "PresentStays"
+      }
+    },
+    {
+      "name": "mutant-any-older",
+      "base": "shared-old-address",
+      "mirrors": "crates/postbox-core/src/address.rs decide() gives a window each idle address in its file.",
+      "replace": [
+        {
+          "from": "had.lastOf(a => ours(a))",
+          "to": "had.lastOf(a => unbound(a))"
+        }
+      ],
+      "expect": {
+        "violates": "PresentStays"
       }
     }
   ],
