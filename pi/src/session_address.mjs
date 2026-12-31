@@ -29,8 +29,9 @@ export function fileMark(file) {
  * The key of this session at the hub. The file says which key it had last, and where: at the same place, or in the same
  * file at another place or under another host name, it is still that session. Else nothing tells it from a copy. Then it
  * is the session that the file last had at this place, as after a copy to another machine and back, or a new one.
- * @returns {{ key: string, place: string, mark: string | null, original: string | null }} `mark` is what the file has for
- * this place already, and `original` is the last address of the other session when this can be a copy of it.
+ * @returns {{ key: string, place: string, mark: string | null, original: string | null, isSame?: boolean }} `mark` is what
+ * the file has for this place already, and `original` is the last address of the other session when this can be a copy of
+ * it. With `isSame`, this very file was that session, before an earlier version gave it another key.
  */
 export function identify(records, sessionId, file) {
   const place = sessionKey(sessionId, file);
@@ -41,7 +42,11 @@ export function identify(records, sessionId, file) {
   // A version before this one saved no place. Its key says where the file was.
   const whereIs = (key) => records.findLast(({ data }) => data.op === "place" && data.session === key)?.data ?? { place: key, file: null };
   const was = whereIs(last);
-  if (was.place === place) return { key: last, place, mark: was.file, original: null };
+  if (was.place === place) {
+    // The version before this one saved no place, so after a move it made another key. That key has the latest questions.
+    const first = mark === null || was.file !== null ? undefined : keys.find((key) => whereIs(key).file === mark);
+    return { key: last, place, mark: was.file, original: first ? savedAddresses(records, first)[0] ?? null : null, isSame: first !== undefined };
+  }
   if (mark !== null && was.file === mark) return { key: last, place, mark: null, original: null };
   const original = savedAddresses(records, last)[0] ?? null;
   const here = keys.find((key) => whereIs(key).place === place);

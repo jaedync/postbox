@@ -56,6 +56,7 @@ A file that moves on its disk keeps both, and a copy gets others.
 | The file was replaced at the same place, for example by an editor | Its address and its questions |
 | The file is a copy: also after a move to another disk, or a restore at another place | An address of its own |
 | The file went to another machine and back | The address that it had there before |
+| A tool wrote the file again, and its place or the host name changed before the next start | An address of its own |
 | The place changed, and the disk saves no birth of a file | An address of its own |
 
 When a session does not go on with the last address in its file, its agent gets a message. It names the address that has the messages and the answers.
@@ -114,7 +115,7 @@ While an older client has an address of a session, the session can get one more.
 An older client can also count as online for up to 3 minutes after a clean stop, because its last heartbeat can arrive after its disconnect.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
 If you go back to an older version and then forward again, a session gets a free address that this hub recorded before. It does not get an address that the older version gave it, and the messages that wait there stay unread.
-The version from before the rule for files that move reads the same session files. When a file moved, that version gives the session another address.
+The version from before the rule for files that move reads the same session files. When a file moved, that version gives the session another address. The session keeps that one in later versions, and its agent gets a message about the first one.
 
 Older clients chose short random names, so two session files can have one address. It goes to the session that had it last: only the latest address in a file counts.
 An older address in the file stays without a session, and the messages that wait there stay too.

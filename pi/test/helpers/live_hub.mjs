@@ -200,6 +200,8 @@ export async function startHub(t) {
       let live = true;
       const session = {
         client, tools, call, entries, errors,
+        /** From now on, the agent of a `deaf` session gets what comes. */
+        wake: () => { deaf = false; },
         /** The session file takes no record for which `refuse` is true. */
         refuseRecords: (next) => { isRefused = next; },
         watches: () => (extension.getWatcher()?.listSubscriptions() ?? []).filter(({ target }) => target.kind !== "peer").map(({ target }) => target),

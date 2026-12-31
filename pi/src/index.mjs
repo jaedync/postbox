@@ -1397,6 +1397,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const deferred = run === "Running" ? preparing : null;
     transitionRun("Settling", deferred);
     flushForum();
+    void tellCopy();
     // After Esc the session keeps the messages for its next request, but starts no run:
     // the owner has just stopped one.
     const start = event?.aborted !== true;
@@ -1694,13 +1695,23 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   /** Without a word, the agent of a copy waits for answers that go to the original. The next start knows its own key. */
-  const tellCopy = () => {
-    const { original } = home;
-    home.original = null;
-    if (original) pi.sendMessage?.({
-      customType: REPLY_TYPE, display: true, details: {},
-      content: `[Postbox] Nothing shows that this session file is the original and not a copy, so this session has the address ${address} now. Messages to ${original}, and the answers to what was published from there, go to the original session. If you still need such an answer, publish your question again.`,
-    }, { triggerTurn: false });
+  const tellCopy = async () => {
+    const at = home;
+    if (!at?.original || !address) return;
+    const { original, isSame } = at;
+    const [why, where] = isSame
+      ? [`After its file or the host name changed, an earlier version of Postbox gave this session the address ${address}.`, "do not come here"]
+      : [`Nothing shows that this session file is the original and not a copy, so this session has the address ${address} now.`, "go to the original session"];
+    at.original = null;
+    try {
+      await pi.sendMessage?.({
+        customType: REPLY_TYPE, display: true, details: {},
+        content: `[Postbox] ${why} Messages to ${original}, and the answers to what was published from there, ${where}. If you still need such an answer, publish your question again.`,
+      }, { triggerTurn: false });
+    } catch (err) {
+      at.original = original; // The agent hears it after its next run.
+      reportError(err);
+    }
   };
 
   const resetJournal = (head) => {
@@ -1856,7 +1867,7 @@ export default function registerPostboxExtension(pi, options = {}) {
           ...(hold && { session: hubKey, journal: hold.journal }),
         }, selfIdentities);
         if (hold) savePlace();
-        if (hold && client.window) tellCopy();
+        if (hold && client.window) void tellCopy();
       }
       for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.(), head);
       if (closed) return result;

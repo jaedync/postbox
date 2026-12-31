@@ -9,6 +9,7 @@ import test from "node:test";
 import { startHub, until } from "./helpers/live_hub.mjs";
 
 const NOTICE = "Nothing shows that this session file is the original";
+const LEFT = "gave this session the address";
 
 async function setup(t) {
   const hub = await startHub(t);
@@ -118,6 +119,52 @@ test("a copy gets no address, message or answer of its original, also when it st
   await until("the last answer", () => world.has(last, "answer 2"));
   await world.settled(last, again);
   assert.deepEqual([world.has(last, "answer 1"), world.has(last, "answer 2"), world.has(again, "answer 2")], [0, 1, 0]);
+});
+
+test("the agent of a copy hears about the original also when it was busy at the start", async (t) => {
+  const world = await setup(t);
+  const { hub, file } = world;
+  const a = await hub.window(file);
+  const copy = path.join(hub.dir, "copy.jsonl");
+  fs.copyFileSync(file, copy);
+  const b = await hub.window(copy, { deaf: true });
+  assert.deepEqual([world.has(b, NOTICE), b.errors], [0, ["the agent is busy"]]);
+  b.wake();
+  await world.settled(b); // Its agent reads a message and ends its run.
+  await until("the notice", () => world.has(b, NOTICE));
+  await world.settled(b);
+  assert.deepEqual([world.has(b, NOTICE), world.has(b, a.client.peer)], [1, 1]);
+});
+
+test("a session that got another address from an earlier version, after a move and a step back, keeps it and hears about the first one", async (t) => {
+  const world = await setup(t);
+  const { hub, file } = world;
+  const a = await hub.window(file);
+  const { peer } = a.client;
+  await world.ask(a, "Plan");
+  await a.stop();
+  const moved = path.join(hub.dir, "moved.jsonl");
+  fs.renameSync(file, moved);
+  // That version makes the key from the place, whatever the file says, and saves no place.
+  const before = fs.readFileSync(moved, "utf8");
+  fs.writeFileSync(moved, "");
+  const older = await hub.window(moved);
+  const { peer: other } = older.client;
+  assert.notEqual(other, peer);
+  const page = await world.ask(older, "Next plan");
+  await older.stop();
+  const its = fs.readFileSync(moved, "utf8").split("\n").filter((line) => !line.includes('"op":"place"'));
+  fs.writeFileSync(moved, before + its.join("\n"));
+
+  const b = await hub.window(moved);
+  assert.equal(b.client.peer, other);
+  await world.answer(page, "answer 1");
+  await until("the answer", () => world.has(b, "answer 1"));
+  assert.deepEqual([LEFT, peer, NOTICE].map((text) => world.has(b, text)), [1, 1, 0]);
+  await b.stop();
+  const c = await hub.window(moved);
+  await world.settled(c);
+  assert.deepEqual([c.client.peer, c.watches().length, world.has(c, LEFT)], [other, 1, 0]);
 });
 
 test("a file that goes to another machine and back has its first address again, and its agent hears what stays there", async (t) => {
