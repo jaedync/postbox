@@ -9,7 +9,7 @@ use postbox_core::{Principal, Target};
 use crate::AppState;
 
 use super::state::FederationInner;
-use super::types::{AuthContext, PeerTransport, TokenScope};
+use super::types::{AuthContext, PeerAddress, PeerTransport, TokenScope};
 
 pub(super) const MAX_RELAY_BODY_BYTES: usize = 1024 * 1024;
 pub(super) const ALLOW_LOCAL_FEDERATION_ENV: &str = "POSTBOX_ALLOW_LOCAL_FEDERATION";
@@ -351,6 +351,22 @@ pub fn resolve_thread_target(
             ),
         )),
     }
+}
+
+/// The stored addresses that a short name means. The peer list forgets a session after a while and at a restart, but
+/// the session keeps its address, and its messages wait there. A login with this name keeps it, except for the sessions
+/// that it owns itself.
+pub(super) fn stored_addresses(state: &AppState, name: &str) -> Result<Vec<PeerAddress>, (StatusCode, String)> {
+    if name.is_empty() || name.contains('@') {
+        return Ok(Vec::new());
+    }
+    read_store(state, |store| {
+        let owners = store.list_peer_owners_by_short_name(name)?;
+        if store.has_active_agent_principal(name, crate::now_secs())? && !owners.iter().any(|(_, owner)| owner == name) {
+            return Ok(Vec::new());
+        }
+        Ok(owners.iter().filter_map(|(address, _)| PeerAddress::parse(address)).collect())
+    })
 }
 
 fn is_remote_route_target(

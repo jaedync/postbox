@@ -1587,7 +1587,7 @@ async fn rpc_http(
     } = req
     {
         let _ownership_gate = state.federation.lock_ownership().await;
-        let (_qualified, short_name, valid_machine, owner_id) =
+        let (qualified, short_name, valid_machine, owner_id) =
             federation::FederationState::authorize_rpc_register(
                 &state,
                 &principal,
@@ -1595,6 +1595,7 @@ async fn rpc_http(
                 &machine,
                 now_secs(),
             )?;
+        federation::addresses::check(&state, &owner_id, &headers, Some(&qualified))?;
         let resp = state.federation.register_rpc_peer(
             &state.store,
             federation::RpcRegisterInput {
@@ -1644,6 +1645,9 @@ async fn rpc_http(
             RpcRequest::Register { .. } => unreachable!("handled above"),
             RpcRequest::Ping | RpcRequest::ListPeers => {}
         }
+    }
+    if let RpcRequest::PollInbox { peer } = &req {
+        federation::addresses::check(&state, federation::addresses::id(&principal), &headers, Some(peer))?;
     }
     let inbox_caller = match &principal {
         Principal::Human { .. } => federation::InboxCaller::Human,

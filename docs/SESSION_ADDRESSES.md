@@ -9,12 +9,13 @@ Add these optional fields to `POST /api/peers/register`:
 
 - `session`: a stable key of the session. Pi sends a hash of the session ID, the file path and the host name.
 - `window`: a random ID of the process. Without it, the session gets the proposed name, and several processes can share that name.
-- `last`: the addresses that the session had, the latest first (at most 16).
+- `last`: the addresses that the session had, the latest first (at most 16). The hub skips an entry that is no address.
 - `current`: the address that this process has now.
 
-The answer has the `address` to use and `hold: {since, journal}`.
+The answer has the `address` to use and `hold: {since, journal, idle}`.
 Events up to `since` are not for this session.
 `journal` names the database that numbers the events. After a change, saved event numbers mean nothing.
+`idle` has the other addresses of the session that no window uses.
 
 ## Which Address a Session Gets
 
@@ -22,15 +23,31 @@ The hub uses the first rule that applies:
 
 1. A window that registers again keeps its address.
 2. A free address of the session comes next. If there are several, the session gets the one in use last.
+   A window that ran until the hub stopped was in use later than one that ended before.
 3. When the hub has no record, for example in a new database, the session gets an address from `current` or `last` that nobody uses.
 4. Otherwise the session gets the proposed name, or a similar name if that one is in use.
 
 An address belongs to its principal and its session. Another principal with the same `session` gets another address.
 
+## What a Window Takes From Another One
+
+Messages stay with their address. The questions that a session asked do not: the owner must reach the session also when the window that asked has ended.
+The window that gets `idle` goes on with the questions of these addresses, and Pi writes that in the session file before it opens its event stream.
+Until then, other claims of the session wait. The hub gives each idle address to one window.
+A window that runs hears about it in the answer to its heartbeat (`work_left: true`), and registers again.
+
 ## How Long a Window Has Its Address
 
-The window sends the header `X-Postbox-Hold: <window> <address>` with its event stream, replay, inbox, heartbeat and disconnect requests.
+The window sends the header `X-Postbox-Hold: <window> <address>` with each request.
 It has the address while its event stream is open, until it disconnects.
+
+One rule applies to each read of an address, to heartbeats and to disconnects:
+
+- With the header, the window must have the address, and the request must name the same one.
+- Without the header, no window may have the address. A token with human scope can still read events.
+
+An event stream without the header gets no peer message for an address that a window has.
+The stream of a window ends when the window does not have its address any more.
 
 | Event | The hub keeps the address for |
 | --- | --- |
@@ -38,7 +55,8 @@ It has the address while its event stream is open, until it disconnects.
 | The window registered, but opened no stream | 15 seconds |
 | The hub started, or a heartbeat came without a stream | 35 seconds |
 
-A claim in that time waits up to 5 seconds.
+A claim in that time waits up to 5 seconds, or until the window connects or stops.
+A window that disconnected does not come back, so the next start has the address at once, also after a hub start.
 
 ## Errors
 
@@ -52,6 +70,15 @@ A claim in that time waits up to 5 seconds.
 
 A client that sends no `session` registers as before, but it cannot take an address that a window has.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
+
+A session file from an older client does not say which file it belongs to.
+If you copied one before the update, the copy that starts first gets the address.
+
+## Short Names
+
+A name without a machine, such as `pi-dev-0164`, means the session that runs with this name.
+If none runs, it means the stored address with this name, so the message waits there.
+If there are several, the hub answers `409` with `ambiguous_peer`.
 
 ## See Also
 

@@ -33,7 +33,7 @@ use super::validation::{
     ensure_outbound_host_allowed_with, has_foreign_peer_with_short_name, lock_inner,
     normalize_peer_ref, principal_matches_peer, principal_matches_recorded_owner,
     principal_owns_peer, require_relay_principal_with, resolve_effective_principal_key,
-    resolve_peer_effective_key, validate_correlation_id, validate_identifier, validate_reply_endpoint,
+    resolve_peer_effective_key, stored_addresses, validate_correlation_id, validate_identifier, validate_reply_endpoint,
     validate_text_body,
 };
 
@@ -170,12 +170,19 @@ pub(super) fn lookup_remote_target(
     }))
 }
 
-/// Resolve a peer reference against the unified in-memory registry plus durable SQLite remote routes.
+/// Resolve a peer reference against the unified in-memory registry, the stored addresses, and durable SQLite remote routes.
 fn resolve_peer_with_routes(
     state: &AppState,
     raw: &str,
 ) -> Result<ResolvedPeer, (StatusCode, String)> {
-    let resolved = state.federation.resolve_peer(raw)?;
+    let resolved = match state.federation.resolve_peer(raw)? {
+        ResolvedPeer::Unknown(name) => match stored_addresses(state, &name)?.as_slice() {
+            [] => ResolvedPeer::Unknown(name),
+            [one] => ResolvedPeer::Unknown(one.canonical()),
+            several => ResolvedPeer::Ambiguous(several.to_vec()),
+        },
+        known => known,
+    };
     if let ResolvedPeer::Unknown(ref norm) = resolved
         && norm.contains('@')
         && let Some(target) = lookup_remote_target(state, norm)?
@@ -188,6 +195,15 @@ fn resolve_peer_with_routes(
         });
     }
     Ok(resolved)
+}
+
+/// The full address of a name from another hub, or the name itself when nobody here has it.
+pub(super) fn full_address(state: &AppState, raw: &str) -> Result<String, (StatusCode, String)> {
+    match resolve_peer_with_routes(state, raw)? {
+        ResolvedPeer::Local(address) | ResolvedPeer::Remote { address, .. } => Ok(address.canonical()),
+        ResolvedPeer::Unknown(name) => Ok(name),
+        ResolvedPeer::Ambiguous(cands) => Err(ambiguous_peer_err(raw, &cands)),
+    }
 }
 
 fn ambiguous_peer_err(raw: &str, cands: &[super::types::PeerAddress]) -> (StatusCode, String) {
@@ -1404,7 +1420,7 @@ pub(super) async fn peer_inbox(
             return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
         }
     };
-    super::addresses::check(&state, super::addresses::id(&principal), &headers)?;
+    super::addresses::check(&state, super::addresses::id(&principal), &headers, Some(&peer))?;
     let messages = drain_peer_inbox(&state, &peer, caller).await?;
     Ok(Json(messages))
 }

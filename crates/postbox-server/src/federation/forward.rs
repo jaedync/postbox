@@ -13,7 +13,7 @@ use crate::{now_secs, AppState, HubEvent};
 
 use super::http_client::{HEADER_FORWARD_NONCE, HEADER_FORWARD_TIMESTAMP};
 use super::peers::{deliver_local_message, enqueue_local_message};
-use super::relay::{ask_target, lookup_remote_target, recorded_ask};
+use super::relay::{ask_target, full_address, lookup_remote_target, recorded_ask};
 use super::state::{MAX_PENDING_REMOTE_REPLIES, REMOTE_REPLY_TTL_SECS};
 use super::types::{
     ForwardEnvelope, RelayMessage, RemoteReplyPhase, RemoteReplyRoute, ResolvedPeer,
@@ -272,6 +272,7 @@ pub(super) async fn federation_forward(
             let from = enforce_forward_sender(&state, &caller, &from)?;
             validate_text_body(&text, "text")?;
             let correlation_id = validate_correlation_id(&correlation_id, "peer_send")?;
+            let to = full_address(&state, &to)?;
             let thread_id = thread_id.map(|id| one_line(&id));
             record_replay_tokens(&state, &caller, replay_ref, Some(&correlation_id), now)?;
             forward_peer_send(&state, correlation_id, from, to, text, thread_id).await
@@ -288,6 +289,7 @@ pub(super) async fn federation_forward(
             let from = enforce_forward_sender(&state, &caller, &from)?;
             validate_text_body(&text, "text")?;
             let correlation_id = validate_correlation_id(&correlation_id, "peer_ask")?;
+            let to = full_address(&state, &to)?;
             let relay_machine = match &caller {
                 ForwardCaller::Relay { machine } => Some(machine.as_str()),
                 ForwardCaller::Human(_) => None,

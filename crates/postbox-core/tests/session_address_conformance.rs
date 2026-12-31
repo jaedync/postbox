@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 use flate2::read::GzDecoder;
-use postbox_core::address::{AddressBook, AddressRecord, Claim, Decision, Graces, Holder, Usage};
+use postbox_core::address::{AddressBook, AddressRecord, Claim, Decision, Graces, Holder, LastUse, Usage};
 use serde_json::Value;
 
 /// The graces of the model.
@@ -90,7 +90,8 @@ fn step(replay: &mut Replay, old: &Value, new: &Value) -> Option<(String, Option
             Some(match book.decide(&claim, facts, head, now) {
                 Decision::Grant(record) => {
                     let address = record.address.clone();
-                    book.commit(record, now);
+                    let idle = book.idle(&claim, &address, facts, now);
+                    book.commit(book.hand_over(record, &idle, now), now);
                     ("Granted".into(), Some(address))
                 }
                 Decision::Wait { until } => ("Wait".into(), Some((until - now).to_string())),
@@ -104,7 +105,7 @@ fn step(replay: &mut Replay, old: &Value, new: &Value) -> Option<(String, Option
             said(match action {
                 "open" => {
                     let stream = book.open(address, principal, window);
-                    if let Ok(stream) = stream {
+                    if let Ok((stream, _)) = stream {
                         let model = num(&of(&new["windows"], window).unwrap()["stream"]);
                         streams.insert((address.to_owned(), model), stream);
                     }
@@ -128,7 +129,7 @@ fn step(replay: &mut Replay, old: &Value, new: &Value) -> Option<(String, Option
         }
         "hubStarts" => {
             let kept = if pick("newDatabase") == true { Vec::new() } else { book.records().cloned().collect() };
-            *book = AddressBook::restore(kept, GRACES, now);
+            (*book, _) = AddressBook::restore(kept, GRACES, now);
             None
         }
         "tick" => {
@@ -166,9 +167,12 @@ fn compare(book: &AddressBook, now: u64, state: &Value) {
         assert_eq!(record.holder, if held { Holder::Held { window } } else { Holder::Released { window } });
         assert_eq!(book.check_free(address, now).is_ok(), is_free(state, address, held), "{address} is free");
     }
-    let mut order: Vec<_> = records.values().collect();
+    // An open stream has no time of a last use yet.
+    let mut order: Vec<_> = records.values().filter(|r| r.used_at != LastUse::Now).collect();
     order.sort_unstable_by_key(|r| r.used_at);
-    assert_eq!(order.iter().map(|r| r.address.clone()).collect::<Vec<_>>(), texts(&state["order"]), "the last use");
+    let mut model = texts(&state["order"]);
+    model.retain(|a| records[a.as_str()].used_at != LastUse::Now);
+    assert_eq!(order.iter().map(|r| r.address.clone()).collect::<Vec<_>>(), model, "the last use");
 }
 
 #[test]

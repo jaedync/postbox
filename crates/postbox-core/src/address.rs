@@ -31,9 +31,18 @@ impl Default for Graces {
 pub enum Holder {
     /// A name that the user chose. Many windows can use it at the same time, so nobody holds it.
     Shared,
-    /// The next window of the session can have it.
+    /// The next window of the session can have it. The window is the last one, or the one that goes on with its work.
     Released { window: String },
     Held { window: String },
+}
+
+/// Orders the addresses of one session. The time of a hub stop is not known, so an open stream has no time yet:
+/// whatever ran until the hub stopped was in use last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LastUse {
+    At(u64),
+    /// Its stream is open.
+    Now,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +53,7 @@ pub struct AddressRecord {
     pub holder: Holder,
     /// Events up to this journal number are not for this session.
     pub since: u64,
-    /// Orders the addresses of one session: the greatest was in use last.
-    pub used_at: u64,
+    pub used_at: LastUse,
 }
 
 /// What the hub knows of the connection of a holder.
@@ -106,6 +114,11 @@ pub struct NotHeld;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InUse;
 
+/// A name without a machine means the address on each machine.
+pub fn means(name: &str, address: &str) -> bool {
+    name == address || address.split_once('@').is_some_and(|(short, _)| short == name)
+}
+
 #[derive(Debug, Default)]
 pub struct AddressBook {
     graces: Graces,
@@ -121,16 +134,23 @@ impl AddressBook {
         Self { graces, ..Self::default() }
     }
 
-    /// The state after a hub start. Each holder has time to come back.
-    pub fn restore(records: Vec<AddressRecord>, graces: Graces, now: u64) -> Self {
-        Self {
-            graces,
-            last_use: records.iter().map(|r| r.used_at).max().unwrap_or(0),
-            records: records.into_iter().map(|r| (r.address.clone(), r)).collect(),
-            links: HashMap::new(),
-            back_until: now + graces.back,
-            last_stream: 0,
+    /// The state after a hub start. Each holder has time to come back. Save the records that it returns: a stream that
+    /// was open at the stop has its time now.
+    pub fn restore(mut records: Vec<AddressRecord>, graces: Graces, now: u64) -> (Self, Vec<AddressRecord>) {
+        records.sort_by(|a, b| (a.used_at, &a.address).cmp(&(b.used_at, &b.address)));
+        let mut book = Self { graces, back_until: now + graces.back, ..Self::default() };
+        let mut stopped = Vec::new();
+        for mut record in records {
+            match record.used_at {
+                LastUse::At(at) => book.last_use = at,
+                LastUse::Now => {
+                    record.used_at = book.next_use(now);
+                    stopped.push(record.clone());
+                }
+            }
+            book.records.insert(record.address.clone(), record);
         }
+        (book, stopped)
     }
 
     pub fn get(&self, address: &str) -> Option<&AddressRecord> {
@@ -155,9 +175,17 @@ impl AddressBook {
         if now < until { Phase::InDoubt { until } } else { Phase::Free }
     }
 
-    fn next_use(&mut self, now: u64) -> u64 {
+    fn later(&self, now: u64) -> LastUse {
+        LastUse::At(now.max(self.last_use + 1))
+    }
+
+    fn next_use(&mut self, now: u64) -> LastUse {
         self.last_use = now.max(self.last_use + 1);
-        self.last_use
+        LastUse::At(self.last_use)
+    }
+
+    fn is_open(&self, address: &str) -> bool {
+        matches!(self.links.get(address), Some(Link::Open { .. }))
     }
 
     /// Decide a claim. Save a granted record, then `commit` it.
@@ -169,11 +197,12 @@ impl AddressBook {
                 session: claim.session.to_owned(),
                 holder: Holder::Held { window: claim.window.to_owned() },
                 since,
-                used_at: now.max(self.last_use + 1),
+                // A window can claim again while its stream is open.
+                used_at: if self.is_open(address) { LastUse::Now } else { self.later(now) },
             })
         };
         let latest = |best: Option<&AddressRecord>, r: &AddressRecord| best.is_none_or(|b| r.used_at > b.used_at);
-        let (mut own, mut free, mut doubt) = (None, None, None);
+        let (mut own, mut left, mut free, mut doubt) = (None, None, None, None);
         for record in self.records.values() {
             if record.principal != claim.principal || record.session != claim.session {
                 continue;
@@ -184,8 +213,9 @@ impl AddressBook {
             };
             match self.phase(record, now) {
                 _ if window == claim.window => {
-                    if latest(own, record) {
-                        own = Some(record);
+                    let mine = if matches!(record.holder, Holder::Held { .. }) { &mut own } else { &mut left };
+                    if latest(*mine, record) {
+                        *mine = Some(record);
                     }
                 }
                 Phase::Connected => {}
@@ -210,7 +240,8 @@ impl AddressBook {
         if let Some(until) = doubt {
             return Decision::Wait { until };
         }
-        if let Some(record) = free {
+        // A window that let its address go comes after the doubt: the one that goes on with its work writes that first.
+        if let Some(record) = left.or(free) {
             return grant(&record.address, record.since);
         }
         if let Some(address) = claim.last.iter().find(|a| open(a)) {
@@ -223,13 +254,76 @@ impl AddressBook {
         }
     }
 
-    pub fn commit(&mut self, record: AddressRecord, now: u64) {
-        self.last_use = self.last_use.max(record.used_at);
-        // A window can claim again while its stream is open.
-        if !matches!(self.links.get(&record.address), Some(Link::Open { .. })) {
-            self.links.insert(record.address.clone(), Link::Closed { until: now + self.graces.start });
+    /// No window uses this address, and no window that runs goes on with its work.
+    fn is_idle(&self, record: &AddressRecord, now: u64) -> bool {
+        let runs = |window: &str| {
+            let held = |r: &AddressRecord| matches!(&r.holder, Holder::Held { window: w } if w == window);
+            self.records.values().any(|r| held(r) && self.phase(r, now) != Phase::Free)
+        };
+        match &record.holder {
+            Holder::Shared => false,
+            Holder::Held { .. } => self.phase(record, now) == Phase::Free,
+            Holder::Released { window } => !runs(window),
         }
-        self.records.insert(record.address.clone(), record);
+    }
+
+    /// A window of the session ended, and nobody went on with its work: a window that runs must claim again.
+    pub fn is_work_left(&self, address: &str, now: u64) -> bool {
+        self.records.get(address).is_some_and(|own| {
+            let mut others = self.records.values().filter(|r| r.address != address && r.principal == own.principal);
+            others.any(|r| r.session == own.session && self.is_idle(r, now))
+        })
+    }
+
+    /// The other addresses of the session that no window uses. The window that gets `granted` goes on with their work.
+    /// An address without a record is from a client without sessions, or from another database.
+    pub fn idle(&self, claim: &Claim<'_>, granted: &str, usage: impl Fn(&str) -> Usage, now: u64) -> Vec<String> {
+        let is_settled = now >= self.back_until;
+        let recorded = self.records.values().filter(|r| r.principal == claim.principal && r.session == claim.session);
+        let mut idle: Vec<String> = recorded
+            .filter(|r| match r.holder {
+                Holder::Shared => is_settled && usage(&r.address) == Usage::Idle,
+                // The answer to its last claim can get lost.
+                Holder::Released { ref window } if window == claim.window => true,
+                Holder::Released { .. } | Holder::Held { .. } => self.is_idle(r, now),
+            })
+            .map(|r| r.address.clone())
+            .chain(claim.last.iter().filter(|a| is_settled && !self.records.contains_key(*a) && usage(a) != Usage::Taken).cloned())
+            .filter(|address| address != granted)
+            .collect();
+        idle.sort_unstable();
+        idle.dedup();
+        idle
+    }
+
+    /// The records to save and to `commit` for a grant: the address, and the idle ones. A holder of an idle one that
+    /// comes back must claim again, and it learns then what it does not have any more. The window with the grant opens a
+    /// new stream when it has the work of the idle ones. Until then other claims wait.
+    pub fn hand_over(&self, mut granted: AddressRecord, idle: &[String], now: u64) -> Vec<AddressRecord> {
+        let window = match &granted.holder {
+            Holder::Held { window } => window.clone(),
+            Holder::Shared | Holder::Released { .. } => return vec![granted],
+        };
+        let taken = idle.iter().filter_map(|a| self.records.get(a)).filter(|r| r.holder != Holder::Shared);
+        let taken: Vec<_> = taken.map(|r| AddressRecord { holder: Holder::Released { window: window.clone() }, ..r.clone() }).collect();
+        if !taken.is_empty() {
+            granted.used_at = self.later(now);
+        }
+        [taken, vec![granted]].concat()
+    }
+
+    pub fn commit(&mut self, records: Vec<AddressRecord>, now: u64) {
+        for record in records {
+            if let LastUse::At(at) = record.used_at {
+                self.last_use = self.last_use.max(at);
+            }
+            if matches!(record.holder, Holder::Released { .. }) {
+                self.links.remove(&record.address);
+            } else if record.used_at != LastUse::Now {
+                self.links.insert(record.address.clone(), Link::Closed { until: now + self.graces.start });
+            }
+            self.records.insert(record.address.clone(), record);
+        }
     }
 
     /// The record of a name that the user chose. `known` says that the session file names it.
@@ -256,16 +350,20 @@ impl AddressBook {
             session: session.to_owned(),
             holder: Holder::Shared,
             since,
-            used_at: now.max(self.last_use + 1),
+            used_at: self.later(now),
         })
     }
 
-    /// A client without a window can use an address only while no window has it.
+    /// A client without a window can use an address only while no window has it. A name without a machine means
+    /// each address with this name.
     pub fn check_free(&self, address: &str, now: u64) -> Result<(), InUse> {
-        match self.records.get(address).map(|r| self.phase(r, now)) {
-            None | Some(Phase::Free) => Ok(()),
-            Some(Phase::Connected | Phase::InDoubt { .. }) => Err(InUse),
-        }
+        let is_free = |r: &AddressRecord| self.phase(r, now) == Phase::Free;
+        let all_free = if address.contains('@') {
+            self.records.get(address).is_none_or(is_free)
+        } else {
+            self.records.values().filter(|r| means(address, &r.address)).all(is_free)
+        };
+        if all_free { Ok(()) } else { Err(InUse) }
     }
 
     pub fn forget(&mut self, address: &str) -> bool {
@@ -281,20 +379,25 @@ impl AddressBook {
         }
     }
 
-    /// Open the event stream of a window. The number names the stream when it closes.
-    pub fn open(&mut self, address: &str, principal: &str, window: &str) -> Result<u64, NotHeld> {
+    /// Open the event stream of a window. The number names the stream when it closes. Returns also the record to save
+    /// when this is the only stream.
+    pub fn open(
+        &mut self,
+        address: &str,
+        principal: &str,
+        window: &str,
+    ) -> Result<(u64, Option<AddressRecord>), NotHeld> {
         self.check(address, principal, window)?;
         self.last_stream += 1;
         let id = self.last_stream;
-        match self.links.get_mut(address) {
-            Some(Link::Open { streams }) => {
-                streams.insert(id);
-            }
-            _ => {
-                self.links.insert(address.to_owned(), Link::Open { streams: BTreeSet::from([id]) });
-            }
+        if let Some(Link::Open { streams }) = self.links.get_mut(address) {
+            streams.insert(id);
+            return Ok((id, None));
         }
-        Ok(id)
+        self.links.insert(address.to_owned(), Link::Open { streams: BTreeSet::from([id]) });
+        let record = self.records.get_mut(address).ok_or(NotHeld)?;
+        record.used_at = LastUse::Now;
+        Ok((id, Some(record.clone())))
     }
 
     /// Close a stream. The close of an old stream can arrive after the window opened a new one.
@@ -313,7 +416,7 @@ impl AddressBook {
 
     pub fn beat(&mut self, address: &str, principal: &str, window: &str, now: u64) -> Result<(), NotHeld> {
         self.check(address, principal, window)?;
-        if !matches!(self.links.get(address), Some(Link::Open { .. })) {
+        if !self.is_open(address) {
             self.links.insert(address.to_owned(), Link::Beating { until: now + self.graces.back });
         }
         Ok(())

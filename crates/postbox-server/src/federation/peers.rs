@@ -86,6 +86,23 @@ pub(crate) fn find_named_peer(
     name: &str,
 ) -> Result<NamedPeer, (StatusCode, String)> {
     let name = name.trim().trim_start_matches('@');
+    let listed = find_listed_peer(state, name)?;
+    if !matches!(listed, NamedPeer::Unknown) {
+        return Ok(listed);
+    }
+    let normalized = super::validation::normalize_peer_ref(name);
+    if normalized.contains('@') {
+        let is_stored = super::validation::read_store(state, |store| Ok(store.lookup_peer_owner(&normalized)?.is_some()))?;
+        return Ok(if is_stored { NamedPeer::Found(normalized) } else { NamedPeer::Unknown });
+    }
+    Ok(match super::validation::stored_addresses(state, &normalized)?.as_slice() {
+        [] => NamedPeer::Unknown,
+        [one] => NamedPeer::Found(one.canonical()),
+        _ => NamedPeer::Ambiguous,
+    })
+}
+
+fn find_listed_peer(state: &AppState, name: &str) -> Result<NamedPeer, (StatusCode, String)> {
     let inner = lock_inner(state)?;
     if let Some(peer) = inner.peers.get(&super::validation::normalize_peer_ref(name)) {
         return Ok(NamedPeer::Found(peer.address.clone()));
@@ -435,6 +452,56 @@ pub(super) struct RegisteredPeer {
     hold: Option<Hold>,
 }
 
+/// The registry can take a registration for this address.
+fn check_registration(
+    state: &AppState,
+    address: &str,
+    caller: &str,
+    is_human: bool,
+    has_endpoint: bool,
+) -> Result<(), (StatusCode, String)> {
+    let now = now_secs();
+    let inner = lock_inner(state)?;
+    if let Some(existing) = inner.peers.get(address) {
+        if !is_human
+            && !existing.owner_principal_id.is_empty()
+            && existing.owner_principal_id != caller
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("peer `{address}` is owned by another principal"),
+            ));
+        }
+        if existing.transport == PeerTransport::RemoteHttp && !has_endpoint {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "peer `{address}` has a configured remote route; remove it via DELETE /api/peers/routes/{address} first"
+                ),
+            ));
+        }
+    } else if inner.peers.len() >= MAX_TOTAL_PEERS
+        && !inner.peers.values().any(|rec| {
+            rec.transport != PeerTransport::RemoteHttp
+                && transition_peer_status(
+                    rec.status,
+                    PeerEvent::Tick {
+                        last_seen_at: rec.last_seen_at,
+                        stale_after: PEER_STALE_AFTER_SECS,
+                        offline_after: PEER_OFFLINE_AFTER_SECS,
+                    },
+                    now,
+                ) == PeerStatus::Offline
+        })
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("peer registry full (max {MAX_TOTAL_PEERS})"),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn register_peer(
     State(state): State<Arc<AppState>>,
     CachedAuth(cached): CachedAuth,
@@ -479,7 +546,9 @@ pub(super) async fn register_peer(
     let incoming_harness = extract_peer_harness(&headers, body.harness.as_deref());
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
     let incoming_label = preferred_name.as_deref().and_then(postbox_store::sanitize_agent_label);
-    let (ownership_gate, hold) = addresses::admit(&state, &caller_id, is_human, &body.session, &address).await?;
+    let check = |address: &str| check_registration(&state, address, &caller_id, is_human, endpoint.is_some());
+    let (ownership_gate, hold) =
+        addresses::admit(&state, &caller_id, is_human, &body.session, &address, check).await?;
     if let Some(hold) = &hold {
         (address, name, machine) = parse_peer_identity(Some(&hold.address), None, None)?;
     }
@@ -488,43 +557,6 @@ pub(super) async fn register_peer(
     // Snapshot active & explicitly offline peers under `federation.inner` before locking `store`.
     let (active_principals, offline_principals) = {
         let inner = lock_inner(&state)?;
-        if let Some(existing) = inner.peers.get(&address) {
-            if !is_human
-                && !existing.owner_principal_id.is_empty()
-                && existing.owner_principal_id != caller_id
-            {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    format!("peer `{address}` is owned by another principal"),
-                ));
-            }
-            if existing.transport == PeerTransport::RemoteHttp && endpoint.is_none() {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "peer `{address}` has a configured remote route; remove it via DELETE /api/peers/routes/{address} first"
-                    ),
-                ));
-            }
-        } else if inner.peers.len() >= MAX_TOTAL_PEERS
-            && !inner.peers.values().any(|rec| {
-                rec.transport != PeerTransport::RemoteHttp
-                    && transition_peer_status(
-                        rec.status,
-                        PeerEvent::Tick {
-                            last_seen_at: rec.last_seen_at,
-                            stale_after: PEER_STALE_AFTER_SECS,
-                            offline_after: PEER_OFFLINE_AFTER_SECS,
-                        },
-                        now,
-                    ) == PeerStatus::Offline
-            })
-        {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("peer registry full (max {MAX_TOTAL_PEERS})"),
-            ));
-        }
         let (mut active, mut offline) = collect_active_and_offline_principals(&inner, now);
         active.insert(handle_key.clone());
         offline.remove(&handle_key);
@@ -950,7 +982,7 @@ pub(super) async fn heartbeat_peer(
         format!("{short_name}@{machine}")
     };
     let exact_qualified = resolved.contains('@');
-    addresses::beat(&state, &principal, &headers, &insert_addr)?;
+    let is_work_left = addresses::beat(&state, &principal, &headers, &resolved)?;
     // A short-name heartbeat can update several machines. It must not
     // advertise a listener on behalf of any of them.
     if parsed.forum_listening && !exact_qualified {
@@ -1488,6 +1520,9 @@ pub(super) async fn heartbeat_peer(
         "last_seen_at": now,
         "renewed_leases": renewed_leases,
     });
+    if is_work_left {
+        resp_obj["work_left"] = true.into();
+    }
     if let Some(m) = response_model {
         resp_obj["model"] = serde_json::Value::String(m);
     }
@@ -1591,7 +1626,7 @@ pub(super) async fn disconnect_peer(
 
     let listener_removed = {
         let _ownership_gate = state.federation.lock_ownership().await;
-        addresses::release(&state, &principal, &headers, &insert_addr)?;
+        addresses::release(&state, &principal, &headers, &resolved)?;
         // Check `federation.inner` before any SQLite lock so full registries, foreign peers,
         // remote-only routes, and disconnects of existing peers avoid unneeded or spurious SQLite writes.
         let mut insert_prep: Option<(String, String)> = {

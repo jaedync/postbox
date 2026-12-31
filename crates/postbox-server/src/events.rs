@@ -21,6 +21,7 @@ use postbox_store::{NewActivity, PeerActivity};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::federation::addresses::Pass;
 use crate::{AppState, HubEvent};
 
 mod notifications;
@@ -124,7 +125,8 @@ impl SubscriptionTarget {
                 _ => false,
             },
             SubscriptionTarget::Peer { peer } => match &ev.event {
-                ResponseEventKind::PeerMessage { to, .. } => to == peer,
+                // An older hub stored the short name that the sender wrote.
+                ResponseEventKind::PeerMessage { to, .. } => postbox_core::address::means(to, peer),
                 ResponseEventKind::ThreadReply { notify_peer, .. } => {
                     notify_peer.as_deref() == Some(peer.as_str())
                 }
@@ -2870,6 +2872,25 @@ fn check_target_access(
     Ok(auth)
 }
 
+/// Only the window that has an address reads its messages. The owner can read every address.
+fn check_reader(
+    state: &AppState,
+    auth: &crate::federation::AuthContext,
+    headers: &HeaderMap,
+    target: &SubscriptionTarget,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let crate::federation::AuthContext::Scoped { principal_id, scope, .. } = auth else { return Ok(()) };
+    if matches!(scope, crate::federation::TokenScope::Human) {
+        return Ok(());
+    }
+    let peer = match target {
+        SubscriptionTarget::Peer { peer } => Some(peer.as_str()),
+        _ => None,
+    };
+    crate::federation::addresses::check(state, principal_id, headers, peer)
+        .map_err(|(status, error)| (status, Json(serde_json::json!({ "error": error }))))
+}
+
 /// `GET /api/events/replay`: non-blocking batched reconnect replay returning up to `limit`
 /// matching events after `since` in one HTTP RTT without per-event global `peer_activity` chatter.
 pub async fn replay_handler(
@@ -2889,10 +2910,7 @@ pub async fn replay_handler(
         cached.as_ref(),
     )?;
 
-    if let crate::federation::AuthContext::Scoped { principal_id, .. } = &auth {
-        crate::federation::addresses::check(&state, principal_id, &headers)
-            .map_err(|(status, error)| (status, Json(serde_json::json!({ "error": error }))))?;
-    }
+    check_reader(&state, &auth, &headers, &target)?;
 
     let since = resolve_since(q.since, &headers);
     let limit = q
@@ -3124,6 +3142,7 @@ pub async fn wait_handler(
             ));
         }
     };
+    check_reader(&state, &auth, &headers, &target)?;
     let _slot_guard = state
         .event_journal
         .try_acquire_subscription_slot(slot_principal)?;
@@ -3254,6 +3273,10 @@ pub async fn wait_handler(
     let cursor_reset = sub.cursor_reset();
     let missed = sub.missed;
     drop(sub);
+    // A window can get the address while this request waits.
+    if let (WaitOutcome::Matched(_), Some(peer)) = (&outcome, target_peer.clone()) {
+        check_reader(&state, &auth, &headers, &SubscriptionTarget::Peer { peer })?;
+    }
     let (status, mut body) = match outcome {
         WaitOutcome::Matched(event) => {
             if let crate::federation::AuthContext::Scoped {
@@ -3460,7 +3483,13 @@ pub async fn sse_events_handler(
     let stream_state = Arc::clone(&state);
     tokio::spawn(async move {
         let _slot_guard = slot_guard;
-        let _window = window;
+        let pass = |ev: &SequencedEvent| {
+            let to = match &ev.event {
+                ResponseEventKind::PeerMessage { to, .. } if !is_human => Some(to.as_str()),
+                _ => None,
+            };
+            crate::federation::addresses::pass(&stream_state, window.as_ref(), to).unwrap_or(Pass::End)
+        };
         // The first tick completes at once, so a page learns at connect time that beats arrive.
         let mut beat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3482,6 +3511,11 @@ pub async fn sse_events_handler(
                 continue;
             }
             journal_sub.last_seq = ev.seq;
+            match pass(&ev) {
+                Pass::Send => {}
+                Pass::Skip => continue,
+                Pass::End => return,
+            }
             let sse_ev = build_sse_event(&ev);
             if tx.send(Ok(sse_ev)).await.is_err() {
                 return;
@@ -3519,6 +3553,11 @@ pub async fn sse_events_handler(
                     }
                     match maybe_item {
                         Some(JournalStreamItem::Event(ev)) => {
+                            match pass(&ev) {
+                                Pass::Send => {}
+                                Pass::Skip => continue,
+                                Pass::End => break,
+                            }
                             let sse_ev = build_sse_event(&ev);
                             if tx.send(Ok(sse_ev)).await.is_err() {
                                 break;

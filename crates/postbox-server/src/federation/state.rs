@@ -362,6 +362,8 @@ pub struct FederationState {
     pub(super) inner: Mutex<FederationInner>,
     pub(super) sessions: Mutex<super::history::Tracker>,
     pub(super) addresses: Mutex<postbox_core::address::AddressBook>,
+    /// A window opened its stream, showed that it runs, or stopped. A claim that waits looks again.
+    pub(super) address_changes: tokio::sync::Notify,
     event_tickets: Arc<Mutex<HashMap<String, EventTicketRecord>>>,
     allow_local_federation: AtomicBool,
     token_cache: Arc<TokenAuthCache>,
@@ -380,6 +382,7 @@ impl FederationState {
             inner: Mutex::new(FederationInner::new()),
             sessions: Mutex::default(),
             addresses: Mutex::default(),
+            address_changes: tokio::sync::Notify::new(),
             event_tickets: Arc::new(Mutex::new(HashMap::new())),
             allow_local_federation: AtomicBool::new(false),
             token_cache: Arc::new(TokenAuthCache::new()),

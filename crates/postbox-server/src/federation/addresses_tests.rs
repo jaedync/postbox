@@ -2,13 +2,15 @@
 //! starts and stops has its tests in `pi/test/session_address.test.mjs` and `formal/session-address`.
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, BodyDataStream};
 use axum::http::{Request, StatusCode};
 use postbox_core::{Config, Principal};
+use futures::StreamExt;
 use postbox_store::Store;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use super::state::MAX_TOTAL_PEERS;
 use crate::AppState;
 
 struct Hub {
@@ -158,4 +160,240 @@ async fn the_hub_refuses_a_session_or_a_window_that_is_no_name() {
         let body = json!({ "peer": "pi-a@m", "session": session, "window": window });
         assert_eq!(hub.register(&one, body).await.0, StatusCode::BAD_REQUEST);
     }
+}
+
+#[tokio::test]
+async fn a_start_gets_the_idle_addresses_of_its_session_and_their_windows_let_them_go() {
+    let (hub, one, two, _) = Hub::new();
+    let first = hub.claim(&one, "w1", "pi-1@desk", &[]).await;
+    hub.state.federation.addresses.lock().unwrap().open(&first, "one", "w1").unwrap();
+    let register = async |token: &str, window: &str, last: &[&str]| {
+        let body = json!({ "peer": "pi-new@desk", "session": "file-1", "window": window, "last": last });
+        let (status, peer) = hub.register(token, body).await;
+        assert_eq!(status, StatusCode::OK, "{peer}");
+        (peer["address"].as_str().unwrap().to_owned(), peer["hold"]["idle"].clone())
+    };
+    let (second, idle) = register(&one, "w2", &[&first]).await;
+    assert_eq!(idle, json!([]), "the first window is connected");
+    assert_eq!(hub.stop(&one, "w1", &first).await, StatusCode::OK);
+    assert_eq!(register(&one, "w2", &[&first]).await, (second.clone(), json!([first])));
+    assert_eq!(register(&two, "w3", &[&first]).await.1, json!([]), "another login gets nothing");
+}
+
+#[tokio::test]
+async fn a_message_that_an_older_hub_stored_under_the_short_name_still_arrives() {
+    let (hub, one, _, human) = Hub::new();
+    hub.message(&human, "one", "to the short name").await;
+    hub.message(&human, "one@desk", "to the full name").await;
+    assert_eq!(hub.register(&one, json!({ "peer": "one@desk" })).await.0, StatusCode::OK);
+    let (_, missed) = hub.send(&one, "GET", "/api/events/replay?since=0&peer=one@desk", "", None).await;
+    for text in ["to the short name", "to the full name"] {
+        assert!(missed.to_string().contains(text), "{missed}");
+    }
+}
+
+/// The peer list is empty after a hub restart, and it forgets a session that is away for a while.
+#[tokio::test]
+async fn a_short_name_means_the_one_stored_address_also_when_the_peer_list_is_empty() {
+    let (hub, one, two, human) = Hub::new();
+    let restart = || hub.state.federation.inner.lock().unwrap().peers.clear();
+    let register = async |token: &str, peer: &str| {
+        let (status, body) = hub.register(token, json!({ "peer": peer })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    register(&one, "mira@desk").await;
+    register(&one, "two@desk").await;
+    restart();
+    let send = async |to: &str| hub.send(&human, "POST", "/api/peers/send", "", Some(json!({ "from": "owner", "to": to, "text": "hello" }))).await;
+    let (status, sent) = send("mira").await;
+    assert_eq!((status, &sent["to"]), (StatusCode::OK, &json!("mira@desk")), "{sent}");
+    let ask = json!({ "from": "owner", "to": "mira", "text": "hello?", "wait": false, "correlation_id": "ask-1" });
+    let (status, asked) = hub.send(&human, "POST", "/api/peers/ask", "", Some(ask.clone())).await;
+    assert_eq!((status, &asked["to"]), (StatusCode::ACCEPTED, &json!("mira@desk")), "{asked}");
+    let (_, inbox) = hub.send(&one, "GET", "/api/peers/inbox/mira@desk", "", None).await;
+    assert_eq!(inbox.as_array().map(Vec::len), Some(2), "{inbox}");
+    assert_eq!(send("two").await.1["to"], "two", "a login keeps its own name");
+
+    let thread = async |name: &str| hub.send(&human, "POST", "/api/threads", "", Some(json!({ "slug": "t", "title": "T", "target": { "agent": name } }))).await;
+    let (status, made) = thread("mira").await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert!(made.to_string().contains("one::mira@desk"), "{made}");
+    let path = format!("/api/threads/{}/messages", made["id"].as_str().unwrap());
+    let wake = async || hub.send(&two, "POST", &path, "", Some(json!({ "kind": "message", "body": "look", "wake": ["mira"] }))).await;
+    let (_, post) = wake().await;
+    assert_eq!(post["not_woken"], json!([{ "name": "mira", "reason": "away" }]), "{post}");
+
+    register(&two, "mira@lab").await;
+    restart();
+    let (status, sent) = send("mira").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{sent}");
+    assert!(sent.to_string().contains("mira@desk, mira@lab"), "{sent}");
+    let (status, _) = hub.send(&human, "POST", "/api/peers/ask", "", Some(json!({ "from": "owner", "to": "mira", "text": "?", "wait": false }))).await;
+    assert_eq!((status, thread("mira").await.0), (StatusCode::CONFLICT, StatusCode::CONFLICT));
+    assert_eq!(wake().await.1["not_woken"][0]["reason"], "ambiguous");
+}
+
+/// Read a stream until it says `text`, or to its end.
+async fn read_until(stream: &mut BodyDataStream, text: &str) -> String {
+    let mut said = String::new();
+    while !said.contains(text) {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(20), stream.next()).await;
+        let Some(bytes) = next.expect("the stream says it or ends") else { break };
+        said += &String::from_utf8_lossy(&bytes.unwrap());
+    }
+    said
+}
+
+impl Hub {
+    async fn listen(&self, token: &str, hold: &str) -> BodyDataStream {
+        let mut request = Request::builder().uri("/api/events?replies_only=true").header("authorization", format!("Bearer {token}"));
+        if !hold.is_empty() {
+            request = request.header("x-postbox-hold", hold);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let answer = crate::router(Arc::clone(&self.state)).oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let mut stream = answer.into_body().into_data_stream();
+        read_until(&mut stream, "connected").await;
+        stream
+    }
+
+    async fn message(&self, human: &str, to: &str, text: &str) {
+        let body = json!({ "from": "owner", "to": to, "text": text });
+        let (status, sent) = self.send(human, "POST", "/api/peers/send", "", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_reads_only_the_address_that_it_has() {
+    let (hub, one, _, human) = Hub::new();
+    let address = hub.claim(&one, "w1", "pi-a@m", &[]).await;
+    let _connected = hub.listen(&one, &format!("w1 {address}")).await;
+    let other = hub.claim(&one, "w2", "pi-b@m", &[]).await;
+    hub.message(&human, &address, "secret").await;
+    let body = |peer: &str| Some(json!({ "peer": peer }));
+    let requests = [
+        ("GET", "/api/events/replay?peer=pi-a@m", None),
+        ("GET", "/api/wait?since=0&timeout_ms=1&peer=pi-a@m", None),
+        ("GET", "/api/peers/inbox/pi-a@m", None),
+        ("POST", "/api/peers/inbox/pi-a@m", None),
+        ("POST", "/api/peers/heartbeat", body("pi-a@m")),
+        ("POST", "/api/rpc", Some(json!({ "op": "poll_inbox", "peer": "pi-a@m" }))),
+        ("POST", "/api/rpc", Some(json!({ "op": "register", "id": "x", "name": "pi-a", "machine": "m", "cwd": "/" }))),
+        ("POST", "/api/peers/disconnect", body("pi-a@m")),
+        // A name without a machine means this address too.
+        ("POST", "/api/peers/heartbeat", Some(json!({ "name": "pi-a" }))),
+        ("POST", "/api/peers/disconnect", Some(json!({ "name": "pi-a" }))),
+    ];
+    for hold in [String::new(), format!("w2 {address}"), format!("w2 {other}")] {
+        for (method, path, body) in &requests {
+            let (status, answer) = hub.send(&one, method, path, &hold, body.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method} {path} with `{hold}`: {answer}");
+        }
+    }
+    let hold = format!("w1 {address}");
+    for (method, path, body) in &requests[..7] {
+        let (status, answer) = hub.send(&one, method, path, &hold, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+    }
+    assert_eq!(hub.send(&human, "GET", "/api/wait?since=0&timeout_ms=1&peer=pi-a@m", "", None).await.0, StatusCode::OK, "the owner reads all");
+    assert_eq!(hub.stop(&one, "w1", &address).await, StatusCode::OK);
+    assert_eq!(hub.send(&one, "GET", "/api/wait?since=0&timeout_ms=1&peer=pi-a@m", "", None).await.0, StatusCode::OK, "no window has it");
+}
+
+#[tokio::test]
+async fn a_message_goes_only_to_the_stream_of_the_window_that_has_the_address_now() {
+    let (hub, one, _, human) = Hub::new();
+    let address = hub.claim(&one, "w1", "pi-a@m", &[]).await;
+    assert_eq!(hub.register(&one, json!({ "peer": "old@m" })).await.0, StatusCode::OK);
+    let mut window = hub.listen(&one, &format!("w1 {address}")).await;
+    let mut old_client = hub.listen(&one, "").await;
+    hub.message(&human, &address, "for-the-window").await;
+    hub.message(&human, "old@m", "for-the-old-client").await;
+    assert!(read_until(&mut window, "for-the-window").await.contains("for-the-window"));
+    let said = read_until(&mut old_client, "for-the-old-client").await;
+    assert!(!said.contains("for-the-window"), "{said}");
+
+    // A person takes the address from the window, and another window gets it.
+    let (status, answer) = hub.send(&human, "POST", "/api/peers/release", "", Some(json!({ "peer": address }))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let again = hub.register(&one, json!({ "peer": address, "session": "file-2", "window": "w2" })).await.1;
+    assert_eq!(again["address"], json!(address));
+    let mut next = hub.listen(&one, &format!("w2 {address}")).await;
+    hub.message(&human, &address, "after-the-release").await;
+    assert!(read_until(&mut next, "after-the-release").await.contains("after-the-release"));
+    let said = read_until(&mut window, "after-the-release").await;
+    assert!(!said.contains("after-the-release"), "the old stream ends: {said}");
+}
+
+#[tokio::test]
+async fn after_a_hub_start_the_address_of_a_window_that_stopped_is_free_at_once() {
+    let (hub, one, ..) = Hub::new();
+    let address = hub.claim(&one, "w1", "pi-a@m", &[]).await;
+    let restart = || {
+        let saved = super::addresses::load(&hub.state.store.lock().unwrap()).unwrap();
+        *hub.state.federation.addresses.lock().unwrap() = saved;
+    };
+    let claim = json!({ "peer": "pi-b@m", "session": "file-1", "window": "w2" });
+    restart();
+    assert_eq!(hub.register(&one, claim.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE, "w1 can come back");
+    hub.stop(&one, "w1", &address).await;
+    restart();
+    let (status, peer) = hub.register(&one, claim).await;
+    assert_eq!((status, &peer["address"]), (StatusCode::OK, &json!(address)));
+}
+
+#[tokio::test]
+async fn a_name_without_a_machine_in_a_session_file_does_not_stop_a_start() {
+    let (hub, one, ..) = Hub::new();
+    let address = hub.claim(&one, "w1", "pi-a@m", &[]).await;
+    hub.stop(&one, "w1", &address).await;
+    let last = json!({ "peer": "pi-b@m", "session": "file-1", "window": "w2", "last": ["lead", address], "current": "lead" });
+    let (status, peer) = hub.register(&one, last).await;
+    assert_eq!((status, &peer["address"]), (StatusCode::OK, &json!(address)), "{peer}");
+}
+
+#[tokio::test]
+async fn a_registration_that_fails_saves_no_address() {
+    let (hub, one, ..) = Hub::new();
+    // The longest name is in use, and another one like it is not longer.
+    let long = format!("{}@m", "a".repeat(64));
+    assert_eq!(hub.claim(&one, "w1", &long, &[]).await, long);
+    let claim = json!({ "peer": long, "session": "file-2", "window": "w2" });
+    let (status, peer) = hub.register(&one, claim).await;
+    assert_eq!(status, StatusCode::OK, "{peer}");
+    assert_ne!(peer["address"], json!(long));
+
+    // The registry is full.
+    {
+        let mut inner = hub.state.federation.inner.lock().unwrap();
+        let peer = inner.peers[&long].clone();
+        for n in inner.peers.len()..MAX_TOTAL_PEERS {
+            inner.peers.insert(format!("p{n}@m"), peer.clone());
+        }
+    }
+    for claim in [json!({ "peer": "new@m", "session": "s", "window": "w3" }), json!({ "peer": "new@m", "session": "s" })] {
+        assert_eq!(hub.register(&one, claim).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let saved = hub.state.store.lock().unwrap().session_addresses().unwrap();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert!(hub.state.federation.addresses.lock().unwrap().get("new@m").is_none());
+}
+
+#[tokio::test]
+async fn a_second_start_waits_until_the_first_window_is_connected() {
+    let (hub, one, ..) = Hub::new();
+    let first = hub.claim(&one, "w1", "pi-a@m", &[]).await;
+    let connect = async {
+        // Another claim waits now.
+        while hub.state.federation.peer_ownership_gate.try_lock().is_err() {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        hub.listen(&one, &format!("w1 {first}")).await
+    };
+    let last = [first.as_str()];
+    let (second, _stream) = tokio::join!(hub.claim(&one, "w2", "pi-b@m", &last), connect);
+    assert_eq!(second, "pi-b@m");
 }
