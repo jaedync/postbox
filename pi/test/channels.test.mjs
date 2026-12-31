@@ -128,5 +128,5 @@ test("the agent reads who has its post and who does not", async () => {
     notified: [{ notify_peer: "otto@desk", delivery_id: "d1" }],
     not_woken: [{ name: "mira", reason: "away" }, { name: "max", reason: "limit" }, { name: "new", reason: "a later reason" }],
   };
-  assert.match(await post("otto", "mira"), / Woke otto\. Not woken: mira \(it does not listen now\), max \(this thread has used .*\), new \(a later reason\)\.$/);
+  assert.match(await post("otto", "mira"), / Woke otto@desk\. Not woken: mira \(it does not listen now\), max \(this thread has used .*\), new \(a later reason\)\.$/);
 });

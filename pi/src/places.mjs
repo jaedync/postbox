@@ -2,7 +2,7 @@
  * Finds the place that a text names (see parseDestination). A send takes only the exact place. A wrong name gives the
  * names that are near it, in the form that works, so an agent has no need of a list first.
  */
-import { findSessions, nearNames, NameError, parseDestination, parseReference, sessionLine, toSession } from "./names.mjs";
+import { findSessions, nearNames, NameError, parseDestination, parseReference, sessionLine, sessionName, toSession } from "./names.mjs";
 import { flatText } from "./render_text.mjs";
 
 const MAX_TITLE = 80;
@@ -15,15 +15,17 @@ const list = (texts) => texts.join("; ");
 /**
  * One call of a tool: each list loads one time, and only when a name needs it.
  * @param {any} client
- * @param {{ handle?: string | null }} [me]
+ * @param {readonly string[]} [taken] Names that reach somebody else: the subagents of this session.
  */
-export function createPlaces(client, me = {}) {
+export function createPlaces(client, taken = []) {
   const loads = new Map();
   const once = (key, load) => {
     if (!loads.has(key)) loads.set(key, load());
     return loads.get(key);
   };
-  const identity = { address: client.peer ?? client.principal ?? null, handle: me.handle ?? client.handle ?? null };
+  const identity = { address: client.peer ?? client.principal ?? null, handle: client.handle ?? null };
+  const name = (session) => sessionName(session, taken);
+  const line = (session) => sessionLine(session, taken);
 
   const sessions = () => once("sessions", async () => (await client.listPeers()).map(toSession).filter(Boolean));
   const board = () => once("channels", async () => {
@@ -38,14 +40,14 @@ export function createPlaces(client, me = {}) {
   const threads = () => once("threads", async () => (await client.listThreads()).filter((t) => t && typeof t.id === "string"));
 
   /** Every name that this call can reach. A list that did not load is left out, and the text says so. */
-  async function near(raw, kinds, extra) {
+  async function near(raw, kinds) {
     const loaded = await Promise.allSettled([sessions(), board(), kinds === "All" ? threads() : []]);
     const [peers, { names }, topics] = loaded.map((result, i) => (result.status === "fulfilled" ? result.value : [[], { names: [] }, []][i]));
     const live = peers.filter((s) => s.status !== "offline" && s.address !== identity.address);
     const sessionNames = kinds === "Channel" ? [] : [...live, ...peers.filter((s) => s.status === "offline")];
     const candidates = [
-      ...extra.map((name) => ({ names: [name], text: name })),
-      ...sessionNames.map((s) => ({ names: [s.handle, s.label, s.name], text: (nearest) => `${sessionLine(s, extra)}${nearest === s.name && !sessionLine(s, extra).startsWith(s.address) ? `, address ${s.address}` : ""}` })),
+      ...taken.map((name) => ({ names: [name], text: name })),
+      ...sessionNames.map((s) => ({ names: [s.handle, s.label, s.name], text: (nearest) => `${line(s)}${nearest === s.name && name(s) !== s.address ? `, address ${s.address}` : ""}` })),
       ...["general", ...names].map((name) => ({ names: [name], text: `#${name}` })),
       ...topics.map((t) => ({ names: [t.slug, t.title], text: `${t.id} (the thread "${threadTitle(t)}")` })),
     ];
@@ -54,7 +56,7 @@ export function createPlaces(client, me = {}) {
     const partial = missing ? ` A part of the names did not load (${flatText(missing.reason?.message ?? missing.reason).slice(0, 120)}).` : "";
     if (found.length) return `Names near it: ${list(found)}.${partial}`;
     const more = live.length > MAX_LISTED ? ` and ${live.length - MAX_LISTED} more: postbox_read() lists them` : "";
-    const who = kinds === "Channel" ? "" : ` Sessions: ${list([...extra, ...live.slice(0, MAX_LISTED).map((s) => sessionLine(s, extra))]) || "none"}${more}.`;
+    const who = kinds === "Channel" ? "" : ` Sessions: ${list([...taken, ...live.slice(0, MAX_LISTED).map(line)]) || "none"}${more}.`;
     return `Nothing has a name near it.${who} Channels: ${["general", ...names].map((name) => `#${name}`).join(" ")}.${partial}`;
   }
 
@@ -75,12 +77,11 @@ export function createPlaces(client, me = {}) {
   /**
    * The place that a send names, with nothing else in its place.
    * @param {string} raw
-   * @param {readonly string[]} [extra] More names for the list of near names: the subagents of this session.
    * @returns {Promise<{ kind: "Session", session: import("./names.mjs").Session } | { kind: "Yourself" } | { kind: "Channel", name: string }
    *   | { kind: "Thread", id: string, thread: any, take?: true } | { kind: "Page", id: string, page: any, rev?: number, take?: true }
    *   | { kind: "Answer", id: string } | { kind: "Owner" } | { kind: "Nowhere" }>}
    */
-  async function resolve(raw, extra = []) {
+  async function resolve(raw) {
     const named = parseDestination(raw);
     switch (named.kind) {
       case "Reference": return byReference(named);
@@ -88,15 +89,14 @@ export function createPlaces(client, me = {}) {
       case "Address": return named.address === identity.address ? { kind: "Yourself" } : { kind: "Session", session: toSession(named) };
       case "Channel":
         if (await isChannel(named.name)) return named;
-        throw new NameError(`Postbox has no channel "#${flatText(named.name).slice(0, MAX_TITLE)}". ${await near(raw, "Channel", [])}`);
+        throw new NameError(`Postbox has no channel "#${flatText(named.name).slice(0, MAX_TITLE)}". ${await near(raw, "Channel")}`);
       case "Name": {
-        const { name } = named;
-        const found = findSessions(await sessions(), name);
+        const found = findSessions(await sessions(), named.name);
         const others = found.filter((s) => s.address !== identity.address);
-        if (name === identity.handle || (found.length && !others.length)) return { kind: "Yourself" };
+        if (named.name === identity.handle || (found.length && !others.length)) return { kind: "Yourself" };
         if (others.length === 1) return { kind: "Session", session: others[0] };
-        if (others.length) throw new NameError(`${others.length} sessions have the name "${flatText(name)}". Use the first word of one: ${list(others.slice(0, MAX_LISTED).map((s) => sessionLine(s, extra)))}.`);
-        throw new NameError(`No session has the name "${flatText(name).slice(0, MAX_TITLE)}". ${await near(name, "All", extra)}`);
+        if (others.length) throw new NameError(`${others.length} sessions have the name "${flatText(named.name)}". Use the first word of one: ${list(others.slice(0, MAX_LISTED).map(line))}.`);
+        throw new NameError(`No session has the name "${flatText(named.name).slice(0, MAX_TITLE)}". ${await near(named.name, "All")}`);
       }
       default: return named;
     }
@@ -114,5 +114,5 @@ export function createPlaces(client, me = {}) {
     return titled.length ? { kind: "Thread", id: titled[0].id, thread: titled[0] } : resolve(raw);
   }
 
-  return { sessions, board, threads, identity, resolve, look };
+  return { sessions, board, threads, identity, name, line, resolve, look };
 }

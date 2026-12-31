@@ -121,7 +121,7 @@ test("a run that receives no messages can post, and its tool says so", async (t)
   assert.doesNotMatch(tool.parameters.properties.to.description, /session \("/);
   const refused = await run.message("mira@desk", "Hi.");
   assert.match(refused.text, / was not sent: this run has no address on Postbox, .* message\(\{ to: \["#channel", "mira"\], text \}\)/);
-  assert.match((await run.message(["#general", "mira@desk"], "The build is green.")).text, / Woke mira\. This run cannot receive an answer\.$/);
+  assert.match((await run.message(["#general", "mira@desk"], "The build is green.")).text, / Woke mira@desk\. This run cannot receive an answer\.$/);
   await until("the post", () => mira.texts().some((text) => text.includes("The build is green.")));
 });
 

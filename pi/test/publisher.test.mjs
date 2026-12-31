@@ -85,7 +85,7 @@ test("the link stays in the result when the watch fails, and the text promises n
 test("an upload without a receipt can be on the hub, and one with a refusal is not", async () => {
   const { client, publish } = setup();
   client.publishArtifact = async () => { throw new TypeError("fetch failed"); };
-  await assert.rejects(publish({ title: "Report", text: "x" }), /^Error: The page "Report" has no receipt, so it can be there already: fetch failed\.$/);
+  await assert.rejects(publish({ title: "Report", text: "x" }), /^Error: The page "Report" has no receipt, so it can be there already: fetch failed\. Look for it with postbox_read\(\{ search: "Report" \}\) before you publish it again\.$/);
   client.publishPaths = async () => { throw new PublishError("cannot read a.html: ENOENT"); };
   await assert.rejects(publish({ paths: ["a.html"] }), /^Error: The page "a\.html" was not sent: cannot read/);
 });

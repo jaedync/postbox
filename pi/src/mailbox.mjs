@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 
 import { putInChannel } from "./channels.mjs";
-import { NameError, sessionLine, sessionName, toSession } from "./names.mjs";
+import { NameError, toSession } from "./names.mjs";
 import { createPlaces, threadTitle } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
 import { certain, sendOneTime, why } from "./retry.mjs";
@@ -36,7 +36,7 @@ export function titleOf(text) {
 const slugOf = (title) => `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/, "") || "thread"}-${randomBytes(3).toString("hex")}`;
 
 /** One message to one session. The `message` and `publish` tools send with it. A `note` in the result says that no session has the name. */
-export const sendToSession = (client, session, text, listening = true) => certain(`The message to ${sessionLine(session)}`, () => client.send({ to: session.address, text }), {
+export const sendToSession = (client, line, address, text, listening = true) => certain(`The message to ${line}`, () => client.send({ to: address, text }), {
   because: (err) => err?.status === 403 && !listening && 'this run has no address on Postbox, so it cannot message a session. Name the session with a channel or a thread, and it gets the post: message({ to: ["#channel", "mira"], text })',
 });
 
@@ -59,8 +59,8 @@ export function createMailbox(client, options = {}) {
   }
 
   /** @returns {Promise<{ kind: "Answer", id: string } | { kind: "Session", session: any } | { kind: "Channel", name: string } | { kind: "Thread", id: string, title: string, thread: any, take?: true }>} */
-  async function target(places, raw, extra) {
-    const place = await places.resolve(raw, extra);
+  async function target(places, raw) {
+    const place = await places.resolve(raw);
     switch (place.kind) {
       case "Owner": throw new NameError("The owner answers forms: ask with publish({ title, fields }). To tell the owner something, write it in your reply, or post in a channel or a thread.");
       case "Nowhere": throw new NameError('"none" is no place for a message.');
@@ -75,12 +75,13 @@ export function createMailbox(client, options = {}) {
     }
   }
 
-  async function toSessionPeer(session, text) {
-    const { message_id = null, note } = await sendToSession(client, session, text, listening());
+  async function toSessionPeer(places, session, text) {
+    const line = places.line(session);
+    const { message_id = null, note } = await sendToSession(client, line, session.address, text, listening());
     const waits = note || session.status === "offline";
     return {
-      text: note ? `${session.address}: ${note}` : `Sent to ${sessionLine(session)}.${waits ? " The message waits for it." : ""} ${answers()}`,
-      details: { kind: "session", to: session.address, name: sessionName(session), message_id, ...(note && { note }), ...(waits && { warning: `waits for ${session.address}` }) },
+      text: note ? `${session.address}: ${note}` : `Sent to ${line}.${waits ? " The message waits for it." : ""} ${answers()}`,
+      details: { kind: "session", to: session.address, name: places.name(session), message_id, ...(note && { note }), ...(waits && { warning: `waits for ${session.address}` }) },
     };
   }
 
@@ -102,12 +103,12 @@ export function createMailbox(client, options = {}) {
   }
 
   /** Who has the post now. The `warning` is for the row of the call: it names each one that did not wake. */
-  function wakeResult(wake, message) {
+  function wakeResult(places, wake, message) {
     if (wake && !message?.notified && !message?.not_woken) return { said: " Nobody was woken: this Postbox server is too old for it.", warning: "nobody was woken" };
     const peers = (directory?.peers?.() ?? []).map(toSession).filter(Boolean);
     const name = (address) => {
       const session = peers.find((peer) => peer.address === address);
-      return session ? sessionName(session) : address.split("@")[0];
+      return session ? places.name(session) : address;
     };
     const woken = (message?.notified ?? []).map(({ notify_peer: peer }) => name(peer));
     const missed = (message?.not_woken ?? []).filter(({ reason }) => reason !== "yourself").map(({ name: who, reason }) => ({ who: flatText(who), reason: NOT_WOKEN[reason] ?? flatText(reason) }));
@@ -120,17 +121,17 @@ export function createMailbox(client, options = {}) {
 
   const wakeList = (sessions) => (sessions.length ? sessions.map(({ address }) => address) : undefined);
 
-  async function toThread(board, text, sessions) {
+  async function toThread(places, board, text, sessions) {
     const { id, title } = board;
     const taken = await takeThread(board);
     const wake = wakeList(sessions);
     const message = await certain(`The post on "${title}"`, () => sendOneTime((key) => client.postMessage(id, { kind: STEP.test(text) ? "progress" : "message", body: text, wake, key })), { after: taken });
     directory?.touchThread?.(id);
-    const { said, ...warning } = wakeResult(wake, message);
+    const { said, ...warning } = wakeResult(places, wake, message);
     return { text: `Posted on "${title}".${said}${taken}`, details: { kind: "thread", thread_id: id, message, ...warning } };
   }
 
-  async function toChannel(channel, text, sessions) {
+  async function toChannel(places, channel, text, sessions) {
     const title = titleOf(text);
     const thread = await certain(`The thread "${title}"`, () => sendOneTime((key) => client.createThread({ slug: slugOf(title), title, key })));
     directory?.seedThread?.(thread);
@@ -146,7 +147,7 @@ export function createMailbox(client, options = {}) {
     const wake = wakeList(sessions);
     const message = await certain("The first post", () => sendOneTime((key) => client.postMessage(thread.id, { kind: "message", body: text, wake, key })),
       { after: ` Its thread is there: ${link(thread.id)}. Read it, and send the text to "${thread.id}" if it is empty. ${coming}` });
-    const { said, ...warning } = wakeResult(wake, message);
+    const { said, ...warning } = wakeResult(places, wake, message);
     const where = placed.channel ? `in #${placed.channel}` : `(${placed.channel_note})`;
     return {
       text: `Started the thread "${title}" ${where}: ${link(thread.id)}${said} ${coming}`,
@@ -164,24 +165,24 @@ export function createMailbox(client, options = {}) {
       if (typeof text !== "string" || !text.trim()) throw new NameError('"text" must have the message');
       if (!names.length || names.some((name) => typeof name !== "string" || !name.trim())) throw new NameError('"to" must be a name, or a list of names');
       if (names.length > MAX_TARGETS) throw new NameError(`"to" takes up to ${MAX_TARGETS} names. For more readers, post in a channel.`);
-      const places = createPlaces(client);
+      const places = createPlaces(client, extra);
       // Every name first: a wrong name in a list sends nothing.
       const targets = [];
-      for (const name of names) targets.push(await target(places, name, extra));
+      for (const name of names) targets.push(await target(places, name));
       const question = targets.find(({ kind }) => kind === "Answer");
       if (question && targets.length > 1) throw new NameError("An answer goes to one question. Send the other names a message of their own.");
       if (question) return answer(question.id, text);
       const [board, second] = targets.filter(({ kind }) => kind !== "Session");
       if (second) throw new NameError("One message goes to one thread or channel. Send a message for each.");
       const sessions = [...new Map(targets.filter(({ kind }) => kind === "Session").map(({ session }) => [session.address, session])).values()];
-      if (board) return board.kind === "Channel" ? toChannel(board.name, text, sessions) : toThread(board, text, sessions);
-      if (sessions.length === 1) return toSessionPeer(sessions[0], text);
+      if (board) return board.kind === "Channel" ? toChannel(places, board.name, text, sessions) : toThread(places, board, text, sessions);
+      if (sessions.length === 1) return toSessionPeer(places, sessions[0], text);
 
       const sent = [];
       const failed = [];
       for (const session of sessions) {
         try {
-          sent.push(await toSessionPeer(session, text));
+          sent.push(await toSessionPeer(places, session, text));
         } catch (err) {
           failed.push(why(err));
         }

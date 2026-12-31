@@ -8,7 +8,7 @@ import { memoryClient, PEERS, uuid } from "./helpers/memory_client.mjs";
 function setup(options = {}) {
   const client = memoryClient(options.hub);
   const watches = [];
-  const box = createMailbox(client, { subscribeReply: (watch) => watches.push(watch), ...options });
+  const box = createMailbox(client, { subscribeReply: (watch) => watches.push(watch), directory: { peers: () => options.hub?.peers ?? PEERS }, ...options });
   return { client, watches, box, say: async (to, text = "Hello.", context) => (await box.send({ to, text }, context)).text };
 }
 const posts = (client) => client.calls.filter(([name]) => name === "postMessage").map(([, id, body]) => ({ id, kind: body.kind, wake: body.wake }));
@@ -69,6 +69,14 @@ test("a failure says if the message can be there", async () => {
     fails(err);
     await assert.rejects(say("dev-2"), /^Error: The message to dev-2 .* was not sent: /, err.message);
   }
+});
+
+test("a session with the name of a subagent shows its address", async () => {
+  const { say } = setup();
+  const extra = ["dev-2"];
+  assert.match(await say("pi-infra-0002", "Hi.", { extra }), /^Sent to pi-infra-0002@op \(dev-2, /);
+  await assert.rejects(say("mira", "Hi.", { extra }), /one: pi-infra-0002@op \(dev-2, .*; dev-5 \(/);
+  assert.match(await say(["#infra", "pi-infra-0002"], "Hi.", { extra }), / Woke pi-infra-0002@op\./);
 });
 
 test("a lost receipt of an answer, a post or a new thread says that it can be there", async () => {
@@ -143,10 +151,10 @@ test("a channel gets a new thread with a title from the text, and its answers co
 
 test("a list posts on the channel and wakes the named sessions", async () => {
   const { client, box, say } = setup();
-  assert.match(await say(["#infra", "dev-2"], "Please look."), /Woke pi-infra-0002\./);
+  assert.match(await say(["#infra", "dev-2"], "Please look."), /Woke dev-2\./);
   assert.deepEqual(posts(client)[0].wake, ["pi-infra-0002@op"]);
   const { text, details } = await box.send({ to: ["#infra", "dev-2", "bob@mac"], text: "Please look." });
-  assert.match(text, /Woke pi-infra-0002\. Not woken: bob@mac \(no agent has this name now\)\./);
+  assert.match(text, /Woke dev-2\. Not woken: bob@mac \(no agent has this name now\)\./);
   assert.equal(details.warning, "not woken: bob@mac");
   await assert.rejects(say(["#infra", "#postbox"]), /one thread or channel/);
 });
@@ -168,8 +176,8 @@ test("a post wakes the sessions that it names, and a step wakes nobody else", as
   const { client, say } = setup();
   const thread = client.addThread({ record: { state: { phase: "inbox" } } });
   assert.equal(await say(thread.id, "2/5 Run the tests"), 'Posted on "T".');
-  assert.match(await say([thread.id, "pi-infra-0002@op"], "Done."), /Woke pi-infra-0002\./);
-  assert.match(await say([thread.id, "dev-2"], "3/5 Read the log"), /Woke pi-infra-0002\./);
+  assert.match(await say([thread.id, "pi-infra-0002@op"], "Done."), /Woke dev-2\./);
+  assert.match(await say([thread.id, "dev-2"], "3/5 Read the log"), /Woke dev-2\./);
   assert.deepEqual(posts(client).map(({ kind, wake }) => [kind, wake]), [["progress", undefined], ["message", ["pi-infra-0002@op"]], ["progress", ["pi-infra-0002@op"]]]);
 });
 

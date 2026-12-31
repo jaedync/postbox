@@ -8,7 +8,7 @@ import { formFields } from "./forms.mjs";
 import { NameError, parseReference, sessionLine } from "./names.mjs";
 import { createPlaces, threadTitle } from "./places.mjs";
 import { flatText } from "./render_text.mjs";
-import { certain, why } from "./retry.mjs";
+import { certain, isLost, why } from "./retry.mjs";
 import { sendToSession, titleOf } from "./mailbox.mjs";
 
 const HTML = /^\s*(?:<!--[\s\S]*?-->\s*)*<(?:!doctype html|html|head|body|style|script|main|div|section|article|svg)\b/i;
@@ -106,7 +106,9 @@ export function createPublisher(client, options = {}) {
       }
       const channel = place.kind === "Channel" ? place.name : link.createThread && ctx.cwd ? await (options.channelOf ?? projectChannel)(ctx.cwd) : null;
 
-      const { result, warnings } = await certain(`The page "${title ?? input.paths.join(", ")}"`, () => upload(input, title, ctx.cwd, link));
+      const { result, warnings } = await certain(`The page "${title ?? input.paths.join(", ")}"`, () => upload(input, title, ctx.cwd, link), {
+        because: (err) => isLost(err) && `${why(err)}. Look for it with postbox_read({ search: ${JSON.stringify(title ?? "<its title>")} }) before you publish it again`,
+      });
       directory?.seedArtifact?.(result);
       const { id, thread_id: threadId, current_rev: currentRev } = result.artifact;
       const name = flatText(result.artifact.title) || title;
@@ -132,7 +134,7 @@ export function createPublisher(client, options = {}) {
       let where = link.threadId ? ` on "${threadTitle(place.thread)}"` : "";
       if (link.createThread) where = await placeThread(client, thread, channel === "general" ? null : channel);
       const asked = asks && (await step(() => ask(thread, id, claimed), (reason) => `The owner possibly sees no open question: ${reason}`)) === true;
-      const sent = place.kind === "Session" && (await step(() => sendToSession(client, place.session, `${name}: ${url}`, listening()), (reason) => reason));
+      const sent = place.kind === "Session" && (await step(() => sendToSession(client, sessionLine(place.session), place.session.address, `${name}: ${url}`, listening()), (reason) => reason));
       if (sent?.note) notes.push(`${place.session.address}: ${sent.note}`);
       else if (sent) where = ` and sent the link to ${sessionLine(place.session)}`;
 
