@@ -138,11 +138,14 @@ export function createPublisher(client, options = {}) {
       if (sent?.note) notes.push(`${place.session.address}: ${sent.note}`);
       else if (sent) where = ` and sent the link to ${sessionLine(place.session)}`;
 
+      const linkState = place.kind === "Session" && (!sent ? `the link to ${place.session.address} is not confirmed`
+        : (sent.note || place.session.status === "offline") && `the link waits for ${place.session.address}`);
+
       if (!listening()) notes.push("This run cannot receive answers. Read them later with postbox_read.");
       else if (asks && watched) notes.push("The answers come to you as a message, also when you are idle.");
       if (asked && input.fields.some(({ type }) => type === "confirm")) notes.push('Only an answer with "gate: approved" is an approval.');
       const verb = asked ? "Asked the owner:" : page ? "Updated" : "Published";
-      const problems = [asks && !asked && "no open question", sent && (sent.note || place.session.status === "offline") && `the link waits for ${place.session.address}`].filter(Boolean);
+      const problems = [asks && !asked && "no open question", linkState].filter(Boolean);
       const lines = [`${verb} "${name}"${where}: ${url}`, ...notes, ...warnings.map((warning) => `warning: ${warning}`)];
       return { text: lines.join("\n"), details: { ...result, asks: asked, publish_warnings: warnings, ...(problems.length && { warning: problems.join(", ") }) } };
     },

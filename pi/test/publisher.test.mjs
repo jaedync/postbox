@@ -117,6 +117,12 @@ test("to: another channel, a thread, a session, or only a link", async () => {
   const waits = await publish({ ...page, to: "bob@mac" });
   assert.match(waits.text, /^Published "Report": \S+\nbob@mac: No session is registered/);
   assert.equal(waits.details.warning, "the link waits for bob@mac");
+  client.send = async () => { throw new Error("fetch failed"); };
+  const lost = await publish({ ...page, to: "bob@mac" });
+  assert.match(lost.text, /^Published "Report": \S+\nThe message to bob@mac has no receipt, so it can be there already: fetch failed\.$/);
+  assert.equal(lost.details.warning, "the link to bob@mac is not confirmed");
+  client.send = async () => { throw Object.assign(new Error("too many messages"), { status: 429 }); };
+  assert.equal((await publish({ ...page, to: "bob@mac" })).details.warning, "the link to bob@mac is not confirmed");
   assert.match((await publish({ ...page, to: "the owner" })).text, /^Published "Report" in #infra: /, "the owner reads the channel of the project");
   const before = client.artifacts.size;
   for (const to of ["ask:7", `take:${thread.id}`, "topic"]) await assert.rejects(publish({ ...page, to }), { code: "unknown_name" }, to);

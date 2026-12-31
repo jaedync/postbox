@@ -79,20 +79,6 @@ export function peerDisplayName(me, peers = []) {
   return `${label}${SEPARATOR}${second}`;
 }
 
-/**
- * A display name cut to `max` columns. The cut takes the label part, so a
- * `label · handle` name keeps its handle and two clashing peers stay apart.
- */
-export function fitDisplayName(name, max) {
-  const text = String(name ?? "");
-  if (text.length <= max) return text;
-  const at = text.lastIndexOf(SEPARATOR);
-  const tail = at >= 0 ? text.slice(at) : "";
-  const room = max - tail.length - 1;
-  if (!tail || room < 1) return `${text.slice(0, Math.max(0, max - 1))}…`;
-  return `${text.slice(0, room)}…${tail}`;
-}
-
 function findPeer(peers, address, handle) {
   if (!Array.isArray(peers)) return null;
   return peers.find((p) => p && typeof p === "object" && (
