@@ -62,12 +62,12 @@ export function identify(records, sessionId, file) {
 }
 
 /**
- * What the agent of this session must still hear about the address that the session left: the file says it with "untold",
- * until "told". @returns {Left | null}
+ * What the agent of this session must still hear about the address that the session left: a "place" says it, until "told".
+ * @returns {Left | null}
  */
 export function untold(records, key) {
-  const last = records.findLast(({ data }) => (data.op === "untold" || data.op === "told") && data.session === key)?.data;
-  return last?.op === "untold" && typeof last.address === "string" ? { address: last.address, isSame: last.isSame === true } : null;
+  const { left } = records.findLast(({ data }) => (data.left || data.op === "told") && data.session === key)?.data ?? {};
+  return typeof left?.address === "string" ? { address: left.address, isSame: left.isSame === true } : null;
 }
 
 /** Pi makes the folder with the first prompt. The part that exists can already have links. */

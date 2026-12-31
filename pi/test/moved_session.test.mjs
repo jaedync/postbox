@@ -2,6 +2,7 @@
 // messages and the answers of the owner. A copy gets none of them, and its agent hears why.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -155,6 +156,62 @@ test("the next start of a copy tells what a busy agent did not hear", async (t) 
   const last = await hub.window(copy);
   await settled(last);
   assert.equal(has(last, NOTICE), 0);
+});
+
+const COPIES = {
+  "a copy": copied,
+  "a copy on a disk that saves no birth of a file": async (t) => {
+    const { statSync } = fs;
+    const use = (stat) => { fs.statSync = stat; syncBuiltinESMExports(); };
+    t.after(() => use(statSync));
+    use((...args) => {
+      const stats = statSync(...args);
+      return stats && Object.assign(stats, { birthtimeNs: 0n });
+    });
+    return copied(t);
+  },
+  "a copy where its original was before it moved": async (t) => {
+    const world = await setup(t);
+    const first = await world.hub.window(world.file);
+    await first.stop();
+    const moved = path.join(world.hub.dir, "moved.jsonl");
+    fs.renameSync(world.file, moved);
+    const { peer } = (await world.hub.window(moved)).client;
+    fs.copyFileSync(moved, world.file);
+    return { ...world, copy: world.file, peer };
+  },
+};
+for (const [what, make] of Object.entries(COPIES)) {
+  test(`${what} hears about the original when its first start ends after any number of records`, async (t) => {
+    const world = await make(t);
+    const file = world.copy;
+    const before = fs.readFileSync(file, "utf8");
+    const said = [];
+    for (let count = 0, wasFull = true; wasFull; count += 1) {
+      fs.writeFileSync(file, before);
+      let left = count;
+      wasFull = false;
+      const refuse = () => { left -= 1; wasFull ||= left < 0; return left < 0; };
+      const busy = await world.hub.window(file, { deaf: true, refuse, wait: false });
+      await until("the end of the start", () => busy.errors.length);
+      busy.refuseRecords(() => true);
+      await busy.stop();
+      const next = await world.hub.window(file);
+      await world.settled(next);
+      said.push([count, next.client.peer === world.peer, world.has(next, NOTICE), world.has(next, world.peer)]);
+      await next.stop();
+    }
+    assert.deepEqual(said, said.map((_, count) => [count, false, 1, 1]));
+    assert.ok(said.length > 2, "the start saves more than one record");
+  });
+}
+
+test("the first record of a session has its address, because a hub with a new database asks the session for it", async (t) => {
+  const { hub, file } = await setup(t);
+  fs.writeFileSync(file, ""); // Pi makes the file before the session gets its address.
+  const { client } = await hub.window(file);
+  const [first] = fs.readFileSync(file, "utf8").split("\n");
+  assert.equal(JSON.parse(first).data.target?.peer, client.peer);
 });
 
 test("of two windows of a copy, one agent hears about the original", async (t) => {

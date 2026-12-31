@@ -769,7 +769,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   let hubKey = null;
   /** @type {ReturnType<typeof identify> | null} */
   let home = null;
-  /** What the agent must still hear about the address that this session left. @type {{ left: import("./session_address.mjs").Left, isSaved: boolean } | null} */
+  /** What the agent must still hear about the address that this session left. @type {import("./session_address.mjs").Left | null} */
   let notice = null;
   let manager = null;
   /** The address whose records `ledger` has. Null until the hub answers. */
@@ -1689,25 +1689,22 @@ export default function registerPostboxExtension(pi, options = {}) {
   const savePlace = () => {
     if (!home || !address) return;
     try {
+      const { place, mark, left } = home;
       const file = fileMark(nonEmptyString(manager?.getSessionFile?.())); // Pi makes the file with the first prompt.
-      if (file && file !== home.mark && persist("place", { session: hubKey, place: home.place, file })) home.mark = file;
+      if ((left || (file && file !== mark)) && persist("place", { session: hubKey, place, file, ...(left && { left }) })) home = { ...home, mark: file, left: null };
     } catch (err) {
       reportError(err);
     }
   };
 
-  /**
-   * Without a word, the agent waits for answers that go to the address that this session left. The next start knows its own
-   * key and would say nothing, so the file says what the agent did not hear yet.
-   */
+  /** Without a word, the agent waits for answers that go to the address that this session left. */
   const tellLeft = async () => {
     if (!notice) return;
-    const { left, isSaved } = notice;
-    const at = home;
+    const left = notice;
+    const key = hubKey;
     notice = null;
     try {
-      if (isSaved && !untold(savedRecords(), hubKey)) return; // Another window said it.
-      const canTell = isSaved || persist("untold", { session: hubKey, ...left });
+      if (!home?.left && !untold(savedRecords(), key)) return; // Another window said it.
       const [why, where] = left.isSame
         ? [`After its file or the host name changed, an earlier version of Postbox gave this session the address ${address}.`, "do not come here"]
         : [`Nothing shows that this session file is the original and not a copy, so this session has the address ${address} now.`, "go to the original session"];
@@ -1717,10 +1714,12 @@ export default function registerPostboxExtension(pi, options = {}) {
           content: `[Postbox] ${why} Messages to ${left.address}, and the answers to what was published from there, ${where}. If you still need such an answer, publish your question again.`,
         }, { triggerTurn: false });
       } catch (err) {
-        if (home === at) notice = { left, isSaved: canTell }; // The agent hears it after its next run.
+        if (hubKey === key) notice = left; // The agent hears it after its next run.
         throw err;
       }
-      if (canTell && home === at) persist("told", { session: hubKey });
+      if (hubKey !== key) return;
+      if (home?.left) home = { ...home, left: null };
+      else persist("told", { session: key });
     } catch (err) {
       reportError(err);
     }
@@ -1863,6 +1862,9 @@ export default function registerPostboxExtension(pi, options = {}) {
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
       if (closed) return result;
       if (address) {
+        if (hold && client.window) notice = home?.left ?? untold(records, hubKey) ?? notice;
+        // With another record of this key in the file, the next start does not see what the session left. So this one is first.
+        if (hold && home?.left) savePlace();
         const inboxKey = `auto-peer:${address}`;
         const position = () => maxSeq(ledger.active.get(inboxKey)?.lastSeq ?? null, ledger.cursorAt === address ? savedCursor() : null);
         // The numbers of another database mean nothing here. A lower head is a restored backup.
@@ -1878,14 +1880,8 @@ export default function registerPostboxExtension(pi, options = {}) {
           auto: true,
           ...(hold && { session: hubKey, journal: hold.journal }),
         }, selfIdentities);
-        if (hold) savePlace();
-        if (hold && client.window) {
-          const saved = untold(records, hubKey);
-          if (home?.left) notice = { left: home.left, isSaved: false };
-          else if (saved) notice = { left: saved, isSaved: true };
-          if (home) home.left = null;
-          void tellLeft();
-        }
+        if (hold) savePlace(); // The first record can make the file.
+        void tellLeft();
       }
       for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.(), head);
       if (closed) return result;
