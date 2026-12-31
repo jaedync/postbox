@@ -231,11 +231,16 @@ impl AddressBook {
         let take = |address: &str| {
             if now < self.back_until { Decision::Wait { until: self.back_until } } else { grant(address, 0) }
         };
-        if let Some(address) = claim.current.filter(|a| open(a)) {
-            return if usage(address) == Usage::Unknown { grant(address, 0) } else { take(address) };
+        let current = claim.current.filter(|a| open(a));
+        if let Some(address) = current.filter(|a| usage(a) == Usage::Unknown) {
+            return grant(address, 0);
         }
         if let Some(until) = doubt {
             return Decision::Wait { until };
+        }
+        // An older client had it while this window slept. Another window can go on with its work, so this comes after the doubt.
+        if let Some(address) = current {
+            return take(address);
         }
         // A window that let its address go comes after the doubt: the one that goes on with its work writes that first.
         if let Some(record) = left.or(free) {
@@ -276,9 +281,12 @@ impl AddressBook {
     }
 
     /// The other addresses of the session that no window uses. The window that gets `granted` goes on with their work.
-    /// An address without a record is from a client without sessions, or from another database.
+    /// An address without a record is from another database, where its window can still come back, or a client without
+    /// sessions has it or had it. Such a client can take the address of a window that sleeps, but not its questions.
     pub fn idle(&self, claim: &Claim<'_>, granted: &str, usage: impl Fn(&str) -> Usage, now: u64) -> Vec<String> {
         let is_settled = now >= self.back_until;
+        let named = claim.last.iter().map(String::as_str).chain(claim.current);
+        let unrecorded = named.filter(|a| !self.records.contains_key(*a) && (is_settled || usage(a) != Usage::Unknown));
         let recorded = self.records.values().filter(|r| r.principal == claim.principal && r.session == claim.session);
         let mut idle: Vec<String> = recorded
             .filter(|r| match r.holder {
@@ -288,7 +296,7 @@ impl AddressBook {
                 Holder::Released { .. } | Holder::Held { .. } => self.is_idle(r, now),
             })
             .map(|r| r.address.clone())
-            .chain(claim.last.iter().filter(|a| is_settled && !self.records.contains_key(*a) && usage(a) != Usage::Taken).cloned())
+            .chain(unrecorded.map(str::to_owned))
             .filter(|address| address != granted)
             .collect();
         idle.sort_unstable();

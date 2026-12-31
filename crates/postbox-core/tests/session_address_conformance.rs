@@ -91,6 +91,12 @@ fn step(replay: &mut Replay, old: &Value, new: &Value) -> Option<(String, Option
                 Decision::Grant(record) => {
                     let address = record.address.clone();
                     let idle = book.idle(&claim, &address, facts, now);
+                    // The model keeps the whole answer while it is on its way.
+                    if pick("heard") == false {
+                        let mut model = texts(&of(&new["late"], window).unwrap()["idle"]["#set"]);
+                        model.sort_unstable();
+                        assert_eq!(idle, model, "the idle addresses");
+                    }
                     book.commit(book.hand_over(record, &idle, facts, now), now);
                     ("Granted".into(), Some(address))
                 }
@@ -136,7 +142,7 @@ fn step(replay: &mut Replay, old: &Value, new: &Value) -> Option<(String, Option
             *now_at += 1;
             None
         }
-        "start" | "breaks" | "kill" | "send" | "oldStops" => None,
+        "start" | "breaks" | "kill" | "send" | "oldStops" | "asks" | "hears" => None,
         other => panic!("no code for the action {other}"),
     }
 }

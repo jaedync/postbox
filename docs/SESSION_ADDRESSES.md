@@ -28,6 +28,9 @@ The hub uses the first rule that applies:
    From `last`, that is the first entry, or an address that the database never saw.
 4. Otherwise the session gets the proposed name, or a similar name if that one is in use.
 
+A window that slept does not get its address back at once when an older client had it in the meantime.
+It waits until no other window of the session is in doubt, because one of them can go on with its questions.
+
 An address belongs to its principal and its session. Another principal with the same `session` gets another address.
 A new database has no owners. If two logins used one session file, the first one that registers can get the address of the other one, and the messages that wait there.
 A window that is back within 35 seconds after the hub start keeps its address.
@@ -37,6 +40,7 @@ A window that is back within 35 seconds after the hub start keeps its address.
 Messages stay with their address. The questions that a session asked do not: the owner must reach the session also when the window that asked has ended.
 The window that gets `idle` goes on with the questions of these addresses, and Pi writes that in the session file before it opens its event stream.
 Until then, other claims of the session wait. The hub gives each idle address to one window.
+An address that an older client took from a window is in `idle` too, for each window that names it in `last` or `current`. The session file says which window took the questions first.
 A window that runs hears about it in the answer to its heartbeat (`work_left: true`), ends its event stream and registers again.
 Between a registration and its answer, a window has no event stream.
 
@@ -98,6 +102,9 @@ A window that disconnected does not come back, so the next start has the address
 A client that sends no `session` registers as before, but it cannot take an address that a window has.
 After a crash of such a client, the hub counts it as online for up to 3 minutes. A session that starts in this time gets a new address, and the messages stay at the old one.
 The questions of an older client do not stay: the first window with these rules goes on with them, also while the older client runs.
+An older client can take the address of a window that sleeps or has ended. The messages go to that client then, and the questions stay with the session.
+If another window of the session runs at that time and did not take the questions yet, it goes on with them after its next registration.
+An older client can also count as online for up to 3 minutes after a clean stop, because its last heartbeat can arrive after its disconnect.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
 If you go back to an older version and then forward again, a session gets a free address that this hub recorded before. It does not get an address that the older version gave it, and the messages that wait there stay unread.
 The version from before the rule for files that move reads the same session files. When a file moved, that version gives the session another address.

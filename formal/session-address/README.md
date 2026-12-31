@@ -21,8 +21,8 @@ The last column gives the [manifest](fv.json) names without the `mutant-` prefix
 | `WindowKeepsAddress` | A window that runs keeps its address while nobody else has it. | `forget-own`, `free-before-current` |
 | `NoSpareAddress` | A session has no more addresses than it had windows at one time. After a new database, one from an older client or another login can come on top. | `no-wait` |
 | `LatestFirst` | Of two free addresses, a start takes the one in use last. The hub stop is a use of each open stream. | `oldest-first`, `stop-is-no-use` |
-| `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal`, `beat-ends-doubt`, `claim-keeps-stream` |
-| `NoWatchLost` | The only window of a session waits for the answers to all questions of the session. | `work-stays` |
+| `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal`, `beat-ends-doubt`, `claim-keeps-stream`, `current-before-doubt` |
+| `NoWatchLost` | The only window of a session waits for the answers to all questions of the session. | `work-stays`, `older-takes-questions` |
 | `PresentStays` | An address that an older client used goes to the session that had it last. | `record-for-owned`, `any-older` |
 
 ## Faults that the model found
@@ -73,7 +73,26 @@ The hub starts with a new database, so it has no record of an address that a win
 
 Both windows waited for the same answer. Now the hub writes a record for each idle address that its database never saw.
 
+### An older client in the address of a window
+
+An older client can take an address while its window sleeps. The hub then deletes the record of the address.
+
+1. The window with the address A waits for an answer, and sleeps. An older client takes A, and ends.
+2. The second window claims, and the hub names A as idle. The answer is slow.
+3. The first window wakes and claims A. The hub gave it at once, because this window had it.
+
+Both windows waited for the same answer. Now the first window waits until no other window of the session is in doubt.
+The check `mutant-current-before-doubt` keeps this rule. The [watch test](../../pi/test/window_watch.test.mjs) shows it with a real hub.
+
 ## Faults that a review found
+
+### The questions at an address that an older client took
+
+A window asked the owner at the address A, and ended. An older client took A and went on.
+The next window got another address, and the hub did not name A as idle, because a client used it. Nobody waited for the answer.
+
+The questions belong to the session, and only the messages go to the older client. Now the hub names such an address.
+The fixtures had no question together with an older client. Now `older-client-takes` has both, and `mutant-older-takes-questions` keeps the rule.
 
 ### The end of a doubt
 
@@ -110,6 +129,7 @@ Each check runs separately, because all windows and clients together have too ma
 | `hub-start-order` | Three windows of one session with one stream each and one start of the hub with its database. No message, no lost connection and no lost answer. |
 | `shared-old-address` | Two windows of one session and one of another session with a common older address. The rest is as in `hub-start-order`. |
 | `questions` | Two windows of one session, one question to the owner and one hub start. |
+| `older-client-takes` | As in `questions`, with an older client that can take the address of a window. One stream for each address. |
 
 `hub-start-order-full` also has lost answers and a new database, and `two-messages-full` has a hub start. They are too large for a normal run.
 
@@ -121,7 +141,9 @@ The model leaves out:
 
 - progress: it does not show that a window gets an address in the end
 - a copy of a session file from before the update that has the same latest address as the original
-- the questions of an older client, and one that takes the address of a window that sleeps
+- the questions of an older client
+- a window that runs while an older client takes the address of another one: it goes on with the questions there after its next claim
+- how a window finds out that its session file moved or is a copy
 - after a new database, a login that names the address of another one in its session file: no owner is left
 - a new random name that equals a name of the lost database
 - a new database while two windows count on the same address, because one of them slept past its grace
@@ -149,7 +171,7 @@ In a fixture without an older client, each address with an owner has a record. S
 | Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. |
 | TLC, 24 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 19 are open. |
 | Rust replay | 311 traces and 9,217 steps match. |
-| [Rust mutation runner](code_mutants.mjs) | Open. The runner has 29 changes and has not run on this version yet. |
+| [Rust mutation runner](code_mutants.mjs) | Open. The runner has 32 changes and has not run on this version yet. |
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.
 It is too large for TLC, so it only makes traces.

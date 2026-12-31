@@ -227,6 +227,30 @@
       "expect": "pass"
     },
     {
+      "name": "older-client-takes",
+      "base": "at-sync",
+      "why": "Two windows of one session with one question to the owner, and an older client that can take the address of a window that sleeps or has ended. One hub start, no message, and one stream for each address.",
+      "replace": [
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 0"
+        },
+        {
+          "from": "STREAMS = 1.to(2)",
+          "to": "STREAMS = 1.to(1)"
+        },
+        {
+          "from": "WATCHES = false",
+          "to": "WATCHES = true"
+        },
+        {
+          "from": "\"w1\" -> Set(\"a\"), \"w2\"",
+          "to": "\"w1\" -> Set(\"a\", \"c\"), \"w2\""
+        }
+      ],
+      "expect": "pass"
+    },
+    {
       "name": "replay",
       "base": "at-sync",
       "why": "All windows and strangers together, with the answers. It is too large for TLC, so it only makes the traces.",
@@ -246,6 +270,10 @@
         {
           "from": "SPOKEN = false",
           "to": "SPOKEN = true"
+        },
+        {
+          "from": "WATCHES = false",
+          "to": "WATCHES = true"
         }
       ],
       "expect": {
@@ -370,8 +398,8 @@
       "mirrors": "crates/postbox-core/src/address.rs decide() gives a running window a free address before its own one, after the loss of the database.",
       "replace": [
         {
-          "from": "else if (current != \"\" and unbound(current)) {",
-          "to": "else if (current != \"\" and unbound(current) and free == \"\" and doubt == 0) {"
+          "from": "else if (current != \"\" and unknown(current)) {",
+          "to": "else if (current != \"\" and unknown(current) and free == \"\" and doubt == 0) {"
         }
       ],
       "expect": {
@@ -502,6 +530,34 @@
       ],
       "expect": {
         "violates": "NoWatchLost"
+      }
+    },
+    {
+      "name": "mutant-older-takes-questions",
+      "base": "older-client-takes",
+      "mirrors": "crates/postbox-core/src/address.rs idle() leaves out an address that an older client uses, so its questions have no window.",
+      "replace": [
+        {
+          "from": "(back == 0 or owners.keys().contains(a))",
+          "to": "back == 0 and not(taken(a, idOf(w).principal))"
+        }
+      ],
+      "expect": {
+        "violates": "NoWatchLost"
+      }
+    },
+    {
+      "name": "mutant-current-before-doubt",
+      "base": "older-client-takes",
+      "mirrors": "crates/postbox-core/src/address.rs decide() gives a window that slept its address again at once, although another window can go on with its work.",
+      "replace": [
+        {
+          "from": "else if (current != \"\" and unknown(current)) {",
+          "to": "else if (current != \"\" and unbound(current) and (unknown(current) or back == 0)) {"
+        }
+      ],
+      "expect": {
+        "violates": "OneWatcher"
       }
     },
     {

@@ -40,6 +40,36 @@ async function setup(t) {
   return world;
 }
 
+/** The answers to the registrations of this window take as long as the test wants, and its heartbeats go on. */
+function holdAnswers({ client }) {
+  const { register } = client;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let isHeld = false;
+  client.register = async (...args) => {
+    const answer = await register.apply(client, args);
+    isHeld = true;
+    await held;
+    return answer;
+  };
+  return { isHeld: () => isHeld, release };
+}
+
+/** An older client registers with this address, when the hub sees no window there any more. */
+async function takeAddress(hub, address) {
+  let older;
+  await until("the older client has the address", async () => {
+    try {
+      older = await hub.peer(address, undefined, "team");
+      return true;
+    } catch (err) {
+      if (err.status !== 409) throw err; // The window can still come back.
+      return false;
+    }
+  });
+  return older;
+}
+
 test("the next window goes on with the watches of both windows that ended, and a second one takes none of them", async (t) => {
   const world = await setup(t);
   const [a, b] = [await world.open(), await world.open()];
@@ -272,19 +302,9 @@ test("a claim waits until the window that goes on with the work of its address h
   const a = await world.open({ url: wire.url });
   const page = await world.ask(a, "Plan");
   const b = await world.open({ url: way.url });
-  // The answer to the registration of b takes as long as this test wants, and its heartbeats go on.
-  const { register } = b.client;
-  let answered;
-  const held = new Promise((resolve) => { answered = resolve; });
-  let isHeld = false;
-  b.client.register = async (...args) => {
-    const answer = await register.apply(b.client, args);
-    isHeld = true;
-    await held;
-    return answer;
-  };
+  const answers = holdAnswers(b);
   wire.cut();
-  await until("the hub gave the work to b", () => isHeld);
+  await until("the hub gave the work to b", answers.isHeld);
   let beats = 0;
   way.fault = (_method, url) => { beats += Number(url.startsWith("/api/peers/heartbeat")); return null; };
   await until("heartbeats of b", () => beats >= 2);
@@ -295,7 +315,7 @@ test("a claim waits until the window that goes on with the work of its address h
   await until("a asked", () => asked >= 1);
   await until("the hub had time for the claim of a", () => beats >= 5);
   assert.equal(a.listens(), false, "its address is in doubt");
-  answered();
+  answers.release();
   await until("both listen", () => a.listens() && b.listens());
   await world.answer(page, "one answer");
   await world.once([a, b], "one answer");
@@ -329,6 +349,67 @@ test("a window hears the answer to a question that it asked after another window
   const c = await world.open();
   await until("both answers", () => world.has(c, "last to the first") && world.has(c, "last to the second"));
   await world.once([c], "answer to the first", "answer to the second", "last to the first", "last to the second");
+});
+
+for (const end of ["sleep", "stop"]) test(`the questions of a session go on when an older client takes its address after a ${end}`, async (t) => {
+  const world = await setup(t);
+  const wire = await world.hub.wire();
+  const a = await world.open({ url: wire.url });
+  const { peer } = a.client;
+  const page = await world.ask(a, "Plan");
+  await world.answer(page, "answer 1");
+  await until("a has it", () => world.has(a, "answer 1"));
+  if (end === "stop") await a.stop();
+  else wire.cut();
+  const older = await takeAddress(world.hub, peer);
+  await world.hub.owner.send({ to: peer, text: "for the older client" });
+  await world.answer(page, "answer 2");
+  if (end === "sleep") await wire.mend();
+  const b = end === "stop" ? await world.open() : a;
+  await until("another address", () => b.client.peer !== peer && b.listens());
+  assert.deepEqual(await older.inbox(), ["for the older client"]);
+  await world.answer(page, "answer 3");
+  await until("the last answer", () => world.has(b, "answer 3"));
+  await world.once([b], "answer 1", "answer 2", "answer 3");
+
+  // The older client ends. A window that starts then takes no question a second time.
+  await older.disconnect();
+  const c = await world.open();
+  await world.answer(page, "answer 4");
+  await until("the last answer", () => world.has(b, "answer 4"));
+  await world.once([b, c], "answer 1", "answer 2", "answer 3", "answer 4");
+  assert.deepEqual([b, c].map((window) => window.watches().length), [1, 0]);
+});
+
+test("a window that slept waits for the window that goes on with its questions, also when an older client had its address", async (t) => {
+  const world = await setup(t);
+  const [wire, way] = [await world.hub.wire(), await world.hub.proxy()];
+  const [a, b, c] = [await world.open({ url: wire.url }), await world.open({ url: way.url }), await world.open({ url: way.url })];
+  const { peer } = a.client;
+  const page = await world.ask(a, "Plan");
+  await until("no window can come back from the hub start", async () => (await world.hub.owner.httpJson("GET", "/api/admin/status")).uptime_secs > 35, 60_000);
+  // The others do not hear that a sleeps before the older client was there.
+  way.fault = (_method, url) => url.startsWith("/api/peers/heartbeat") ? 503 : null;
+  wire.cut();
+  await (await takeAddress(world.hub, peer)).disconnect();
+  await c.stop();
+  const answers = holdAnswers(b);
+  let beats = 0;
+  way.fault = (_method, url) => { beats += Number(url.startsWith("/api/peers/heartbeat")); return null; };
+  await until("the hub gave the work to b", answers.isHeld);
+  let asked = 0;
+  const { register } = a.client;
+  a.client.register = (...args) => { asked += 1; return register.apply(a.client, args); };
+  await wire.mend();
+  await until("a asked", () => asked >= 1);
+  const goal = beats + 3;
+  await until("the hub had time for the claim of a", () => beats >= goal);
+  assert.equal(a.listens(), false, "its questions are in doubt");
+  answers.release();
+  await until("both listen", () => a.listens() && b.listens());
+  assert.equal(a.client.peer, peer);
+  await world.answer(page, "one answer");
+  await world.once([a, b], "one answer");
 });
 
 test("a window that slept gets another address, and its watches stay with the window that has them now", async (t) => {

@@ -138,10 +138,12 @@ module sessionAddress {
     def ours(a) = unknown(a) or (unbound(a) and had.nth(had.length() - 1) == a)
     val last = had.lastOf(a => ours(a))
     if (own != "") { answer: Granted(own), since: records.get(own).since }
-    else if (current != "" and unbound(current)) {
-      if (unknown(current) or back == 0) { answer: Granted(current), since: 0 } else { answer: Wait(back), since: 0 }
-    }
+    else if (current != "" and unknown(current)) { answer: Granted(current), since: 0 }
     else if (doubt > 0) { answer: Wait(doubt), since: 0 }
+    // An older client had it while this window slept. Another window can go on with its work.
+    else if (current != "" and unbound(current)) {
+      if (back == 0) { answer: Granted(current), since: 0 } else { answer: Wait(back), since: 0 }
+    }
     // A window that let its address go comes after the doubt: the one that goes on with its work writes that first.
     else if (left != "") { answer: Granted(left), since: records.get(left).since }
     else if (free != "") { answer: Granted(free), since: records.get(free).since }
@@ -154,12 +156,13 @@ module sessionAddress {
   /// address.rs is_idle(): no window uses the address, and no window that runs goes on with its work.
   def isIdle(a: str): bool = phase(a) == Free and (records.get(a).held or
     not(records.keys().exists(b => records.get(b).held and records.get(b).window == records.get(a).window and phase(b) != Free)))
-  /// address.rs idle(): the other addresses of the session that this window goes on with.
+  /// address.rs idle(): the other addresses of the session that this window goes on with. An address with an owner and
+  /// without a record is from an older client. It can have taken the address from a window that slept.
   def idle(w: str, granted: str): Set[str] =
     records.keys().filter(a => records.get(a).id == idOf(w) and
       ((not(records.get(a).held) and records.get(a).window == w) or isIdle(a)))
-      .union(if (back > 0) Set() else ADDRESSES.filter(a => files.get(fileOf(w)).member(a) and
-        not(records.keys().contains(a)) and not(taken(a, idOf(w).principal))))
+      .union(ADDRESSES.filter(a => files.get(fileOf(w)).member(a) and not(records.keys().contains(a)) and
+        (back == 0 or owners.keys().contains(a))))
       .exclude(Set(granted))
 
   /// A new random name that equals a name of the lost database is outside this model.
