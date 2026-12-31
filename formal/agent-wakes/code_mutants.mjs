@@ -25,7 +25,7 @@ const changes = [
   ["stopped-client-listens", WATCH, 67, "return self.0.remove(&key).is_some()", "Watch::Between(now + NEXT_REQUEST_SECS)"],
   ["one-end-closes-all", WATCH, 65, "*count > 1", "*count > 9"],
   ["no-grace", WATCH, 66, "now + NEXT_REQUEST_SECS", "now"],
-  ["watch-shows-all", PI, 1361, " || (!rec?.auto && ownDeliveryComes(ledger, ev))", ""],
+  ["watch-shows-all", PI, 1391, " || (!rec?.auto && ownDeliveryComes(ledger, ev))", ""],
   ["ignore-start", PI, 262, "inbox.since === null", "true"],
   ["forget-had", PI, 262, " || ledger.pending.has(seq) || ledger.delivered.has(seq) || ledger.skipped.has(seq)", ""],
   ["wrong-place", PI, 261, "at - here", "at"],

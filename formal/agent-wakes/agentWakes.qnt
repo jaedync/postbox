@@ -170,7 +170,7 @@ module agentWakes {
     events' = events, thread' = thread, had' = had, shown' = shown, confirmed' = confirmed, left' = left, sameHub,
   }
 
-  /// The next event for the inbox: a delivery to ME. The agent confirms it and reads the post (index.mjs:1351-1386).
+  /// The next event for the inbox: a delivery to ME. The agent confirms it and reads the post (index.mjs:1374-1409).
   action inboxGets: bool =
     val mine = events.indices().filter(i => events[i].seq > inbox and events[i].to == ME)
     all {

@@ -1,7 +1,7 @@
 {
   "spec": "agentWakes.qnt",
   "quint": "0.33.1",
-  "syncCommit": "b80bdce25e97f4de28729b98245e5a6a0d082557",
+  "syncCommit": "30b3ef04a3e315a97882ec1ccf5a8a871cbc8c1a",
   "covers": [
     {
       "path": "crates/postbox-store/src/agent_wakes.rs",
@@ -178,7 +178,7 @@
     {
       "name": "mutant-watch-shows-all",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1368 shows each reply that the watch gets.",
+      "mirrors": "pi/src/index.mjs:1391 shows each reply that the watch gets.",
       "replace": [
         {
           "from": "val leaves = e.seq.in(had) or ownDeliveryComes(e, posts[e.post].woken, started, had)",
