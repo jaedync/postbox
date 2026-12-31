@@ -2,7 +2,7 @@
 //   cargo build -p postbox-cli && node --test web/test/lan_passwordless_webkit.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createECDH, randomBytes } from 'node:crypto';
+import { createECDH, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { createServer as createHttpServer, request } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { once } from 'node:events';
@@ -263,10 +263,12 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'iPad Pro 12.9']) {
   // On 2026-12-31 an iPhone got a 403 here. A page with `Referrer-Policy: no-referrer` sent `Origin: null` with a
   // request in the mode "same-origin", and the hub refuses that. Only the proxy of the live hub sent the policy.
   test(`${profile}: push notifications turn on and off behind an HTTPS proxy`, async (t) => {
-    const vapid = createECDH('prime256v1');
+    // Not createECDH: it drops the zeros at the start of a private key, and the hub takes only 32 bytes.
+    const { x, y, d } = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' });
+    const point = Buffer.concat([Buffer.of(4), Buffer.from(x, 'base64url'), Buffer.from(y, 'base64url')]).toString('base64url');
     const hub = await startServerWith(t, {
       POSTBOX_PUSH_PRINCIPAL: 'owner', POSTBOX_VAPID_SUBJECT: 'https://postbox.example.com',
-      POSTBOX_VAPID_PUBLIC_KEY: vapid.generateKeys('base64url'), POSTBOX_VAPID_PRIVATE_KEY: vapid.getPrivateKey('base64url'),
+      POSTBOX_VAPID_PUBLIC_KEY: point, POSTBOX_VAPID_PRIVATE_KEY: d,
     }, ...PROXY_FLAGS);
     const { origin, options } = await proxyHub(t, hub.origin);
     const { page } = await freshBrowser(t, { origin }, profile, { path: '/#/settings', prepare: pushDevice, ...options });
