@@ -670,8 +670,8 @@ export function restoreSubscriptionLedger(entries, sessionId, address = null) {
 const IDLE_CHECK_MS = 250;
 /** How long a run that Pi was asked for may take to begin. */
 const START_LIMIT_MS = 30_000;
-/** The hub holds a claim in doubt for 5 seconds, so this is only the pause between two of them. */
-const JOIN_RETRY_MS = 500;
+/** The hub holds a claim in doubt for 5 seconds, so the first number is only the pause between two of them. */
+const JOIN_RETRY = Object.freeze({ baseDelayMs: 500, maxDelayMs: 10_000 });
 const TRASH_RETRY_LIMIT_MS = 5 * 60_000;
 
 function usesHttpPresence(client) {
@@ -769,8 +769,11 @@ export default function registerPostboxExtension(pi, options = {}) {
   let address = null;
   let joining = null;
   let joinTimer = null;
-  /** The last failure that the user saw. Each heartbeat tries again. */
-  let joinError = null;
+  let joinFailures = 0;
+  /** What the user saw since the last success. Each try can fail in the same way. */
+  const joinErrors = new Set();
+  /** The saved messages of this address that the agent did not get yet. */
+  let saved = [];
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
   const readTabLabel = typeof options.readTabLabel === "function" ? options.readTabLabel : () => readRexTabLabel();
   /** The terminal tab name, as of the last read that got an answer. */
@@ -813,10 +816,12 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const reportError = (err) => {
+    if (joining && isShown(err.message)) return;
     if (typeof options.onError === "function") options.onError(err);
     else if (lastCtx?.hasUI) lastCtx.ui.notify(`Postbox: ${err.message}`, "warning");
     else process.emitWarning(err);
   };
+  const isShown = (text) => joinErrors.has(text) || !joinErrors.add(text);
   // A theme problem in a row is told once, after the frame that found it.
   onPaintProblem((message) => queueMicrotask(() => reportError(new Error(message))));
   // What /inbox remembers in this session: threads opened, threads with news.
@@ -1059,7 +1064,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const attachInbox = (rec, selfIdentities) => {
-    if (!persist("add", rec)) return;
+    if (!persist("add", rec)) throw new Error("the inbox of this session was not saved");
     const inbox = attachToWatcher(rec);
     if (rec.target.wake_agent) return;
     // Keep direct messages live during an identity outage. Once verified,
@@ -1591,9 +1596,10 @@ export default function registerPostboxExtension(pi, options = {}) {
       held.clear();
       ledger = restoreSubscriptionLedger(own ? recordsOf(own) : records, sessionId, own);
       volatile = createVolatileWakeState();
+      saved = [];
     }
     if (own) for (const from of hold.idle ?? []) takeWatches(from, hold, head);
-    return allLedgerWakes(ledger).filter((wake) => !wake.forum && !had.has(wake.id));
+    saved.push(...allLedgerWakes(ledger).filter((wake) => !wake.forum && !had.has(wake.id)));
   };
 
   const recordsOf = (at, from = records) => from.filter(({ data }) => data.at === at || (data.op === "take" && data.from === at));
@@ -1623,7 +1629,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       .filter((wake) => !wake.forum && ![...wake.keys].some(isInboxKey) && !ledger.pending.has(wake.event.seq) && !ledger.delivered.has(wake.event.seq))
       .map(({ id, event, keys }) => ({ id, event, keys: [...keys] }));
     if (!watches.length && !wakes.length) return;
-    if (persist("take", { from, watches, wakes })) for (const key of older) persist("retire", { key });
+    if (!persist("take", { from, watches, wakes })) throw new Error("the watches of an ended window were not saved");
+    for (const key of older) persist("retire", { key });
   };
 
   const resetJournal = (head) => {
@@ -1637,8 +1644,22 @@ export default function registerPostboxExtension(pi, options = {}) {
   /**
    * Ask the hub for the address of this session, then listen there. It runs at the start, and again when the
    * hub says that this window does not have its address: after an outage, or when the hub has a new database.
+   * Whatever stops it, a timer starts the next try. So a session that runs listens, or it has a timer.
    */
-  const join = () => (joining ??= connect().catch(reportError).finally(() => { joining = null; }));
+  const join = () => (joining ??= connect().catch((err) => {
+    stopWatcher();
+    reportError(err);
+    return "Failed";
+  }).then((/** @type {"Listens" | "Waits" | "Failed"} */ result) => {
+    joining = null;
+    clearTimeout(joinTimer);
+    joinTimer = null;
+    if (closed) return;
+    joinFailures = result === "Failed" ? joinFailures + 1 : 0;
+    if (result === "Listens") return joinErrors.clear();
+    joinTimer = setTimeout(join, computeBackoffDelay(Math.max(1, joinFailures), JOIN_RETRY));
+    joinTimer.unref?.();
+  }));
   /**
    * The hub refused the address. A stream can open again after the claim and before its answer is here, and this window
    * would get events that another one waits for now. So there is no stream until `connect` has the answer.
@@ -1647,15 +1668,11 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (!joining) stopWatcher();
     return join();
   };
-  const joinSoon = () => {
-    clearTimeout(joinTimer);
-    joinTimer = setTimeout(join, JOIN_RETRY_MS);
-    joinTimer.unref?.();
-  };
 
   async function connect() {
     const automatic = Boolean(client.window);
     let registration = null;
+    let result = "Listens";
     try {
       registration = await client.register({
         ...lastRegisterInfo,
@@ -1670,34 +1687,27 @@ export default function registerPostboxExtension(pi, options = {}) {
         }),
       });
     } catch (err) {
-      if (closed) return;
+      if (closed) return result;
       // The last window of the session can still come back. The hub answers late, when the doubt can be over.
-      const isRunning = Boolean(client.window && address);
-      if (err?.status === 503 || (client.window && (watcher || address) && !err?.status)) {
-        if (err?.status === 503 && !address && !joinTimer) lastCtx?.ui?.notify?.("Postbox waits up to 35 seconds for the last window of this session.", "info");
-        joinSoon();
-      } else {
-        if (typeof options.onError === "function") {
-          options.onError(err);
-        } else {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg !== joinError) lastCtx?.ui?.notify?.(`Postbox peer registration failed: ${msg}`, "warning");
-          joinError = msg;
-        }
+      const msg = err instanceof Error ? err.message : String(err);
+      result = err?.status === 503 && msg.includes("address_in_doubt") ? "Waits" : "Failed";
+      if (result === "Waits") {
+        const text = "Postbox waits up to 35 seconds for the last window of this session.";
+        if (!address && !isShown(text)) lastCtx?.ui?.notify?.(text, "info");
+      } else if (!isShown(msg)) {
+        if (typeof options.onError === "function") options.onError(err);
+        else lastCtx?.ui?.notify?.(`Postbox peer registration failed: ${msg}`, "warning");
       }
-      if (isRunning) stopWatcher(); // As in rejoin(). The timer or the next heartbeat tries again.
-      if (isRunning || watcher) return; // The watcher that runs tries again.
+      if (address) stopWatcher(); // As in rejoin().
+      if (address || watcher || err?.status === 409) return result; // After 409 a window has this name.
+      if (!client.window) result = "Listens"; // It has its name also without the hub, and joins when the stream is live.
     }
-    if (closed) return;
-    if (registration) {
-      clearTimeout(joinTimer);
-      joinTimer = joinError = null;
-    }
+    if (closed) return result;
     const { hold } = registration ?? {};
     const self = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     sessionStarted = true;
     const start = validSeq(registration?.event_seq);
-    const saved = registration ? takeAddress(self, hold, start) : [];
+    if (registration) takeAddress(self, hold, start);
     exportParentPeerEnv();
 
     let wakeAgent = self;
@@ -1715,7 +1725,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
     }
 
-    if (closed) return;
+    if (closed) return result;
 
     const selfIdentities = [...new Set(
       [wakeAgent, client.peer, client.principal].filter(
@@ -1757,7 +1767,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       }
       // Establish a baseline before exposing waits, even on a completely quiet stream.
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
-      if (closed) return;
+      if (closed) return result;
       if (address) {
         const inboxKey = `auto-peer:${address}`;
         const position = () => maxSeq(ledger.active.get(inboxKey)?.lastSeq ?? null, ledger.cursorAt === address ? savedCursor() : null);
@@ -1776,20 +1786,23 @@ export default function registerPostboxExtension(pi, options = {}) {
         }, selfIdentities);
       }
       for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.());
-      if (closed) return;
+      if (closed) return result;
       const attached = new Set(watcherIdToKey.values());
       for (const rec of ledger.active.values()) {
         if (!rec.auto && !attached.has(rec.key)) attachToWatcher({ ...rec, since: rec.lastSeq ?? savedCursor() });
       }
-      for (const spec of pendingSubscriptions.splice(0)) {
+      while (pendingSubscriptions.length) {
+        const [spec] = pendingSubscriptions;
         spec.since ??= head;
-        startWatch(spec);
+        if (!startWatch(spec)) throw new Error("a watch was not saved");
+        pendingSubscriptions.shift();
       }
-      enqueue(...saved); // After the check of the old watches: an approval that nobody can prove is no message.
+      enqueue(...saved.splice(0)); // After the check of the old watches: an approval that nobody can prove is no message.
       flushForum();
     }
     watcher.start();
     identityRecovery?.retry();
+    return result;
   }
 
   pi.on("session_start", async (_event, ctx) => {

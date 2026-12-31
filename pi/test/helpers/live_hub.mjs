@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -106,6 +107,34 @@ export async function startHub(t) {
       return { url: `http://127.0.0.1:${way}`, cut, mend: () => once(server.listen(way, "127.0.0.1"), "listening") };
     },
 
+    /**
+     * A proxy before the hub. `fault(method, path)` chooses what a request gets: nothing for the answer of the hub, a
+     * status in place of it, `{ late: status }` when the hub does the work before that, or "lost" when no answer arrives.
+     */
+    async proxy() {
+      const way = { fault: () => null };
+      const server = http.createServer((req, res) => {
+        const fault = way.fault(req.method, req.url);
+        if (typeof fault === "number") return void req.resume().on("end", () => res.writeHead(fault).end());
+        const up = http.request({ host: "127.0.0.1", port, method: req.method, path: req.url, headers: req.headers }, (answer) => {
+          if (fault) {
+            if (fault.late) res.writeHead(fault.late).end();
+            else res.destroy();
+            return void answer.destroy();
+          }
+          res.writeHead(answer.statusCode, answer.headers);
+          res.flushHeaders();
+          answer.on("error", () => res.destroy()).on("close", () => res.end()).pipe(res);
+        });
+        up.on("error", () => res.destroy());
+        res.on("close", () => up.destroy());
+        req.pipe(up);
+      }).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => { server.close(); server.closeAllConnections(); });
+      return Object.assign(way, { url: `http://127.0.0.1:${server.address().port}` });
+    },
+
     /** A window of the session in `file`. The hub gives it an address. */
     window: (file, options = {}) => world.session(null, { principal: "team", file, ...options }),
 
@@ -113,7 +142,7 @@ export async function startHub(t) {
      * A Pi session. `got` are the messages that reached its agent, `call` is a tool call of its agent. A `deaf` one saves
      * what comes, but its agent does not get it.
      */
-    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-"), file = null, url = baseUrl, deaf = false } = {}) {
+    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-"), file = null, url = baseUrl, deaf = false, wait = true } = {}) {
       const client = file ? new PostboxClient({ baseUrl: url, token: token("agent", principal), transport: "http", homedir: dir, cwd: dir, env: {}, credentialsPath: null })
         : connect("agent", principal, address);
       if (file) {
@@ -125,12 +154,15 @@ export async function startHub(t) {
       const tools = new Map(foreign.map((name) => [name, { name }])); // Tools of other extensions.
       const hooks = new Map();
       const got = [];
+      const errors = [];
+      let isRefused = () => false;
       const pi = {
         registerTool: (tool) => { if (!tools.has(tool.name)) tools.set(tool.name, tool); },
         getAllTools: () => [...tools.values()].map(({ name }) => ({ name })),
         registerCommand() {},
         on: (event, hook) => hooks.set(event, [...(hooks.get(event) ?? []), hook]),
         appendEntry(customType, data) {
+          if (isRefused(data)) throw new Error("the disk is full");
           const entry = { type: "custom", customType, data, id: randomUUID() };
           entries.push(entry);
           if (file) fs.appendFileSync(file, JSON.stringify(entry) + "\n");
@@ -155,18 +187,20 @@ export async function startHub(t) {
         await fire("agent_before_settle", { outcome: "completed" });
         await fire("agent_settled", {});
       };
-      const extension = registerPostboxExtension(pi, { client, onError: () => {}, window: randomUUID(), heartbeatIntervalMs: 500, readTabLabel: async () => null });
+      const extension = registerPostboxExtension(pi, { client, onError: (err) => errors.push(err.message), window: randomUUID(), heartbeatIntervalMs: 500, readTabLabel: async () => null });
       const ctx = { mode, cwd: dir, isIdle: () => true, sessionManager: { getSessionId: () => address ?? "session", getEntries: () => entries, getBranch: () => entries, ...(file && { getSessionFile: () => file }) } };
       await fire("session_start", { reason: "startup" });
       await fire("before_agent_start", {});
-      if (mode === "tui") await until("the session listens", () => extension.getWatcher()?.state.kind === "Live");
+      if (mode === "tui" && wait) await until("the session listens", () => extension.getWatcher()?.state.kind === "Live");
       const call = async (name, params) => {
         const result = await tools.get(name).execute("call", params, undefined, undefined, { cwd: dir });
         return { error: result.isError === true, text: result.content[0].text, details: result.details };
       };
       let live = true;
       const session = {
-        client, tools, call, entries,
+        client, tools, call, entries, errors,
+        /** The session file takes no record for which `refuse` is true. */
+        refuseRecords: (refuse) => { isRefused = refuse; },
         watches: () => (extension.getWatcher()?.listSubscriptions() ?? []).filter(({ target }) => target.kind !== "peer").map(({ target }) => target),
         subscribeReply: extension.subscribeReply,
         listens: () => extension.getWatcher()?.state.kind === "Live",
@@ -177,8 +211,8 @@ export async function startHub(t) {
           client.heartbeatPeer = async () => {};
           client.register = async () => { throw new Error("the process is gone"); };
           // A heartbeat on its way must not come after the end of the stream.
-          if (beating) beating.finally(() => extension.getWatcher().stop());
-          else extension.getWatcher().stop();
+          if (beating) beating.finally(() => extension.getWatcher()?.stop());
+          else extension.getWatcher()?.stop();
         },
         async stop() {
           if (live) await fire("session_shutdown", {});

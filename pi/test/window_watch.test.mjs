@@ -152,6 +152,72 @@ test("a window that slept listens to nothing until it knows what the hub said", 
   await world.once([a, b], "answer 1", "answer 2");
 });
 
+// A window that runs goes on with the work of one that ended, and one request of that fails.
+const FAILURES = [
+  ...[500, 429, 401, 403, 404, "lost"].map((fault) => ["/api/peers/register", fault, 1]),
+  ["/api/peers/register", { late: 502 }, 2], ["/api/me", 500, 1], ["/api/wait", 500, 1], ["/api/events", 500, 2],
+  ["the record take", null, 2], ["the record add", null, 2],
+];
+
+test("a window that runs listens again after each request or record that fails, and says it once", async (t) => {
+  const world = await setup(t);
+  const way = await world.hub.proxy();
+  const a = await world.open({ url: way.url });
+  for (const [what, fault, times] of FAILURES) {
+    const name = `${what} ${fault?.late ?? fault ?? ""}`;
+    const b = await world.open();
+    const page = await world.ask(b, name);
+    let failed = 0;
+    let isJoining = false; // The first registration after the end of b.
+    way.fault = (method, url) => {
+      const { pathname } = new URL(url, way.url);
+      isJoining ||= pathname === "/api/peers/register";
+      if (!isJoining || pathname !== what || failed >= times) return null;
+      failed += 1;
+      return fault;
+    };
+    a.refuseRecords(({ op }) => isJoining && what === `the record ${op}` && failed < times && Boolean(failed += 1));
+    a.errors.length = 0;
+    await b.stop();
+    await until(`${name}: a listens`, () => failed === times && a.listens() && a.watches().some(({ artifact_id: id }) => id === page.details.artifact.id));
+    await world.answer(page, name);
+    await until(`${name}: the answer`, () => world.has(a, name));
+    await world.once([a], name);
+    assert.equal(new Set(a.errors).size, a.errors.length, `${name}: ${a.errors}`);
+  }
+});
+
+for (const seed of [2, 3]) {
+  test(`each window that runs hears its messages after a hub that failed at random requests (${seed})`, async (t) => {
+    const world = await setup(t);
+    const way = await world.hub.proxy();
+    let state = seed;
+    const random = (n) => { state = (state * 48271) % 2147483647; return state % n; };
+    let requests = 0;
+    way.fault = () => {
+      requests += 1;
+      return [500, 429, 401, "lost", { late: 502 }, { late: 500 }, null, null, null, null, null, null][random(12)];
+    };
+    const live = [];
+    for (let step = 0; step < 10; step += 1) {
+      const move = live.length ? random(5) : 0;
+      if (move <= 1 && live.length < 3) live.push(await world.open({ url: way.url, wait: false }));
+      else if (move === 2) await live.splice(random(live.length), 1)[0].stop();
+      else if (move === 3) live.splice(random(live.length), 1)[0].crash();
+      else if (step === 5) await world.hub.restart();
+      const goal = requests + 4 * live.length;
+      await until("the windows asked the hub", () => requests >= goal, 30_000);
+      const listener = live.find((window) => window.listens());
+      if (listener) await world.hub.owner.send({ to: listener.client.peer, text: `during ${step}` });
+    }
+    way.fault = () => null;
+    if (!live.length) live.push(await world.open({ url: way.url, wait: false }));
+    await until("each window listens", () => live.every((window) => window.listens()), 60_000);
+    assert.equal(new Set(live.map((window) => window.client.peer)).size, live.length, "one window for each address");
+    await world.once(live);
+  });
+}
+
 test("a window that slept gets another address, and its watches stay with the window that has them now", async (t) => {
   const world = await setup(t);
   const wire = await world.hub.wire();

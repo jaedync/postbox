@@ -109,6 +109,11 @@ check("a name that a window has already gives the user of that name nothing", as
   const named = await world.open(world.session(), { name: window.peer, wait: false });
   await until(() => named.errors.some((error) => error.includes("address_in_use")), "the hub refuses the name");
   for (let i = 0; i < 3; i += 1) await world.got(window, await world.send(window.peer));
+  assert.equal(named.errors.length, 1, "it says so once, and it does not ask without a pause");
+  await window.quit();
+  await until(() => world.online(window.peer), "the user of the name has it now");
+  await world.owner.send({ to: window.peer, text: "for the name" });
+  await world.got(named, "for the name");
 });
 
 check("a copied session file and a fork have addresses of their own", async (world) => {

@@ -16,7 +16,7 @@ export default function probe(pi) {
   pi.on("session_start", (_event, { sessionManager }) => {
     for (const entry of sessionManager.getEntries()) seen.add(entry.details?.id);
     timer = setInterval(() => {
-      if (client.window && client.peer !== told) say({ peer: (told = client.peer) });
+      if (client.window !== null && client.peer !== told) say({ peer: (told = client.peer) });
     }, 20);
   });
   pi.on("session_shutdown", () => clearInterval(timer));
