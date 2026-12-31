@@ -32,8 +32,9 @@ registerPostboxExtension({
   },
   sendMessage(message) {
     hooks.context_with_system({ messages: [{ role: "custom", ...message }] });
-    for (const event of message.details.events ?? [{ text: message.content }]) say({ text: event.text });
     hooks.turn_end({ outcome: "completed" });
+    // A test can end this process as soon as the log has the text. The session file must know the message before that.
+    for (const event of message.details.events ?? [{ text: message.content }]) say({ text: event.text });
   },
 }, { client, readTabLabel: async () => null, onError: (err) => say({ error: err.message }) });
 await hooks.session_start({}, {
