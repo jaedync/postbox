@@ -121,7 +121,7 @@ TLC explores every enabled order within each of 12 fixtures. The checks cover sa
 - Rust uses the Axum router and in-memory SQLite. Authentication and lease reads run synchronously (`lib.rs:289-312,317-341`).
 - The replay measures remaining capacity with pending waits. It checks HTTP 429, the reason, `Retry-After: 5` and capacity after cancellation.
 - Tokio 1.54.1 creates a receiver at the current tail (`sync/broadcast.rs:953-971`). A send advances that tail (lines 660-695).
-- After lag, the subscriber takes another snapshot and rejoins the channel (`sync/broadcast.rs:1334-1354,1424-1427` and `events.rs:1142-1156`).
+- After lag, the subscriber takes another snapshot and rejoins the channel (`sync/broadcast.rs:1334-1354,1424-1427` and `events.rs:1144-1158`).
 - Rust checks the raw replay response at the current head. This exposes duplicate IDs before the stream removes them.
 - Each drain consumes ready items without an intervening writer. A hub frame follows the journal frames in the biased select (lines 2953-3023).
 - The SSE task releases the guard after the response channel closes (lines 2922-2923 and 2956, `sync/mpsc/bounded.rs:862-864`).

@@ -19,9 +19,9 @@ The last column gives the [manifest](fv.json) names without the `mutant-` prefix
 | `NoLoss` | A connected window has each message to its address, also those from before its start. | `skip-waiting`, `one-journal` |
 | `Patient` | Nobody gets the address of a window that is connected, or that was connected a moment ago. | `hub-start-frees`, `late-close`, `no-stream-grace`, `no-start-grace`, `beat-ignored`, `take-at-once`, `old-client-takes` |
 | `WindowKeepsAddress` | A window that runs keeps its address while nobody else has it. | `forget-own`, `free-before-current` |
-| `NoSpareAddress` | A session has no more addresses than it had windows at one time. | `no-wait` |
+| `NoSpareAddress` | A session has no more addresses than it had windows at one time. The address of an older client comes on top. | `no-wait` |
 | `LatestFirst` | Of two free addresses, a start takes the one in use last. The hub stop is a use of each open stream. | `oldest-first`, `stop-is-no-use` |
-| `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal` |
+| `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal`, `beat-ends-doubt`, `claim-keeps-stream` |
 | `NoWatchLost` | The only window of a session waits for the answers to all questions of the session. | `work-stays` |
 
 ## Faults that the model found
@@ -59,8 +59,29 @@ A window that lost its connection claims its address again. The hub grants it, a
 3. The first window claims, and the hub gives A to it again. The answer gets lost.
 4. The old event stream of the first window connects again, because the window has A.
 
-Both windows waited for the same answer. Now a window has no event stream from a refusal until the answer to its claim.
-The check `mutant-stream-after-refusal` keeps this rule. The [watch test](../../pi/test/window_watch.test.mjs) shows it with a real hub.
+Both windows waited for the same answer. Now a window has no event stream from the start of a claim until its answer.
+The checks `mutant-stream-after-refusal` and `mutant-claim-keeps-stream` keep this rule.
+The [watch test](../../pi/test/window_watch.test.mjs) shows it with a real hub.
+
+### An idle address without a record
+
+The hub starts with a new database, so it has no record of an address that a window used before.
+
+1. A start names this address and gets another one. It goes on with the questions of the idle address.
+2. The old window wakes and claims its address. The hub had no record, so it knew nothing about the start that has its questions.
+
+Both windows waited for the same answer. Now the hub writes a record for each idle address that it hands over.
+
+## A fault that a review found
+
+A heartbeat ended the doubt about an answer that was still on its way.
+
+1. A window claims, and the hub grants. The answer is slow.
+2. A heartbeat of the window arrives. The hub took it as proof that the window has the address and its questions.
+3. Another window starts and goes on with questions that the slow answer also names.
+
+The first model had no late answers, so it could not show this fault. Now it has them, and the hub keeps the doubt until its time or the stream.
+The check `mutant-beat-ends-doubt` keeps this rule.
 
 ## Scope and bounds
 
@@ -93,25 +114,30 @@ The [process test](../../pi/test/session_address.test.mjs) runs real hubs and re
 
 ## Verification record
 
+These results are for the code of `5fe0999`.
+
 | Check | Result |
 | --- | --- |
-| TLC, `at-sync` | All 7 properties hold: 2,060,593 distinct states, depth 35. |
-| TLC, `other-session` | All 7 properties hold: 1,765,296 distinct states, depth 24. |
-| TLC, `three-windows` | All 7 properties hold: 4,092,479 distinct states, depth 39. |
-| TLC, `two-messages` | All 7 properties hold: 3,113,512 distinct states, depth 31. |
-| TLC, 16 model mutants | Each mutant violated its named property. |
-| Rust replay | 311 traces and 9,225 steps match. |
-| [Rust mutation runner](code_mutants.mjs) | The replay detects all 19 changes. Both clean controls pass. |
+| TLC, `questions` | All 9 properties hold: 1,021,577 distinct states, depth 49. |
+| TLC, the other five fixtures | Open. No complete run on this version of the model yet. |
+| Random runs, all six fixtures | 30,000 random runs of up to 40 steps for each fixture found no violation. |
+| TLC, 22 model mutants | Open. `no-wait` and `beat-ends-doubt` violated their named properties. The other 20 have not run on this version yet. |
+| Rust replay | 311 traces and 9,219 steps match. |
+| [Rust mutation runner](code_mutants.mjs) | Open. The runner has 26 changes and has not run on this version yet. |
+
+An earlier version of the model passed `at-sync`, `other-session`, `three-windows` and `two-messages` completely.
+That version had no late answers, no questions and no records for idle addresses.
+A random run found that `NoSpareAddress` did not count the address of an older client. The property was wrong, not the hub.
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.
 It is too large for TLC, so it only makes traces.
 
 ## Run the checks
 
-Set `FV_MJS` to `fv.mjs` of the `formal-verification` skill, and use Quint `0.33.1`. The checks take about 25 minutes.
+Set `FV_MJS` to `fv.mjs` of the `formal-verification` skill, and use Quint `0.33.1`. The checks take more than one hour.
 
 ```sh
-node "$FV_MJS" check formal/session-address/fv.json --workers 4
+node "$FV_MJS" check formal/session-address/fv.json --workers 16
 node "$FV_MJS" drift formal/session-address/fv.json
 node "$FV_MJS" traces formal/session-address/fv.json
 cargo test --offline -p postbox-core --test session_address_conformance

@@ -13,10 +13,10 @@ module peerWaitGraph {
   pure val LONG_MS = 600000 // > 5 minutes; ask timeouts have no 5-minute ceiling
   // Live protocol defaults at syncCommit (e78716e). Mutants toggle these flags.
   pure val RETURN_OK = false // Success uses the same lock boundary as refusal.
-  pure val RESERVE_RETURN = true // F5: federation/relay.rs:1157-1170,1186-1198
-  pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:701-782
+  pure val RESERVE_RETURN = true // F5: federation/relay.rs:1173-1186,1202-1214
+  pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:717-798
   pure val REJECT_TERMINAL_REUSE = true // F3: liveness.rs:359-361
-  pure val FAIL_REMOVED_ROUTE = true // F2: federation/peers.rs:1745-1808
+  pure val FAIL_REMOVED_ROUTE = true // F2: federation/peers.rs:1780-1843
   pure val REJECT_UNKNOWN = false // F1 policy variant: live hub queues unknown local targets.
 
   type Pair = AB | BC | CA | AA | BA | Empty
@@ -61,7 +61,7 @@ module peerWaitGraph {
   pure def down(p: Presence): bool = p == Stale or p == Offline or p == Pruned
   pure def unavailable(p: Presence): Reason = if (p == Stale) PeerStale else PeerOffline
 
-  // LivenessInner::new (liveness.rs:299-306), registration (federation/peers.rs:607-640),
+  // LivenessInner::new (liveness.rs:299-306), registration (federation/peers.rs:639-672),
   // disconnect (1493) or a tick (federation/types.rs:262-284) before admission.
   action create(f: Fixture): bool = all {
     s' = {
@@ -120,7 +120,7 @@ module peerWaitGraph {
     remember(removed, i, a)
   }
 
-  // federation/state.rs:243-286, relay.rs:167-184,622-648. A short reference
+  // federation/state.rs:243-286, relay.rs:167-191,638-648. A short reference
   // resolves to b@node, except for Clash. Missing has no durable fallback.
   pure def resolve(w: State): Route =
     if (w.fixture == Clash) Ambiguous
@@ -150,7 +150,7 @@ module peerWaitGraph {
 
   // Wake set: sends after dropping the mutex (liveness.rs:586-590,649-653,723-727,805-809).
   // Tokio 1.54.1 sync/oneshot.rs:622-647,1171-1207 consumes the sender once.
-  // Only the engine fixture holds the receiver; wait:false drops it (relay.rs:924-931).
+  // Only the engine fixture holds the receiver; wait:false drops it (relay.rs:940-947).
   pure def wakes(old: State, after: State): Set[int] = after.notified.exclude(old.notified)
   pure def validSweep(old: State, after: State): bool = pending(old).forall(i => {
     val expired = old.asks.get(i).deadline <= after.now
@@ -186,7 +186,7 @@ module peerWaitGraph {
     bad_tick' = (out == Swept and not(validSweep(s, after))),
   }
 
-  // federation/relay.rs:701-830 checks duplicate IDs and target presence under
+  // federation/relay.rs:717-846 checks duplicate IDs and target presence under
   // federation.inner before calling register_ask. Offline/stale targets record
   // an immediate failure without inserting a wait-graph edge.
   action admit(i: int): bool = {
@@ -211,7 +211,7 @@ module peerWaitGraph {
     if (s.fixture == Timers) (s.now == 0 or s.now == STALE) and s.peer == Online else s.now == 0,
     admit(i),
   }
-  // Active duplicate and retained terminal ID reuse (liveness.rs:359-361; relay.rs:378-402,671-683).
+  // Active duplicate and retained terminal ID reuse (liveness.rs:359-361; relay.rs:394-418,687-699).
   action duplicate(i: int): bool = all { s.asks.get(i).phase == Pending, admit(i) }
   action reopen = all {
     s.fixture == Local, s.now == 0, s.peer == Online,
@@ -223,7 +223,7 @@ module peerWaitGraph {
     commit(finish(s, 0, failure(unavailable(s.peer), s.now)), Refused, true),
   }
 
-  // federation/relay.rs:305-346,1067-1106. Owner or human may reply, not another agent.
+  // federation/relay.rs:321-362,1083-1106. Owner or human may reply, not another agent.
   // The fallback has no watcher or remote inbound route (1108-1215).
   action respond(i: int, allowed: bool): bool = {
     val old = s.asks.get(i)
@@ -266,7 +266,7 @@ module peerWaitGraph {
       finish(w, i, failure(unavailable(status), w.now))
     else w
   }
-  // federation/state.rs:658-708, peers.rs:78-149, liveness.rs:951-1015.
+  // federation/state.rs:661-711, peers.rs:78-166, liveness.rs:951-1015.
   // Only Local has a SQLite handle under test. Traffic protects both endpoints
   // (crates/postbox-store/src/forum.rs:429-480,1130-1204), even after resolution.
   pure def sweep(w: State, t: int, p: Presence): State = {
@@ -282,21 +282,21 @@ module peerWaitGraph {
     s.fixture == Timers or s.fixture == Local or s.fixture == Remote,
     t > s.now, commit(sweep(s, t, tickPeer(s, t)), Swept, true),
   }
-  // federation/peers.rs:1502-1506,1582-1588 (leading edge of the sweep).
+  // federation/peers.rs:1537-1541,1617-1623 (leading edge of the sweep).
   action disconnect = all {
     s.fixture == Timers or (s.fixture == Local and s.now == 0), s.peer == Online,
     commit(sweep(s, s.now, Offline), Swept, true),
   }
-  // federation/peers.rs:1209-1211,1294-1324 and 599-632. Neither operation
+  // federation/peers.rs:1241-1243,1326-1356 and 599-632. Neither operation
   // calls register_ask. A pruned peer needs a new registry entry.
-  // A fast unchanged heartbeat skips the SQLite touch (peers.rs:981-989,
+  // A fast unchanged heartbeat skips the SQLite touch (peers.rs:1013-1021,
   // 1044-1051,1232-1247). A new registration always touches the row.
   action revive(touch: bool): bool = commit({ ...s, peer: Online, seen: s.now, handle: true,
     touched: if (touch) s.now else s.touched }, Revived, true)
   action heartbeat = all { s.fixture == Timers or s.fixture == Local, s.peer == Stale or s.peer == Offline,
     revive(s.peer == Offline or s.now - s.touched >= 300) }
   action register = all { s.fixture == Timers or s.fixture == Local, down(s.peer), revive(true) }
-  // federation/peers.rs:1745-1808 and liveness.rs:664-730. Removing a remote
+  // federation/peers.rs:1780-1843 and liveness.rs:664-730. Removing a remote
   // route fails pending asks for that address immediately with PeerOffline.
   action removeRoute = all {
     s.fixture == Remote, s.peer == Online, s.asks.get(0).phase == Pending,
@@ -306,12 +306,12 @@ module peerWaitGraph {
       commit({ ...s, peer: Pruned }, Removed, true),
   }
   // An inbound ask reserves a return route, NOT a local wait edge
-  // (federation/forward.rs:519-665). The fixture has a registered endpoint.
+  // (federation/forward.rs:521-667). The fixture has a registered endpoint.
   action receive = all {
     s.fixture == Inbound, s.inbound == NoRoute,
     commit({ ...s, inbound: Waiting }, Received, true),
   }
-  // federation/relay.rs:1073-1079,1108-1129,1190-1206,1283-1324. Stop at
+  // federation/relay.rs:1089-1095,1124-1145,1206-1222,1299-1324. Stop at
   // the outbound await. A second reply must observe the in-flight request.
   action returnReply = all {
     s.inbound != NoRoute,
@@ -319,7 +319,7 @@ module peerWaitGraph {
     else if (s.inbound == Sending) commit(s, Busy, true)
     else commit({ ...s, inbound: Sending }, InFlight, true),
   }
-  // federation/relay.rs:1130-1188; federation/types.rs:483-509. HTTP 503
+  // federation/relay.rs:1146-1204; federation/types.rs:483-509. HTTP 503
   // restores the route. On success record_remote_replied (liveness.rs:412-432)
   // retains the answer without waiting on a local receiver.
   action retryReturn = all {
@@ -329,8 +329,8 @@ module peerWaitGraph {
     s.inbound == Sending,
     commit(remember({ ...s, inbound: Delivered }, 0, { ...NONE, phase: Replied, reply: "answer" }), Returned, true),
   }
-  // ReturnGap models the completion lock boundary at federation/relay.rs:1157-1170
-  // (refusal) and :1186-1198 (success). Live code holds federation.inner and
+  // ReturnGap models the completion lock boundary at federation/relay.rs:1173-1186
+  // (refusal) and :1202-1214 (success). Live code holds federation.inner and
   // keeps pending_remote_replies reserved across the liveness terminal write.
   action recordReturn = {
     val outcome = if (RETURN_OK) { ...NONE, phase: Replied, reply: "answer" }

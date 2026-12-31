@@ -555,7 +555,9 @@ module sessionAddress {
   /// A window that runs keeps its address, while nobody else has it.
   val WindowKeepsAddress = not(moved)
   /// A session has no more addresses than it had windows at one time, so a start takes an old one.
-  val NoSpareAddress = records.keys().filter(a => records.get(a).id == { principal: "p", session: "s" }).size() <= most
+  /// The address that a client from before this rule brought comes on top: the hub writes a record for it too.
+  val NoSpareAddress = records.keys().filter(a => records.get(a).id == { principal: "p", session: "s" }).size()
+    <= most + (if (HAS_OLD and stranger == OldClient) 1 else 0)
   /// Of two free addresses, a start takes the one in use last.
   val LatestFirst = not(wrongChoice)
   /// An answer of the owner goes to one window.

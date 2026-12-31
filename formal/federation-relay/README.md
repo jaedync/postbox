@@ -63,12 +63,12 @@ The [manual probes](live_expiry.rs) use isolated hubs, the production handlers a
 The `reply` call returns HTTP 200 (`forwarded`). Rust records `Replied` for `q` and deletes the return route.
 `http_request_pinned` (`http_client.rs:214-268,464-569`) returns the parsed status unchanged and skips redirects.
 The HTTPS client also turns off redirects with `Policy::none()` (`http_client.rs:384`).
-`post_forward_envelope` (`relay.rs:441-476`) rejects only `resp.status >= 400` (`relay.rs:464`).
-Each path can report success without remote delivery (`relay.rs:517-545,857-935,1121-1188`).
+`post_forward_envelope` (`relay.rs:457-492`) rejects only `resp.status >= 400` (`relay.rs:480`).
+Each path can report success without remote delivery (`relay.rs:533-561,873-951,1137-1204`).
 The `at-sync` check records this break of `positiveAck`.
 
-**Fix:** Reject every status outside `200..300` in `post_forward_envelope` (`relay.rs:464`).
-Keep `refused` limited to `400..500` without `401`, `403`, `408`, and `429` (`relay.rs:468`).
+**Fix:** Reject every status outside `200..300` in `post_forward_envelope` (`relay.rs:480`).
+Keep `refused` limited to `400..500` without `401`, `403`, `408`, and `429` (`relay.rs:484`).
 With this change, a redirect returns HTTP 502. The hub skips the send receipt, cancels an unresolved ask, or restores the reply route.
 In [federationRelay.qnt](federationRelay.qnt), `fixed` sets `ACCEPT_REDIRECT = false` and passes `positiveAck`.
 
@@ -89,21 +89,21 @@ A later reply returns HTTP 502 for the missing endpoint.
 On `sweep`, the separate sweep records `Timeout` first, so the duplicate returns HTTP 409 (`seq 1`, empty inbox, reply HTTP 404).
 On `answer`, the first reply at expiry returns HTTP 404 (`seq 1`, lifecycle `Timeout`, empty inbox).
 
-In `forward_peer_ask` (`forward.rs:539-624`), `sweep_stale_remote_replies(now)` removes the expired route from `pending_remote_replies` (`forward.rs:540`).
-The handler checks the terminal history and the route map (`forward.rs:543,552`) before it records expiry (`forward.rs:624`).
+In `forward_peer_ask` (`forward.rs:541-626`), `sweep_stale_remote_replies(now)` removes the expired route from `pending_remote_replies` (`forward.rs:542`).
+The handler checks the terminal history and the route map (`forward.rs:545,554`) before it records expiry (`forward.rs:626`).
 This serialized order needs no concurrent thread.
-The handler inserts a fresh `Pending` route (`forward.rs:610-620`), drops `federation.inner`, and then records terminal `Timeout` (`forward.rs:624`).
-It still enqueues the duplicate ask and publishes journal `seq 2` (`forward.rs:635-646`).
-`drain_peer_inbox` (`peers.rs:384-386`) filters ended asks and returns an empty inbox.
-`begin_remote_reply_forward` finds the fresh route but no endpoint (`relay.rs:1283-1324`). The reply handler returns HTTP 502 (`relay.rs:1199-1204`).
-Two other paths also release the lock before recording expiry. See `peers.rs:381-383` and `state.rs:665,692` with `../liveness.rs:894-896`.
+The handler inserts a fresh `Pending` route (`forward.rs:612-622`), drops `federation.inner`, and then records terminal `Timeout` (`forward.rs:626`).
+It still enqueues the duplicate ask and publishes journal `seq 2` (`forward.rs:637-648`).
+`drain_peer_inbox` (`peers.rs:401-403`) filters ended asks and returns an empty inbox.
+`begin_remote_reply_forward` finds the fresh route but no endpoint (`relay.rs:1299-1340`). The reply handler returns HTTP 502 (`relay.rs:1215-1220`).
+Two other paths also release the lock before recording expiry. See `peers.rs:398-400` and `state.rs:668,695` with `../liveness.rs:894-896`.
 The `at-sync-expiry` check records the serialized break of `expiredIdFenced`.
 
 **Fix:** Record expired remote IDs atomically under `federation.inner -> liveness.inner` in every sweep writer.
-Call `state.liveness.record_remote_expired(&expired, now)` under `federation.inner` right after `sweep_stale_remote_replies(now)` in `forward_peer_ask` (`forward.rs:540`).
-Remove the deferred calls after `drop(inner)` (`forward.rs:546,554,562,582,595,624`).
+Call `state.liveness.record_remote_expired(&expired, now)` under `federation.inner` right after `sweep_stale_remote_replies(now)` in `forward_peer_ask` (`forward.rs:542`).
+Remove the deferred calls after `drop(inner)` (`forward.rs:548,556,564,584,597,626`).
 Apply that lock order to the inbox drain and the presence sweep.
-This matches `execute_peer_ask` (`relay.rs:705-708`) and `begin_remote_reply_forward` (`relay.rs:1288-1304`).
+This matches `execute_peer_ask` (`relay.rs:721-724`) and `begin_remote_reply_forward` (`relay.rs:1304-1320`).
 The duplicate then returns HTTP 409. The journal stays at sequence 1, and the route stays absent.
 In [federationRelay.qnt](federationRelay.qnt), `fixed` sets `MARK_BEFORE_REUSE = true` and passes `expiredIdFenced`.
 
@@ -112,36 +112,36 @@ In [federationRelay.qnt](federationRelay.qnt), `fixed` sets `MARK_BEFORE_REUSE =
 The model defines seven separate fixtures.
 TLC checks every enabled action order inside each fixture, not combinations across fixtures.
 
-- `Return` and `Pinned` start after an inbound `peer_ask` (`forward.rs:519-664`). `Pinned` fixes `reply_endpoint` to `First`, while `Return` resolves `First` or `Second` from the directory.
+- `Return` and `Pinned` start after an inbound `peer_ask` (`forward.rs:521-666`). `Pinned` fixes `reply_endpoint` to `First`, while `Return` resolves `First` or `Second` from the directory.
 - `OutAsk` sends a non-blocking remote ask (`wait: false`) with a `3000` ms deadline. `Blocking` sends a blocking remote ask (`wait: true`, collecting `WaitingRx`) with a `3000` ms deadline.
 - `OutSend` forwards a `peer_send` to a second hub (`remote`) and allows one quiescent sender `Restart`.
-- `Local` sends a local ask to a Unix peer with `timeout_ms: 300001` (uncapped, `301` s deadline) and tests `disconnect_peer` (`peers.rs:1397-1580`).
+- `Local` sends a local ask to a Unix peer with `timeout_ms: 300001` (uncapped, `301` s deadline) and tests `disconnect_peer` (`peers.rs:1429-1615`).
 - `Wall` starts with `link: Down` and a `Pending` inbound route to test serialized `reuseAtExpiry` at age `604800`.
 - `WALL_CLOCK = true` includes `Wall` in `CASES`. `at-sync-replay` sets `WALL_CLOCK = false` to restrict `CASES` to the six `FAST` fixtures for CI traces.
-- Bounds: `MAX_ATTEMPTS = 2` forward attempts (`relay.rs:441-476`) and `TTL = 604800` s (7 days; `state.rs:179,224-238`). `ASK_MS = 3000` ms lets an outbound sweep beat the 5 s HTTP timeout (`relay.rs:460`).
+- Bounds: `MAX_ATTEMPTS = 2` forward attempts (`relay.rs:457-492`) and `TTL = 604800` s (7 days; `state.rs:179,224-238`). `ASK_MS = 3000` ms lets an outbound sweep beat the 5 s HTTP timeout (`relay.rs:476`).
 - `RESPONSES` tests ten HTTP codes (`200`, `302`, `400`, `401`, `403`, `408`, `409`, `429`, `500`, `503`). Sends test `200`, `302`, `409`, and `503`. Asks test `200`, `302`, and `503`.
 - Each fixture tracks one ID (`q`). A reverse ask (`r`) tests a two-edge cycle. An unrelated send primes the outbound and local cursors.
 - `First` and `Second` name concrete loopback HTTP endpoints, not protocol generation numbers.
 
 ### What the replay observes
 
-- Tower 0.5.3 polls one request through its response (`util/oneshot.rs:80-104`). Replay calls the production router (`../lib.rs:1566-1607`, `mod.rs:81-96`) as a human operator.
+- Tower 0.5.3 polls one request through its response (`util/oneshot.rs:80-104`). Replay calls the production router (`../lib.rs:1566-1608`, `mod.rs:81-96`) as a human operator.
 - The [wire harness](wire.rs) captures each real POST on one of two loopback listeners. Both addresses represent one receiving hub.
   The HTTP client attaches a timestamp and nonce (`http_client.rs:276-306`). The test checks frame contents, nonce uniqueness and destination.
 - For sends, the harness delivers the captured frame and replay headers to a second router before releasing the response.
   The cache retains a send ID for 601 seconds per store and caller (`forward.rs:25-30,71-128,215-248`).
   A 503 after acceptance represents a lost receipt. The caller can submit the same ID with a new nonce.
-- The relay uses one HTTP request per attempt (`relay.rs:441-476`). The caller controls retry timing.
+- The relay uses one HTTP request per attempt (`relay.rs:457-492`). The caller controls retry timing.
   The model represents outgoing work as an active POST, not a persistent outbox or a reconnect timer.
   A captured endpoint stays fixed during a POST. The directory has no relay generation counter.
   Removal terminates a pending outbound ask. The terminal ID rejects a late answer after a new registration.
 - The [state checks](observations.rs) compare the directory, SQLite routes, wait edges, lifecycle, journal heads, replay events and traffic rows after each step.
   The relay publishes a message ID in the journal. Replay compares it with the ID from the next destructive drain.
-  The Tokio mutex serializes inbox access (`tokio 1.54.1 sync/mutex.rs:20,434-466`; `peers.rs:242-289,303-388`). The fixtures assume an uncontended gate.
+  The Tokio mutex serializes inbox access (`tokio 1.54.1 sync/mutex.rs:20,434-466`; `peers.rs:259-306,320-405`). The fixtures assume an uncontended gate.
 - The private route map has observable effects. A conflicting ask returns 409. A second reply returns 409 during a POST or 404 after completion.
   At trace end, a sweep must expire any remaining route. This distinguishes `Pending` from a stuck `InFlight`.
-  Tokio drops a cancelled future before it reports cancellation (`runtime/task/harness.rs:502-509`). The test awaits cancellation and checks the guard rollback (`relay.rs:1258-1278`).
-- A blocking ask uses a Tokio receiver (`sync/oneshot.rs:622-658,1271-1297`; `relay.rs:1017-1032`).
+  Tokio drops a cancelled future before it reports cancellation (`runtime/task/harness.rs:502-509`). The test awaits cancellation and checks the guard rollback (`relay.rs:1274-1294`).
+- A blocking ask uses a Tokio receiver (`sync/oneshot.rs:622-658,1271-1297`; `relay.rs:1033-1048`).
   `WaitingRx` represents an outstanding request after response release. Replay checks the observable result at collection, not the scheduler's internal poll order.
 - Fast sweeps supply the deadline to `sweep_liveness` or the creation time plus `604,800` seconds to `snapshot_peer_presence` (`../liveness.rs:891-902,1003-1018`).
   A reply can start just before expiry. The direct duplicate path uses `SystemTime` (`../lib.rs:53-58`), so its separate probe waits `604,801` seconds.
@@ -151,7 +151,7 @@ TLC checks every enabled action order inside each fixture, not combinations acro
 The model serializes directory writes and expiry writers. It checks safety, not progress or every Rust thread schedule.
 It excludes crashes during publication, restarts with outstanding requests, cross-hub cycles, thread handoffs, and watcher-only replies.
 It assumes valid inputs, successful storage, and room in the inbox and replay cache.
-The HTTP tests use numeric loopback addresses (`validation.rs:853-889`). They exclude DNS, TLS, machine-bound relay credentials and real network timeouts.
+The HTTP tests use numeric loopback addresses (`validation.rs:869-905`). They exclude DNS, TLS, machine-bound relay credentials and real network timeouts.
 The fixtures check one reverse edge, not a protocol hop limit. The relay uses the local wait graph (`../liveness.rs:173-232`).
 
 ## Verification record
@@ -175,8 +175,9 @@ The [witness checks](witness.rs) verify each final condition, including the thre
 
 The [mutation runner](code_mutants.py) tests 41 changes in `relay.rs` and nine changes in five related files.
 The first 31 changes correspond to 31 model mutants. The other 19 test the Rust bindings, response bodies, timeouts and cleanup.
-The model-only `retarget-flight` mutant overwrites an active destination on registration. Rust captures a separate endpoint before dispatch (`relay.rs:491-524`).
-All 50 changes caused replay mismatches. Both clean controls passed, before and after the mutations.
+The model-only `retarget-flight` mutant overwrites an active destination on registration. Rust captures a separate endpoint before dispatch (`relay.rs:507-540`).
+In its last run, all 50 changes caused replay mismatches, and both clean controls passed before and after the mutations.
+That run was before the changes in `relay.rs` up to `5fe0999`.
 Compiler errors, timeouts and unrelated panics fail this check.
 
 | Group | Rust mutations (`code_mutants.py`) |

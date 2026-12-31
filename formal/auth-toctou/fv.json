@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
+  "syncCommit": "5fe099901cd23cdf92d946208893166b46190264",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -123,7 +123,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:939-976 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:942-979 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -179,7 +179,7 @@
     {
       "name": "mutant-pb-b02-all-stream-leak",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:408-464 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:410-466 omitting JournalFilter peer-ownership visibility check on SubscriptionTarget::All",
       "replace": [
         {
           "from": "val filterIsolatesAll = true",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2964 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2982 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -221,7 +221,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:989 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:992 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",
@@ -263,7 +263,7 @@
     {
       "name": "mutant-pb-b01-cross-machine-relay-spoof",
       "base": "faithful",
-      "mirrors": "PB-B01: federation/forward.rs:381-415 omitting relay bound-machine check (m2 relay spoofing m1)",
+      "mirrors": "PB-B01: federation/forward.rs:383-417 omitting relay bound-machine check (m2 relay spoofing m1)",
       "replace": [
         {
           "from": "val checkRelayMachineBinding = true",

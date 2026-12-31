@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
+  "syncCommit": "5fe099901cd23cdf92d946208893166b46190264",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1815-1823 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1850-1858 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",
@@ -303,7 +303,7 @@
     {
       "name": "mutant-foreign-reply",
       "base": "at-sync",
-      "mirrors": "federation/relay.rs:1120 skips the recorded owner check",
+      "mirrors": "federation/relay.rs:1136 skips the recorded owner check",
       "replace": [
         {
           "from": "if (not(allowed)) commit",
@@ -331,7 +331,7 @@
     {
       "name": "mutant-prune-early",
       "base": "at-sync",
-      "mirrors": "federation/peers.rs:125 uses the offline TTL for prune",
+      "mirrors": "federation/peers.rs:142 uses the offline TTL for prune",
       "replace": [
         {
           "from": "age >= PRUNE",
@@ -401,7 +401,7 @@
     {
       "name": "mutant-stuck-forward",
       "base": "strict-unknown-policy",
-      "mirrors": "federation/relay.rs:1198 leaves an HTTP 503 in flight",
+      "mirrors": "federation/relay.rs:1214 leaves an HTTP 503 in flight",
       "replace": [
         {
           "from": "inbound: Waiting }, Retriable",
@@ -415,7 +415,7 @@
     {
       "name": "mutant-late-presence",
       "base": "at-sync",
-      "mirrors": "F4: federation/relay.rs:722-803 checks target presence after registration",
+      "mirrors": "F4: federation/relay.rs:738-819 checks target presence after registration",
       "replace": [
         {
           "from": "pure val CHECK_BEFORE_WAIT = true",
@@ -429,7 +429,7 @@
     {
       "name": "mutant-release-before-cancel",
       "base": "at-sync",
-      "mirrors": "F5: federation/relay.rs:1177-1192 releases pending_remote_replies before recording refusal",
+      "mirrors": "F5: federation/relay.rs:1193-1208 releases pending_remote_replies before recording refusal",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
@@ -443,7 +443,7 @@
     {
       "name": "mutant-release-before-cancel-wake",
       "base": "at-sync",
-      "mirrors": "F5: federation/relay.rs:1177-1192 drops a pending local waiter when releasing before refusal",
+      "mirrors": "F5: federation/relay.rs:1193-1208 drops a pending local waiter when releasing before refusal",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",
@@ -457,7 +457,7 @@
     {
       "name": "mutant-release-before-replied",
       "base": "at-sync-return-success",
-      "mirrors": "F5: federation/relay.rs:1206-1220 releases pending_remote_replies before record_remote_replied",
+      "mirrors": "F5: federation/relay.rs:1222-1236 releases pending_remote_replies before record_remote_replied",
       "replace": [
         {
           "from": "pure val RESERVE_RETURN = true",

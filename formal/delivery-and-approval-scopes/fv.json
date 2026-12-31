@@ -25,7 +25,7 @@
     "revisionClearsApproval",
     "wordsClose"
   ],
-  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
+  "syncCommit": "5fe099901cd23cdf92d946208893166b46190264",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",

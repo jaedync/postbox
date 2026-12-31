@@ -22,7 +22,7 @@ Password verification can run while a different request changes the password or 
 Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
 
 1. **Tickets (PB-FV01).** The server reads the token generation before authentication. It checks that generation again under the ticket lock.
-   See `federation/auth.rs:379-424` and `federation/state.rs:380-388,878-915`.
+   See `federation/auth.rs:379-424` and `federation/state.rs:382-391,881-918`.
 2. **Login (PB-FV02, PB-BV02).** Login has no built-in password. After PBKDF2, the server checks the stored hash again under the store lock.
    See `password_auth.rs:565-632`.
 3. **Password setup and rotation (PB-FV03).** A single SQLite `IMMEDIATE` transaction checks the caller and expected hash, changes the password and revokes other human tokens.
@@ -38,7 +38,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
    See `password_auth.rs:716-732,864-907` and `auth_settings.rs:289-321,452-475`.
 6. **Live streams (D1).** Open SSE streams and `/api/wait` requests subscribe to the token generation watch channel and re-verify the token right after journal subscription.
    Token revocation, password rotation and token expiry close the stream before another event is sent.
-   See `federation/state.rs:24-110,385-388` and `events.rs:2601-2851,2869-3076`.
+   See `federation/state.rs:24-110,388-391` and `events.rs:2603-2853,2871-3094`.
 
 ## Scope and bounds
 
@@ -55,7 +55,7 @@ Paths below refer to `crates/postbox-server/src` and `crates/postbox-store/src`.
   See `artifact_files/policy.rs:45-53`, `artifact_files/serve.rs:463` and `viewer_assets.rs:61-73`.
   See `crates/postbox-server/tests/integration/lan_passwordless.rs` and `crates/postbox-cli/tests/cli.rs`.
 - A replay in the model is a successful page. If the hub cannot read the reply history, it answers 503 without events and without a cursor.
-  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:1009-1018` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
+  Such an answer changes no modeled state. See `HistoryUnavailable` in `events.rs:1011-1020` and `crates/postbox-server/tests/integration/watch_continuity.rs`.
 - The model excludes secondary human tokens from LAN sessions, broadcast lag, expired-ticket fallback and human delivery acknowledgments.
   See [deployment](../../docs/DEPLOYMENT.md#browser-access-on-the-lan) for token management. The [delivery model](../delivery-and-approval-scopes/) covers consent withdrawal.
 

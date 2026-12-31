@@ -42,18 +42,18 @@ The [API guide](../../docs/API.md) allows unregistered local targets to queue.
 2. Send an ask from `a` to `b@node` with `wait: false`.
 
 `unknown_target_at_sync` gets HTTP 202, a pending record, and one edge.
-`federation/state.rs:243-286` and `federation/relay.rs:167-184,622-648` resolve the address to `Unknown`.
-`federation/peers.rs:253-288` queues the message locally. Existing integration tests rely on this queuing rule.
+`federation/state.rs:243-286` and `federation/relay.rs:167-191,638-664` resolve the address to `Unknown`.
+`federation/peers.rs:270-305` queues the message locally. Existing integration tests rely on this queuing rule.
 
 The `at-sync-f1-unknown-target` check records this violation of `targetRouting`.
 The `strict-unknown-policy` variant sets `REJECT_UNKNOWN = true` and passes all twelve invariants.
 
 ## Fixed protocol guarantees at `38a1620`
 
-- **F2 (Removed remote routes):** `federation/peers.rs:1584-1646` removes the route and calls `fail_pending_asks_for_target` (`liveness.rs:664-730`) under `federation.inner`. Pending asks for that address fail immediately with `PeerOffline`, emit `AskFailed`, and drop their edges. Asks to unregistered local peers stay pending.
+- **F2 (Removed remote routes):** `federation/peers.rs:1619-1681` removes the route and calls `fail_pending_asks_for_target` (`liveness.rs:664-730`) under `federation.inner`. Pending asks for that address fail immediately with `PeerOffline`, emit `AskFailed`, and drop their edges. Asks to unregistered local peers stay pending.
 - **F3 (Retained terminal IDs):** `liveness.rs:362-364` rejects any `ask_id` already present in `inner.asks`, whether pending or terminal. Retained records stay immutable and `terminal_order` keeps one entry per retained ID.
-- **F4 (Presence before registration):** `federation/relay.rs:701-782` ticks and checks target presence under `federation.inner` before `register_ask`. Offline and stale targets record an immediate failure via `record_immediate_failure_for_peers` (`liveness.rs:461-511`) without adding a wait edge.
-- **F5 (Reserved remote completion):** `federation/relay.rs:1131-1146,1160-1174` holds `federation.inner` across `record_immediate_failure` and `record_remote_replied` before removing `pending_remote_replies`. Both writers (`liveness.rs:412-432,461-495`) return `false` without mutating state if `ask_id` already exists.
+- **F4 (Presence before registration):** `federation/relay.rs:717-798` ticks and checks target presence under `federation.inner` before `register_ask`. Offline and stale targets record an immediate failure via `record_immediate_failure_for_peers` (`liveness.rs:461-511`) without adding a wait edge.
+- **F5 (Reserved remote completion):** `federation/relay.rs:1147-1162,1176-1190` holds `federation.inner` across `record_immediate_failure` and `record_remote_replied` before removing `pending_remote_replies`. Both writers (`liveness.rs:412-432,461-495`) return `false` without mutating state if `ask_id` already exists.
 
 ## Scope and assumptions
 
@@ -70,9 +70,9 @@ The model uses eleven separate fixtures. TLC explores all enabled orders inside 
 ### Time and storage
 
 - The default timeout is 30,000 ms, with a 1 ms minimum and no 5-minute ceiling. Inputs include 1,001 ms and 600,000 ms (`liveness.rs:21-22,330-341`).
-- Local peers become stale at 60 seconds and offline at 180 seconds. Pruning starts at 300 seconds (`federation/peers.rs:28-33,77-107`).
+- Local peers become stale at 60 seconds and offline at 180 seconds. Pruning starts at 300 seconds (`federation/peers.rs:28-33,77-124`).
 - One sweep takes a snapshot, resolves pending asks, and prunes peers (`liveness.rs:1005-1019`). At 300 seconds the snapshot still holds the offline peer.
-- A fast heartbeat can update presence without touching SQLite (`federation/peers.rs:972-980,1044-1051,1200-1202,1243-1247`). Replay translates both clocks separately.
+- A fast heartbeat can update presence without touching SQLite (`federation/peers.rs:1004-1012,1076-1083,1232-1234,1275-1279`). Replay translates both clocks separately.
 - An offline peer can keep its registry entry at age 240 while its unreferenced handle reaches age 300.
 - Traffic protects handles after peer removal (`crates/postbox-store/src/forum.rs:429-480,1130-1204`). Replay checks the cache and SQLite.
   At `08fa6c6`, form receipts also protect handles. The peer fixtures use traffic as their only durable reference.
@@ -83,9 +83,9 @@ The model uses eleven separate fixtures. TLC explores all enabled orders inside 
 - The replay drives `transition_ask_lifecycle`, `LivenessEngine`, and a separate production `WaitGraph`. It drains a clone to check multiplicity with `has_edge`.
 - Rust visits a `HashMap` during a sweep. Replay sorts simultaneous failures by ID. Those fixtures cannot overflow the FIFO.
 - The engine drops its lock before sending (`liveness.rs:586-590,649-653,723-727,805-809`). Replay checks each receiver for `Empty`, the resolution, and `Closed`.
-- Tokio 1.54.1 consumes the sender once (`sync/oneshot.rs:622-647,871-884,1171-1207`). HTTP asks with `wait: false` drop the receiver (`federation/relay.rs:924-931`).
-- The in-process router uses SQLite. Replay checks buffered terminal events from the previous cursor (`events.rs:1118-1127,1212-1265,1940-1945,1976-2014`).
-- A loopback HTTP sink holds inbound replies. Replay checks concurrent rejection, HTTP 503 retries, refusal completion, and success (`federation/relay.rs:1108-1206,1283-1324`).
+- Tokio 1.54.1 consumes the sender once (`sync/oneshot.rs:622-647,871-884,1171-1207`). HTTP asks with `wait: false` drop the receiver (`federation/relay.rs:940-947`).
+- The in-process router uses SQLite. Replay checks buffered terminal events from the previous cursor (`events.rs:1120-1129,1214-1267,1942-1947,1978-2016`).
+- A loopback HTTP sink holds inbound replies. Replay checks concurrent rejection, HTTP 503 retries, refusal completion, and success (`federation/relay.rs:1124-1222,1299-1340`).
 
 Other operations assume stable routes during dispatch and uninterrupted sweeps. The model excludes other thread interleavings, process failures, capacity pressure, and network delays.
 It excludes cross-hub cycles, restart recovery, watcher grace, inbound route expiry, and blocking HTTP timers. The boundary test checks rounding, zero, and timestamp saturation.

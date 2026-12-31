@@ -1,7 +1,7 @@
 {
   "spec": "sessionAddress.qnt",
   "quint": "0.33.1",
-  "syncCommit": "3a2849bcc30aae9100216179c4e8b8c6dd242e0d",
+  "syncCommit": "5fe099901cd23cdf92d946208893166b46190264",
   "covers": [
     {
       "path": "crates/postbox-core/src/address.rs",
@@ -177,7 +177,7 @@
     },
     {
       "name": "mutant-no-wait",
-      "base": "at-sync",
+      "base": "two-messages",
       "mirrors": "crates/postbox-core/src/address.rs decide() gives a new name when a holder can still come back.",
       "replace": [
         {

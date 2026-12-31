@@ -94,7 +94,7 @@ module agentWakes {
     p.woken.foldl(first, (got, peer) =>
       got.append({ seq: last + 1 + got.length(), post: post, to: peer, again: got.length() > 0 }))
 
-  /// ownDeliveryComes (pi/src/index.mjs:251-264): the inbox has this post, or it will get it.
+  /// ownDeliveryComes (pi/src/index.mjs:259-272): the inbox has this post, or it will get it.
   pure def ownDeliveryComes(e: Event, peers: List[str], start: int, had_: Set[int]): bool =
     def place(who) = if (who == "") -1 else peers.indices().filter(i => peers[i] == who).fold(0, (_, i) => i)
     val mine = e.seq + place(ME) - place(e.to)
@@ -170,7 +170,7 @@ module agentWakes {
     events' = events, thread' = thread, had' = had, shown' = shown, confirmed' = confirmed, left' = left, sameHub,
   }
 
-  /// The next event for the inbox: a delivery to ME. The agent confirms it and reads the post (index.mjs:1262-1297).
+  /// The next event for the inbox: a delivery to ME. The agent confirms it and reads the post (index.mjs:1398-1433).
   action inboxGets: bool =
     val mine = events.indices().filter(i => events[i].seq > inbox and events[i].to == ME)
     all {

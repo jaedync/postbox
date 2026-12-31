@@ -117,7 +117,7 @@ The model tracks delivery and pickup identities, not wall-clock timestamps. Rust
 
 The replay calls the Axum router for publication, commands, human messages (`POST /api/threads/{id}/messages` for `words`), answers, acknowledgments, trash, and restore. It calls the store for automatic marks and legacy backfill.
 A second connection reads committed rows, including both `form_deliveries` and `form_delivery_receipts`. Each action represents one completed operation.
-Answer and decision share one immediate transaction (`crates/postbox-server/src/events.rs:1599-1736`) with savepoints for nested writes (`lib.rs:830-883`).
+Answer and decision share one immediate transaction (`crates/postbox-server/src/events.rs:1601-1738`) with savepoints for nested writes (`lib.rs:830-883`).
 The model assumes no competing writer between the migration precheck and transaction. Trace walks use shared in-memory SQLite. The three regression tests use on-disk files.
 The model excludes purge, expiry, other answer writers, SQLite contention, startup schema repair, authentication, journal replay, and crash recovery.
 
