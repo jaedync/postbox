@@ -67,7 +67,16 @@ export function readRecords(entries, branch, type, sessionId) {
   const active = new Set(branch.filter(own));
   const old = [...active].map((e) => e.data).findLast((d) => d.at === undefined && isInbox(d))?.target.peer;
   return entries.filter((e) => own(e) && (e.data.at !== undefined || active.has(e)))
-    .map((e) => (e.data.at === undefined ? { ...e, data: { ...e.data, at: old } } : e));
+    .map((e) => (e.data.at === undefined ? { ...e, data: { ...e.data, at: old ?? "", isOlder: true } } : e));
+}
+
+/**
+ * The address of the records from before that rule, while no window with the rule had it. The hub cannot name it as idle:
+ * the older client can still run, and it told the hub no session.
+ */
+export function olderAddress(records) {
+  const at = records.find(({ data }) => data.isOlder)?.data.at;
+  return at === undefined || records.some(({ data }) => data.at === at && !data.isOlder) ? [] : [at];
 }
 
 /** The addresses that this session had, the latest first. */

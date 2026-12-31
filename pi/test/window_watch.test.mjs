@@ -218,6 +218,68 @@ for (const seed of [2, 3]) {
   });
 }
 
+test("the first window of this version goes on with the watches of an older client that still runs", async (t) => {
+  const world = await setup(t);
+  // The older client says no session to the hub, and its records have no address.
+  await world.hub.peer("old@desk", undefined, "team");
+  const publisher = await world.hub.session("publisher@desk", { principal: "team" });
+  const page = await world.ask(publisher, "Plan");
+  await publisher.stop();
+  const { id, thread_id } = page.details.artifact;
+  const record = (key, target, auto = false) => JSON.stringify({ type: "custom", customType: "postbox-subscription", id: key,
+    data: { op: "add", sessionId: "session", key, target, since: 0, once: false, auto } }) + "\n";
+  fs.writeFileSync(world.file, record("auto-peer:old@desk", { kind: "peer", peer: "old@desk" }, true) + record("old", { kind: "artifact", artifact_id: id, thread_id }));
+
+  const a = await world.open();
+  assert.notEqual(a.client.peer, "old@desk", "the older client has it");
+  assert.equal(a.watches().length, 1);
+  const b = await world.open();
+  assert.deepEqual(b.watches(), [], "one window has the watch");
+  await world.answer(page, "early");
+  await world.once([a, b], "early");
+  assert.equal(world.has(a, "early"), 1);
+  await a.stop();
+  await until("b has the watch", () => b.watches().length === 1);
+  await world.answer(page, "late");
+  await world.once([b], "early", "late");
+});
+
+test("a claim waits until the window that goes on with the work of its address has the answer of the hub", async (t) => {
+  const world = await setup(t);
+  const [wire, way] = [await world.hub.wire(), await world.hub.proxy()];
+  const a = await world.open({ url: wire.url });
+  const page = await world.ask(a, "Plan");
+  const b = await world.open({ url: way.url });
+  // The answer to the registration of b takes as long as this test wants, and its heartbeats go on.
+  const { register } = b.client;
+  let answered;
+  const held = new Promise((resolve) => { answered = resolve; });
+  let isHeld = false;
+  b.client.register = async (...args) => {
+    const answer = await register.apply(b.client, args);
+    isHeld = true;
+    await held;
+    return answer;
+  };
+  wire.cut();
+  await until("the hub gave the work to b", () => isHeld);
+  let beats = 0;
+  way.fault = (_method, url) => { beats += Number(url.startsWith("/api/peers/heartbeat")); return null; };
+  await until("heartbeats of b", () => beats >= 2);
+  let asked = 0;
+  const claim = a.client.register;
+  a.client.register = (...args) => { asked += 1; return claim.apply(a.client, args); };
+  await wire.mend();
+  await until("a asked", () => asked >= 1);
+  await until("the hub had time for the claim of a", () => beats >= 5);
+  assert.equal(a.listens(), false, "its address is in doubt");
+  answered();
+  await until("both listen", () => a.listens() && b.listens());
+  await world.answer(page, "one answer");
+  await world.once([a, b], "one answer");
+  assert.equal(world.has(b, "one answer"), 1);
+});
+
 test("a window that slept gets another address, and its watches stay with the window that has them now", async (t) => {
   const world = await setup(t);
   const wire = await world.hub.wire();

@@ -1,7 +1,7 @@
 {
   "spec": "sessionAddress.qnt",
   "quint": "0.33.1",
-  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
+  "syncCommit": "3a2849bcc30aae9100216179c4e8b8c6dd242e0d",
   "covers": [
     {
       "path": "crates/postbox-core/src/address.rs",
@@ -31,7 +31,9 @@
     "Patient",
     "WindowKeepsAddress",
     "NoSpareAddress",
-    "LatestFirst"
+    "LatestFirst",
+    "OneWatcher",
+    "NoWatchLost"
   ],
   "checks": [
     {
@@ -95,6 +97,54 @@
         {
           "from": "MAX_MESSAGES = 1",
           "to": "MAX_MESSAGES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "hub-start-order",
+      "base": "at-sync",
+      "why": "Three windows of one session and one hub start, so that a start chooses between an address that was in use at the stop and one that was not. No message, one stream for each address, and no lost connection.",
+      "replace": [
+        {
+          "from": "WINDOWS = Set(\"w1\", \"w2\")",
+          "to": "WINDOWS = Set(\"w1\", \"w2\", \"w3\")"
+        },
+        {
+          "from": "HAS_OLD = true",
+          "to": "HAS_OLD = false"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 0"
+        },
+        {
+          "from": "STREAMS = 1.to(2)",
+          "to": "STREAMS = 1.to(1)"
+        },
+        {
+          "from": "open(w), breaks(w), beat(w),",
+          "to": "open(w),"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "questions",
+      "base": "at-sync",
+      "why": "Two windows of one session, one question to the owner and one hub start.",
+      "replace": [
+        {
+          "from": "HAS_OLD = true",
+          "to": "HAS_OLD = false"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 0"
+        },
+        {
+          "from": "WATCHES = false",
+          "to": "WATCHES = true"
         }
       ],
       "expect": "pass"
@@ -201,7 +251,7 @@
       "mirrors": "crates/postbox-core/src/address.rs beat() does not extend the time of a window.",
       "replace": [
         {
-          "from": "else links.put(x.address, Beating(RETURN_GRACE)),",
+          "from": "else beating(x.address),",
           "to": "else links,"
         }
       ],
@@ -347,6 +397,90 @@
       ],
       "expect": {
         "violates": "NoLoss"
+      }
+    },
+    {
+      "name": "mutant-stop-is-no-use",
+      "base": "hub-start-order",
+      "mirrors": "crates/postbox-core/src/address.rs restore() gives a stream that was open at the hub stop the time of its start.",
+      "replace": [
+        {
+          "from": "order' = order.select(a => not(running.contains(a))).concat([\"a\", \"b\", \"c\", \"d\"].select(a => running.contains(a))),",
+          "to": "order' = order,"
+        }
+      ],
+      "expect": {
+        "violates": "LatestFirst"
+      }
+    },
+    {
+      "name": "mutant-work-stays",
+      "base": "questions",
+      "mirrors": "crates/postbox-core/src/address.rs idle() names no address, so a start does not go on with the questions of another window.",
+      "replace": [
+        {
+          "from": "watch.in(idle(w, a))",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "NoWatchLost"
+      }
+    },
+    {
+      "name": "mutant-idle-keeps-holder",
+      "base": "questions",
+      "mirrors": "crates/postbox-core/src/address.rs hand_over() leaves an idle address to its old window.",
+      "replace": [
+        {
+          "from": "(b.in(free)) { ...records.get(b), held: false, window: w } else",
+          "to": "(false) records.get(b) else"
+        }
+      ],
+      "expect": {
+        "violates": "OneWatcher"
+      }
+    },
+    {
+      "name": "mutant-stream-after-refusal",
+      "base": "questions",
+      "mirrors": "pi/src/index.mjs rejoin(): a window whose address was refused opens its stream again before it has the answer to a claim.",
+      "replace": [
+        {
+          "from": "a != \"\", x.stream != LOST, spare",
+          "to": "a != \"\", spare"
+        }
+      ],
+      "expect": {
+        "violates": "OneWatcher"
+      }
+    },
+    {
+      "name": "mutant-beat-ends-doubt",
+      "base": "questions",
+      "mirrors": "crates/postbox-core/src/address.rs beat() ends the doubt, so a claim gets an address whose work goes to another window now.",
+      "replace": [
+        {
+          "from": "doubt: doubt, left",
+          "to": "doubt: 0, left"
+        }
+      ],
+      "expect": {
+        "violates": "OneWatcher"
+      }
+    },
+    {
+      "name": "mutant-claim-keeps-stream",
+      "base": "questions",
+      "mirrors": "pi/src/index.mjs rejoin() claims while the event stream of the window goes on.",
+      "replace": [
+        {
+          "from": "stream: if (x.address == \"\") 0 else LOST",
+          "to": "stream: x.stream"
+        }
+      ],
+      "expect": {
+        "violates": "OneWatcher"
       }
     }
   ],

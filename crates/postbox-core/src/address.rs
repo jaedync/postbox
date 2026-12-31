@@ -60,8 +60,9 @@ pub struct AddressRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Link {
     Open { streams: BTreeSet<u64> },
-    /// Heartbeats arrive, but no stream is open.
-    Beating { until: u64 },
+    /// Heartbeats arrive, but no stream is open. The doubt goes on until its time: the window can still go on with the
+    /// work of another one, and not know it yet.
+    Beating { doubt: u64, until: u64 },
     Closed { until: u64 },
 }
 
@@ -167,7 +168,8 @@ impl AddressBook {
         }
         let until = match self.links.get(&record.address) {
             Some(Link::Open { .. }) => return Phase::Connected,
-            Some(Link::Beating { until }) if now < *until => return Phase::Connected,
+            Some(Link::Beating { doubt, .. }) if now < *doubt => *doubt,
+            Some(Link::Beating { until, .. }) if now < *until => return Phase::Connected,
             Some(Link::Beating { .. }) => return Phase::Free,
             Some(Link::Closed { until }) => *until,
             None => self.back_until,
@@ -184,10 +186,6 @@ impl AddressBook {
         LastUse::At(self.last_use)
     }
 
-    fn is_open(&self, address: &str) -> bool {
-        matches!(self.links.get(address), Some(Link::Open { .. }))
-    }
-
     /// Decide a claim. Save a granted record, then `commit` it.
     pub fn decide(&self, claim: &Claim<'_>, usage: impl Fn(&str) -> Usage, head: u64, now: u64) -> Decision {
         let grant = |address: &str, since: u64| {
@@ -197,8 +195,7 @@ impl AddressBook {
                 session: claim.session.to_owned(),
                 holder: Holder::Held { window: claim.window.to_owned() },
                 since,
-                // A window can claim again while its stream is open.
-                used_at: if self.is_open(address) { LastUse::Now } else { self.later(now) },
+                used_at: self.later(now),
             })
         };
         let latest = |best: Option<&AddressRecord>, r: &AddressRecord| best.is_none_or(|b| r.used_at > b.used_at);
@@ -297,21 +294,33 @@ impl AddressBook {
     }
 
     /// The records to save and to `commit` for a grant: the address, and the idle ones. A holder of an idle one that
-    /// comes back must claim again, and it learns then what it does not have any more. The window with the grant opens a
-    /// new stream when it has the work of the idle ones. Until then other claims wait.
-    pub fn hand_over(&self, mut granted: AddressRecord, idle: &[String], now: u64) -> Vec<AddressRecord> {
+    /// comes back must claim again, and it learns then what it does not have any more. An idle address without a record
+    /// was in use before each address with one.
+    pub fn hand_over(&self, granted: AddressRecord, idle: &[String], now: u64) -> Vec<AddressRecord> {
         let window = match &granted.holder {
             Holder::Held { window } => window.clone(),
             Holder::Shared | Holder::Released { .. } => return vec![granted],
         };
-        let taken = idle.iter().filter_map(|a| self.records.get(a)).filter(|r| r.holder != Holder::Shared);
-        let taken: Vec<_> = taken.map(|r| AddressRecord { holder: Holder::Released { window: window.clone() }, ..r.clone() }).collect();
-        if !taken.is_empty() {
-            granted.used_at = self.later(now);
+        let times = self.records.values().filter_map(|r| match r.used_at {
+            LastUse::At(at) => Some(at),
+            LastUse::Now => None,
+        });
+        let mut first = times.min().unwrap_or(now);
+        let mut records = vec![granted.clone()];
+        for address in idle.iter().rev() {
+            let record = self.records.get(address).cloned().unwrap_or_else(|| {
+                first = first.saturating_sub(1);
+                AddressRecord { address: address.clone(), since: 0, used_at: LastUse::At(first), ..granted.clone() }
+            });
+            if record.holder != Holder::Shared {
+                records.push(AddressRecord { holder: Holder::Released { window: window.clone() }, ..record });
+            }
         }
-        [taken, vec![granted]].concat()
+        records
     }
 
+    /// Save the records before this. A window that asks has no stream. It opens one when it has the answer and the work of
+    /// the idle addresses, and until then other claims wait. A stream from before the claim counts no more.
     pub fn commit(&mut self, records: Vec<AddressRecord>, now: u64) {
         for record in records {
             if let LastUse::At(at) = record.used_at {
@@ -319,7 +328,7 @@ impl AddressBook {
             }
             if matches!(record.holder, Holder::Released { .. }) {
                 self.links.remove(&record.address);
-            } else if record.used_at != LastUse::Now {
+            } else {
                 self.links.insert(record.address.clone(), Link::Closed { until: now + self.graces.start });
             }
             self.records.insert(record.address.clone(), record);
@@ -416,9 +425,12 @@ impl AddressBook {
 
     pub fn beat(&mut self, address: &str, principal: &str, window: &str, now: u64) -> Result<(), NotHeld> {
         self.check(address, principal, window)?;
-        if !self.is_open(address) {
-            self.links.insert(address.to_owned(), Link::Beating { until: now + self.graces.back });
-        }
+        let doubt = match self.links.get(address) {
+            Some(Link::Open { .. }) => return Ok(()),
+            Some(Link::Closed { until: doubt } | Link::Beating { doubt, .. }) => *doubt,
+            None => now,
+        };
+        self.links.insert(address.to_owned(), Link::Beating { doubt, until: now + self.graces.back });
         Ok(())
     }
 

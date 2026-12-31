@@ -211,6 +211,31 @@ for (const kind of ["artifact", "human_thread"]) test(`an old watch on ${kind} b
   assert.deepEqual([answers(bound), bound.texts().some((text) => notice.test(text))], [[], false]);
 });
 
+for (const op of ["add", "retire", "cancel"]) test(`an old watch gets its revision also when the file does not take the record "${op}" at first`, async (t) => {
+  const { hub, answer, settled } = await setup(t);
+  const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];
+  const first = await ana.call("publish", form);
+  const { id, thread_id } = first.details.artifact;
+  const second = await ben.call("publish", { ...form, text: "Delete all of it.", update: id });
+  await answer(second, true);
+  ana.crash();
+  const record = (data) => ({ type: "custom", customType: "postbox-subscription", data: { sessionId: "ana@desk", ...data } });
+  const entries = [
+    { type: "message", message: { role: "toolResult", toolName: "postbox_publish", isError: false, content: [], details: first.details } },
+    record({ op: "add", key: "old", target: { kind: "artifact", artifact_id: id }, since: 0, once: false }),
+    // The older version saved the approval of the other revision, and did not show it.
+    ...(op === "cancel" ? [record({ op: "pending", key: "old", seq: 999, id: "saved", event: { kind: "form_answered", artifact_id: id, artifact_rev: 2, thread_id, gate_decision: "approved", via: "human", seq: 999 } })] : []),
+  ];
+  let refused = 0;
+  const refuse = (data) => data.op === op && !data.auto && refused < 2 && Boolean(refused += 1);
+  const bound = await hub.session("ana@desk", { principal: "team", entries, refuse });
+  await until("one watch, with its revision", () => refused === 2 && bound.listens() && bound.watches().length === 1);
+  assert.deepEqual(bound.watches().map(({ artifact_rev: rev }) => rev), [1]);
+  await answer(second, false);
+  await settled(bound);
+  assert.deepEqual(answers(bound), []);
+});
+
 test("an approval that an old watch had saved and not shown is checked too", async (t) => {
   const { hub, answer, settled } = await setup(t);
   const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];

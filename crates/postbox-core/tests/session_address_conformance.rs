@@ -146,7 +146,7 @@ fn is_free(state: &Value, address: &str, held: bool) -> bool {
     !held
         || match of(&state["links"], address) {
             None => num(&state["back"]) == 0,
-            Some(link) => link["tag"] != "Open" && num(&link["value"]) == 0,
+            Some(link) => link["tag"] == "Closed" && num(&link["value"]) == 0,
         }
 }
 
@@ -184,7 +184,7 @@ fn the_address_book_does_what_the_model_does() {
     for line in lines {
         let trace: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let states = trace["states"].as_array().unwrap();
-        let mut replay = Replay { book: AddressBook::new(GRACES), now: 0, streams: BTreeMap::new() };
+        let mut replay = Replay { book: AddressBook::new(GRACES), now: 1_000, streams: BTreeMap::new() };
         for (at, pair) in states.windows(2).enumerate() {
             let (old, new) = (&pair[0], &pair[1]);
             let action = text(&new["mbt::actionTaken"]);

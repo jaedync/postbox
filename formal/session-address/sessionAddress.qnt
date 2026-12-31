@@ -25,16 +25,20 @@ module sessionAddress {
   type Stranger = Thief | Copy | OldClient
   pure val STRANGERS = Set(OldClient)
   pure val HAS_OLD = true
+  /// A window asks the owner, and waits for the answer.
+  pure val WATCHES = false
   type Id = { principal: str, session: str }
   /// The holder is `Held` or `Released` (address.rs:22-29).
   type Record = { id: Id, window: str, held: bool, since: int }
   /// address.rs:43-49. A number is the time that is left, so the model needs no clock and no end of time.
-  type Link = Open(Set[int]) | Beating(int) | Closed(int)
+  type Link = Open(Set[int]) | Beating({ doubt: int, left: int }) | Closed(int)
   type Phase = Free | Connected | InDoubt(int)
   type Answer = Nothing | Granted(str) | Wait(int) | NameTaken | Refused | Accepted
   /// `Off` never started. A dead window never comes back, because each process has its own window.
   type Life = Off | Up | Dead
+  /// The stream of a window is a number, 0 for none, or `LOST`: the hub refused its address.
   type Window = { life: Life, address: str, stream: int }
+  pure val LOST = -1
   /// A client from before this rule. It has no window, and after a hub start the hub learns of it at its next heartbeat.
   type Old = Gone | Known | Unseen
   type Message = { to: str, id: Id, got: Set[str] }
@@ -58,6 +62,9 @@ module sessionAddress {
   /// The addresses in each session file, the latest last, and the position of each one.
   var files: str -> List[str]
   var saved: (str, str) -> Saved
+  /// The address whose records in the session file have the question, and the windows that wait for its answer.
+  var watch: str
+  var watchers: Set[str]
 
   // The world, and the answer to the last request.
   var stranger: Stranger
@@ -69,6 +76,11 @@ module sessionAddress {
   var stolen: bool
   var moved: bool
   var wrongChoice: bool
+  /// The addresses in the order of their true last use, the latest at the end. Those that ran until the hub stopped are equal.
+  var used: List[Set[str]]
+  var watchLost: bool
+  /// The answers of the hub that are on their way to a window, while the client still waits for them.
+  var late: str -> { address: str, idle: Set[str], left: int }
 
   // ---------------------------------------------------------------- helpers
   pure val NOBODY: Id = { principal: "", session: "" }
@@ -80,6 +92,8 @@ module sessionAddress {
   pure def without(list: List[str], x: str): List[str] = list.foldl([], (l, y) => if (y == x) l else l.append(y))
   pure def member(list: List[str], x: str): bool = list.foldl(false, (found, y) => found or y == x)
   pure def lastOf(list: List[str], ok: str => bool): str = list.foldl("", (best, y) => if (ok(y)) y else best)
+  pure def used_(list: List[Set[str]], now: Set[str]): List[Set[str]] =
+    list.foldl([], (l, g) => if (g.exclude(now) == Set()) l else l.append(g.exclude(now))).append(now)
   pure def less(x: int): int = if (x > 0) x - 1 else 0
   pure def max(x: int, y: int): int = if (x > y) x else y
 
@@ -89,7 +103,7 @@ module sessionAddress {
     else if (not(links.keys().contains(a))) (if (back > 0) InDoubt(back) else Free)
     else match links.get(a) {
       | Open(_) => Connected
-      | Beating(left) => if (left > 0) Connected else Free
+      | Beating(b) => if (b.doubt > 0) InDoubt(b.doubt) else if (b.left > 0) Connected else Free
       | Closed(left) => if (left > 0) InDoubt(left) else Free
     }
   /// address.rs check_free().
@@ -105,7 +119,8 @@ module sessionAddress {
   def decide(w: str, name: str): Decision = {
     val id = idOf(w)
     val mine = records.keys().filter(a => records.get(a).id == id)
-    val own = order.lastOf(a => a.in(mine) and records.get(a).window == w)
+    val own = order.lastOf(a => a.in(mine) and records.get(a).window == w and records.get(a).held)
+    val left = order.lastOf(a => a.in(mine) and records.get(a).window == w and not(records.get(a).held))
     val others = mine.filter(a => records.get(a).window != w)
     val doubt = others.fold(0, (until, a) => match phase(a) {
       | InDoubt(u) => max(until, u)
@@ -121,12 +136,25 @@ module sessionAddress {
       if (unknown(current) or back == 0) { answer: Granted(current), since: 0 } else { answer: Wait(back), since: 0 }
     }
     else if (doubt > 0) { answer: Wait(doubt), since: 0 }
+    // A window that let its address go comes after the doubt: the one that goes on with its work writes that first.
+    else if (left != "") { answer: Granted(left), since: records.get(left).since }
     else if (free != "") { answer: Granted(free), since: records.get(free).since }
     else if (last != "" and back > 0) { answer: Wait(back), since: 0 }
     else if (last != "") { answer: Granted(last), since: 0 }
     else if (name != "" and unknown(name)) { answer: Granted(name), since: log.length() }
     else { answer: NameTaken, since: 0 }
   }
+
+  /// address.rs is_idle(): no window uses the address, and no window that runs goes on with its work.
+  def isIdle(a: str): bool = phase(a) == Free and (records.get(a).held or
+    not(records.keys().exists(b => records.get(b).held and records.get(b).window == records.get(a).window and phase(b) != Free)))
+  /// address.rs idle(): the other addresses of the session that this window goes on with.
+  def idle(w: str, granted: str): Set[str] =
+    records.keys().filter(a => records.get(a).id == idOf(w) and
+      ((not(records.get(a).held) and records.get(a).window == w) or isIdle(a)))
+      .union(if (back > 0) Set() else ADDRESSES.filter(a => files.get(fileOf(w)).member(a) and
+        not(records.keys().contains(a)) and not(taken(a, idOf(w).principal))))
+      .exclude(Set(granted))
 
   /// A new random name that equals a name of the lost database is outside this model.
   def chance(a: str): bool = epoch > 0 and (files.keys().exists(f => files.get(f).member(a)) or a == "a" and old != Gone)
@@ -163,7 +191,8 @@ module sessionAddress {
     back' = back }
   action worldStays = all { stranger' = stranger, outages' = outages }
   action clientsStay = all { windows' = windows, old' = old, files' = files, saved' = saved, recent' = recent }
-  action ghostsStay = all { stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice }
+  action ghostsStay = all { stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, used' = used, watchStays }
+  action watchStays = all { watch' = watch, watchers' = watchers, watchLost' = watchLost, late' = late }
 
   // ---------------------------------------------------------------- start
   action init = {
@@ -180,6 +209,7 @@ module sessionAddress {
       files' = if (upgrade) Map("file" -> ["a"], "copy" -> []) else Map("file" -> [], "copy" -> []),
       saved' = Map(), stranger' = who, outages' = 0, answer' = Nothing,
       recent' = Set(), most' = 0, stolen' = false, moved' = false, wrongChoice' = false,
+      used' = [], watch' = "", watchers' = Set(), watchLost' = false, late' = Map(),
     }
   }
 
@@ -199,11 +229,14 @@ module sessionAddress {
     val x = windows.get(w)
     all {
       x.life == Up,
+      // A window with an address asks only when the hub refused it, or to go on with the work of another window
+      // (index.mjs rejoin()). It ends its stream before that.
+      x.address == "" or x.stream == LOST or holds(x.address, w),
       hubClaim(w, d),
       match d.answer {
         | Granted(a) => all {
             // index.mjs takeAddress() and attachInbox(): the file names the address from now on.
-            windows' = if (heard) windows.set(w, { ...x, address: a, stream: if (x.address == a) x.stream else 0 }) else windows,
+            windows' = if (heard) windows.set(w, { ...x, address: a, stream: 0 }) else waits(w),
             files' = if (heard) files.setBy(fileOf(w), l => l.without(a).append(a)) else files,
             recent' = if (heard) recent.union(Set(w)) else recent,
             stolen' = (stolen or WINDOWS.exists(v => v != w and counts(v, a)) or (a == "a" and old != Gone)),
@@ -212,21 +245,61 @@ module sessionAddress {
                 and not(taken(x.address, idOf(w).principal)) and not(x.address == "a" and old != Gone))))),
             wrongChoice' = (wrongChoice or (records.keys().contains(a) and records.get(a).window != w and
               records.keys().exists(b => b != a and records.get(b).id == idOf(w) and phase(b) == Free
-                and [a, b] == order.foldl([], (l, y) => if (y == a or y == b) l.append(y) else l)))),
+                and used.indices().exists(i => used.nth(i).contains(a) and used.indices().exists(j => j > i and used.nth(j).contains(b)))))),
+            used' = used.used_(Set(a)),
+            // index.mjs takeAddress(): the window folds the records of its address, and takes the questions of the idle ones.
+            val takes = watch != "" and w != "other" and (watch == a or watch.in(idle(w, a)))
+            if (heard) all {
+              watch' = if (takes) a else watch,
+              watchers' = if (takes) watchers.union(Set(w)) else watchers.exclude(Set(w)),
+              // Nobody else runs, and the hub knows it: now this window waits for the answer.
+              watchLost' = (watchLost or (watch != "" and w != "other" and not(takes) and back == 0 and
+                WINDOWS.forall(v => v == w or v == "other" or windows.get(v).life != Up) and
+                records.keys().forall(b => b == a or records.get(b).id != idOf(w) or phase(b) == Free))),
+              late' = without_(w),
+            } else all {
+              watch' = watch, watchers' = watchers, watchLost' = watchLost,
+              late' = if (WATCHES) late.put(w, { address: a, idle: idle(w, a), left: START_GRACE }) else late,
+            },
           }
-        | _ => all { windows' = windows, files' = files, recent' = recent, ghostsStay }
+        | _ => all { windows' = waits(w), files' = files, recent' = recent, ghostsStay }
       },
       old' = old, saved' = saved, log' = log, worldStays, say(d.answer), most' = max(most, present),
     }
   }
+  /// index.mjs rejoin(): a window with an address has no stream until it has the answer.
+  def waits(w: str): str -> Window = windows.setBy(w, x => { ...x, stream: if (x.address == "") 0 else LOST })
+  def without_(w: str): str -> { address: str, idle: Set[str], left: int } =
+    late.keys().exclude(Set(w)).mapBy(v => late.get(v))
+  /// The answer comes later. The window uses what the hub said then, and the records that the file has now.
+  action hears(w: str): bool = all {
+    late.keys().contains(w), windows.get(w).life == Up,
+    val l = late.get(w)
+    val takes = watch != "" and w != "other" and (watch == l.address or watch.in(l.idle))
+    all {
+      windows' = windows.setBy(w, x => { ...x, address: l.address, stream: 0 }),
+      files' = files.setBy(fileOf(w), list => list.without(l.address).append(l.address)),
+      recent' = recent.union(Set(w)),
+      watch' = if (takes) l.address else watch,
+      watchers' = if (takes) watchers.union(Set(w)) else watchers.exclude(Set(w)),
+    },
+    watchLost' = watchLost, late' = without_(w),
+    stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, used' = used,
+    hubStays, worldStays, log' = log, old' = old, saved' = saved, say(Nothing), most' = max(most, present),
+  }
   action hubClaim(w: str, d: Decision): bool = all {
     match d.answer {
-      | Granted(a) => all {
-          records' = records.put(a, { id: idOf(w), window: w, held: true, since: d.since }),
-          order' = order.without(a).append(a),
+      | Granted(a) => val free = idle(w, a) val fresh = free.exclude(records.keys()) all {
+          // addresses.rs admit(): the windows of the idle addresses must claim again (address.rs hand_over()).
+          // An address without a record gets one, and it comes before the others in `order`.
+          records' = records.keys().union(fresh).mapBy(b =>
+              if (b.in(fresh)) { id: idOf(w), window: w, held: false, since: 0 }
+              else if (b.in(free)) { ...records.get(b), held: false, window: w } else records.get(b))
+            .put(a, { id: idOf(w), window: w, held: true, since: d.since }),
+          order' = ["a", "b", "c", "d"].select(b => b.in(fresh)).concat(order.without(a).append(a)),
           owners' = owners.put(a, idOf(w).principal),
-          // address.rs commit(): an open stream stays open.
-          links' = if (links.keys().contains(a) and isOpen(links.get(a))) links else links.put(a, Closed(START_GRACE)),
+          // address.rs commit(): a window that asks has no stream. It opens one when it has the answer.
+          links' = links.keys().exclude(free).mapBy(b => links.get(b)).put(a, Closed(START_GRACE)),
         }
       | _ => all { records' = records, order' = order, owners' = owners, links' = links }
     },
@@ -239,10 +312,13 @@ module sessionAddress {
   action open(w: str): bool = {
     val x = windows.get(w)
     val a = x.address
+    // The hub gives no number two times. A window can still count on a stream that the hub ended.
     val spare = STREAMS.exclude(if (links.keys().contains(a)) match links.get(a) { | Open(ids) => ids | _ => Set() } else Set())
+      .exclude(WINDOWS.filter(v => v != w and windows.get(v).address == a).map(v => windows.get(v).stream))
     val id = spare.fold(9, (least, i) => if (i < least) i else least)
     all {
-      x.life == Up, a != "", spare != Set(),
+      // index.mjs rejoin(): after a refusal, no stream until the window has the answer to a claim.
+      x.life == Up, a != "", x.stream != LOST, spare != Set(),
       val ok = holds(a, w)
       if (ok) all {
         links' = links.put(a, if (links.keys().contains(a)) match links.get(a) {
@@ -255,7 +331,7 @@ module sessionAddress {
         recent' = recent.union(Set(w)),
         say(Accepted),
       } else all {
-        links' = links, windows' = windows.set(w, { ...x, stream: 0 }), log' = log, saved' = saved, recent' = recent,
+        links' = links, windows' = windows.set(w, { ...x, stream: LOST }), log' = log, saved' = saved, recent' = recent,
         say(Refused),
       },
       records' = records, order' = order, owners' = owners, epoch' = epoch, back' = back,
@@ -270,21 +346,31 @@ module sessionAddress {
       ids.contains(stream),
       not(WINDOWS.exists(v => windows.get(v).address == a and windows.get(v).stream == stream)),
       val left = ids.exclude(Set(stream))
-      if (left != Set()) all { links' = links.put(a, Open(left)), order' = order }
-      else all { links' = links.put(a, Closed(STREAM_GRACE)), order' = order.without(a).append(a) },
+      if (left != Set()) all { links' = links.put(a, Open(left)), order' = order, used' = used }
+      else all { links' = links.put(a, Closed(STREAM_GRACE)), order' = order.without(a).append(a), used' = used.used_(Set(a)) },
       records' = records, owners' = owners, epoch' = epoch, back' = back,
-      clientsStay, worldStays, ghostsStay, log' = log, say(Nothing), most' = max(most, present),
+      stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, watchStays,
+      clientsStay, worldStays, log' = log, say(Nothing), most' = max(most, present),
     }
   }
   /// The connection of a window that runs breaks. The hub sees it with `close`.
   action breaks(w: str): bool = all {
     windows.get(w).stream > 0, windows.get(w).life == Up,
     windows' = windows.setBy(w, x => { ...x, stream: 0 }),
-    recent' = recent.union(Set(w)),
+    recent' = if (streaming(w)) recent.union(Set(w)) else recent, // The hub can have ended the stream before.
     hubStays, worldStays, ghostsStay, log' = log, old' = old, files' = files, saved' = saved,
     say(Nothing), most' = max(most, present),
   }
 
+  /// The doubt goes on until its time or the stream.
+  def beating(a: str): str -> Link = {
+    val doubt = if (links.keys().contains(a)) match links.get(a) {
+      | Closed(left) => left
+      | Beating(b) => b.doubt
+      | Open(_) => 0
+    } else 0
+    links.put(a, Beating({ doubt: doubt, left: RETURN_GRACE }))
+  }
   /// address.rs beat().
   action beat(w: str): bool = {
     val x = windows.get(w)
@@ -293,11 +379,12 @@ module sessionAddress {
       x.life == Up, x.address != "",
       links' = if (not(ok)) links
         else if (links.keys().contains(x.address) and isOpen(links.get(x.address))) links
-        else links.put(x.address, Beating(RETURN_GRACE)),
+        else beating(x.address),
       recent' = if (ok) recent.union(Set(w)) else recent,
       say(if (ok) Accepted else Refused),
       records' = records, order' = order, owners' = owners, epoch' = epoch, back' = back,
-      windows' = windows, old' = old, files' = files, saved' = saved, log' = log, worldStays, ghostsStay,
+      windows' = if (ok) windows else windows.set(w, { ...x, stream: LOST }),
+      old' = old, files' = files, saved' = saved, log' = log, worldStays, ghostsStay,
       most' = max(most, present),
     }
   }
@@ -307,7 +394,9 @@ module sessionAddress {
   action kill(w: str): bool = all {
     windows.get(w).life == Up,
     windows' = dead(w), recent' = recent.exclude(Set(w)),
-    hubStays, worldStays, ghostsStay, log' = log, old' = old, files' = files, saved' = saved,
+    stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, used' = used,
+    watch' = watch, watchers' = watchers.exclude(Set(w)), watchLost' = watchLost, late' = without_(w),
+    hubStays, worldStays, log' = log, old' = old, files' = files, saved' = saved,
     say(Nothing), most' = max(most, present),
   }
   /// A clean stop: address.rs release().
@@ -320,9 +409,11 @@ module sessionAddress {
       records' = if (ok) records.setBy(a, r => { ...r, held: false }) else records,
       links' = if (ok) links.keys().exclude(Set(a)).mapBy(b => links.get(b)) else links,
       order' = if (ok) order.without(a).append(a) else order,
+      stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, used' = if (ok) used.used_(Set(a)) else used,
+      watch' = watch, watchers' = watchers.exclude(Set(w)), watchLost' = watchLost, late' = without_(w),
       say(if (ok) Accepted else Refused),
       owners' = owners, epoch' = epoch, back' = back,
-      old' = old, files' = files, saved' = saved, log' = log, worldStays, ghostsStay, most' = max(most, present),
+      old' = old, files' = files, saved' = saved, log' = log, worldStays, most' = max(most, present),
     }
   }
 
@@ -336,6 +427,7 @@ module sessionAddress {
       not(epoch > 0 and WINDOWS.exists(w => windows.get(w).address == "a"))
     else not(chance("a")),
     stolen' = (stolen or isFree("a") and WINDOWS.exists(v => counts(v, "a"))), moved' = moved, wrongChoice' = wrongChoice,
+    used' = used.used_(Set("a")), watchStays,
     if (isFree("a")) all {
       records' = records.keys().exclude(Set("a")).mapBy(b => records.get(b)),
       order' = order.without("a"),
@@ -375,32 +467,51 @@ module sessionAddress {
       say(Nothing), most' = max(most, present),
     }
   }
+  /// A window asks the owner. The question is in the records of its address.
+  action asks(w: str): bool = all {
+    WATCHES, watch == "", w != "other", windows.get(w).life == Up, streaming(w),
+    watch' = windows.get(w).address, watchers' = Set(w), watchLost' = watchLost, late' = late,
+    stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, used' = used,
+    hubStays, worldStays, clientsStay, log' = log, say(Nothing), most' = max(most, present),
+  }
   /// Two clients count on one address: one slept so long that the other one got it. Only the database can tell who has it.
   def twoCount: bool = ADDRESSES.exists(a =>
     WINDOWS.filter(w => windows.get(w).life == Up and windows.get(w).address == a).size() + (if (a == "a" and old != Gone) 1 else 0) > 1)
   /// The hub starts again (address.rs restore()), with its database or with a new one.
-  action hubStarts(newDatabase: bool): bool = all {
+  action hubStarts(newDatabase: bool): bool = { val running = links.keys().filter(a => isOpen(links.get(a))) all {
     if (newDatabase) not(twoCount) else true,
     outages < MAX_OUTAGES, outages' = outages + 1, stranger' = stranger,
     if (newDatabase) all { records' = Map(), order' = [], owners' = Map(), log' = [], epoch' = epoch + 1 }
-    else all { records' = records, order' = order, owners' = owners, log' = log, epoch' = epoch },
+    else all {
+      records' = records, owners' = owners, log' = log, epoch' = epoch,
+      // A stream that was open at the stop has its time now.
+      order' = order.select(a => not(running.contains(a))).concat(["a", "b", "c", "d"].select(a => running.contains(a))),
+    },
     links' = Map(), back' = RETURN_GRACE,
-    windows' = windows.keys().mapBy(w => { ...windows.get(w), stream: 0 }),
+    windows' = windows.keys().mapBy(w => { ...windows.get(w), stream: if (windows.get(w).stream == LOST) LOST else 0 }),
     recent' = WINDOWS.filter(w => windows.get(w).life == Up and holds(windows.get(w).address, w)),
     old' = if (old == Known) Unseen else old,
-    files' = files, saved' = saved, ghostsStay, say(Nothing), most' = max(most, present),
-  }
+    stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice,
+    watch' = watch, watchers' = watchers, watchLost' = watchLost, late' = Map(),
+    // Each window that ran until the hub stopped was here last.
+    used' = if (newDatabase) [] else if (running == Set()) used else used.used_(running),
+    files' = files, saved' = saved, say(Nothing), most' = max(most, present),
+  } }
   /// The heartbeat of an old client comes before the grace of a hub start ends.
   action tick: bool = all {
     old != Unseen or back > 1,
     back' = less(back), recent' = Set(),
     links' = links.keys().mapBy(a => match links.get(a) {
       | Open(ids) => Open(ids)
-      | Beating(left) => if (left > 1) Beating(left - 1) else Closed(0)
+      | Beating(b) => if (b.left > 1) Beating({ doubt: less(b.doubt), left: b.left - 1 }) else Closed(less(b.doubt))
       | Closed(left) => Closed(less(left))
     }),
     records' = records, order' = order, owners' = owners, epoch' = epoch, windows' = windows, old' = old, files' = files,
-    saved' = saved, worldStays, ghostsStay, log' = log, say(Nothing), most' = max(most, present),
+    saved' = saved, worldStays, log' = log, say(Nothing), most' = max(most, present),
+    stolen' = stolen, moved' = moved, wrongChoice' = wrongChoice, used' = used,
+    watch' = watch, watchers' = watchers, watchLost' = watchLost,
+    // The client waits 10 seconds for an answer, less than the hub waits for the stream (START_GRACE).
+    late' = late.keys().filter(w => late.get(w).left > 1).mapBy(w => { ...late.get(w), left: late.get(w).left - 1 }),
   }
 
   action step = any {
@@ -410,7 +521,7 @@ module sessionAddress {
       nondet name = PROPOSALS.get(w).filter(a => not(chance(a))).union(Set("")).oneOf()
       nondet heard = Set(true, false).oneOf()
       claim(w, name, heard),
-      open(w), breaks(w), beat(w), kill(w), quit(w),
+      open(w), breaks(w), beat(w), kill(w), quit(w), asks(w), hears(w),
     },
     nondet a = ADDRESSES.oneOf()
     nondet stream = STREAMS.oneOf()
@@ -447,6 +558,10 @@ module sessionAddress {
   val NoSpareAddress = records.keys().filter(a => records.get(a).id == { principal: "p", session: "s" }).size() <= most
   /// Of two free addresses, a start takes the one in use last.
   val LatestFirst = not(wrongChoice)
+  /// An answer of the owner goes to one window.
+  val OneWatcher = watchers.filter(w => streaming(w)).size() <= 1
+  /// The only window of a session waits for the answers to all questions of the session.
+  val NoWatchLost = not(watchLost)
 
   // Negated goals: each one gives a trace for the conformance test.
   val witnessBack = not(windows.get("w1").life == Dead and windows.get("w2").address == "a" and streaming("w2"))

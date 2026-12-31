@@ -20,9 +20,13 @@ The last column gives the [manifest](fv.json) names without the `mutant-` prefix
 | `Patient` | Nobody gets the address of a window that is connected, or that was connected a moment ago. | `hub-start-frees`, `late-close`, `no-stream-grace`, `no-start-grace`, `beat-ignored`, `take-at-once`, `old-client-takes` |
 | `WindowKeepsAddress` | A window that runs keeps its address while nobody else has it. | `forget-own`, `free-before-current` |
 | `NoSpareAddress` | A session has no more addresses than it had windows at one time. | `no-wait` |
-| `LatestFirst` | Of two free addresses, a start takes the one in use last. | `oldest-first` |
+| `LatestFirst` | Of two free addresses, a start takes the one in use last. The hub stop is a use of each open stream. | `oldest-first`, `stop-is-no-use` |
+| `OneWatcher` | An answer of the owner goes to one window. | `idle-keeps-holder`, `stream-after-refusal` |
+| `NoWatchLost` | The only window of a session waits for the answers to all questions of the session. | `work-stays` |
 
-## A fault that the model found
+## Faults that the model found
+
+### An address after a new database
 
 The first version of the hub looked for a free address before it looked at the address that a window has now.
 
@@ -34,6 +38,30 @@ The first version of the hub looked for a free address before it looked at the a
 The hub gave A to the second window, and the messages to B had no reader.
 Now the address that a window has comes first. The check `mutant-free-before-current` keeps this order.
 
+### The order after a hub stop
+
+The hub saved the time of a use when a stream opened, and again when it closed. A hub that stops saves nothing.
+
+1. Two windows of one session run, with the addresses A and B. B opened its stream later.
+2. The window with B stops. The window with A goes on.
+3. The hub stops, and the window with A stops too.
+4. The hub starts, and the session starts.
+
+The session got B, although A was in use last. Now an open stream has no time in the database, and the next hub start gives it one.
+The check `mutant-stop-is-no-use` keeps this rule.
+
+### A stream before the answer to a claim
+
+A window that lost its connection claims its address again. The hub grants it, and the answer gets lost.
+
+1. The first window has the address A and waits for the answer to a question. Its connection breaks for longer than the grace.
+2. The second window goes on with this question.
+3. The first window claims, and the hub gives A to it again. The answer gets lost.
+4. The old event stream of the first window connects again, because the window has A.
+
+Both windows waited for the same answer. Now a window has no event stream from a refusal until the answer to its claim.
+The check `mutant-stream-after-refusal` keeps this rule. The [watch test](../../pi/test/window_watch.test.mjs) shows it with a real hub.
+
 ## Scope and bounds
 
 Each check runs separately, because all windows and clients together have too many states.
@@ -44,6 +72,8 @@ Each check runs separately, because all windows and clients together have too ma
 | `other-session` | One window of the session, a window of another principal or of a copied file, one hub start and one message. |
 | `three-windows` | Three windows of one session with one stream each, without a hub start or a message. |
 | `two-messages` | Two windows of one session, one hub start and two messages. |
+| `hub-start-order` | Three windows of one session with one stream each and one hub start. No message and no lost connection. |
+| `questions` | Two windows of one session, one question to the owner and one hub start. |
 
 A hub start keeps the database or has a new one.
 The end of a process, the end of its stream at the hub, and a lost answer are separate steps.
@@ -57,6 +87,7 @@ The model leaves out:
 - a new database while two windows count on the same address, because one of them slept past its grace
 - a heartbeat of an older client that comes later than the grace of a hub start
 - names that a user chose, which several processes can share
+- more than one question, and two questions about one page
 
 The [process test](../../pi/test/session_address.test.mjs) runs real hubs and real Pi processes: kill -9, clean stops, two windows, copies, forks, hub starts and a new database.
 

@@ -83,9 +83,9 @@ export async function startHub(t) {
     restart: async () => { await stop(); await start(); },
 
     /** An agent that is no Pi session: a script, or another harness. */
-    async peer(address, label) {
+    async peer(address, label, principal = address.replace("@", "-at-")) {
       const [name, machine] = address.split("@");
-      const client = connect("agent", address.replace("@", "-at-"), address);
+      const client = connect("agent", principal, address);
       await client.register({ name, machine, cwd: "/work", ...(label ? { displayName: label } : {}) });
       return Object.assign(client, { inbox: async () => (await client.pollInbox(address)).map(({ text }) => text) });
     },
@@ -142,7 +142,7 @@ export async function startHub(t) {
      * A Pi session. `got` are the messages that reached its agent, `call` is a tool call of its agent. A `deaf` one saves
      * what comes, but its agent does not get it.
      */
-    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-"), file = null, url = baseUrl, deaf = false, wait = true } = {}) {
+    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-"), file = null, url = baseUrl, deaf = false, wait = true, refuse = () => false } = {}) {
       const client = file ? new PostboxClient({ baseUrl: url, token: token("agent", principal), transport: "http", homedir: dir, cwd: dir, env: {}, credentialsPath: null })
         : connect("agent", principal, address);
       if (file) {
@@ -155,7 +155,7 @@ export async function startHub(t) {
       const hooks = new Map();
       const got = [];
       const errors = [];
-      let isRefused = () => false;
+      let isRefused = refuse;
       const pi = {
         registerTool: (tool) => { if (!tools.has(tool.name)) tools.set(tool.name, tool); },
         getAllTools: () => [...tools.values()].map(({ name }) => ({ name })),
@@ -200,7 +200,7 @@ export async function startHub(t) {
       const session = {
         client, tools, call, entries, errors,
         /** The session file takes no record for which `refuse` is true. */
-        refuseRecords: (refuse) => { isRefused = refuse; },
+        refuseRecords: (next) => { isRefused = next; },
         watches: () => (extension.getWatcher()?.listSubscriptions() ?? []).filter(({ target }) => target.kind !== "peer").map(({ target }) => target),
         subscribeReply: extension.subscribeReply,
         listens: () => extension.getWatcher()?.state.kind === "Live",

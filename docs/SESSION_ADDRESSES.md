@@ -34,7 +34,8 @@ An address belongs to its principal and its session. Another principal with the 
 Messages stay with their address. The questions that a session asked do not: the owner must reach the session also when the window that asked has ended.
 The window that gets `idle` goes on with the questions of these addresses, and Pi writes that in the session file before it opens its event stream.
 Until then, other claims of the session wait. The hub gives each idle address to one window.
-A window that runs hears about it in the answer to its heartbeat (`work_left: true`), and registers again.
+A window that runs hears about it in the answer to its heartbeat (`work_left: true`), ends its event stream and registers again.
+Between a registration and its answer, a window has no event stream.
 
 ## How Long a Window Has Its Address
 
@@ -62,13 +63,15 @@ A window that disconnected does not come back, so the next start has the address
 
 | Status | Code | What to do |
 | --- | --- | --- |
-| `409` | `address_not_held` | Register again. Another window can have the address now. |
+| `409` | `address_not_held` | Close the event stream and register again. Another window can have the address and its questions now, so open no stream before the answer. |
 | `409` | `address_in_use` | A window has the address. Use another name. |
 | `503` | `address_in_doubt` | The last window can still come back. Register again later. |
 
 ## Older Clients and Hubs
 
 A client that sends no `session` registers as before, but it cannot take an address that a window has.
+After a crash of such a client, the hub counts it as online for up to 3 minutes. A session that starts in this time gets a new address, and the messages stay at the old one.
+The questions of an older client do not stay: the first window with these rules goes on with them, also while the older client runs.
 An older hub ignores the new fields and sends no `hold`. Then each start of a session gets a new address, so update the hub first.
 
 A session file from an older client does not say which file it belongs to.

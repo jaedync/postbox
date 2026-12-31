@@ -32,7 +32,7 @@ import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
 import { createMailbox } from "./mailbox.mjs";
 import { shareMessageTool } from "./message_route.mjs";
-import { WINDOW, readRecords, savedAddresses, savedEntries, sessionKey } from "./session_address.mjs";
+import { WINDOW, olderAddress, readRecords, savedAddresses, savedEntries, sessionKey } from "./session_address.mjs";
 import { createMessageTool, createPostboxTools, createRetiredTools } from "./tools.mjs";
 
 export {
@@ -838,6 +838,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     transitionLedger(ledger, entry);
     return true;
   };
+  /** For a record without which this session would wait for the wrong thing. */
+  const save = (op, data) => {
+    if (!persist(op, data)) throw new Error("the subscription was not saved");
+  };
 
   const attachToWatcher = (spec) => {
     const handle = watcher.subscribe({ target: spec.target, since: spec.since, once: spec.once });
@@ -860,14 +864,17 @@ export default function registerPostboxExtension(pi, options = {}) {
    */
   const startWatch = (spec) => {
     const { artifact_id, artifact_rev, thread_id } = spec.target;
-    const before = artifact_rev === undefined ? [] : [...ledger.active.values()].filter(({ auto, target }) =>
-      !auto && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
+    const before = artifact_rev === undefined ? [] : [...ledger.active.values()].filter(({ key, auto, target }) =>
+      !auto && key !== spec.key && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
     const newer = before.find(({ target }) => target.artifact_rev > artifact_rev);
     if (newer) return { id: newer.key };
     const starts = [spec.since, ...before.map(({ lastSeq }) => lastSeq)].filter((seq) => seq !== null);
     spec.since = starts.length ? Math.min(...starts) : null;
-    if (!persist("add", spec)) return null;
-    for (const { key } of before) if (persist("retire", { key })) detachFromWatcher(key);
+    save("add", spec);
+    for (const { key } of before) {
+      save("retire", { key });
+      detachFromWatcher(key);
+    }
     return attachToWatcher(spec);
   };
 
@@ -895,14 +902,15 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
     // An answer that is on its way to the agent has passed no check. The new watch reads it again.
     const unchecked = !form || allLedgerWakes(ledger).some(({ keys, event }) => keys.has(rec.key) && event.kind === "form_answered" && event.artifact_rev !== form.rev);
-    if (unchecked && !persist("cancel", { key: rec.key })) return;
+    if (unchecked) save("cancel", { key: rec.key });
     const since = unchecked ? rec.since : rec.lastSeq;
     if (form) {
       const { id, thread_id: thread } = form.artifact;
-      startWatch({ key: randomUUID(), target: normalizeSubscriptionTarget({ kind: "artifact", artifact_id: id, artifact_rev: form.rev, thread_id: thread }), since, once: false });
+      // connect() starts it. The next try has it too when the session file takes no record now.
+      pendingSubscriptions.push({ key: randomUUID(), target: normalizeSubscriptionTarget({ kind: "artifact", artifact_id: id, artifact_rev: form.rev, thread_id: thread }), since, once: false });
       return;
     }
-    if (kind === "human_thread" && !persist("add", { ...rec, target: normalizeSubscriptionTarget({ ...rec.target, words_only: true }), since })) return;
+    if (kind === "human_thread") pendingSubscriptions.push({ key: rec.key, target: normalizeSubscriptionTarget({ ...rec.target, words_only: true }), since, once: rec.once });
     if (!asks) return; // This session asked nothing there. A form that comes later is of another session.
     const place = artifact_id ?? thread_id;
     pi.sendMessage?.({
@@ -977,10 +985,9 @@ export default function registerPostboxExtension(pi, options = {}) {
     return Promise.resolve(hbFn(payload)).then((answer) => {
       heartbeatFailures = 0;
       // Another window of the session ended. This one goes on with what that one waited for.
-      if (answer?.work_left && client.window && !closed && sessionStarted) return join();
+      if (answer?.work_left && client.window && !closed && sessionStarted) return rejoin();
     }, (err) => {
-      if (err?.status === 409 && !closed && sessionStarted) return rejoin();
-      if (err?.status === 403 && !closed && sessionStarted) return join();
+      if ((err?.status === 403 || err?.status === 409) && !closed && sessionStarted) return rejoin();
       heartbeatFailures += 1;
       if (typeof options.onError === "function") {
         options.onError(err);
@@ -1064,7 +1071,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   };
 
   const attachInbox = (rec, selfIdentities) => {
-    if (!persist("add", rec)) throw new Error("the inbox of this session was not saved");
+    save("add", rec);
     const inbox = attachToWatcher(rec);
     if (rec.target.wake_agent) return;
     // Keep direct messages live during an identity outage. Once verified,
@@ -1517,7 +1524,6 @@ export default function registerPostboxExtension(pi, options = {}) {
         throw new Error("Postbox cannot establish a journal cursor. Specify since or retry.");
       }
       const handle = startWatch(spec);
-      if (!handle) throw new Error("Postbox could not save the subscription.");
       return {
         ...handle,
         get state() {
@@ -1598,7 +1604,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       volatile = createVolatileWakeState();
       saved = [];
     }
-    if (own) for (const from of hold.idle ?? []) takeWatches(from, hold, head);
+    const left = own ? new Set([...(hold.idle ?? []), ...olderAddress(records)]) : [];
+    for (const from of left) if (from !== own) takeWatches(from, hold, head);
     saved.push(...allLedgerWakes(ledger).filter((wake) => !wake.forum && !had.has(wake.id)));
   };
 
@@ -1629,8 +1636,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       .filter((wake) => !wake.forum && ![...wake.keys].some(isInboxKey) && !ledger.pending.has(wake.event.seq) && !ledger.delivered.has(wake.event.seq))
       .map(({ id, event, keys }) => ({ id, event, keys: [...keys] }));
     if (!watches.length && !wakes.length) return;
-    if (!persist("take", { from, watches, wakes })) throw new Error("the watches of an ended window were not saved");
-    for (const key of older) persist("retire", { key });
+    for (const key of older) save("retire", { key });
+    save("take", { from, watches, wakes });
   };
 
   const resetJournal = (head) => {
@@ -1655,14 +1662,15 @@ export default function registerPostboxExtension(pi, options = {}) {
     clearTimeout(joinTimer);
     joinTimer = null;
     if (closed) return;
+    identityRecovery?.retry();
     joinFailures = result === "Failed" ? joinFailures + 1 : 0;
     if (result === "Listens") return joinErrors.clear();
     joinTimer = setTimeout(join, computeBackoffDelay(Math.max(1, joinFailures), JOIN_RETRY));
     joinTimer.unref?.();
   }));
   /**
-   * The hub refused the address. A stream can open again after the claim and before its answer is here, and this window
-   * would get events that another one waits for now. So there is no stream until `connect` has the answer.
+   * The hub refused the address, or another window left its work. A stream tells the hub that this window knows what it
+   * has. Between a claim and its answer it does not, so there is no stream until `connect` has the answer.
    */
   const rejoin = () => {
     if (!joining) stopWatcher();
@@ -1794,14 +1802,13 @@ export default function registerPostboxExtension(pi, options = {}) {
       while (pendingSubscriptions.length) {
         const [spec] = pendingSubscriptions;
         spec.since ??= head;
-        if (!startWatch(spec)) throw new Error("a watch was not saved");
+        startWatch(spec);
         pendingSubscriptions.shift();
       }
       enqueue(...saved.splice(0)); // After the check of the old watches: an approval that nobody can prove is no message.
       flushForum();
     }
     watcher.start();
-    identityRecovery?.retry();
     return result;
   }
 
