@@ -2,6 +2,8 @@
 // session with the same login, after a restart, and when the save of the watch fails.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 
 import { startHub, until } from "./helpers/live_hub.mjs";
 
@@ -211,7 +213,7 @@ for (const kind of ["artifact", "human_thread"]) test(`an old watch on ${kind} b
   assert.deepEqual([answers(bound), bound.texts().some((text) => notice.test(text))], [[], false]);
 });
 
-for (const op of ["add", "retire", "cancel"]) test(`an old watch gets its revision also when the file does not take the record "${op}" at first`, async (t) => {
+for (const op of ["add", "retire", "delivered"]) test(`an old watch gets its revision also when the file does not take the record "${op}" at first`, async (t) => {
   const { hub, answer, settled } = await setup(t);
   const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];
   const first = await ana.call("publish", form);
@@ -224,7 +226,7 @@ for (const op of ["add", "retire", "cancel"]) test(`an old watch gets its revisi
     { type: "message", message: { role: "toolResult", toolName: "postbox_publish", isError: false, content: [], details: first.details } },
     record({ op: "add", key: "old", target: { kind: "artifact", artifact_id: id }, since: 0, once: false }),
     // The older version saved the approval of the other revision, and did not show it.
-    ...(op === "cancel" ? [record({ op: "pending", key: "old", seq: 999, id: "saved", event: { kind: "form_answered", artifact_id: id, artifact_rev: 2, thread_id, gate_decision: "approved", via: "human", seq: 999 } })] : []),
+    ...(op === "delivered" ? [record({ op: "pending", key: "old", seq: 999, id: "saved", event: { kind: "form_answered", artifact_id: id, artifact_rev: 2, thread_id, gate_decision: "approved", via: "human", seq: 999 } })] : []),
   ];
   let refused = 0;
   const refuse = (data) => data.op === op && !data.auto && refused < 2 && Boolean(refused += 1);
@@ -236,7 +238,7 @@ for (const op of ["add", "retire", "cancel"]) test(`an old watch gets its revisi
   assert.deepEqual(answers(bound), []);
 });
 
-for (const op of ["add", "cancel"]) test(`an old watch loses no answer when its window stops before the file takes the record "${op}"`, async (t) => {
+for (const op of ["add", "delivered", "retire"]) test(`an old watch loses no answer when its window stops before the file takes the record "${op}"`, async (t) => {
   const { hub, answer, settled } = await setup(t);
   const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];
   const first = await ana.call("publish", form);
@@ -307,6 +309,79 @@ test("of two old watches on one form, neither brings a saved answer to another r
     await settled(again);
     assert.deepEqual([answers(again), again.watches().map(({ artifact_rev: rev }) => rev)], [["1 approved"], [1]], JSON.stringify(wakes));
     again.crash();
+  }
+});
+
+test("a saved answer to the right revision arrives also when the hub does not have it any more, next to one to another revision", async (t) => {
+  const [before, now] = [await setup(t), await setup(t)];
+  const ben = await before.hub.session("ben@desk", { principal: "team" });
+  const words = { kind: "thread_reply", via: "human", body: "In my words." };
+  for (const [place, wakes] of [
+    { one: ["right"], two: ["wrong"] }, { one: ["wrong"], two: ["right"] }, { one: ["right", "wrong"] }, { one: ["wrong", "right"], two: ["wrong", "right"] },
+    { one: ["words", "right", "wrong"] },
+  ].entries()) for (const isReset of [false, true]) {
+    const name = `ana${place}${isReset ? "r" : ""}@desk`;
+    const ana = await before.hub.session(name, { principal: "team" });
+    const first = await ana.call("publish", form);
+    ana.crash();
+    const { id, thread_id } = first.details.artifact;
+    await before.answer(first, true);
+    await before.answer(await ben.call("publish", { ...form, text: "Delete all of it.", update: id }), true);
+    const next = async (since) => (await ben.client.httpJson("GET", `/api/wait?artifact_id=${id}&since=${since}&timeout_ms=1000&kind=form_answered`)).event;
+    const right = await next(0);
+    const events = { right, wrong: await next(right.seq), words: { ...words, thread_id, seq: right.seq - 1 } };
+    assert.deepEqual([events.right.artifact_rev, events.wrong.artifact_rev], [1, 2]);
+    const record = (data) => ({ type: "custom", customType: "postbox-subscription", data: { sessionId: name, ...data } });
+    // The numbers of the other database are higher than those of this one, or the client cannot see that it is another one.
+    const far = isReset ? 1_000_000 : 0;
+    const entries = [
+      { type: "message", message: { role: "toolResult", toolName: "postbox_publish", isError: false, content: [], details: first.details } },
+      ...(isReset ? [record({ op: "add", key: `auto-peer:${name}`, target: { kind: "peer", peer: name }, since: far, once: false, auto: true })] : []),
+      ...Object.keys(wakes).map((key) => record({ op: "add", key, target: { kind: "human_thread", thread_id }, since: 0, once: false })),
+      ...Object.entries(wakes).flatMap(([key, which]) => which.map((what) =>
+        record({ op: "pending", key, seq: far + events[what].seq, id: `wake-${what}`, event: { ...events[what], seq: far + events[what].seq } }))),
+    ];
+    const again = await now.hub.session(name, { principal: "team", entries });
+    await now.settled(again);
+    const said = again.texts().filter((text) => text.includes("In my words.")).length;
+    assert.deepEqual([answers(again), said, again.watches().map(({ artifact_rev: rev }) => rev)], [["1 approved"], Number(wakes.one.includes("words")), [1]], JSON.stringify({ wakes, isReset }));
+    again.crash();
+    const later = await now.hub.session(name, { principal: "team", entries });
+    await now.settled(later);
+    assert.deepEqual([answers(later), later.texts().some((text) => text.includes("In my words."))], [[], false], "one time");
+    later.crash();
+  }
+});
+
+test("an old watch that moves to another address brings no answer a second time", async (t) => {
+  const { hub, answer, settled } = await setup(t);
+  await hub.peer("old@desk", undefined, "team"); // The older client still runs, so this session gets another address.
+  const [ana, ben] = [await hub.session("ana@desk", { principal: "team" }), await hub.session("ben@desk", { principal: "team" })];
+  const first = await ana.call("publish", form);
+  await ana.stop();
+  await answer(first, true);
+  const { id, thread_id } = first.details.artifact;
+  await answer(await ben.call("publish", { ...form, text: "Delete all of it.", update: id }), true);
+  const next = async (since) => (await ben.client.httpJson("GET", `/api/wait?artifact_id=${id}&since=${since}&timeout_ms=1000&kind=form_answered`)).event;
+  const right = await next(0);
+  const wrong = await next(right.seq);
+  assert.deepEqual([right.artifact_rev, wrong.artifact_rev], [1, 2]);
+  const record = (data) => ({ type: "custom", customType: "postbox-subscription", data: { sessionId: "session", ...data } });
+  const file = path.join(hub.dir, "session.jsonl");
+  fs.writeFileSync(file, [
+    { type: "message", message: { role: "toolResult", toolName: "postbox_publish", isError: false, content: [], details: first.details } },
+    record({ op: "add", key: "auto-peer:old@desk", target: { kind: "peer", peer: "old@desk" }, since: 0, once: false, auto: true }),
+    record({ op: "add", key: "old", target: { kind: "human_thread", thread_id }, since: 0, once: false }),
+    record({ op: "pending", key: "old", seq: right.seq, id: "wake-right", event: right }),
+    record({ op: "delivered", seq: right.seq, id: "wake-right" }),
+    record({ op: "pending", key: "old", seq: wrong.seq, id: "wake-wrong", event: wrong }),
+  ].map((entry, id) => JSON.stringify({ ...entry, id: `${id}` }) + "\n").join(""));
+  for (let start = 0; start < 2; start += 1) {
+    const again = await hub.window(file);
+    assert.notEqual(again.client.peer, "old@desk");
+    await settled(again);
+    assert.deepEqual([answers(again), again.watches().map(({ artifact_rev: rev }) => rev)], [[], [1]]);
+    await again.stop();
   }
 });
 

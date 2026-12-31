@@ -378,6 +378,8 @@ function transitionLedger(state, d) {
       } else if (d.op === "delivered") {
         const entryEpoch = validSeq(d.epoch);
         const entryId = nonEmptyString(d.id);
+        // The agent must not see this one. An earlier version reads it as delivered, so it does not show it either.
+        if (d.dropped === true && entryId) cancelled.add(entryId);
         if (entryEpoch !== null && entryEpoch !== state.epoch) {
           if (entryId) archived.delete(entryId);
           return;
@@ -861,9 +863,14 @@ export default function registerPostboxExtension(pi, options = {}) {
 
   /** A watch of an earlier version, which does not say which revision of a form it asked about. */
   const isUnbound = ({ kind, artifact_rev, words_only }) => kind === "artifact" ? artifact_rev === undefined : kind === "human_thread" && !words_only;
-  /** One of these watches saved an answer to another revision. */
-  const hasUnproven = (watches, rev) => allLedgerWakes(ledger).some(({ keys, event }) =>
-    event.kind === "form_answered" && event.artifact_rev !== rev && watches.some(({ key }) => keys.has(key)));
+  const savedBy = (watches) => allLedgerWakes(ledger).filter(({ keys }) => watches.some(({ key }) => keys.has(key)));
+  /** The answers that these watches saved and that are not to this revision. Without a revision, that is each answer. */
+  const unprovenOf = (watches, rev) => savedBy(watches).filter(({ event }) =>
+    event.kind === "form_answered" && (rev === undefined || event.artifact_rev !== rev));
+  /** Only these: the same watch can have saved the right answer too, and the hub does not always have that one any more. */
+  const drop = (wakes) => {
+    for (const { id, epoch, event: { seq } } of wakes) save("delivered", { seq, id, epoch, dropped: true });
+  };
 
   /**
    * Saves a watch and starts it. A session has one watch for each page: the watch of a new revision takes the place of the
@@ -876,14 +883,17 @@ export default function registerPostboxExtension(pi, options = {}) {
       !auto && key !== spec.key && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
     const newer = before.find(({ target }) => target.artifact_rev > artifact_rev);
     if (newer) return { id: newer.key };
-    // What old watches saved goes to the agent only when all of it has passed the check. Else this watch reads it again.
+    // What old watches saved goes to the agent only when it passes the check. When an answer does not, this watch reads again
+    // from their start. It can do that only when this ledger knows by its numbers what the agent has already.
     const old = before.filter(({ target }) => isUnbound(target));
-    const again = new Set(hasUnproven(old, artifact_rev) ? old : []);
-    const starts = [spec.since, ...before.map((rec) => again.has(rec) ? rec.since : rec.lastSeq)].filter((seq) => seq !== null);
+    const unproven = unprovenOf(old, artifact_rev);
+    const again = unproven.length > 0 && savedBy(old).every((wake) => ledger.pending.get(wake.event.seq) === wake);
+    const starts = [spec.since, ...before.map((rec) => again && old.includes(rec) ? rec.since : rec.lastSeq)].filter((seq) => seq !== null);
     spec.since = starts.length ? Math.min(...starts) : null;
     save("add", spec);
+    drop(unproven);
     for (const rec of before) {
-      save(again.has(rec) ? "cancel" : "retire", { key: rec.key });
+      save("retire", { key: rec.key });
       detachFromWatcher(rec.key);
     }
     return attachToWatcher(spec);
@@ -916,9 +926,12 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (form) start({ kind: "artifact", artifact_id: form.artifact.id, artifact_rev: form.rev, thread_id: form.artifact.thread_id }, rec.lastSeq, false);
     else if (kind === "human_thread") {
       const has = [...ledger.active.values()].some(({ target }) => target.words_only && target.thread_id === thread_id);
-      if (!has) start({ ...rec.target, words_only: true }, rec.since, rec.once);
+      if (!has) start({ ...rec.target, words_only: true }, rec.lastSeq, rec.once);
     }
-    if (ledger.active.has(rec.key)) save(!form || hasUnproven([rec], form.rev) ? "cancel" : "retire", { key: rec.key });
+    if (ledger.active.has(rec.key)) {
+      drop(unprovenOf([rec], form?.rev));
+      save("retire", { key: rec.key });
+    }
     if (form || !asks) return; // This session asked nothing there. A form that comes later is of another session.
     const place = artifact_id ?? thread_id;
     pi.sendMessage?.({
