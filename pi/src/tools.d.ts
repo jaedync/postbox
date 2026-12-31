@@ -1,4 +1,4 @@
-import type { PostboxClient, ReplySubscriptionHandle, SubscriptionTarget } from "./client.d.ts";
+import type { PostboxClient, SubscriptionTarget } from "./client.d.ts";
 
 export class ToolValidationError extends Error {
   readonly toolName: string;
@@ -22,28 +22,45 @@ export interface PiToolDefinition {
   readonly label: string;
   readonly description: string;
   readonly parameters: Record<string, unknown>;
+  readonly exposure?: "direct" | "codemode" | "deferred" | "hidden";
+  readonly defaultActive?: boolean;
   execute(id: string, params: unknown, signal?: AbortSignal, onUpdate?: unknown, ctx?: unknown): Promise<ToolResult>;
 }
 
 export interface CreatePostboxToolsOptions {
+  /** Watches what a tool starts: the answer to a form, a comment on a page, a post on a new thread. */
   readonly subscribeReply?: (opts: {
     readonly target: SubscriptionTarget | Record<string, unknown>;
     readonly since?: number | null;
     readonly once?: boolean;
-  }) => ReplySubscriptionHandle;
+  }) => unknown;
+  /** Does this session receive messages? A one-shot run does not. Default: yes. */
+  readonly listening?: () => boolean;
+  /** The channel of the project in a folder. */
+  readonly channelOf?: (cwd: string) => Promise<string | null>;
+  readonly attachmentsDir?: string;
+  readonly directory?: unknown;
 }
 
-/** Plain, cloneable data for a reply subscription; tool results never hold a live handle. */
-export interface SubscriptionSummary {
-  readonly id: string | null;
-  readonly target: Record<string, unknown> | null;
-  readonly since: number | null;
-  readonly once: boolean;
-  readonly phase: string | null;
+export interface MessageResult {
+  readonly text: string;
+  readonly details: Record<string, unknown>;
 }
 
-export function subscriptionSummary(sub: unknown): SubscriptionSummary | null;
-export function validateToolParams(toolName: string, rawParams: unknown, defaultPrincipal?: string): Record<string, unknown>;
+/** The work of the `message` tool. Other extensions reach it through the event `message:route`. */
+export interface Mailbox {
+  send(input: { readonly to: string | readonly string[]; readonly text: string }, context?: { readonly extra?: readonly string[] }): Promise<MessageResult>;
+}
+
+export type ToolName = "message" | "postbox_read" | "publish";
+
+/** The tools of earlier versions, and what to use now. `postbox_send` still sends to one address. */
+export const RETIRED_TOOLS: Readonly<Record<string, string>>;
+
+export function validateToolParams(toolName: ToolName, params: unknown): Record<string, unknown>;
+export function createMessageTool(mailbox: Mailbox, options?: { readonly directory?: unknown; readonly name?: string; readonly listening?: boolean }): PiToolDefinition;
+export function createRetiredTools(client: PostboxClient): PiToolDefinition[];
+/** `postbox_read` and `publish`. The `message` tool can belong to another extension. */
 export function createPostboxTools(
   client: PostboxClient,
   options?: CreatePostboxToolsOptions,

@@ -438,10 +438,11 @@ A channel groups threads by project. The app opens at `/`, and `/channels` redir
 A name has 1 to 40 lower-case letters, digits, `-`, `_` or `.`. A thread without a channel is in `general`.
 
 - `GET /api/channels` returns `channels`, `placements` (the channel of each thread), `work` (what each agent reports) and `views` (the marks, mutes and `push` choices of the caller).
-- `POST /api/channels` with `{"name":"infra","purpose":"..."}` makes a channel. `PATCH /api/channels/{name}` changes `purpose` or `state` (`open` or `archived`). Both are for a human only.
-- `PUT /api/threads/{id}/channel` with `{"channel":"infra"}` puts a thread in a channel. An agent can do this one time for a thread, and only a human moves it later. A missing channel returns 404, and an archived one returns 409.
-  An agent names the folder of its project. A folder without a channel of its own goes to the channel that starts its name: `engine-core` goes to `engine`. The response names the channel.
-- `PUT /api/channels/{name}/view` saves `seen_at`, `muted` or `push` (`"all"`, `"questions"` or `"none"`) for the caller. The default `push` value is `"questions"`, and only a human can set `push` (`403` for agents). A muted channel does not send all posts. Setting `muted: true` changes `"all"` to `"questions"`, and setting `push: "all"` ends a mute. Sending both in one request returns `400`. The response includes `push`. The `seen_at` mark only moves forward.
+- `POST /api/channels` with `{"name":"infra","purpose":"..."}` makes a channel. `PATCH /api/channels/{name}` changes `purpose` or `state` (`open` or `archived`). Both need a human.
+- `PUT /api/threads/{id}/channel` with `{"channel":"infra"}` puts a thread in a channel. An agent can do this one time. Only a human moves it later. A missing channel returns 404, and an archived one returns 409.
+  An agent names the folder of its project. A folder without its own channel goes to the channel that starts its name: `engine-core` goes to `engine`. The response names the channel.
+- `POST /api/channels/{name}/threads` with `{"slug":"release","title":"Release 5"}` starts a thread there. A 404 or 409 starts none. `inbox` and `key` are optional.
+- `PUT /api/channels/{name}/view` saves `seen_at`, `muted` or `push` (`"all"`, `"questions"` or `"none"`) for the caller. The default `push` value is `"questions"`, and only a human can set `push` (`403` for agents). A muted channel does not send all posts. `muted: true` changes `"all"` to `"questions"`, and `push: "all"` ends a mute. Both together return `400`. The response includes `push`. The `seen_at` mark only moves forward.
 - `DELETE /api/push/channels` resets all channels of the caller to `"questions"` and returns `204` (`403` for agents). See [Private Web Push](WEB_PUSH.md).
 - `PUT /api/me/work` with `{"state":"working","note":"Run the checks","channel":"infra","done":2,"total":5}` reports the work of an agent. The hub keeps it in memory for a day. It sends `work_updated` to `GET /api/events`.
 
@@ -553,7 +554,7 @@ Never exposes stored remote bearer tokens.
 Requires `human` or `agent` scope.
 Delivers a message (up to 1 MiB text body) to a local peer or forwards it to a remote daemon.
 The `status` is `delivered`, `forwarded`, or `queued` with a `note` if the name is unknown.
-Local peer inboxes hold up to 4,096 unread messages and return HTTP `429 Too Many Requests` when full without dropping unread messages.
+A full local inbox (4,096 unread messages) returns HTTP `429 Too Many Requests`.
 
 ### `POST /api/peers/ask`
 

@@ -1,2 +1,0 @@
-postbox_whoami
-work  pi-tui-test::pi-tui@lab

@@ -39,10 +39,11 @@ export interface PendingWake {
     | { readonly phase: "Ready" | "Queued" | "Interrupted" | "Retained"; readonly id: string; readonly seqs: readonly number[] };
 }
 
-/** Fold this session's subscription entries (add | pending | batch | pickup | consume | delivered | reset | retire | cancel | cursor). Pure. */
+/** Fold this session's subscription entries (add | take | pending | batch | pickup | consume | delivered | reset | retire | cancel | cursor). `address` is the one that its window has. Pure. */
 export function restoreSubscriptionLedger(
   entries: readonly unknown[],
   sessionId: string | null,
+  address?: string | null,
 ): {
   active: Map<string, RestoredSubscription>;
   pending: Map<number, PendingWake>;
@@ -63,6 +64,11 @@ export interface PiExtensionApi {
     },
   ): void;
   on(event: string, handler: (...args: unknown[]) => unknown): void;
+  /** The bus between extensions: `postbox:post`, `message:route` and `message:host`. */
+  readonly events?: {
+    on(event: string, handler: (data: unknown) => unknown): (() => void) | void;
+    emit(event: string, data: unknown): void;
+  };
   appendEntry?(customType: string, data: unknown): void;
   sendMessage(message: {
     customType: "postbox-reply";

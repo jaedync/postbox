@@ -55,7 +55,11 @@ def minimal_clean_tree() -> dict[str, str]:
             '.route("/api/federation/forward", post(fwd))\n'
         ),
         "crates/postbox-server/tests/integration/main.rs": "fn main() {}\n",
-        "pi/src/tools.mjs": 'const a = { name: "postbox_status" }; const b = { name: "postbox_watch" };\n',
+        "pi/src/tools.mjs": (
+            'const MESSAGE_TOOL = {\n  name: "message",\n};\n'
+            'const READ_TOOL = {\n  name: "postbox_read",\n};\n'
+            'export const RETIRED_TOOLS = { postbox_send: "message" };\n'
+        ),
         "pi/src/publish_files.mjs": "export const VERSION = 1;\n",
         "plugins/claude-code/mcp/server.mjs": mcp_server,
         "plugins/claude-code/mcp/daemon.mjs": "export const D = 1;\n",

@@ -439,11 +439,11 @@ test("an agent reads who else has the post, and only the names", () => {
   const text = formatReplySummary(several(2, peer, { body: "Who has time?" }));
   assert.match(text, /Who has time\?/);
   assert.match(text, /2 agents have this post: other, worker\./);
-  assert.match(text, /postbox_claim/);
-  assert.match(text, /If nobody can claim it, other does the work\./, "one agent does it, also in a finished thread");
+  assert.match(text, /take the thread first: message\(\{ to: "take:.*", text \}\)/);
+  assert.match(text, /If nobody can take it, other does the work\./, "one agent does it, also in a finished thread");
   assert.doesNotMatch(formatReplySummary(reply(3)), /agents have this post/);
   assert.match(formatReplySummary(several(2, peer, { via: "agent" })), /2 agents have this post: other, worker\./);
-  assert.doesNotMatch(formatReplySummary(several(2, peer, { notified: "all" })), /postbox_claim/);
+  assert.doesNotMatch(formatReplySummary(several(2, peer, { notified: "all" })), /agents have this post/);
 });
 
 test("a historical reply before registration still reaches a standalone thread watch immediately", async t => {

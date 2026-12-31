@@ -11,7 +11,6 @@ import { DatabaseSync } from "node:sqlite";
 import registerPostboxExtension, {
   PostboxClient,
   transitionReplySubscription,
-  validateToolParams,
 } from "../src/index.mjs";
 
 function findOrBuildPostboxBinary() {
@@ -163,29 +162,6 @@ async function waitUntil(predicate, timeoutMs = 3000) {
   throw new Error(`condition not met within ${timeoutMs} ms`);
 }
 
-test("validateToolParams enforces postbox_subscribe_reply and postbox_ask_human subscribe defaults", () => {
-  assert.throws(() => validateToolParams("postbox_subscribe_reply", {}), /thread_id|artifact_id|ask_id|peer/i);
-  assert.throws(
-    () => validateToolParams("postbox_subscribe_reply", { thread_id: "t-1", artifact_id: "a-1" }),
-    /at most one/i,
-  );
-  assert.throws(
-    () => validateToolParams("postbox_subscribe_reply", { ask_id: "ask-1", since: -1 }),
-    /since/i,
-  );
-
-  const subOk = validateToolParams("postbox_subscribe_reply", { artifact_id: "art-1", since: 4 });
-  assert.equal(subOk.artifact_id, "art-1");
-  assert.equal(subOk.since, 4);
-  assert.equal(subOk.once, true);
-
-  const askDefault = validateToolParams("postbox_ask_human", { thread_id: "thr-1" });
-  assert.equal(askDefault.subscribe, true);
-
-  const askOptOut = validateToolParams("postbox_ask_human", { thread_id: "thr-1", subscribe: false });
-  assert.equal(askOptOut.subscribe, false);
-});
-
 test("live Pi extension reactive follow-up subscriptions for human form answer, thread reply, and agent ask reply", async (t) => {
   const binPath = findOrBuildPostboxBinary();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-subs-"));
@@ -233,6 +209,7 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   });
 
   await hooks.get("session_start")({}, { mode: "tui", cwd: tempDir });
+  await hooks.get("before_agent_start")({}, { mode: "tui", cwd: tempDir });
   const watcher = ext.getWatcher();
   await waitUntil(() => watcher && watcher.state.kind === "Live");
 
@@ -284,47 +261,53 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   assert.equal(timedOut.matched, false);
   assert.equal(timedOut.timeout, true);
 
-  // 2. Human form answer via postbox_ask_human (subscribe: true by default) triggers reactive followUp.
-  const thread = await agentClient.createThread({
-    slug: "human-form-sub",
-    title: "Deploy decision",
-    target: "any",
+  // 2. One publish call asks the owner: the thread is in the inbox with a gate, and the answer comes back by itself.
+  const call = async (name, params) => {
+    const result = await tools.get(name).execute("call", params, undefined, undefined, { cwd: tempDir });
+    assert.equal(result.isError, undefined, JSON.stringify(result.content));
+    return result;
+  };
+  const form2 = await call("publish", { title: "Deploy form", text: "Deploy target", fields: [{ id: "env", label: "Environment", required: true }] });
+  assert.match(form2.content[0].text, /^Asked the owner: "Deploy form"/);
+  const form2Id = form2.details.artifact.id;
+  const answerForm = (rev, answers) => humanClient.httpJson("POST", `/api/artifacts/${encodeURIComponent(form2Id)}/answers`, {
+    expected_rev: rev, artifact_rev: form2.details.revision.rev, answers,
   });
-  await agentClient.sendCommand(thread.id, { action: "claim" });
-
-  const form2 = await agentClient.publishArtifact({
-    title: "Deploy form",
-    kind: "form",
-    threadId: thread.id,
-    private: false,
-    payload: {
-      description: "Deploy target",
-      fields: [{ id: "env", label: "Environment", type: "text", required: true }],
-    },
-  });
-  const form2Id = form2.artifact.id;
-
-  const askHumanRes = await tools.get("postbox_ask_human").execute("call-ask-human", {
-    thread_id: thread.id,
-    artifact_id: form2Id,
-    prompt: "Please choose the deploy environment.",
-  });
-  assert.equal(askHumanRes.isError, undefined, JSON.stringify(askHumanRes));
-  assert.ok(askHumanRes.details.subscription, "postbox_ask_human must subscribe by default");
-
-  await humanClient.httpJson("POST", `/api/artifacts/${encodeURIComponent(form2Id)}/answers`, {
-    expected_rev: 0,
-    artifact_rev: form2.revision.rev,
-    answers: { env: "production" },
-  });
+  const { record } = await humanClient.getThread(form2.details.artifact.thread_id);
+  assert.deepEqual([record.state.phase, record.approval.pending], ["inbox", true]);
+  await answerForm(0, { env: "production" });
 
   await waitUntil(() => followUps.some((f) => f.content.includes("production")));
   const formFollowUp = followUps.find((f) => f.content.includes("production"));
   assert.deepEqual(formFollowUp.opts, { triggerTurn: true, deliverAs: "steer" });
   assert.match(formFollowUp.content, /human/i);
   assert.ok(replies.some((r) => r.ev.kind === "form_answered" && r.ev.artifact_id === form2Id));
+  await answerForm(1, { env: "staging" });
+  await waitUntil(() => followUps.some((f) => f.content.includes("staging")));
+  assert.equal(followUps.filter((f) => f.content.includes("production")).length, 1, "each answer comes one time");
 
-  // 3. Agent ask reply via postbox_subscribe_reply triggers reactive followUp.
+  // 2b. A peer that waits gets its answer from the call that the question names. A message to its name is a message.
+  const asking = new PostboxClient({ socketPath, baseUrl, token: seedToken(dbPath, "agent", "peer-asker", "asker"), principal: "peer-asker" });
+  t.after(() => asking.close());
+  await asking.register({ name: "peer-asker", machine: "lab", cwd: tempDir });
+  const waits = asking.ask({ from: "peer-asker", to: "pi-worker", text: "Which port?", timeoutMs: 5000 });
+  await waitUntil(() => followUps.some((f) => f.content.includes("Which port?")));
+  const [, question] = /waits for the answer: message\(\{ to: "([^"]+)", text \}\)$/.exec(followUps.find((f) => f.content.includes("Which port?")).content);
+  assert.match((await call("message", { to: question, text: "8443" })).content[0].text, /has your answer/);
+  assert.equal((await waits).reply, "8443");
+  assert.match((await call("message", { to: "peer-asker", text: "And use TLS." })).content[0].text, /^Sent to /);
+
+  // 2c. A page, its comment and a thread that the agent starts: the answers come back too.
+  const report = await call("publish", { title: "Load test", text: "# Load test\n\nAll green." });
+  await humanClient.httpJson("POST", `/api/artifacts/${report.details.artifact.id}/comments`, { anchor_kind: "heading", anchor_target: "load-test", body: "Which build?" });
+  await waitUntil(() => followUps.some((f) => f.content.includes("Which build?")));
+  const started = await call("message", { to: "#general", text: "Who renews the certificate?" });
+  await peerClient.postMessage(started.details.thread_id, { kind: "message", body: "I renew it." });
+  await waitUntil(() => followUps.some((f) => f.content.includes("I renew it.")));
+  const read = await call("postbox_read", { what: "Who renews the certificate?" });
+  assert.match(read.content[0].text, /│ I renew it\./);
+
+  // 3. The answer to an ask of this session comes back through its watch.
   const askPromise = agentClient.ask({
     from: "pi-worker",
     to: "peer-helper",
@@ -341,10 +324,7 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   }
   assert.ok(askMsg, "peer-helper must receive ask_id");
 
-  const subAskRes = await tools.get("postbox_subscribe_reply").execute("call-sub-ask", {
-    ask_id: askMsg.ask_id,
-  });
-  assert.equal(subAskRes.isError, undefined, JSON.stringify(subAskRes));
+  ext.subscribeReply({ target: { kind: "ask", ask_id: askMsg.ask_id } });
 
   await peerClient.reply({
     askId: askMsg.ask_id,
@@ -360,49 +340,30 @@ test("live Pi extension reactive follow-up subscriptions for human form answer, 
   assert.deepEqual(askFollowUp.opts, { triggerTurn: true, deliverAs: "steer" });
   assert.ok(replies.some((r) => r.ev.kind === "ask_replied" && r.ev.ask_id === askMsg.ask_id));
 
-  // 4. Thread reply via postbox_ask_human (without artifact_id) triggers reactive followUp,
-  //    and subscribe: false opts out cleanly.
+  // 4. A wait for the owner and a watch of the thread are apart.
   const thr2 = await agentClient.createThread({
     slug: "thread-reply-sub",
     title: "Quick question",
     target: "any",
   });
   await agentClient.sendCommand(thr2.id, { action: "claim" });
-  const askThr = await tools.get("postbox_ask_human").execute("call-ask-thr", {
-    thread_id: thr2.id,
-    prompt: "Can we merge?",
-  });
-  assert.equal(askThr.isError, undefined);
-  assert.ok(askThr.details.subscription);
+  await agentClient.sendCommand(thr2.id, { action: "ask_human" });
+  const human = ext.subscribeReply({ target: { kind: "human_thread", thread_id: thr2.id } });
 
   // A separate, explicit thread watch still gets peer comments. A comment cannot
   // consume the one-shot human wait, even when both watches see the same frame.
-  const general = await tools.get("postbox_subscribe_reply").execute("watch-comments", { thread_id: thr2.id });
+  const general = ext.subscribeReply({ target: { thread_id: thr2.id } });
   const comment = await peerClient.postMessage(thr2.id, { kind: "reply", body: "Still checking" });
-  // Tool details hold plain data (Pi clones them). The watcher reports each delivery.
   const delivered = (id) => replies.find((r) => r.sub?.id === id && r.sub.state?.phase === "Delivered");
-  await waitUntil(() => delivered(general.details.subscription.id));
+  await waitUntil(() => delivered(general.id));
   const ownerReply = await humanClient.postMessage(thr2.id, { kind: "reply", body: "yes merge it" });
-  await waitUntil(() => delivered(askThr.details.subscription.id) && Number(watcher.cursor) >= ownerReply.event_seq);
-  const humanSeq = delivered(askThr.details.subscription.id).sub.state.seq;
+  await waitUntil(() => delivered(human.id) && Number(watcher.cursor) >= ownerReply.event_seq);
+  const humanSeq = delivered(human.id).sub.state.seq;
   t.diagnostic(`Thread-only human wait: peer=${comment.event_seq}, human=${ownerReply.event_seq}, matched=${humanSeq}`);
-  assert.equal(delivered(general.details.subscription.id).sub.state.seq, comment.event_seq);
+  assert.equal(delivered(general.id).sub.state.seq, comment.event_seq);
   assert.equal(humanSeq, ownerReply.event_seq);
   assert.equal(followUps.filter((f) => f.content.includes("Still checking")).length, 1);
   assert.equal(followUps.filter((f) => f.content.includes("yes merge it")).length, 1);
-
-  const thr3 = await agentClient.createThread({
-    slug: "no-sub-thread",
-    title: "Opt-out test",
-    target: "any",
-  });
-  await agentClient.sendCommand(thr3.id, { action: "claim" });
-  const askNoSub = await tools.get("postbox_ask_human").execute("call-no-sub", {
-    thread_id: thr3.id,
-    subscribe: false,
-  });
-  assert.equal(askNoSub.isError, undefined);
-  assert.equal(askNoSub.details.subscription, null);
 
   // Replay through a state change and a self post from the actual daemon.
   const history = await agentClient.createThread({ slug: "burst", title: "Busy thread" });
@@ -457,15 +418,12 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
   assert.equal(alphaClient.usesHttpTransport(), true, "missing socket must select HTTP hub transport");
   assert.equal(betaClient.usesHttpTransport(), true, "transport: http must select HTTP hub transport");
 
-  const alphaTools = new Map();
   const alphaHooks = new Map();
   const alphaFollowUps = [];
   const alphaEntries = [];
   const alphaPi = {
     appendEntry(customType, data) { alphaEntries.push({ type: "custom", customType, data }); },
-    registerTool(tool) {
-      alphaTools.set(tool.name, tool);
-    },
+    registerTool() {},
     registerCommand() {},
     on(event, handler) {
       alphaHooks.set(event, handler);
@@ -627,12 +585,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
         subscribers: [[alphaClient.peer, "wake"], [betaClient.peer, mode]],
       });
       const claimed = await alphaClient.sendCommand(thread.id, { action: "claim" });
-      const route = (next_target) => alphaTools.get("postbox_handoff").execute("handoff", { thread_id: thread.id, next_target });
-      const missing = await route("missing");
-      assert.equal(missing.isError, true, "an unknown peer must not cost the sender the lease");
-      const result = await route("pi-beta");
-      assert.equal(result.isError, undefined, result.content[0].text);
-      const sent = result.details;
+      const sent = await alphaClient.sendCommand(thread.id, { action: "handoff", next_target: { agent: betaClient.peer } });
       assert.deepEqual(sent.next.state.target, { agent: betaClient.canonicalPrincipal });
       assert.deepEqual(sent.deliveries, mode === "silent" ? [] : [{ agent: betaClient.canonicalPrincipal, kind: mode }]);
       await betaClient.sendCommand(thread.id, { action: "claim" });
@@ -776,9 +729,7 @@ test("central hub HTTP-only mode: zero Unix socket, heartbeats, cycle detection,
       (value) => ({ ok: true, value }),
       (error) => ({ ok: false, error }),
     );
-  await alphaTools.get("postbox_subscribe_reply").execute("call-sub-fail", {
-    ask_id: failAskId,
-  });
+  alphaExt.subscribeReply({ target: { kind: "ask", ask_id: failAskId } });
 
   // Wait deterministically until the ask is registered on the hub before shutting down pi-beta.
   for (let i = 0; i < 100; i += 1) {

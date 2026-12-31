@@ -1,0 +1,172 @@
+// The watches of a session with several windows: two windows on one session file, starts, crashes, a hub restart and an
+// address that changes. An answer of the owner must reach the session that asked, once.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import { startHub, until } from "./helpers/live_hub.mjs";
+
+async function setup(t) {
+  const hub = await startHub(t);
+  const windows = [];
+  const file = path.join(hub.dir, "session.jsonl");
+  let marks = 0;
+  const world = {
+    hub, file,
+    async open(options) {
+      const window = await hub.window(file, options);
+      windows.push(window);
+      return window;
+    },
+    ask: (window, title) => window.call("publish", { title, fields: [{ label: "Go?", type: "confirm" }] }),
+    /** The owner answers. The text of the answer is in no other answer. */
+    async answer({ details: { artifact, revision } }, feedback) {
+      const route = `/api/artifacts/${artifact.id}/answers`;
+      const { server_rev: rev } = await hub.owner.httpJson("GET", route);
+      await hub.owner.httpJson("POST", route, { expected_rev: rev, artifact_rev: revision.rev, answers: { go: true }, feedback });
+    },
+    has: (window, text) => window.texts().filter((said) => said.includes(text)).length,
+    /** Each text reached one window, once. The hub sends its events in order, so a last message ends the wait. */
+    async once(live, ...texts) {
+      const mark = `mark ${marks += 1}`;
+      for (const window of live) await hub.owner.send({ to: window.client.peer, text: mark });
+      await until(mark, () => live.every((window) => world.has(window, mark)));
+      for (const text of texts) {
+        assert.equal(windows.reduce((sum, window) => sum + world.has(window, text), 0), 1, `${text}: ${JSON.stringify(windows.map((w) => [w.client.peer, w.texts()]))}`);
+      }
+    },
+  };
+  return world;
+}
+
+test("the next window goes on with the watches of both windows that ended, and a second one takes none of them", async (t) => {
+  const world = await setup(t);
+  const [a, b] = [await world.open(), await world.open()];
+  assert.notEqual(a.client.peer, b.client.peer);
+  const [fromA, fromB] = [await world.ask(a, "Plan A"), await world.ask(b, "Plan B")];
+  await world.answer(fromA, "early A");
+  await until("A has it", () => world.has(a, "early A"));
+  a.crash();
+  await b.stop();
+  await world.answer(fromA, "late A");
+  await world.answer(fromB, "late B");
+
+  const c = await world.open();
+  await until("both", () => world.has(c, "late A") && world.has(c, "late B"));
+  const d = await world.open();
+  assert.deepEqual(new Set([c.client.peer, d.client.peer]), new Set([a.client.peer, b.client.peer]));
+  await world.answer(fromA, "live A");
+  await world.once([c, d], "early A", "late A", "late B", "live A");
+  assert.equal(world.has(c, "live A"), 1);
+
+  // The hub restarts, and both windows end. One start gets everything again.
+  await world.hub.restart();
+  await until("both are back", async () => (await world.hub.owner.listPeers()).filter((p) => p.status === "online").length >= 2);
+  await until("both listen", () => [c, d].every((w) => w.listens()));
+  await world.answer(fromB, "after the restart");
+  await world.once([c, d], "after the restart");
+  c.crash();
+  await d.stop();
+  await world.answer(fromA, "last A");
+  await world.answer(fromB, "last B");
+  const e = await world.open();
+  await until("both", () => world.has(e, "last A") && world.has(e, "last B"));
+  await world.once([e], "early A", "late A", "late B", "live A", "after the restart", "last A", "last B");
+});
+
+for (const end of ["crash", "stop"]) {
+  test(`one of the windows that run goes on with the questions of a window that ended with ${end}`, async (t) => {
+    const world = await setup(t);
+    const [a, b, c] = [await world.open(), await world.open(), await world.open()];
+    const page = await world.ask(a, "Plan");
+    await a[end]();
+    await until("a window has the watch", () => b.watches().length + c.watches().length === 1);
+    await world.answer(page, "after the end");
+    await until("the answer", () => world.has(b, "after the end") || world.has(c, "after the end"));
+    await world.once([b, c], "after the end");
+  });
+}
+
+test("an answer that a window saved and did not show reaches the next window", async (t) => {
+  const world = await setup(t);
+  const [a, b] = [await world.open({ deaf: true }), await world.open()];
+  const page = await world.ask(a, "Plan");
+  await world.answer(page, "saved only");
+  await until("the answer is in the file", () => fs.readFileSync(world.file, "utf8").includes("saved only"));
+  a.crash();
+  await b.stop();
+  const c = await world.open();
+  await until("the answer", () => world.has(c, "saved only"));
+  await c.stop();
+  const [d, e] = [await world.open(), await world.open()];
+  await world.once([d, e], "saved only");
+});
+
+test("a window that slept gets its address back, without what another window did in the meantime", async (t) => {
+  const world = await setup(t);
+  const wire = await world.hub.wire();
+  const a = await world.open({ url: wire.url });
+  const { peer } = a.client;
+  const before = await world.ask(a, "Before");
+  wire.cut();
+  const b = await world.open();
+  assert.equal(b.client.peer, peer, "the hub saw no window for its time");
+  await world.hub.owner.send({ to: peer, text: "for the session" });
+  await world.answer(before, "in the meantime");
+  await until("b has both", () => world.has(b, "for the session") && world.has(b, "in the meantime"));
+  const during = await world.ask(b, "During");
+  await b.stop();
+  await wire.mend();
+  await until("a is back", () => a.listens());
+  assert.equal(a.client.peer, peer);
+  await world.answer(before, "later 1");
+  await world.answer(during, "later 2");
+  await until("a has both", () => world.has(a, "later 1") && world.has(a, "later 2"));
+  await world.once([a], "for the session", "in the meantime", "later 1", "later 2");
+});
+
+test("a window that slept listens to nothing until it knows what the hub said", async (t) => {
+  const world = await setup(t);
+  const wire = await world.hub.wire();
+  const [a, b] = [await world.open({ url: wire.url }), await world.open()];
+  const page = await world.ask(a, "Plan");
+  wire.cut();
+  await until("b has the watch", () => b.watches().length === 1);
+  // The hub gives the address to this window again, and the answer gets lost.
+  const register = a.client.register;
+  let lost = 0;
+  a.client.register = async (...args) => {
+    await register.apply(a.client, args);
+    lost += 1;
+    throw new Error("the answer got lost");
+  };
+  await wire.mend();
+  await until("the hub gave the address two times", () => lost >= 2);
+  assert.deepEqual(a.watches(), [], "the watch is with b now");
+  await world.answer(page, "answer 1");
+  await until("b has it", () => world.has(b, "answer 1"));
+  a.client.register = register;
+  await until("a is back", () => a.listens());
+  await world.answer(page, "answer 2");
+  await world.once([a, b], "answer 1", "answer 2");
+});
+
+test("a window that slept gets another address, and its watches stay with the window that has them now", async (t) => {
+  const world = await setup(t);
+  const wire = await world.hub.wire();
+  const a = await world.open({ url: wire.url });
+  const b = await world.open();
+  const page = await world.ask(a, "Plan");
+  await world.hub.owner.send({ to: b.client.peer, text: "for b" });
+  await until("b has it", () => world.has(b, "for b"));
+  wire.cut();
+  const c = await world.open();
+  assert.equal(c.client.peer, a.client.peer);
+  await b.stop();
+  await world.answer(page, "answer 1");
+  await wire.mend();
+  await until("a has the address of b", () => a.client.peer === b.client.peer && a.listens());
+  await world.answer(page, "answer 2");
+  await world.once([a, c], "for b", "answer 1", "answer 2");
+});

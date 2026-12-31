@@ -2,9 +2,24 @@
 // stand-in for Pi, and with the real Pi program when this machine has it.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
+import { sessionKey } from "../src/session_address.mjs";
 import { PI, startWorld, until } from "./helpers/session_windows.mjs";
+
+test("a session keeps its key when Pi makes its folder behind a link", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-key-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "real"));
+  fs.symlinkSync(path.join(dir, "real"), path.join(dir, "link"));
+  const file = path.join(dir, "link", "sessions", "project", "one.jsonl");
+  const before = sessionKey("s", file);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  assert.equal(sessionKey("s", file), before);
+  assert.equal(sessionKey("s", path.join(dir, "real", "sessions", "project", "one.jsonl")), before);
+});
 
 function check(name, run) {
   for (const realPi of PI ? [false, true] : [false]) {
@@ -71,6 +86,29 @@ check("two windows that start at the same moment", async (world) => {
   const owner = both.filter((w) => w.peer === first.peer);
   assert.equal(owner.length, 1);
   await world.got(owner[0], waited);
+});
+
+for (const signal of ["SIGKILL", "SIGTERM"]) {
+  check(`the address in use when the hub stops with ${signal} comes before the one of a window that ended earlier`, async (world) => {
+    const file = world.session();
+    const [a, b] = [await world.open(file), await world.open(file)];
+    await world.got(a, await world.send(a.peer));
+    await b.quit();
+    await world.stopHub(signal);
+    await a.kill();
+    await world.startHub();
+    const waited = await world.send(a.peer);
+    const c = await world.open(file);
+    assert.equal(c.peer, a.peer);
+    await world.got(c, waited);
+  });
+}
+
+check("a name that a window has already gives the user of that name nothing", async (world) => {
+  const window = await world.open(world.session());
+  const named = await world.open(world.session(), { name: window.peer, wait: false });
+  await until(() => named.errors.some((error) => error.includes("address_in_use")), "the hub refuses the name");
+  for (let i = 0; i < 3; i += 1) await world.got(window, await world.send(window.peer));
 });
 
 check("a copied session file and a fork have addresses of their own", async (world) => {

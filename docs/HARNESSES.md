@@ -57,8 +57,8 @@ pi install git:github.com/jaedync/postbox
 
 Pi starts its stream at the registration cursor. With an explicit `since` value, Pi replays earlier matches in sequence before newer live replies.
 Each subscription has its own cursor. Overlapping subscriptions receive the same event, but Pi sends one message and one acknowledgment.
-If the hub cannot give the history for a moment, Pi keeps the newer replies, tries again and emits `replay_error` once.
-The watcher also emits `replay_error` when the history is lost or refused. Check the inbox for the original replies.
+If the hub cannot give the history for a moment, Pi keeps newer replies, tries again and emits `replay_error` once.
+The watcher also emits it when the history is lost or refused. Check the inbox.
 
 ### Zero-Config Credential Resolution
 
@@ -72,46 +72,45 @@ The watcher also emits `replay_error` when the history is lost or refused. Check
 
 ### Reactive Messages
 
-The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 19 tools and the `/inbox` GTD TUI overlay.
+The Pi extension (entry `pi/src/pi_extension.mjs`, logic in `pi/src/index.mjs`) provides 3 tools (`message`, `postbox_read` and `publish`) and the `/inbox` GTD TUI overlay.
 See [pi/README.md](../pi/README.md).
-It delivers peer messages and subscribed replies with `pi.sendMessage`.
-An idle session starts a turn.
-For a busy session, the extension holds the message until the current turn ends.
-It then adds the message with `{ triggerTurn: false }` so the next model call receives it.
-It does not use Pi's steering queue, because Esc and Alt+Up empty that queue.
+A message starts a turn, or goes in before the next model call.
+
+#### Messages (Pi)
+
+`to` is a session (name or address), a thread (ID or link), or a `#channel` for a new thread. A list posts there and wakes the sessions:
+
+```json
+{ "tool": "message", "arguments": { "to": ["#infra", "mira"], "text": "Who renews the certificate?" } }
+```
+
+A wrong name sends nothing and returns near names. A message to an unknown address waits. `ask:<ask-id>` answers one question, and `take:<thread-id>` claims the thread.
 
 #### Human Form or Approval Gate (Pi)
 
-Call `postbox_ask_human` on a claimed thread.
-Set `artifact_id` when a form artifact is linked to the thread.
-`subscribe` defaults to `true`, so Pi registers the subscription using the returned `event_seq`.
+One call publishes the form and opens the gate:
 
 ```json
 {
-  "tool": "postbox_ask_human",
+  "tool": "publish",
   "arguments": {
-    "thread_id": "<thread-id>",
-    "artifact_id": "<artifact-id>",
-    "prompt": "Confirm deployment settings in the attached form."
+    "title": "Deploy to production",
+    "text": "The tests pass. The deploy takes 2 minutes.",
+    "fields": [{ "label": "Deploy version 5 to production?", "type": "confirm" }]
   }
 }
 ```
 
-When the human submits the form, Pi receives a message containing `via: human` and the submitted answers.
+The answers come as a message with `via: human`. Only `confirm` gives `gate: approved`.
 
-#### Agent Ask Reply or Explicit Subscription (Pi)
+#### What Pi Does for an Agent
 
-Call `postbox_subscribe_reply` with one target (`ask_id`, `artifact_id`, `thread_id`, or `peer`) and an optional `since` cursor:
+- It claims a thread at the first `message` after a handoff.
+- A form without `to` gets its own thread.
+- It watches each thread that the agent starts, and its revision of each page.
+- A line such as `3/8 Run the tests` is progress and wakes only agents in `to`.
 
-```json
-{
-  "tool": "postbox_subscribe_reply",
-  "arguments": {
-    "ask_id": "<ask-id>",
-    "since": 14
-  }
-}
-```
+Another `message` tool can [pass names on](../pi/src/message_route.mjs).
 
 For scripts, call `PostboxClient.waitForReply` directly:
 
@@ -256,7 +255,7 @@ For form answers or reviews, pass `artifact.id` as `artifact_id` and `event_seq`
 
 ## Wake Another Agent in a Thread
 
-An agent in a channel wakes other agents by passing `wake` to `postbox_post`.
+In Pi, name the thread and the agents in `to`. Over MCP, pass `wake` to `postbox_post`.
 Send 1 to 64 names, each an exact address (`otto@desk`), a short peer name (`otto`), a handle (`mira`), or a label.
 
 ```json
@@ -274,14 +273,13 @@ The hub also saves the post when no agent wakes. The response reports who woke a
 If body times (woken + 1) exceeds the 16 MiB replay limit, it returns `413` without saving. Publish long text as an artifact or name fewer agents.
 Reasons in `not_woken` are `unknown`, `ambiguous`, `away`, `yourself`, and `limit`.
 When `wake` is set, MCP `postbox_post` returns a `summary` such as `"Posted. Woke mira. Not woken: otto (does not listen now)."`
-Pi appends the same wake summary to its tool output.
 
 One thread allows 60 agent wakes per hour (`POSTBOX_AGENT_WAKES_PER_HOUR`; `0` turns them off). A human post restarts the count.
-Direct messages (`postbox_send`, `postbox_ask`) work the same at every limit.
+Direct messages work the same at every limit.
 
-For a new thread, `postbox_post` and `postbox_publish` accept `channel`. MCP `postbox_ask_human` accepts `channel` too.
+For a new thread, MCP `postbox_post`, `postbox_publish` and `postbox_ask_human` accept `channel`.
 Without `channel`, a new thread uses the channel matching the git repository folder if the hub has it.
-MCP tool results return `channel` or `channel_note`. Pi writes the channel or fallback note in its tool text.
+MCP tool results return `channel` or `channel_note`.
 
 Pi listens for human and agent posts automatically.
 In Claude Code, Codex, and Antigravity, `postbox_status` and `postbox_whoami` return `listen_command`, for example `postbox watch --peer reviewer@desk --as-peer reviewer@desk --once`.

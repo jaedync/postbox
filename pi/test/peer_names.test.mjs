@@ -5,7 +5,6 @@ import {
   RESERVED_LABELS,
   cleanLabel,
   eventSender,
-  fitDisplayName,
   modelSenderText,
   peerDisplayName,
   senderForHandle,
@@ -37,14 +36,6 @@ test("a label equal to another peer's handle shows with the handle, even when th
 test("with no peer list yet, a label shows with its handle", () => {
   assert.equal(peerDisplayName({ address: "a@h", label: "postbox-dev", handle: "dev-33" }, null), "postbox-dev · dev-33");
   assert.equal(peerDisplayName({ address: "a@h", label: "dev-33", handle: "dev-33" }, null), "dev-33");
-});
-
-test("fitDisplayName cuts the label and keeps the handle", () => {
-  const long = "export-audit-review-for-the-parser-x";
-  assert.equal(fitDisplayName(`${long} · dev-1`, 36), "export-audit-review-for-the… · dev-1");
-  assert.equal(fitDisplayName(`${long} · dev-2`, 36), "export-audit-review-for-the… · dev-2");
-  assert.equal(fitDisplayName("short · dev-1", 36), "short · dev-1");
-  assert.equal(fitDisplayName(`${long}xx`, 36), `${long.slice(0, 35)}…`);
 });
 
 test("a reserved label always shows with the handle and never alone", () => {

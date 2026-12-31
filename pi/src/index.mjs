@@ -6,6 +6,7 @@ import {
   PostboxClient,
   deriveSessionDisplayName,
   extractModelName,
+  isWirePeer,
   matchesSubscriptionTarget,
   normalizeSubscriptionTarget,
   sanitizeDisplayName,
@@ -29,8 +30,10 @@ import { POST_EVENT, createEventPosts } from "./event_posts.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
-import { WINDOW, readRecords, savedAddresses, sessionKey } from "./session_address.mjs";
-import { createPostboxTools } from "./tools.mjs";
+import { createMailbox } from "./mailbox.mjs";
+import { shareMessageTool } from "./message_route.mjs";
+import { WINDOW, readRecords, savedAddresses, savedEntries, sessionKey } from "./session_address.mjs";
+import { createMessageTool, createPostboxTools, createRetiredTools } from "./tools.mjs";
 
 export {
   DEFAULT_BACKOFF,
@@ -136,8 +139,9 @@ function formatFormAnswerLines(answers) {
  * Format a clean, human-readable summary for a matched Postbox reply event.
  *
  * @param {Record<string, unknown>} ev
+ * @param {string} [tool] The name of the message tool in this session.
  */
-export function formatReplySummary(ev) {
+export function formatReplySummary(ev, tool = "message") {
   const kind = nonEmptyString(ev?.kind) ?? "event";
   const seq = validSeq(ev?.seq) ?? "?";
   const human = ev?.via === "human" && ["form_answered", "thread_reply", "artifact_reviewed"].includes(kind);
@@ -165,14 +169,17 @@ export function formatReplySummary(ev) {
       return [header, ...lines].join("\n");
     }
     case "thread_state_changed":
-      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
+      return `${prefix}Handoff from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]. Read it: postbox_read({ what: ${jsonLine(thread)} }). Your first message to it takes the work: ${tool}({ to: ${jsonLine(thread)}, text }).`;
     case "thread_reply": {
       const header = `${prefix}Reply from ${sender} on thread ${thread ? label(thread) : "?"} [#${seq}]`;
       const names = notifiedPeers(ev).map((peer) => label(shortPeerName(peer).split("@")[0]));
       const shared = names.length > 1
-        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, call postbox_claim first: the agent that gets the thread does the work. If nobody can claim it, ${names[0]} does the work.`
+        ? `\n${names.length} agents have this post: ${names.join(", ")}. Answer for your own work, and say nothing if it is not about you. For work that one agent must do, take the thread first: ${tool}({ to: ${jsonLine(`take:${thread}`)}, text }). One agent gets it. If nobody can take it, ${names[0]} does the work.`
         : "";
-      return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + shared;
+      // The thread and the exact address: a post wakes only the agents that it names.
+      const author = shortPeerName(ev?.actor);
+      const answer = human ? "" : `\nTo answer: ${tool}({ to: ${jsonLine(isWirePeer(author) ? [thread, author] : thread)}, text })`;
+      return (nonEmptyString(ev?.body) ? `${header}: ${jsonLine(ev.body)}` : header) + answer + shared;
     }
     case "ask_replied": {
       const reply = typeof ev?.reply === "string" ? ev.reply : "";
@@ -196,11 +203,12 @@ export function formatReplySummary(ev) {
     case "peer_message": {
       const text = typeof ev?.text === "string" ? ev.text : "";
       const meta = [];
+      if (ev.from) meta.push(`from: ${label(shortPeerName(ev.from))}`);
       if (thread) meta.push(`thread: ${label(thread)}`);
       meta.push(`#${seq}`);
       const firstLine = `${prefix}Message from ${sender}: ${jsonLine(text)} [${meta.join(", ")}]`;
       if (ask) {
-        return `${firstLine}\nReply with postbox_reply(ask_id: ${jsonLine(ask)})`;
+        return `${firstLine}\nThe sender waits for the answer: ${tool}({ to: ${jsonLine(`ask:${ask}`)}, text })`;
       }
       return firstLine;
     }
@@ -270,6 +278,7 @@ function rememberSeq(cache, seq) {
 
 const DURABLE_LEDGER_OPS = new Set([
   "add",
+  "take",
   "pending",
   "consume",
   "delivered",
@@ -291,6 +300,8 @@ function createVolatileWakeState() {
     afterAbort: null,
   };
 }
+
+const isInboxKey = (key) => key.startsWith("auto-peer:");
 
 function allLedgerWakes(state) {
   return [...state.pending.values(), ...state.archived.values()];
@@ -318,6 +329,28 @@ function transitionLedger(state, d) {
       const since = validSeq(d.since);
       active.set(key, { key, target, since, once: d.once !== false, lastSeq: since, auto: d.auto === true });
       if (d.auto === true) state.journal = nonEmptyString(d.journal);
+      break;
+    }
+    case "take": {
+      // The window at `at` goes on with the watches of the address `from`, whose window ended.
+      if (d.from === state.address) {
+        for (const watch of [...active.keys()]) if (!isInboxKey(watch)) active.delete(watch);
+        for (const wakes of [pending, archived]) {
+          for (const [id, wake] of wakes) {
+            for (const watch of wake.keys) if (!isInboxKey(watch)) wake.keys.delete(watch);
+            if (!wake.keys.size) wakes.delete(id);
+          }
+        }
+        return;
+      }
+      if (state.address === null || d.at !== state.address || !Array.isArray(d.watches) || !Array.isArray(d.wakes)) return;
+      for (const watch of d.watches) {
+        transitionLedger(state, { ...watch, op: "add", auto: false });
+        const rec = active.get(watch.key);
+        if (rec) rec.lastSeq = validSeq(watch.lastSeq);
+      }
+      // They keep their ID. Their sequence numbers belong to the ledger that they come from.
+      for (const { id, event, keys } of d.wakes) archived.set(id, { id, epoch: state.epoch, event, keys: new Set(keys) });
       break;
     }
     case "pending":
@@ -442,8 +475,8 @@ function transitionLedger(state, d) {
       break;
     }
     case "retire":
-      // A peer rename stops future matches. Already observed messages belong to this session.
-      if (active.get(key)?.auto) active.delete(key);
+      // A peer rename or a new revision of a page stops future matches. Already observed messages belong to this session.
+      active.delete(key);
       break;
     case "cancel":
       if (!key) return;
@@ -597,9 +630,20 @@ function transitionVolatile(volatile, ledger, d) {
   }
 }
 
+/** The pages that the tools of this session published, oldest first: the results in its transcript. */
+function publications(entries) {
+  return (Array.isArray(entries) ? entries : [])
+    .map((entry) => entry?.type === "message" && entry.message?.role === "toolResult" && !entry.message.isError &&
+      ["postbox_publish", "publish"].includes(entry.message.toolName) ? entry.message.details : null)
+    .filter((details) => details?.artifact && Number.isSafeInteger(details.revision?.rev))
+    .map(({ artifact, revision }) => ({ artifact, rev: revision.rev }));
+}
+
 /** Fold the records of one address. A fork with a copied branch never inherits its parent's waits. */
-export function restoreSubscriptionLedger(entries, sessionId) {
+export function restoreSubscriptionLedger(entries, sessionId, address = null) {
   const state = {
+    /** The one address of these records, or null when they are of the whole session. */
+    address,
     active: new Map(),
     pending: new Map(),
     archived: new Map(),
@@ -626,6 +670,8 @@ export function restoreSubscriptionLedger(entries, sessionId) {
 const IDLE_CHECK_MS = 250;
 /** How long a run that Pi was asked for may take to begin. */
 const START_LIMIT_MS = 30_000;
+/** The hub holds a claim in doubt for 5 seconds, so this is only the pause between two of them. */
+const JOIN_RETRY_MS = 500;
 const TRASH_RETRY_LIMIT_MS = 5 * 60_000;
 
 function usesHttpPresence(client) {
@@ -718,9 +764,13 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** The saved records of this session, and its key at the hub. */
   let records = [];
   let hubKey = null;
+  let manager = null;
   /** The address whose records `ledger` has. Null until the hub answers. */
   let address = null;
   let joining = null;
+  let joinTimer = null;
+  /** The last failure that the user saw. Each heartbeat tries again. */
+  let joinError = null;
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
   const readTabLabel = typeof options.readTabLabel === "function" ? options.readTabLabel : () => readRexTabLabel();
   /** The terminal tab name, as of the last read that got an answer. */
@@ -790,6 +840,72 @@ export default function registerPostboxExtension(pi, options = {}) {
     return handle;
   };
 
+  const detachFromWatcher = (key) => {
+    for (const [id, other] of watcherIdToKey) {
+      if (other !== key) continue;
+      watcherIdToKey.delete(id);
+      watcher.unsubscribe(id);
+    }
+  };
+
+  /**
+   * Saves a watch and starts it. A session has one watch for each page: the watch of a new revision takes the place of the
+   * ones before it and starts where they were, so a comment on its way is not lost. An earlier version watched the thread.
+   * The newest revision wins, also when the hub's answer for an older one comes later.
+   */
+  const startWatch = (spec) => {
+    const { artifact_id, artifact_rev, thread_id } = spec.target;
+    const before = artifact_rev === undefined ? [] : [...ledger.active.values()].filter(({ auto, target }) =>
+      !auto && (target.artifact_id === artifact_id || (target.kind === "human_thread" && target.thread_id === thread_id)));
+    const newer = before.find(({ target }) => target.artifact_rev > artifact_rev);
+    if (newer) return { id: newer.key };
+    const starts = [spec.since, ...before.map(({ lastSeq }) => lastSeq)].filter((seq) => seq !== null);
+    spec.since = starts.length ? Math.min(...starts) : null;
+    if (!persist("add", spec)) return null;
+    for (const { key } of before) if (persist("retire", { key })) detachFromWatcher(key);
+    return attachToWatcher(spec);
+  };
+
+  /**
+   * A watch of an earlier version does not say which revision of a form it asked about. It gets that revision when the
+   * transcript shows that this session published it, or when the form has only one. Else another session can have changed
+   * the question, so no approval comes by itself, and the agent hears why.
+   */
+  const bindOldWatch = async (rec, entries) => {
+    const { kind, artifact_id, artifact_rev, thread_id, words_only } = rec.target;
+    if (rec.auto || !ledger.active.has(rec.key) || !(kind === "artifact" ? artifact_rev === undefined : kind === "human_thread" && !words_only)) return;
+    const fits = (page) => page?.kind === "form" && (kind === "artifact" ? page.id === artifact_id : page.thread_id === thread_id);
+    let form = publications(entries).findLast(({ artifact }) => fits(artifact));
+    let asks = true;
+    if (!form) {
+      try {
+        const pages = kind === "artifact" ? [(await client.getArtifact(artifact_id)).artifact] : await client.listThreadArtifacts(thread_id);
+        const forms = pages.filter(fits);
+        asks = forms.length > 0;
+        if (!asks && kind === "artifact") return; // Comments: no revision decides about them.
+        if (forms.length === 1 && forms[0].current_rev === 1) form = { artifact: forms[0], rev: 1 };
+      } catch (err) {
+        reportError(err);
+      }
+    }
+    // An answer that is on its way to the agent has passed no check. The new watch reads it again.
+    const unchecked = !form || allLedgerWakes(ledger).some(({ keys, event }) => keys.has(rec.key) && event.kind === "form_answered" && event.artifact_rev !== form.rev);
+    if (unchecked && !persist("cancel", { key: rec.key })) return;
+    const since = unchecked ? rec.since : rec.lastSeq;
+    if (form) {
+      const { id, thread_id: thread } = form.artifact;
+      startWatch({ key: randomUUID(), target: normalizeSubscriptionTarget({ kind: "artifact", artifact_id: id, artifact_rev: form.rev, thread_id: thread }), since, once: false });
+      return;
+    }
+    if (kind === "human_thread" && !persist("add", { ...rec, target: normalizeSubscriptionTarget({ ...rec.target, words_only: true }), since })) return;
+    if (!asks) return; // This session asked nothing there. A form that comes later is of another session.
+    const place = artifact_id ?? thread_id;
+    pi.sendMessage?.({
+      customType: REPLY_TYPE, display: true, details: {},
+      content: `[Postbox] An earlier version of Postbox watched ${artifact_id ? "the form" : "the thread"} ${label(place)} for you, and it did not save which revision of the question was yours. Another session can have changed the question, so no answer to the form comes to you by itself, and none counts as an approval. Read it with postbox_read({ what: ${jsonLine(place)} }), and publish your question again if you still need the answer.`,
+    }, { triggerTurn: false });
+  };
+
   const exportParentPeerEnv = () => {
     if (savedParentEnv === null) {
       savedParentEnv = {
@@ -797,9 +913,12 @@ export default function registerPostboxExtension(pi, options = {}) {
         harness: process.env.POSTBOX_PARENT_HARNESS,
       };
     }
-    const parentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    // Until the hub answers, the name of a window is only a proposal.
+    const parentPeer = client.window ? address : nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     if (parentPeer) {
       process.env.POSTBOX_PARENT_PEER = parentPeer;
+    } else {
+      delete process.env.POSTBOX_PARENT_PEER;
     }
     process.env.POSTBOX_PARENT_HARNESS = nonEmptyString(client.harness) ?? "pi";
   };
@@ -850,8 +969,13 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (activeModel) {
       payload.model = activeModel;
     }
-    return Promise.resolve(hbFn(payload)).then(() => { heartbeatFailures = 0; }, (err) => {
-      if ((err?.status === 403 || err?.status === 409) && !closed && sessionStarted) return join();
+    return Promise.resolve(hbFn(payload)).then((answer) => {
+      heartbeatFailures = 0;
+      // Another window of the session ended. This one goes on with what that one waited for.
+      if (answer?.work_left && client.window && !closed && sessionStarted) return join();
+    }, (err) => {
+      if (err?.status === 409 && !closed && sessionStarted) return rejoin();
+      if (err?.status === 403 && !closed && sessionStarted) return join();
       heartbeatFailures += 1;
       if (typeof options.onError === "function") {
         options.onError(err);
@@ -976,7 +1100,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     return {
       customType: REPLY_TYPE,
       display: true,
-      content: members.map((w) => formatReplySummary(w.event)).join("\n"),
+      content: members.map((w) => formatReplySummary(w.event, messageTool.name())).join("\n"),
       // events: what the transcript draws; the model gets only `content`.
       details: {
         sessionId,
@@ -1387,8 +1511,8 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (spec.since === null && typeof watcher.fetchHeadSeq === "function") {
         throw new Error("Postbox cannot establish a journal cursor. Specify since or retry.");
       }
-      if (!persist("add", spec)) throw new Error("Postbox could not save the subscription.");
-      const handle = attachToWatcher(spec);
+      const handle = startWatch(spec);
+      if (!handle) throw new Error("Postbox could not save the subscription.");
       return {
         ...handle,
         get state() {
@@ -1416,19 +1540,16 @@ export default function registerPostboxExtension(pi, options = {}) {
           return true;
         }
         if (!cancel()) return false;
-        for (const [id, key] of watcherIdToKey) {
-          if (key !== spec.key) continue;
-          watcherIdToKey.delete(id);
-          watcher.unsubscribe(id);
-        }
+        detachFromWatcher(spec.key);
         return true;
       },
     };
   };
 
-  for (const tool of createPostboxTools(client, { subscribeReply, directory })) {
-    pi.registerTool(tool);
-  }
+  const toolOptions = { subscribeReply, directory, listening: () => sessionStarted, messageTool: () => messageTool.name() };
+  const mailbox = createMailbox(client, toolOptions);
+  const messageTool = shareMessageTool(pi, (name) => createMessageTool(mailbox, { directory, name, listening: sessionStarted }), mailbox);
+  for (const tool of [...createPostboxTools(client, toolOptions), ...createRetiredTools(client, toolOptions)]) pi.registerTool(tool);
   if (typeof pi.registerMessageRenderer === "function") {
     pi.registerMessageRenderer(REPLY_TYPE, createReplyRenderer({ lookup: () => directory, markdown: options.markdown ?? null }));
   }
@@ -1443,22 +1564,66 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** Every watch of the session got its events up to here when the last window stopped. */
   const savedCursor = () => validSeq(Number(ledger.cursor ?? NaN));
 
-  /** Fold the records of the address that this window has now. */
-  const takeAddress = (next, hold) => {
-    if (next === address) return;
-    // The waits of this running session go with it. The messages of its old address do not.
-    const waits = [...ledger.active.values()].filter((rec) => !rec.auto);
-    // Two windows of a session write in one file, and the hub gives each one its own address. A name that the user
-    // chose is for the whole session, and an old hub knows no windows.
-    const mine = hold && client.window ? records.filter((e) => e.data.at === next) : records;
-    address = next;
-    held.clear();
-    ledger = restoreSubscriptionLedger(mine, sessionId);
-    volatile = createVolatileWakeState();
-    for (const rec of waits) {
-      if (!ledger.active.has(rec.key)) persist("add", { ...rec, since: rec.lastSeq });
+  /** Pi reads the file at the start. Returns the records that other windows of the session wrote since the last call. */
+  const loadRecords = () => {
+    const known = manager?.getEntries?.() ?? manager?.getBranch?.() ?? [];
+    const seen = new Set([...records, ...known].map(({ id }) => id));
+    const entries = savedEntries(nonEmptyString(manager?.getSessionFile?.()), known, SUBSCRIPTION_ENTRY_TYPE);
+    records = readRecords(entries, manager?.getBranch?.() ?? known, SUBSCRIPTION_ENTRY_TYPE, sessionId);
+    return records.filter(({ id }) => !seen.has(id));
+  };
+
+  /**
+   * Fold the records of the address that this window has now. Two windows of a session write in one file, and the hub
+   * gives each one its own address. A name that the user chose is for the whole session, and an old hub knows no windows.
+   * Returns the messages that were saved and did not reach the agent.
+   */
+  const takeAddress = (next, hold, head) => {
+    const own = hold && client.window ? next : null;
+    const news = loadRecords();
+    let had = new Set();
+    if (next === address) {
+      // Another window can have had this address while this one slept: what that one delivered or took is done.
+      had = new Set(allLedgerWakes(ledger).map(({ id }) => id));
+      if (own) for (const { data } of recordsOf(own, news)) transitionLedger(ledger, data);
+    } else {
+      address = next;
+      held.clear();
+      ledger = restoreSubscriptionLedger(own ? recordsOf(own) : records, sessionId, own);
+      volatile = createVolatileWakeState();
     }
-    enqueue(...allLedgerWakes(ledger).filter((wake) => !wake.forum));
+    if (own) for (const from of hold.idle ?? []) takeWatches(from, hold, head);
+    return allLedgerWakes(ledger).filter((wake) => !wake.forum && !had.has(wake.id));
+  };
+
+  const recordsOf = (at, from = records) => from.filter(({ data }) => data.at === at || (data.op === "take" && data.from === at));
+
+  /**
+   * Go on with what an ended window of this session waited for, and with what it did not finish. One record moves all of
+   * it, and it is in the file before this window opens its stream. Until then, no other window gets the old address.
+   * The peer messages to the old address stay there.
+   */
+  const takeWatches = (from, hold, head) => {
+    const left = restoreSubscriptionLedger(recordsOf(from), sessionId, from);
+    const place = left.journal !== null && left.journal !== hold.journal ? 0 : head ?? Infinity; // As in resetJournal.
+    const known = (seq) => seq === null ? null : Math.min(seq, place);
+    const end = left.cursorAt === from ? validSeq(Number(left.cursor)) : null;
+    const pageOf = ({ target }) => target.artifact_rev === undefined ? null : target.artifact_id;
+    const older = [];
+    const watches = [];
+    for (const rec of left.active.values()) {
+      if (rec.auto) continue;
+      // Each page has one watch in a session, and the newest revision keeps it.
+      const same = pageOf(rec) && [...ledger.active.values()].find((other) => pageOf(other) === pageOf(rec));
+      if (same && same.target.artifact_rev >= rec.target.artifact_rev) continue;
+      if (same) older.push(same.key);
+      watches.push({ key: rec.key, target: rec.target, once: rec.once, since: known(rec.since), lastSeq: known(rec.lastSeq ?? end) });
+    }
+    const wakes = allLedgerWakes(left)
+      .filter((wake) => !wake.forum && ![...wake.keys].some(isInboxKey) && !ledger.pending.has(wake.event.seq) && !ledger.delivered.has(wake.event.seq))
+      .map(({ id, event, keys }) => ({ id, event, keys: [...keys] }));
+    if (!watches.length && !wakes.length) return;
+    if (persist("take", { from, watches, wakes })) for (const key of older) persist("retire", { key });
   };
 
   const resetJournal = (head) => {
@@ -1474,6 +1639,19 @@ export default function registerPostboxExtension(pi, options = {}) {
    * hub says that this window does not have its address: after an outage, or when the hub has a new database.
    */
   const join = () => (joining ??= connect().catch(reportError).finally(() => { joining = null; }));
+  /**
+   * The hub refused the address. A stream can open again after the claim and before its answer is here, and this window
+   * would get events that another one waits for now. So there is no stream until `connect` has the answer.
+   */
+  const rejoin = () => {
+    if (!joining) stopWatcher();
+    return join();
+  };
+  const joinSoon = () => {
+    clearTimeout(joinTimer);
+    joinTimer = setTimeout(join, JOIN_RETRY_MS);
+    joinTimer.unref?.();
+  };
 
   async function connect() {
     const automatic = Boolean(client.window);
@@ -1492,22 +1670,34 @@ export default function registerPostboxExtension(pi, options = {}) {
         }),
       });
     } catch (err) {
-      // 503: the last window can still come back. The watcher asks again.
-      if (err?.status !== 503) {
+      if (closed) return;
+      // The last window of the session can still come back. The hub answers late, when the doubt can be over.
+      const isRunning = Boolean(client.window && address);
+      if (err?.status === 503 || (client.window && (watcher || address) && !err?.status)) {
+        if (err?.status === 503 && !address && !joinTimer) lastCtx?.ui?.notify?.("Postbox waits up to 35 seconds for the last window of this session.", "info");
+        joinSoon();
+      } else {
         if (typeof options.onError === "function") {
           options.onError(err);
         } else {
           const msg = err instanceof Error ? err.message : String(err);
-          lastCtx?.ui?.notify?.(`Postbox peer registration failed: ${msg}`, "warning");
+          if (msg !== joinError) lastCtx?.ui?.notify?.(`Postbox peer registration failed: ${msg}`, "warning");
+          joinError = msg;
         }
       }
-      if (closed || watcher) return; // The watcher that runs tries again.
+      if (isRunning) stopWatcher(); // As in rejoin(). The timer or the next heartbeat tries again.
+      if (isRunning || watcher) return; // The watcher that runs tries again.
     }
     if (closed) return;
+    if (registration) {
+      clearTimeout(joinTimer);
+      joinTimer = joinError = null;
+    }
     const { hold } = registration ?? {};
     const self = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     sessionStarted = true;
-    if (registration || !automatic) takeAddress(self, hold);
+    const start = validSeq(registration?.event_seq);
+    const saved = registration ? takeAddress(self, hold, start) : [];
     exportParentPeerEnv();
 
     let wakeAgent = self;
@@ -1536,14 +1726,13 @@ export default function registerPostboxExtension(pi, options = {}) {
     watcherIdToKey.clear();
     // The stream has the events of every thread, so it starts at the head of the hub. Each
     // subscription replays its own events from the position that this session saved.
-    const start = validSeq(registration?.event_seq);
     watcher = client.createWatcher({
       initialCursor: start === null ? null : String(start),
       selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
     });
     watcher.on("replay_error", reportError);
     watcher.on("cursor_reset", resetJournal);
-    watcher.on("address_lost", join);
+    watcher.on("address_lost", rejoin);
     watcher.on("state", (state) => {
       if (state.kind === "Live" && !registration) void join();
     });
@@ -1571,28 +1760,32 @@ export default function registerPostboxExtension(pi, options = {}) {
       if (closed) return;
       if (address) {
         const inboxKey = `auto-peer:${address}`;
-        const saved = () => maxSeq(ledger.active.get(inboxKey)?.lastSeq ?? null, ledger.cursorAt === address ? savedCursor() : null);
+        const position = () => maxSeq(ledger.active.get(inboxKey)?.lastSeq ?? null, ledger.cursorAt === address ? savedCursor() : null);
         // The numbers of another database mean nothing here. A lower head is a restored backup.
         if (hold && ledger.journal && ledger.journal !== hold.journal) resetJournal(0);
-        else if (hold && start !== null && saved() > start) resetJournal(start);
+        else if (hold && start !== null && position() > start) resetJournal(start);
         attachInbox({
           key: inboxKey,
           target: normalizeSubscriptionTarget({
             kind: "peer", peer: address, wake_agent: wakeAgent, forum_listening: forumListening,
           }),
-          since: hold ? maxSeq(saved(), hold.since) : (start ?? head),
+          since: hold ? maxSeq(position(), hold.since) : (start ?? head),
           once: false,
           auto: true,
           ...(hold && { session: hubKey, journal: hold.journal }),
         }, selfIdentities);
       }
+      for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.());
+      if (closed) return;
+      const attached = new Set(watcherIdToKey.values());
       for (const rec of ledger.active.values()) {
-        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq ?? savedCursor() });
+        if (!rec.auto && !attached.has(rec.key)) attachToWatcher({ ...rec, since: rec.lastSeq ?? savedCursor() });
       }
       for (const spec of pendingSubscriptions.splice(0)) {
         spec.since ??= head;
-        if (persist("add", spec)) attachToWatcher(spec);
+        startWatch(spec);
       }
+      enqueue(...saved); // After the check of the old watches: an approval that nobody can prove is no message.
       flushForum();
     }
     watcher.start();
@@ -1611,11 +1804,12 @@ export default function registerPostboxExtension(pi, options = {}) {
     volatile = createVolatileWakeState();
     records = [];
     address = hubKey = null;
+    manager = sm ?? null;
     forumListening = false;
     if (sessionId !== null) {
       try {
         const entries = sm.getEntries?.() ?? sm.getBranch?.();
-        records = readRecords(entries ?? [], sm.getBranch?.() ?? entries ?? [], SUBSCRIPTION_ENTRY_TYPE, sessionId);
+        loadRecords();
         hubKey = sessionKey(sessionId, nonEmptyString(sm.getSessionFile?.()));
         // A pickup promises recoverable dispatch, not just an in-memory queue.
         forumListening = Array.isArray(entries) && typeof pi.appendEntry === "function" &&
@@ -1693,6 +1887,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   for (const hookName of ["before_agent_start", "turn_start"]) {
     try {
       pi.on(hookName, (event, ctx) => {
+        if (hookName === "before_agent_start") messageTool.add(ctx);
         // A different trigger can win before the idle check observes a failed start.
         if (hookName === "before_agent_start" && preparing && event?.messageType) {
           const id = preparing.forum?.id ?? preparing.id;
@@ -1723,6 +1918,8 @@ export default function registerPostboxExtension(pi, options = {}) {
     lastCtx = null;
     restoreParentPeerEnv();
     clearHeartbeat();
+    clearTimeout(joinTimer);
+    joinTimer = null;
     clearTimeout(forumTimer);
     forumTimer = null;
     clearTimeout(heldTimer);

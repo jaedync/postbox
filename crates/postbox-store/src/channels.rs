@@ -3,7 +3,7 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-use crate::{Store, StoreError};
+use crate::{insert_thread_on_tx, Store, StoreError, ThreadSummary};
 
 /// The place of each thread that has no channel. It needs no row in `channels`.
 pub const GENERAL: &str = "general";
@@ -225,6 +225,16 @@ fn clean_line(raw: &str, max: usize, what: &str) -> Result<String, StoreError> {
     Ok(text.to_string())
 }
 
+fn takes_threads(conn: &Connection, name: &str) -> Result<(), StoreError> {
+    let state: Option<String> = conn
+        .query_row("SELECT state FROM channels WHERE name = ?1", params![name], |row| row.get(0))
+        .optional()?;
+    let state = state.ok_or_else(|| StoreError::ChannelNotFound(name.to_string()))?;
+    transition_channel(ChannelState::parse(&state)?, ChannelEvent::Place)
+        .ok_or_else(|| StoreError::ChannelArchived(name.to_string()))?;
+    Ok(())
+}
+
 fn channel_of(row: &Row<'_>) -> rusqlite::Result<Channel> {
     Ok(Channel {
         name: row.get(0)?,
@@ -299,6 +309,34 @@ impl Store {
         self.get_channel(&name)
     }
 
+    /// Start a thread in this channel, or write nothing: a channel that is gone or archived never sees the title.
+    /// `named` is the author and the key of the request. A second request with them gives the first thread, and `false`.
+    pub fn create_thread_in(
+        &mut self,
+        channel: &str,
+        slug: &str,
+        title: &str,
+        state: postbox_core::ThreadState,
+        named: Option<(&str, &str)>,
+        now: u64,
+    ) -> Result<(ThreadSummary, bool), StoreError> {
+        let name = clean_channel_name(channel)?;
+        if let Some((author, key)) = named
+            && let Some(before) = self.earlier_thread(author, key)?
+        {
+            return Ok((before, false));
+        }
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        takes_threads(&tx, &name)?;
+        let (id, _) = insert_thread_on_tx(&tx, slug, title, state, [], now)?;
+        tx.execute("INSERT INTO thread_channels(thread_id, channel, placed_at) VALUES(?1, ?2, ?3)", params![id, name, now as i64])?;
+        if let Some((author, key)) = named {
+            tx.execute("INSERT INTO thread_keys(thread_id, author, thread_key) VALUES(?1, ?2, ?3)", params![id, author, key])?;
+        }
+        tx.commit()?;
+        Ok((self.get_thread(&id)?, true))
+    }
+
     /// Put a thread in a channel, or move it there. A thread is in one channel at a time. An agent names the folder of
     /// its project, so its thread goes to the nearest channel. A person names the channel itself.
     pub fn place_thread(&mut self, thread_id: &str, channel: &str, mover: Mover, now: u64) -> Result<Placement, StoreError> {
@@ -311,12 +349,7 @@ impl Store {
                 name = nearest.to_string();
             }
         }
-        let state: Option<String> = tx
-            .query_row("SELECT state FROM channels WHERE name = ?1", params![name], |row| row.get(0))
-            .optional()?;
-        let state = state.ok_or_else(|| StoreError::ChannelNotFound(name.clone()))?;
-        transition_channel(ChannelState::parse(&state)?, ChannelEvent::Place)
-            .ok_or_else(|| StoreError::ChannelArchived(name.clone()))?;
+        takes_threads(&tx, &name)?;
         let known: Option<i64> = tx
             .query_row("SELECT 1 FROM threads WHERE id = ?1 AND trashed_at IS NULL", params![thread_id], |row| row.get(0))
             .optional()?;
@@ -474,6 +507,23 @@ mod tests {
         store.change_channel("a", &reopen, 14).unwrap();
         store.place_thread(&new, "a", Mover::Person, 15).unwrap();
         assert_eq!(store.list_placements().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_thread_starts_in_its_channel_or_not_at_all() {
+        let mut store = store_with(&["a", "old"]);
+        let archive = ChannelChange { state: Some(ChannelState::Archived), ..Default::default() };
+        store.change_channel("old", &archive, 11).unwrap();
+        let start = |store: &mut Store, channel: &str, key: &str| store.create_thread_in(channel, "s", "Secret", Store::target_any(), Some(("agent", key)), 12);
+        assert!(matches!(start(&mut store, "old", "1"), Err(StoreError::ChannelArchived(_))));
+        assert!(matches!(start(&mut store, "none", "1"), Err(StoreError::ChannelNotFound(_))));
+        assert!(store.list_threads(None).unwrap().is_empty(), "a refusal writes nothing");
+        let (first, new) = start(&mut store, "a", "1").unwrap();
+        assert!(new);
+        assert_eq!(store.list_placements().unwrap(), [Placement { thread_id: first.id.clone(), channel: "a".into() }]);
+        store.change_channel("a", &archive, 13).unwrap();
+        let (again, new) = start(&mut store, "a", "1").unwrap();
+        assert_eq!((again.id, new), (first.id, false), "a repeat gives the first thread, also when the channel closed after it");
     }
 
     #[test]

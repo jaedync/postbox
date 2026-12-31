@@ -1,7 +1,7 @@
 // What a Pi session tells the hub about itself, and which saved records belong to the address that the hub gives.
 // The hub alone decides who has an address.
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -10,16 +10,49 @@ export const WINDOW = (globalThis[Symbol.for("postbox.window")] ??= randomUUID()
 
 /** A copied file has the same session ID, but it is another session. The hub does not see the path. */
 export function sessionKey(sessionId, file) {
-  let place = "";
-  if (file) {
-    place = path.resolve(file);
-    try {
-      place = path.join(realpathSync(path.dirname(place)), path.basename(place));
-    } catch (err) {
-      if (err.code !== "ENOENT") throw err; // Pi makes the folder with the first prompt.
-    }
-  }
+  const place = file ? path.join(realFolder(path.dirname(path.resolve(file))), path.basename(file)) : "";
   return createHash("sha256").update([sessionId, place, os.hostname()].join("\0")).digest("hex");
+}
+
+/** Pi makes the folder with the first prompt. The part that exists can already have links. */
+function realFolder(folder) {
+  try {
+    return realpathSync(folder);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    return path.join(realFolder(path.dirname(folder)), path.basename(folder));
+  }
+}
+
+/**
+ * The entries of Pi, with the entries of one type that other windows wrote in the file since Pi read it.
+ * @param {string | null | undefined} file @param {Record<string, any>[]} known @param {string} type
+ */
+export function savedEntries(file, known, type) {
+  let text;
+  try {
+    text = file ? readFileSync(file, "utf8") : "";
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err; // Pi makes the file with the first prompt.
+    text = "";
+  }
+  if (!text) return known;
+  const byId = new Map(known.filter((e) => e.customType === type).map((e) => [e.id, e]));
+  const entries = [];
+  for (const line of text.split("\n")) {
+    if (!line.includes(type)) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch (err) {
+      if (err instanceof SyntaxError) continue; // A killed process can leave half a line.
+      throw err;
+    }
+    if (entry.customType !== type) continue;
+    entries.push(byId.get(entry.id) ?? entry);
+    byId.delete(entry.id);
+  }
+  return [...entries, ...byId.values()];
 }
 
 const isInbox = (d) => d.op === "add" && d.auto === true && typeof d.target?.peer === "string";

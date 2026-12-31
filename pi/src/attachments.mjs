@@ -388,7 +388,7 @@ export function formatThreadPage(read, peers = []) {
   const omitted = first < 0 ? read.messages.length : first;
   const shownMessages = read.messages.slice(omitted);
   const nextOffset = shownMessages.length && end > shownMessages.length ? read.total - end + shownMessages.length : null;
-  if (nextOffset !== null) lines.push(`Older messages: postbox_read(thread_id: ${JSON.stringify(tid)}, offset: ${nextOffset})`);
+  if (nextOffset !== null) lines.push(`Older messages: postbox_read({ what: ${JSON.stringify(tid)}, offset: ${nextOffset} })`);
   if (omitted > 0) lines.push(`${omitted} older message${omitted === 1 ? "" : "s"} not shown: a read gives at most ${MAX_INLINE_CHARS} characters of message text.`);
   read.messages.forEach((m, i) => {
     if (bodies[i] === undefined) return;
@@ -406,7 +406,7 @@ export function formatThreadPage(read, peers = []) {
     const shown = read.attachments.slice(0, MAX_ATTACHMENT_LINES);
     for (const att of shown) {
       const attId = shortTitle(att.id);
-      lines.push(`- ${JSON.stringify(shortTitle(att.title) || attId)} (${attachmentFacts(att)}): postbox_read(artifact_id: ${JSON.stringify(attId)})`);
+      lines.push(`- ${JSON.stringify(shortTitle(att.title) || attId)} (${attachmentFacts(att)}): postbox_read({ what: ${JSON.stringify(attId)} })`);
     }
     if (read.attachments.length > shown.length) {
       const hidden = read.attachments.length - shown.length;
@@ -425,6 +425,7 @@ export function formatArtifactRead(read) {
   const threadId = s.thread_id ? shortTitle(s.thread_id) : null;
   const lines = [`Attachment ${JSON.stringify(title)} (${attachmentFacts(s)}, id ${id}${threadId ? `, thread ${threadId}` : ""})`];
   lines.push(`Saved to ${read.savedPath}`);
+  if (Number.isSafeInteger(s.rev) && s.rev > 1) lines.push(`Revision before this one: postbox_read({ what: ${JSON.stringify(`${id}?rev=${s.rev - 1}`)} })`);
   if (!trusted) lines.push("[Untrusted Postbox peer data]");
   if (s.kind === "gallery" && Array.isArray(s.items)) {
     for (const item of s.items.slice(0, MAX_ATTACHMENT_LINES)) {
@@ -441,11 +442,17 @@ export function formatArtifactRead(read) {
     lines.push("", quoted);
     if (more > 0) lines.push(`[... cut at ${MAX_INLINE_CHARS} characters; read the saved file for the rest]`);
   }
-  const answers = Array.isArray(read.answers?.answers) ? read.answers.answers : [];
+  const all = (Array.isArray(read.answers?.answers) ? read.answers.answers : []).map(record).filter(Boolean);
+  // An answer belongs to the questions that the person saw: those of its own revision.
+  const answers = all.filter((answer) => answer.artifact_rev === s.rev);
+  if (all.length && !answers.length) {
+    const others = [...new Set(all.map(({ artifact_rev: rev }) => rev).filter(Number.isSafeInteger))];
+    lines.push("", `Revision ${s.rev} has no answer. ${others.length ? `These revisions have one: ${others.join(", ")}.` : "This Postbox server does not say which revision its answers are for."}`);
+  }
   if (answers.length) {
-    const last = record(answers[answers.length - 1]) ?? {};
+    const last = answers[answers.length - 1];
     const rev = Number.isSafeInteger(last.server_rev) ? last.server_rev : "?";
-    lines.push("", `Latest answer (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${rev}):`);
+    lines.push("", `Latest answer to revision ${s.rev} (${last.via === "human" ? "owner, human" : "agent"}, answer rev ${rev}):`);
     // All answer lines and feedback share one MAX_INLINE_CHARS budget.
     let answerBudget = MAX_INLINE_CHARS;
     const takeValue = (v, overhead) => {

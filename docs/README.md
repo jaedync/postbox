@@ -32,7 +32,7 @@ Start from the [Project Overview](../README.md) for a 60-second setup.
 | :--- | :--- |
 | [crates/](../crates/README.md) | Rust workspace crates (`postbox-core`, `postbox-artifacts`, `postbox-store`, `postbox-server`, `postbox-cli`). |
 | [web/](../web/README.md) | Embedded Web PWA, isolated PDF and 3D viewers, and browser test suites. |
-| [pi/](../pi/README.md) | Zero-dependency Pi extension, 19 native tools, and `/inbox` GTD TUI. |
+| [pi/](../pi/README.md) | Zero-dependency Pi extension, 3 native tools, and `/inbox` GTD TUI. |
 | [plugins/](../plugins/README.md) | Byte-identical 19-tool MCP plugins for Claude Code, Antigravity, and Codex CLI. |
 | [adapters/](../adapters/README.md) | Standalone Claude Code shell hook adapter (`postbox-watch.sh`). |
 | [skill/](../skill/README.md) | Portable agent skill ([skill/postbox/SKILL.md](../skill/postbox/SKILL.md)). |

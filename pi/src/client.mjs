@@ -796,13 +796,18 @@ export function normalizeSubscriptionTarget(raw) {
   if (raw.kind === "human_thread") {
     const thread_id = nonEmptyTrimmed(raw.thread_id);
     if (!thread_id) throw new Error("incomplete subscription target: a human reply wait requires a thread_id");
-    return Object.freeze({ kind: "human_thread", thread_id });
+    return Object.freeze({ kind: "human_thread", thread_id, ...(raw.words_only === true && { words_only: true }) });
   }
   if (raw.kind === "thread" && typeof raw.thread_id === "string" && raw.thread_id.trim()) {
-    return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim() });
+    return Object.freeze({ kind: "thread", thread_id: raw.thread_id.trim(), ...(raw.posts_only === true && { posts_only: true }) });
   }
   if (raw.kind === "artifact" && typeof raw.artifact_id === "string" && raw.artifact_id.trim()) {
-    return Object.freeze({ kind: "artifact", artifact_id: raw.artifact_id.trim() });
+    const thread_id = nonEmptyTrimmed(raw.thread_id);
+    return Object.freeze({
+      kind: "artifact", artifact_id: raw.artifact_id.trim(),
+      ...(Number.isSafeInteger(raw.artifact_rev) && raw.artifact_rev > 0 && { artifact_rev: raw.artifact_rev }),
+      ...(thread_id && { thread_id }),
+    });
   }
   if (raw.kind === "ask" && typeof raw.ask_id === "string" && raw.ask_id.trim()) {
     return Object.freeze({ kind: "ask", ask_id: raw.ask_id.trim() });
@@ -894,7 +899,7 @@ const REPLY_EVENT_KINDS = new Set([
 ]);
 
 // Match the hub's two validated identifier segments. A handle is not a wire address.
-function isWirePeer(value) {
+export function isWirePeer(value) {
   return typeof value === "string" && /^[\w.-]{1,64}@[\w.-]{1,64}$/.test(value);
 }
 
@@ -938,14 +943,16 @@ export function matchesSubscriptionTarget(target, ev) {
     case "all":
       return true;
     case "human_thread":
-      return ev.thread_id === target.thread_id && ev.via === "human" &&
-        (ev.kind === "thread_reply" || ev.kind === "form_answered");
+      return ev.thread_id === target.thread_id && ev.via === "human" && (ev.kind === "thread_reply" || (!target.words_only && ev.kind === "form_answered"));
     case "thread":
       // A direct message can reference a thread, but belongs to the peer inbox.
       return ev.thread_id === target.thread_id &&
-        (ev.kind === "thread_reply" || ev.kind === "form_answered" || ev.kind === "artifact_reviewed");
+        (ev.kind === "thread_reply" || (!target.posts_only && (ev.kind === "form_answered" || ev.kind === "artifact_reviewed")));
     case "artifact":
-      return ev.artifact_id === target.artifact_id;
+      // An answer belongs to the session that published its revision. With a thread, the words of the owner there count too.
+      if (ev.kind === "thread_reply") return !!target.thread_id && ev.thread_id === target.thread_id && ev.via === "human";
+      return ev.artifact_id === target.artifact_id &&
+        (ev.kind !== "form_answered" || target.artifact_rev === undefined || ev.artifact_rev === target.artifact_rev);
     case "ask":
       return (ev.kind === "ask_replied" || ev.kind === "ask_failed") && ev.ask_id === target.ask_id;
     case "peer":
@@ -969,8 +976,9 @@ function buildFilterSearchParams(filter, since, timeoutMs) {
   const params = new URLSearchParams();
   if (filter && typeof filter === "object") {
     const target = normalizeSubscriptionTarget(filter);
-    if (target.kind === "thread" || target.kind === "human_thread") params.set("thread_id", target.thread_id);
-    if (target.kind === "artifact") params.set("artifact_id", target.artifact_id);
+    // The hub takes one filter, and the events of a page also have its thread.
+    if (target.thread_id) params.set("thread_id", target.thread_id);
+    else if (target.kind === "artifact") params.set("artifact_id", target.artifact_id);
     if (target.kind === "ask") params.set("ask_id", target.ask_id);
     if (target.kind === "peer") params.set("peer", target.peer);
   }
@@ -2316,6 +2324,15 @@ export class PostboxClient extends EventEmitter {
       target: encodeTarget(target),
       ...(key !== undefined && { key }),
     });
+  }
+
+  /**
+   * Starts a thread in a channel, or nothing: a hub that refuses, or that is too old for it, gets no text to show.
+   * @param {string} channel
+   * @param {{ slug: string, title: string, inbox?: boolean, key?: string }} thread
+   */
+  async startThreadIn(channel, { slug, title, inbox = false, key }) {
+    return this.httpJson("POST", `/api/channels/${encodeURIComponent(channel)}/threads`, { slug, title, inbox, ...(key !== undefined && { key }) });
   }
 
   /**
