@@ -356,11 +356,12 @@ impl FederationInner {
 
 /// Shared state for device-code auth, SSE tickets, and cross-machine federation.
 /// Durable tokens live exclusively in SQLite (`Store`).
-/// Lock order: `peer_ownership_gate -> inbox_gate -> sessions(history) -> inner / store / liveness`.
+/// Lock order: `peer_ownership_gate -> inbox_gate -> sessions(history) -> inner / addresses -> store / liveness`.
 pub struct FederationState {
     pub(crate) peer_ownership_gate: tokio::sync::Mutex<()>,
     pub(super) inner: Mutex<FederationInner>,
     pub(super) sessions: Mutex<super::history::Tracker>,
+    pub(super) addresses: Mutex<postbox_core::address::AddressBook>,
     event_tickets: Arc<Mutex<HashMap<String, EventTicketRecord>>>,
     allow_local_federation: AtomicBool,
     token_cache: Arc<TokenAuthCache>,
@@ -378,6 +379,7 @@ impl FederationState {
             peer_ownership_gate: tokio::sync::Mutex::new(()),
             inner: Mutex::new(FederationInner::new()),
             sessions: Mutex::default(),
+            addresses: Mutex::default(),
             event_tickets: Arc::new(Mutex::new(HashMap::new())),
             allow_local_federation: AtomicBool::new(false),
             token_cache: Arc::new(TokenAuthCache::new()),

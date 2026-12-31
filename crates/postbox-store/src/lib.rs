@@ -33,6 +33,7 @@ pub mod profile_photos;
 pub mod questions;
 pub mod read_pool;
 pub mod remote_routes;
+pub mod session_addresses;
 pub mod session_history;
 pub mod trash;
 pub mod workers;
@@ -790,6 +791,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         session_history::init_schema(&conn)?;
+        session_addresses::init_schema(&conn)?;
         migrate_search_posts(&conn)?;
         migrate_search_threads(&conn)?;
         migrate_tokens(&conn)?;
@@ -849,6 +851,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         session_history::init_schema(&conn)?;
+        session_addresses::init_schema(&conn)?;
         migrate_search_posts(&conn)?;
         migrate_search_threads(&conn)?;
         migrate_tokens(&conn)?;

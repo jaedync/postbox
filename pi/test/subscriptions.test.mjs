@@ -843,7 +843,7 @@ test("transitionReplySubscription CURSOR_RESET rebases ahead lastSeq without dro
   assert.equal(unchangedDelivered.state, matched.state);
 });
 
-test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock and reuses release.peer across reload with hub clock", async (t) => {
+test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock, and a reload keeps the address", async (t) => {
   const binPath = findOrBuildPostboxBinary();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-d4d6-"));
   const dbPath = path.join(tempDir, "postbox.db");
@@ -937,19 +937,16 @@ test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock 
   await waitUntil(() => first.messages.some((m) => m.includes("hello-over-http-presence")));
   assert.deepEqual(first.errors, []);
 
-  // Clean shutdown disconnects over HTTP and saves hub time `at` + `release.peer`.
   await first.stop();
-  const cursorEntries = store.filter((e) => e.data?.op === "cursor" && e.data?.peer === peer1);
-  assert.ok(cursorEntries.length >= 1, "shutdown must persist release cursor entry");
-  assert.equal(cursorEntries.at(-1).data.releaseClock, "hub");
+  assert.ok(store.some((e) => e.data?.op === "cursor" && e.data.at === peer1), "a stop saves the position");
 
   // Send a message while the session is reloading.
   await ownerClient.send({ to: peer1, text: "missed-during-reload" });
 
-  // H12: reload with the same sessionId and skewed client clock reuses peer1 and replays gap message.
+  // H12: the clock of the client has no part in this.
   const second = startPiInstance("sess-d6-reload", { now: skewedClientNow });
   await second.start();
-  assert.equal(second.client.peer, peer1, "reload without explicit peer must reuse release.peer");
+  assert.equal(second.client.peer, peer1, "a reload without a chosen name has the address again");
   await waitUntil(() => second.messages.some((m) => m.includes("missed-during-reload")));
 
   // Subsequent messages to peer1 also arrive live.
@@ -957,83 +954,20 @@ test("D4 & D6 (h7 / H12): Pi uses HTTP presence when token exists on local.sock 
   await waitUntil(() => second.messages.some((m) => m.includes("after-reload-live")));
   await second.stop();
 
-  // Security check (H2): if another session takes peer1 immediately (even in the same hub second!),
-  // GET /api/peers reports status="online" and reload must NOT steal peer1 or replay its messages.
-  await ownerClient.heartbeat({ peer: peer1 });
+  // H2: a client without sessions takes the free address. The session does not get it back, or its messages.
+  const old = new PostboxClient({ baseUrl, token: agentToken, peer: peer1, transport: "http", env: {}, homedir: tempDir, credentialsPath: null });
+  t.after(() => old.close());
+  await old.register({ name: peer1 });
   await ownerClient.send({ to: peer1, text: "for-other-session-only" });
 
   const third = startPiInstance("sess-d6-reload", { now: skewedClientNow });
   await third.start();
-  assert.notEqual(third.client.peer, peer1, "reload must not reuse release.peer when another session used it");
+  assert.notEqual(third.client.peer, peer1, "another client has the address");
   await waitUntil(() => third.ext.getWatcher()?.state.kind === "Live");
   assert.equal(
     third.messages.some((m) => m.includes("for-other-session-only")),
     false,
-    "reload must not replay messages from a hijacked peer window",
+    "the messages are for the other client",
   );
   await third.stop();
-});
-
-test("kill -9 with a real hub: the next process takes the address that the hub still shows as online", async (t) => {
-  const binPath = findOrBuildPostboxBinary();
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "postbox-pi-kill9-"));
-  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
-  const boot = spawnSync(
-    binPath,
-    ["--data-dir", tempDir, "token", "bootstrap", "--principal", "owner", "--label", "kill9"],
-    { encoding: "utf8" },
-  );
-  assert.equal(boot.status, 0, boot.stderr);
-  const { baseUrl } = await spawnPostboxDaemon(t, binPath, tempDir, ["--mode", "local"]);
-  const dbPath = path.join(tempDir, "postbox.db");
-  const token = seedToken(dbPath, "agent", "local-agent", "pi-kill9");
-  const owner = new PostboxClient({
-    baseUrl, token: seedToken(dbPath, "human", "owner", "owner-kill9"), principal: "owner", transport: "http",
-  });
-  t.after(() => owner.close());
-
-  const file = path.join(tempDir, "session.jsonl");
-  fs.writeFileSync(file, JSON.stringify({ type: "session", id: "sess-kill9" }) + "\n");
-  const start = async () => {
-    const options = { file, client: { baseUrl, token, transport: "http", homedir: tempDir, cwd: path.join(tempDir, "repo") } };
-    const child = spawn(
-      process.execPath,
-      [path.join(import.meta.dirname, "helpers", "session_process.mjs"), JSON.stringify(options)],
-      { stdio: ["ignore", "pipe", "inherit"] },
-    );
-    t.after(() => child.kill("SIGKILL"));
-    const said = [];
-    let rest = "";
-    child.stdout.on("data", (chunk) => {
-      const lines = (rest + chunk).split("\n");
-      rest = lines.pop();
-      for (const line of lines) said.push(JSON.parse(line));
-    });
-    await waitUntil(() => said.some((s) => s.peer));
-    return {
-      peer: said.find((s) => s.peer).peer,
-      texts: () => said.filter((s) => s.text).map((s) => s.text),
-      errors: () => said.filter((s) => s.error),
-      kill: () => new Promise((resolve) => { child.once("exit", resolve); child.kill("SIGKILL"); }),
-    };
-  };
-
-  const first = await start();
-  await owner.send({ to: first.peer, text: "before the crash" });
-  await waitUntil(() => first.texts().length === 1);
-  await first.kill();
-  await owner.send({ to: first.peer, text: "while away" });
-  assert.equal((await owner.listPeers()).find((p) => p.address === first.peer).status, "online");
-
-  const second = await start();
-  assert.equal(second.peer, first.peer);
-  await owner.send({ to: first.peer, text: "after the restart" });
-  await waitUntil(() => second.texts().length === 2);
-  assert.deepEqual(second.texts(), ["while away", "after the restart"]);
-  assert.deepEqual(second.errors(), []);
-
-  const third = await start();
-  assert.notEqual(third.peer, first.peer, "the second process is alive");
-  await third.kill();
-  await second.kill();
 });

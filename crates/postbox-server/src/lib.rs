@@ -234,6 +234,8 @@ impl AppState {
             Ok(routes) => federation.load_remote_routes(routes),
             Err(e) => tracing::warn!(error = %e, "failed to load durable remote routes at startup"),
         }
+        // Without its records the hub would give the address of a running session to another one.
+        federation.load_addresses(&store).expect("read the session addresses");
         let token_cache = federation.token_cache();
         let event_tickets = federation.event_tickets_handle();
         store.on_token_revoked_ids(move |revoked_ids| {

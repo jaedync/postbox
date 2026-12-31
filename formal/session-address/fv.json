@@ -1,0 +1,365 @@
+{
+  "spec": "sessionAddress.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "8b8df12",
+  "covers": [
+    {
+      "path": "crates/postbox-core/src/address.rs",
+      "what": "The whole address book: who gets an address, and how long a window has it."
+    },
+    {
+      "path": "crates/postbox-server/src/federation/addresses.rs",
+      "what": "The facts for a claim, the order of save and commit, and the checks of a request."
+    },
+    {
+      "path": "crates/postbox-store/src/session_addresses.rs",
+      "what": "What a hub start restores."
+    },
+    {
+      "path": "pi/src/session_address.mjs",
+      "what": "What a window says about its session and its earlier addresses."
+    },
+    {
+      "path": "pi/src/index.mjs",
+      "what": "connect(), takeAddress() and session_shutdown: claims, saved positions and a new database."
+    }
+  ],
+  "invariants": [
+    "OneReader",
+    "Private",
+    "NoLoss",
+    "Patient",
+    "WindowKeepsAddress",
+    "NoSpareAddress",
+    "LatestFirst"
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "Two windows of one session, an old client, one outage and one message.",
+      "expect": "pass"
+    },
+    {
+      "name": "other-session",
+      "base": "at-sync",
+      "why": "One window of the session with a window of another principal or of a copied file.",
+      "replace": [
+        {
+          "from": "WINDOWS = Set(\"w1\", \"w2\")",
+          "to": "WINDOWS = Set(\"w1\", \"other\")"
+        },
+        {
+          "from": "STRANGERS = Set(OldClient)",
+          "to": "STRANGERS = Set(Thief, Copy)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "three-windows",
+      "base": "at-sync",
+      "why": "Three windows of one session, so that a start can choose between two addresses. No outage.",
+      "replace": [
+        {
+          "from": "WINDOWS = Set(\"w1\", \"w2\")",
+          "to": "WINDOWS = Set(\"w1\", \"w2\", \"w3\")"
+        },
+        {
+          "from": "HAS_OLD = true",
+          "to": "HAS_OLD = false"
+        },
+        {
+          "from": "MAX_OUTAGES = 1",
+          "to": "MAX_OUTAGES = 0"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "two-messages",
+      "base": "at-sync",
+      "why": "Two windows and two messages, without the old client.",
+      "replace": [
+        {
+          "from": "HAS_OLD = true",
+          "to": "HAS_OLD = false"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "replay",
+      "base": "at-sync",
+      "why": "All windows and strangers together, with the answers. It is too large for TLC, so it only makes the traces.",
+      "replace": [
+        {
+          "from": "WINDOWS = Set(\"w1\", \"w2\")",
+          "to": "WINDOWS = Set(\"w1\", \"w2\", \"w3\", \"other\")"
+        },
+        {
+          "from": "STRANGERS = Set(OldClient)",
+          "to": "STRANGERS = Set(Thief, Copy, OldClient)"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 2"
+        },
+        {
+          "from": "SPOKEN = false",
+          "to": "SPOKEN = true"
+        }
+      ],
+      "expect": {
+        "violates": "witnessNameTaken"
+      }
+    },
+    {
+      "name": "mutant-no-wait",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs decide() gives a new name when a holder can still come back.",
+      "replace": [
+        {
+          "from": "else if (doubt > 0) {",
+          "to": "else if (false) {"
+        }
+      ],
+      "expect": {
+        "violates": "NoSpareAddress"
+      }
+    },
+    {
+      "name": "mutant-hub-start-frees",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs phase(): after a hub start, an address without a stream is free.",
+      "replace": [
+        {
+          "from": "(if (back > 0) InDoubt(back) else Free)",
+          "to": "Free"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-late-close",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs close() ends the connection also when the window has a newer stream.",
+      "replace": [
+        {
+          "from": "if (left != Set()) all {",
+          "to": "if (false) all {"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-no-stream-grace",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs close() frees the address at once.",
+      "replace": [
+        {
+          "from": "Closed(STREAM_GRACE)",
+          "to": "Closed(0)"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-no-start-grace",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs commit() gives no time to open the first stream.",
+      "replace": [
+        {
+          "from": "Closed(START_GRACE)",
+          "to": "Closed(0)"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-beat-ignored",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs beat() does not extend the time of a window.",
+      "replace": [
+        {
+          "from": "else links.put(x.address, Beating(RETURN_GRACE)),",
+          "to": "else links,"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-oldest-first",
+      "base": "three-windows",
+      "mirrors": "crates/postbox-core/src/address.rs decide() takes the free address that was in use first.",
+      "replace": [
+        {
+          "from": "val free = order.lastOf(a => a.in(others) and phase(a) == Free)",
+          "to": "val free = order.foldl(\"\", (best, a) => if (best == \"\" and a.in(others) and phase(a) == Free) a else best)"
+        }
+      ],
+      "expect": {
+        "violates": "LatestFirst"
+      }
+    },
+    {
+      "name": "mutant-forget-own",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs decide() does not look for the address of the window itself.",
+      "replace": [
+        {
+          "from": "if (own != \"\") {",
+          "to": "if (false) {"
+        }
+      ],
+      "expect": {
+        "violates": "WindowKeepsAddress"
+      }
+    },
+    {
+      "name": "mutant-free-before-current",
+      "base": "two-messages",
+      "mirrors": "crates/postbox-core/src/address.rs decide() gives a running window a free address before its own one, after the loss of the database.",
+      "replace": [
+        {
+          "from": "else if (current != \"\" and unbound(current)) {",
+          "to": "else if (current != \"\" and unbound(current) and free == \"\" and doubt == 0) {"
+        }
+      ],
+      "expect": {
+        "violates": "WindowKeepsAddress"
+      }
+    },
+    {
+      "name": "mutant-take-at-once",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs decide() gives an address from the file although its window can still arrive.",
+      "replace": [
+        {
+          "from": "else if (last != \"\" and back > 0) {",
+          "to": "else if (false) {"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-skip-waiting",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs decide() starts an address from the file at the head of the journal.",
+      "replace": [
+        {
+          "from": "else if (last != \"\") { answer: Granted(last), since: 0 }",
+          "to": "else if (last != \"\") { answer: Granted(last), since: log.length() }"
+        }
+      ],
+      "expect": {
+        "violates": "NoLoss"
+      }
+    },
+    {
+      "name": "mutant-open-unchecked",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs open() does not check the window.",
+      "replace": [
+        {
+          "from": "val ok = holds(a, w)\n      if (ok) all {\n        links'",
+          "to": "val ok = records.keys().contains(a)\n      if (ok) all {\n        links'"
+        }
+      ],
+      "expect": {
+        "violates": "OneReader"
+      }
+    },
+    {
+      "name": "mutant-any-principal",
+      "base": "other-session",
+      "mirrors": "crates/postbox-core/src/address.rs decide() compares only the session.",
+      "replace": [
+        {
+          "from": "records.get(a).id == id)",
+          "to": "records.get(a).id.session == id.session)"
+        }
+      ],
+      "expect": {
+        "violates": "Private"
+      }
+    },
+    {
+      "name": "mutant-any-session",
+      "base": "other-session",
+      "mirrors": "crates/postbox-core/src/address.rs decide() compares only the principal.",
+      "replace": [
+        {
+          "from": "records.get(a).id == id)",
+          "to": "records.get(a).id.principal == id.principal)"
+        }
+      ],
+      "expect": {
+        "violates": "Private"
+      }
+    },
+    {
+      "name": "mutant-old-client-takes",
+      "base": "at-sync",
+      "mirrors": "crates/postbox-core/src/address.rs check_free() lets an old client have an address in use.",
+      "replace": [
+        {
+          "from": "if (isFree(\"a\")) all {",
+          "to": "if (true) all {"
+        }
+      ],
+      "expect": {
+        "violates": "Patient"
+      }
+    },
+    {
+      "name": "mutant-one-journal",
+      "base": "two-messages",
+      "mirrors": "pi/src/index.mjs connect() uses the saved position also with another database.",
+      "replace": [
+        {
+          "from": "and saved.get((file, a)).epoch == epoch)",
+          "to": "and true)"
+        }
+      ],
+      "expect": {
+        "violates": "NoLoss"
+      }
+    }
+  ],
+  "traces": {
+    "check": "replay",
+    "out": "traces.itf.jsonl.gz",
+    "n": 300,
+    "steps": 30,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessBack",
+      "witnessWaited",
+      "witnessThird",
+      "witnessChoice",
+      "witnessLateClose",
+      "witnessRefusedOpen",
+      "witnessNewDatabase",
+      "witnessNameTaken",
+      "witnessOldBack",
+      "witnessUpgrade",
+      "witnessWaitBoot"
+    ]
+  }
+}

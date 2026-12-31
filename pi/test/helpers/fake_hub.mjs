@@ -9,7 +9,7 @@ import registerPostboxExtension, { PostboxWatcher } from "../../src/index.mjs";
 export async function startFakeHub() {
   const journal = [];
   const streams = new Set();
-  const hub = { journal, streams, silent: false, sseConnects: [], waitDelayMs: 0, waitCalls: [], peers: [] };
+  const hub = { journal, streams, silent: false, sseConnects: [], waitDelayMs: 0, waitCalls: [], holds: new Map() };
   const matches = (q, ev) => {
     if (q.get("artifact_id")) return ev.artifact_id === q.get("artifact_id");
     if (q.get("thread_id")) return ev.thread_id === q.get("thread_id");
@@ -58,6 +58,13 @@ export async function startFakeHub() {
     if (!hub.silent) for (const s of streams) write(s.res, full);
     return full;
   };
+  /** Give a name to a session. It gets no message from before that, unless it was the last one with the name. */
+  hub.register = async ({ name, session: claim }) => {
+    if (!claim) return {};
+    const { session } = claim;
+    if (hub.holds.get(name)?.session !== session) hub.holds.set(name, { session, since: head() });
+    return { hold: { since: hub.holds.get(name).since, journal: "fake" } };
+  };
   hub.close = () =>
     new Promise((r) => {
       for (const s of streams) s.res.destroy();
@@ -75,12 +82,8 @@ export function fakeClient(hub, principal, watcherOpts = {}) {
     peer: principal,
     harness: "pi",
     canonicalPrincipal: null,
-    register: async () => ({}),
+    register: async (info) => hub.register?.(info) ?? {},
     whoami: async () => ({}),
-    listPeers: async () => {
-      if (hub.peersError) throw new Error("peers unavailable");
-      return hub.peers;
-    },
     usesHttpTransport: () => false,
     close() {},
     ackDelivery: async (threadId, stage, artifactId) => {
@@ -98,7 +101,7 @@ export function fakeClient(hub, principal, watcherOpts = {}) {
 }
 
 /** One Pi runtime instance bound to a durable session store (the session file). */
-export function startInstance(hub, store, { principal = "dev-2", sessionId = "sess-A", now } = {}) {
+export function startInstance(hub, store, { principal = "dev-2", sessionId = "sess-A" } = {}) {
   const handlers = {};
   const messages = [];
   const pi = {
@@ -117,7 +120,7 @@ export function startInstance(hub, store, { principal = "dev-2", sessionId = "se
     },
   };
   const client = fakeClient(hub, principal);
-  const ext = registerPostboxExtension(pi, { client, onError: () => {}, ...(now ? { now } : {}) });
+  const ext = registerPostboxExtension(pi, { client, onError: () => {} });
   const ctx = {
     mode: "interactive",
     cwd: "/work",

@@ -4,6 +4,7 @@
 //! mode, and transition rule lives here as closed enums verified against
 //! `formal/thread-engine/postbox.qnt`.
 
+pub mod address;
 pub mod machine;
 pub mod rpc;
 pub mod text;

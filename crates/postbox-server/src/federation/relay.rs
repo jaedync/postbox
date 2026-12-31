@@ -1404,6 +1404,7 @@ pub(super) async fn peer_inbox(
             return Err((StatusCode::UNAUTHORIZED, "bearer token required".into()));
         }
     };
+    super::addresses::check(&state, super::addresses::id(&principal), &headers)?;
     let messages = drain_peer_inbox(&state, &peer, caller).await?;
     Ok(Json(messages))
 }

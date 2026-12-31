@@ -60,7 +60,6 @@
     "SnapshotFence",
     "RebaseClearsQueue",
     "ClosedIsFinal",
-    "PeerReplayFailClosed",
     "VerifiedOnly",
     "InboxContinuity",
     "SuppressSelf",
@@ -71,7 +70,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "All 34 safety properties apply to the recorded extension.",
+      "why": "All 33 safety properties apply to the recorded extension.",
       "expect": "pass"
     },
     {
@@ -394,20 +393,6 @@
       ],
       "expect": {
         "violates": "ClosedIsFinal"
-      }
-    },
-    {
-      "name": "mutant-hub-slack",
-      "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:665 gives hub timestamps local slack.",
-      "replace": [
-        {
-          "from": "if (example == Local) SLACK else 0",
-          "to": "if (example == Local) SLACK else SLACK"
-        }
-      ],
-      "expect": {
-        "violates": "PeerReplayFailClosed"
       }
     },
     {

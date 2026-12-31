@@ -32,7 +32,7 @@ async function observeExtension() {
   });
   try { return await import(entry.href); } finally { hook.deregister(); }
 }
-const { default: register, restoreSubscriptionLedger, decidePeerReplay } = await observeExtension();
+const { default: register, restoreSubscriptionLedger } = await observeExtension();
 
 function decode(_key, value) {
   if (!value || typeof value !== "object") return value;
@@ -308,29 +308,6 @@ async function pickupFixture(tick) {
   return { drive, check, async stop() { await b.stop(); await a.stop(); } };
 }
 
-function accessFixture() {
-  let decision = "deny";
-  return {
-    drive(op, _, picks) {
-      assert.equal(op, "Decide");
-      const which = picks.example;
-      const release = { peer, at: 20, clock: which === "Local" ? undefined : "hub" };
-      const item = {
-        address: which === "ShortName" ? "reader" : peer,
-        status: ["Online", "ShortName"].includes(which) ? "online" : "offline",
-        last_seen_at: { Local: 22, Later: 21, NoClock: null }[which] ?? 20,
-      };
-      if (which === "NoClock") delete item.last_seen_at;
-      decision = decidePeerReplay({
-        release: which === "NoRelease" ? null : release,
-        currentPeer: which === "Foreign" ? address : peer,
-        peers: which === "Missing" ? null : [which === "Unknown" ? null : item],
-      });
-    },
-    check({ p }) { assert.equal(decision, p.replay ? "replay" : "deny"); },
-  };
-}
-
 async function identityFixture() {
   const client = transport();
   let finish, first = true;
@@ -545,7 +522,6 @@ function setup(fixture, tick) {
     case "SendRetry": return sendRetryFixture(tick);
     case "Pickup": return pickupFixture(tick);
     case "EscGap": return gapFixture(tick);
-    case "Access": return accessFixture();
     case "Identity": return identityFixture();
     case "Spill": case "Pages": return replayFixture(fixture === "Spill");
     case "Transport": return transportFixture();

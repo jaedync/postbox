@@ -50,15 +50,8 @@ export function restoreSubscriptionLedger(
   skipped: Set<number>;
   cancelled: Set<string>;
   cursor: string | null;
-  release: { at: number; peer: string } | null;
+  journal: string | null;
 };
-
-/** Fail-closed check: may a restarted session replay peer messages sent to its name while away? */
-export function decidePeerReplay(input: {
-  release: { at: number; peer: string } | null;
-  currentPeer: string | null;
-  peers: readonly unknown[] | null;
-}): "replay" | "deny";
 
 export interface PiExtensionApi {
   registerTool(tool: PiToolDefinition): void;
@@ -88,16 +81,10 @@ export interface RegisterPostboxOptions {
     sub: Omit<ReplySubscriptionHandle, "unsubscribe"> | null,
   ) => void;
   readonly onError?: (error: unknown) => void;
-  /** Clock in ms for forum windows and peer release time (tests). Default Date.now. */
+  /** Clock in ms for forum windows (tests). Default Date.now. */
   readonly now?: () => number;
-  /**
-   * Identity of this process and a look at the process table (tests). They decide if a session
-   * takes its last address again. Default: /proc on Linux, ps on macOS.
-   */
-  readonly processes?: {
-    self(): { machine: string; boot: string; space: string; pid: number; start: string };
-    probe(pid: number): { phase: "Gone" | "Unknown" } | { phase: "Running"; start: string };
-  };
+  /** The name of this window at the hub (tests). Default: one random ID for each process. */
+  readonly window?: string;
   /**
    * Reads this session's terminal tab name (tests). Resolves to the name, null for none,
    * or undefined when it cannot tell (the last name stays). Default: the Rex tab label.

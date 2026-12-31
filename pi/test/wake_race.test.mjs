@@ -93,20 +93,20 @@ test("race property: random live/replay interleavings deliver every event once, 
 test("reused peer name: a resumed session does not read messages sent while another session held its name", async () => {
   const hub = await startFakeHub();
   const store = [];
-  let clock = 1_000;
-  const now = () => clock * 1000;
-  const a = startInstance(hub, store, { sessionId: "sess-A", now });
+  const a = startInstance(hub, store, { sessionId: "sess-A" });
   await a.start("startup");
   await waitUntil(() => hub.streams.size === 1);
   hub.emit(peerMsg("for A"));
   await waitUntil(() => a.messages.length === 1);
   await a.stop("quit");
-  clock = 1_100;
-  // Another session registers the same derived peer name and gets a message.
-  hub.peers = [{ id: "other", name: "dev-2", machine: "m", status: "online", cwd: "/work", last_seen_at: 1_090 }];
+  const b = startInstance(hub, store, { sessionId: "sess-B" });
+  await b.start("startup");
   hub.emit(peerMsg("for B, secret"));
   hub.emit(handoff);
-  const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
+  await waitUntil(() => b.messages.length === 2);
+  await b.stop("quit");
+  await waitUntil(() => hub.streams.size === 0);
+  const a2 = startInstance(hub, store, { sessionId: "sess-A" });
   await a2.start("resume");
   await flushWatcher(hub, a2.ext.getWatcher());
   assert.equal(a2.messages.length, 0, "must not replay the other session's message");
@@ -120,19 +120,15 @@ test("reused peer name: a resumed session does not read messages sent while anot
 test("reused peer name: replay still works when nobody else held the name", async () => {
   const hub = await startFakeHub();
   const store = [];
-  let clock = 1_000;
-  const now = () => clock * 1000;
-  const a = startInstance(hub, store, { sessionId: "sess-A", now });
+  const a = startInstance(hub, store, { sessionId: "sess-A" });
   await a.start("startup");
   await waitUntil(() => hub.streams.size === 1);
   hub.emit(peerMsg("first"));
   await waitUntil(() => a.messages.length === 1);
   await a.stop("quit");
-  clock = 1_100;
-  hub.peers = [{ id: "old-a", name: "dev-2", machine: "m", status: "offline", cwd: "/work", last_seen_at: 999 }];
   hub.emit(peerMsg("missed while away"));
   hub.emit(handoff);
-  const a2 = startInstance(hub, store, { sessionId: "sess-A", now });
+  const a2 = startInstance(hub, store, { sessionId: "sess-A" });
   await a2.start("resume");
   await waitUntil(() => a2.messages.length === 2);
   assert.match(a2.messages[0], /missed while away/);
@@ -141,22 +137,18 @@ test("reused peer name: replay still works when nobody else held the name", asyn
   await hub.close();
 });
 
-test("reused peer name: fail closed when the peer list cannot be read, and never replay old names", async () => {
+test("a session with another name gets no message for its old name or from before the new one", async () => {
   const hub = await startFakeHub();
   const store = [];
-  let clock = 1_000;
-  const now = () => clock * 1000;
-  const a = startInstance(hub, store, { sessionId: "sess-A", principal: "old-name", now });
+  const a = startInstance(hub, store, { sessionId: "sess-A", principal: "old-name" });
   await a.start("startup");
   await waitUntil(() => hub.streams.size === 1);
   hub.emit({ kind: "peer_message", to: "old-name", from: "x", text: "hello old" });
   await waitUntil(() => a.messages.length === 1);
   await a.stop("quit");
-  clock = 1_100;
-  hub.peersError = true;
   hub.emit({ kind: "peer_message", to: "old-name", from: "x", text: "for the new owner of old-name" });
   hub.emit({ kind: "peer_message", to: "dev-2", from: "x", text: "sent while away" });
-  const a2 = startInstance(hub, store, { sessionId: "sess-A", principal: "dev-2", now });
+  const a2 = startInstance(hub, store, { sessionId: "sess-A", principal: "dev-2" });
   await a2.start("resume");
   await flushWatcher(hub, a2.ext.getWatcher());
   assert.equal(a2.messages.length, 0);
@@ -180,60 +172,6 @@ test("reused peer name: a new session that takes over the name gets no earlier m
   assert.equal(b.messages.length, 0);
   await b.stop();
   await hub.close();
-});
-
-test("decidePeerReplay is fail-closed", async () => {
-  const { decidePeerReplay } = await import("../src/index.mjs");
-  const release = { at: 1000, peer: "dev-2" };
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [] }), "replay");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2", last_seen_at: 1001 }] }), "replay");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2", last_seen_at: 1003 }] }), "deny");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2@m", last_seen_at: 1_003_000 }] }), "deny");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "dev-2" }] }), "deny");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: null }), "deny");
-  assert.equal(decidePeerReplay({ release: null, currentPeer: "dev-2", peers: [] }), "deny");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-3", peers: [] }), "deny");
-  assert.equal(decidePeerReplay({ release, currentPeer: "dev-2", peers: [{ name: "other", last_seen_at: 9999 }] }), "replay");
-
-  // Hub-clock releases compare hub times with zero slack and match full peer addresses.
-  const hubRelease = { at: 2000, peer: "pi-proj-a1b2@host", clock: "hub" };
-  assert.equal(
-    decidePeerReplay({
-      release: hubRelease,
-      currentPeer: "pi-proj-a1b2@host",
-      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: "offline", last_seen_at: 2000 }],
-    }),
-    "replay",
-  );
-  // H2: same-second active peer registration (status != "offline") must deny replay even when last_seen_at === release.at.
-  for (const activeStatus of ["online", "stale", "idle"]) {
-    assert.equal(
-      decidePeerReplay({
-        release: hubRelease,
-        currentPeer: "pi-proj-a1b2@host",
-        peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: activeStatus, last_seen_at: 2000 }],
-      }),
-      "deny",
-      `expected status=${activeStatus} at same second to deny replay`,
-    );
-  }
-  assert.equal(
-    decidePeerReplay({
-      release: hubRelease,
-      currentPeer: "pi-proj-a1b2@host",
-      peers: [{ address: "pi-proj-a1b2@host", name: "pi-proj-a1b2", status: "offline", last_seen_at: 2001 }],
-    }),
-    "deny",
-  );
-  // Different machine with the same short name must not block an exact address match.
-  assert.equal(
-    decidePeerReplay({
-      release: hubRelease,
-      currentPeer: "pi-proj-a1b2@host",
-      peers: [{ address: "pi-proj-a1b2@other-host", name: "pi-proj-a1b2", last_seen_at: 2500 }],
-    }),
-    "replay",
-  );
 });
 
 test("D6: PostboxWatcher.safeCursor preserves replay lastSeq while inbox replay is not Live", async () => {

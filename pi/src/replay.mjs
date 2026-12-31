@@ -123,8 +123,8 @@ async function readJson(response) {
 // Read until the first overlap, not indefinitely. A failure or the page of a proxy must not let a newer
 // live event consume the subscription, so an outage lasts until the page comes or the caller aborts.
 // onOutage reports it once.
-export async function readReplayPage(url, token, signal, backoff, onOutage) {
-  const headers = { Accept: "application/json" };
+export async function readReplayPage(url, token, signal, backoff, onOutage, hold = {}) {
+  const headers = { Accept: "application/json", ...hold };
   if (token) headers.Authorization = "Bearer " + token;
   for (let attempt = 1; ; attempt++) {
     let response;

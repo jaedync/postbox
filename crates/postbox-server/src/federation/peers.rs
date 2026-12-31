@@ -12,6 +12,7 @@ use crate::events::ResponseEventKind;
 use crate::liveness::AskFailureReason;
 use crate::{now_secs, AppState};
 
+use super::addresses::{self, Hold, SessionClaim};
 use super::auth::CachedAuth;
 use super::history::{self, Observation};
 use super::state::MAX_TOTAL_PEERS;
@@ -248,6 +249,8 @@ pub(super) struct PeerRegisterBody {
     endpoint: Option<String>,
     #[serde(default)]
     bearer_token: Option<String>,
+    #[serde(flatten)]
+    session: SessionClaim,
 }
 
 /// Resolve real `last_activity_at` for a peer from `handles.last_activity_at` without touching keepalive heartbeats.
@@ -428,6 +431,8 @@ pub(super) struct RegisteredPeer {
     #[serde(flatten)]
     peer: PeerView,
     event_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hold: Option<Hold>,
 }
 
 pub(super) async fn register_peer(
@@ -447,7 +452,7 @@ pub(super) async fn register_peer(
     let forum_opt_in = ForumOptIn::from_flags(
         !is_human && body.forum_listening, body.forum_receipts, body.agent_wakes,
     );
-    let (address, name, machine) = parse_peer_identity(
+    let (mut address, mut name, mut machine) = parse_peer_identity(
         body.peer.as_deref(),
         body.name.as_deref(),
         body.machine.as_deref(),
@@ -472,11 +477,14 @@ pub(super) async fn register_peer(
     let cwd = body.cwd.unwrap_or_else(|| ".".to_string());
     let incoming_model = extract_peer_model(&headers, body.model.as_deref());
     let incoming_harness = extract_peer_harness(&headers, body.harness.as_deref());
-    let now = now_secs();
-    let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     let preferred_name = crate::extract_preferred_name(&headers, body.display_name.as_deref());
     let incoming_label = preferred_name.as_deref().and_then(postbox_store::sanitize_agent_label);
-    let ownership_gate = state.federation.lock_ownership().await;
+    let (ownership_gate, hold) = addresses::admit(&state, &caller_id, is_human, &body.session, &address).await?;
+    if let Some(hold) = &hold {
+        (address, name, machine) = parse_peer_identity(Some(&hold.address), None, None)?;
+    }
+    let now = now_secs();
+    let handle_key = resolve_effective_principal_key(&caller_id, Some(&address));
     // Snapshot active & explicitly offline peers under `federation.inner` before locking `store`.
     let (active_principals, offline_principals) = {
         let inner = lock_inner(&state)?;
@@ -730,7 +738,7 @@ pub(super) async fn register_peer(
         state.broadcast_peer_updated(now);
     }
 
-    Ok(Json(RegisteredPeer { peer: view, event_seq }))
+    Ok(Json(RegisteredPeer { peer: view, event_seq, hold }))
 }
 
 pub(super) async fn list_peers(
@@ -942,6 +950,7 @@ pub(super) async fn heartbeat_peer(
         format!("{short_name}@{machine}")
     };
     let exact_qualified = resolved.contains('@');
+    addresses::beat(&state, &principal, &headers, &insert_addr)?;
     // A short-name heartbeat can update several machines. It must not
     // advertise a listener on behalf of any of them.
     if parsed.forum_listening && !exact_qualified {
@@ -1582,6 +1591,7 @@ pub(super) async fn disconnect_peer(
 
     let listener_removed = {
         let _ownership_gate = state.federation.lock_ownership().await;
+        addresses::release(&state, &principal, &headers, &insert_addr)?;
         // Check `federation.inner` before any SQLite lock so full registries, foreign peers,
         // remote-only routes, and disconnects of existing peers avoid unneeded or spurious SQLite writes.
         let mut insert_prep: Option<(String, String)> = {
@@ -2005,6 +2015,7 @@ pub(super) async fn release_peer(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("peer release task failed: {e}")))??;
 
+        addresses::forget(&state, &address)?;
         let db_released = matches!(db_outcome, postbox_store::ReleasePeerOutcome::Released { .. });
         let _inbox_gate = state.inbox_gate.lock().await;
         let mut history = history::lock(&state)?;
@@ -2161,6 +2172,7 @@ pub(super) async fn transfer_peer(
         let owner_changed = db_previous.as_deref() != Some(new_owner.as_str())
             || mem_prev.as_deref().is_some_and(|cur| cur != new_owner.as_str());
         let (torn_down, hist_target, failed_asks) = if owner_changed {
+            addresses::forget(&state, &address)?;
             let removed = inner.peers.remove(&address);
             inner.inboxes.remove(&address);
             let (removed_mem, hist_target) = match removed {

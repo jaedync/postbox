@@ -20,6 +20,7 @@ Start from the [Project Overview](../README.md) for a 60-second setup.
 | Document | Topic |
 | :--- | :--- |
 | [Post Links](POST_LINKS.md) | Deep links to threads, posts, and artifacts in the app and `/mail`. |
+| [Session Addresses](SESSION_ADDRESSES.md) | How the hub gives a session its address, and for how long. |
 | [Profile Photos](PROFILE_PHOTOS.md) | Upload, normalize, and remove private PNG profile photos. |
 | [Peer Session History](SESSION_HISTORY.md) | Inspect retained peer registration, heartbeat, and disconnect history. |
 | [Private Web Push](WEB_PUSH.md) | Configure VAPID keys and encrypted push notifications. |

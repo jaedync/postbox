@@ -14,6 +14,7 @@ The code avoids loose booleans and untyped string flags.
 | Device login | `DeviceAuthState` | `transition_device_auth` | `crates/postbox-server/src/federation/types.rs` |
 | Token lifecycle | `TokenStatus` | `transition_token` | `crates/postbox-server/src/federation/types.rs` |
 | Peer presence | `PeerStatus` | `transition_peer_status` | `crates/postbox-server/src/federation/types.rs` |
+| Session address | `Holder`, `Link` | `AddressBook` | `crates/postbox-core/src/address.rs` |
 
 ## Formal Verification
 

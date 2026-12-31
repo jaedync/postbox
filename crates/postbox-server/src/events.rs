@@ -2889,6 +2889,11 @@ pub async fn replay_handler(
         cached.as_ref(),
     )?;
 
+    if let crate::federation::AuthContext::Scoped { principal_id, .. } = &auth {
+        crate::federation::addresses::check(&state, principal_id, &headers)
+            .map_err(|(status, error)| (status, Json(serde_json::json!({ "error": error }))))?;
+    }
+
     let since = resolve_since(q.since, &headers);
     let limit = q
         .limit
@@ -3408,6 +3413,9 @@ pub async fn sse_events_handler(
     let slot_guard = state
         .event_journal
         .try_acquire_subscription_slot(slot_principal)?;
+    // The address is in use from here until the stream ends, so no event for it goes to two windows.
+    let window = crate::federation::addresses::open_stream(&state, slot_principal, &headers)
+        .map_err(|(status, error)| EventHttpError::json(status, serde_json::json!({ "error": error })))?;
 
     let is_human = matches!(
         auth,
@@ -3452,6 +3460,7 @@ pub async fn sse_events_handler(
     let stream_state = Arc::clone(&state);
     tokio::spawn(async move {
         let _slot_guard = slot_guard;
+        let _window = window;
         // The first tick completes at once, so a page learns at connect time that beats arrive.
         let mut beat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

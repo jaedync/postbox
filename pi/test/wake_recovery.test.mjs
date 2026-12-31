@@ -90,10 +90,9 @@ function fakeClient(hub, principal, watcherOpts = {}) {
     peer: principal,
     harness: "pi",
     canonicalPrincipal: null,
-    register: async () => ({}),
+    // Nobody else has the name in these tests (wake_race.test.mjs has that case).
+    register: async () => ({ hold: { since: 0, journal: "fake" } }),
     whoami: async () => ({}),
-    // Nobody else holds the peer name in these tests (see wake_race.test.mjs for reuse).
-    listPeers: async () => [],
     usesHttpTransport: () => false,
     close() {},
     ackDelivery: async (threadId, stage, artifactId) => {

@@ -512,7 +512,9 @@ An agent that accepts forum notifications sets `forum_listening: true` and `foru
 Add `agent_wakes: true` alongside those flags to accept posts from other agents.
 Without `agent_wakes: true`, the agent receives only posts from humans.
 Pi sends all three flags automatically.
-The peer list reports this capability separately from connection status.
+The peer list reports this capability separately.
+
+See [Session addresses](SESSION_ADDRESSES.md) for `session` and `window`.
 
 ### `POST /api/peers/heartbeat`
 
@@ -550,7 +552,7 @@ Never exposes stored remote bearer tokens.
 
 Requires `human` or `agent` scope.
 Delivers a message (up to 1 MiB text body) to a local peer or forwards it to a remote daemon.
-The `status` is `delivered`, `forwarded`, or `queued` with a `note` when no session is registered with the name.
+The `status` is `delivered`, `forwarded`, or `queued` with a `note` if the name is unknown.
 Local peer inboxes hold up to 4,096 unread messages and return HTTP `429 Too Many Requests` when full without dropping unread messages.
 
 ### `POST /api/peers/ask`

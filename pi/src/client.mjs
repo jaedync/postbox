@@ -1001,7 +1001,6 @@ export class PostboxWatcher extends EventEmitter {
   #backoff;
   #filter;
   #initialSince;
-  #lastSeen;
   #state;
   #req = null;
   #res = null;
@@ -1013,14 +1012,16 @@ export class PostboxWatcher extends EventEmitter {
   #streamTimer = null;
   #subscriptionCursor = null;
   #batchedReplay = true;
+  #hold;
 
   /**
-   * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, lastSeen?: number | null, filter?: Record<string, unknown> | null, since?: number | null, connectTimeoutMs?: number, idleTimeoutMs?: number }} options
-   *   `lastSeen` is the last event that the caller knows from an earlier stream. This stream does not resume there,
-   *   but a hub with a lower head at the first connect has another journal: the watcher emits `cursor_reset`.
+   * @param {{ baseUrl: string, token?: string | null, selfPrincipal?: string | null, backoff?: { baseDelayMs?: number, maxDelayMs?: number }, initialCursor?: string | null, filter?: Record<string, unknown> | null, since?: number | null, connectTimeoutMs?: number, idleTimeoutMs?: number, hold?: Record<string, string> }} options
+   *   `hold` is the header that proves the address. Without the address, the hub refuses the stream and
+   *   the watcher emits `address_lost`.
    */
   constructor(options) {
     super();
+    this.#hold = options.hold ?? {};
     this.#baseUrl = options.baseUrl;
     this.#token = options.token ?? null;
     this.#selfPrincipal = normalizeSelfSet(options.selfPrincipal);
@@ -1030,7 +1031,6 @@ export class PostboxWatcher extends EventEmitter {
       typeof options.since === "number" && Number.isInteger(options.since) && options.since >= 0
         ? options.since
         : null;
-    this.#lastSeen = options.lastSeen ?? 0;
     this.#state = createConnectionState(options.initialCursor ?? null);
     // The server sends a keepalive comment about every 15 s. Silence for longer than this
     // means a half-open stream (for example after suspend or a NAT drop): reconnect with the cursor.
@@ -1286,7 +1286,7 @@ export class PostboxWatcher extends EventEmitter {
       let result;
       try {
         result = await readReplayPage(url, this.#token, signal, this.#backoff,
-          (err) => this.emit("replay_error", err, entry.id));
+          (err) => this.emit("replay_error", err, entry.id), this.#hold);
       } catch (err) {
         if (signal.aborted) return;
         if (useBatched && (err?.status === 404 || err?.status === 405)) {
@@ -1502,6 +1502,7 @@ export class PostboxWatcher extends EventEmitter {
     const headers = {
       Accept: "text/event-stream",
       "Cache-Control": "no-cache",
+      ...this.#hold,
     };
     if (this.#token) {
       headers.Authorization = `Bearer ${this.#token}`;
@@ -1526,6 +1527,7 @@ export class PostboxWatcher extends EventEmitter {
       res.on("close", () => fail("SSE stream closed prematurely"));
       if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
         fail(`SSE HTTP ${res.statusCode ?? 0}`);
+        if (res.statusCode === 409) this.emit("address_lost");
         return;
       }
 
@@ -1533,9 +1535,8 @@ export class PostboxWatcher extends EventEmitter {
       const baseline = res.headers["x-postbox-cursor"];
       const initial = typeof baseline === "string" && /^[0-9]+$/.test(baseline) ? baseline : null;
       // A disconnect may arrive before the reset control frame.
-      let headerReset = initial !== null && Math.max(Number(requested ?? 0), this.#lastSeen) > Number(initial)
+      let headerReset = requested !== null && initial !== null && Number(requested) > Number(initial)
         ? Number(initial) : null;
-      this.#lastSeen = 0;
       this.#dispatch({ type: "CONNECTED", transport: "http", cursor: initial ?? cursor }, () => {
         if (headerReset !== null) this.#rebaseSubscriptions(headerReset);
       });
@@ -1620,6 +1621,8 @@ export class PostboxClient extends EventEmitter {
     this.model = resolved.model;
     this.harness = resolved.harness;
     this.handle = null;
+    /** Names this window to the hub, which gives an address to one window at a time. */
+    this.window = null;
     this.canonicalPrincipal = null;
     this.transport = resolved.transport;
     this.credentialsPath = resolved.credentialsPath;
@@ -1673,7 +1676,7 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
-   * Adopt a previously released peer address on session reload when no explicit peer name was configured.
+   * Take the address that the hub gave.
    * @param {string} peerAddress
    */
   setPeer(peerAddress) {
@@ -1897,9 +1900,10 @@ export class PostboxClient extends EventEmitter {
   }
 
   /**
-   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null, model?: unknown, harness?: string | null, forum_listening?: boolean }} info
+   * @param {{ id: string, name: string, machine: string, cwd: string, displayName?: string | null, model?: unknown, harness?: string | null, forum_listening?: boolean, session?: object }} info
+   *   With `session` the hub picks the address, and `name` is only a proposal for a session without one.
    */
-  async register({ id, name, machine, cwd, displayName, model, harness, forum_listening } = {}) {
+  async register({ id, name, machine, cwd, displayName, model, harness, forum_listening, session } = {}) {
     const resolvedDisplayName = sanitizeDisplayName(displayName) ?? this.displayName;
     const resolvedModel = extractModelName(model) ?? this.model;
     const resolvedHarness = sanitizeHarnessName(harness) ?? this.harness;
@@ -1917,16 +1921,18 @@ export class PostboxClient extends EventEmitter {
         body.harness = resolvedHarness;
       }
       if (forum_listening === true) Object.assign(body, FORUM_LISTENER);
+      Object.assign(body, session);
       const peer = await this.httpJson("POST", "/api/peers/register", body);
       if (this.transport === "auto" && this.usesHttpTransport()) this.#resolvedTransport = "http";
       if (peer && typeof peer.address === "string" && peer.address.length > 0) {
-        if (this.peer !== peer.address) this.canonicalPrincipal = null;
+        if (this.window) this.setPeer(peer.address);
+        else if (this.peer !== peer.address) this.canonicalPrincipal = null;
         this.peer = peer.address;
       }
       if (peer && typeof peer.handle === "string" && peer.handle.length > 0) {
         this.handle = peer.handle;
       }
-      return { status: "ok", peer, event_seq: peer.event_seq };
+      return { status: "ok", peer, event_seq: peer.event_seq, hold: peer.hold };
     }
     const resp = await this.rpc({ op: "register", id, name, machine, cwd });
     if (this.transport === "auto") this.#resolvedTransport = "unix";
@@ -2510,18 +2516,22 @@ export class PostboxClient extends EventEmitter {
       selfPrincipal: opts.selfPrincipal ?? (defaultSelf.length > 1 ? defaultSelf : (defaultSelf[0] ?? null)),
       backoff: opts.backoff ?? this.backoff,
       initialCursor: opts.initialCursor ?? null,
-      lastSeen: opts.lastSeen ?? null,
       filter: opts.filter ?? null,
       since: opts.since ?? null,
       connectTimeoutMs: opts.connectTimeoutMs,
       idleTimeoutMs: opts.idleTimeoutMs,
+      hold: this.#holdHeader(),
     });
+  }
+
+  #holdHeader() {
+    return this.window && this.peer ? { "X-Postbox-Hold": `${this.window} ${this.peer}` } : {};
   }
 
   /** Token and session identity for each HTTP request. */
   identityHeaders() {
     /** @type {Record<string, string>} */
-    const headers = {};
+    const headers = this.#holdHeader();
     if (this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }

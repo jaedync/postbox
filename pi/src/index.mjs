@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 
-import { currentHolder, probeProcess, reclaimAddress } from "./address.mjs";
 import {
   PostboxClient,
   deriveSessionDisplayName,
@@ -30,6 +29,7 @@ import { POST_EVENT, createEventPosts } from "./event_posts.mjs";
 import { createReplyRenderer, eventForDisplay } from "./message_view.mjs";
 import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
+import { WINDOW, readRecords, savedAddresses, sessionKey } from "./session_address.mjs";
 import { createPostboxTools } from "./tools.mjs";
 
 export {
@@ -283,30 +283,6 @@ const DURABLE_LEDGER_OPS = new Set([
   "cursor",
 ]);
 
-/** The ledger records of one session, for the address folds in address.mjs. */
-function sessionRecords(entries, sessionId) {
-  return entries
-    .filter((e) => e?.type === "custom" && e.customType === SUBSCRIPTION_ENTRY_TYPE && e.data?.sessionId === sessionId)
-    .map((e) => e.data);
-}
-
-/** Read the records that other processes wrote after this process loaded the session file. */
-function readSessionRecords(file, sessionId) {
-  const entries = [];
-  // A long session is larger than the longest string, so decode only the lines of the ledger.
-  const data = readFileSync(file);
-  for (let at = 0, end; (at = data.indexOf(SUBSCRIPTION_ENTRY_TYPE, at)) !== -1; at = end) {
-    end = data.indexOf("\n", at);
-    if (end === -1) break;
-    try {
-      entries.push(JSON.parse(data.toString("utf8", data.lastIndexOf("\n", at) + 1, end)));
-    } catch (err) {
-      if (!(err instanceof SyntaxError)) throw err; // A power loss can cut a line. Pi skips it too.
-    }
-  }
-  return sessionRecords(entries, sessionId);
-}
-
 function createVolatileWakeState() {
   return {
     inTurn: new Set(),
@@ -341,6 +317,7 @@ function transitionLedger(state, d) {
       if (target.kind === "all" && d.target.kind !== "all") return;
       const since = validSeq(d.since);
       active.set(key, { key, target, since, once: d.once !== false, lastSeq: since, auto: d.auto === true });
+      if (d.auto === true) state.journal = nonEmptyString(d.journal);
       break;
     }
     case "pending":
@@ -461,6 +438,7 @@ function transitionLedger(state, d) {
         if (rec.lastSeq > head) rec.lastSeq = head;
       }
       state.cursor = String(head);
+      state.cursorAt = nonEmptyString(d.at);
       break;
     }
     case "retire":
@@ -485,11 +463,10 @@ function transitionLedger(state, d) {
       break;
     case "cursor": {
       const c = nonEmptyString(d.cursor);
-      if (c && /^\d+$/.test(c)) state.cursor = c;
-      const at = validSeq(d.releasedAt);
-      const peer = nonEmptyString(d.peer);
-      const clock = d.releaseClock === "hub" ? "hub" : undefined;
-      state.release = at !== null && peer ? { at, peer, ...(clock ? { clock } : {}) } : null;
+      if (c && /^\d+$/.test(c)) {
+        state.cursor = c;
+        state.cursorAt = nonEmptyString(d.at);
+      }
       break;
     }
   }
@@ -620,7 +597,7 @@ function transitionVolatile(volatile, ledger, d) {
   }
 }
 
-/** Fold the active branch only. A fork with a copied branch never inherits its parent's waits. */
+/** Fold the records of one address. A fork with a copied branch never inherits its parent's waits. */
 export function restoreSubscriptionLedger(entries, sessionId) {
   const state = {
     active: new Map(),
@@ -630,7 +607,10 @@ export function restoreSubscriptionLedger(entries, sessionId) {
     skipped: new Set(),
     cancelled: new Set(),
     cursor: null,
-    release: null,
+    /** The address that saved the cursor. */
+    cursorAt: null,
+    /** The database that numbered these events, or null for a hub that does not tell. */
+    journal: null,
     epoch: 0,
   };
   for (const entry of Array.isArray(entries) ? entries : []) {
@@ -647,39 +627,6 @@ const IDLE_CHECK_MS = 250;
 /** How long a run that Pi was asked for may take to begin. */
 const START_LIMIT_MS = 30_000;
 const TRASH_RETRY_LIMIT_MS = 5 * 60_000;
-const PEER_RELEASE_SLACK_SECONDS = 2;
-
-/**
- * Decide if a restarted session may replay peer messages and handoffs sent to its name while it
- * was away. Peer names derive from the working folder, so another session can hold the same name
- * in the gap, and peer_message events carry no recipient handle. Pure and fail-closed:
- * replay only when this session released this exact name, the peer list was read, and no
- * registration of the name was seen after the release.
- *
- * @param {{ release: { at: number, peer: string } | null, currentPeer: string | null, peers: unknown[] | null }} input
- * @returns {"replay" | "deny"}
- */
-export function decidePeerReplay({ release, currentPeer, peers }) {
-  if (!release || !currentPeer || release.peer !== currentPeer) return "deny";
-  if (!Array.isArray(peers)) return "deny";
-  const slack = release.clock === "hub" ? 0 : PEER_RELEASE_SLACK_SECONDS;
-  for (const p of peers) {
-    if (!p || typeof p !== "object") return "deny";
-    const name = nonEmptyString(p.address) ?? nonEmptyString(p.name) ?? nonEmptyString(p.id);
-    if (!name) continue;
-    const samePeer =
-      name === currentPeer ||
-      ((!name.includes("@") || !currentPeer.includes("@")) &&
-        name.split("@")[0] === currentPeer.split("@")[0]);
-    if (!samePeer) continue;
-    if (typeof p.status === "string" && p.status.trim().toLowerCase() !== "offline") return "deny";
-    let seen = typeof p.last_seen_at === "number" && Number.isFinite(p.last_seen_at) ? p.last_seen_at : null;
-    if (seen === null) return "deny";
-    if (seen > 1e12) seen = Math.floor(seen / 1000);
-    if (seen > release.at + slack) return "deny";
-  }
-  return "replay";
-}
 
 function usesHttpPresence(client) {
   if (typeof client?.usesHttpPresence === "function") return client.usesHttpPresence();
@@ -740,7 +687,7 @@ function askerMatchesPrincipal(asker, principal) {
  * - `session_start` / `session_shutdown` lifecycle hooks for peer registration, periodic heartbeats, graceful disconnect, SSE wake delivery, and message delivery.
  *
  * @param {{ registerTool: Function, registerCommand: Function, on: Function, sendMessage: Function, appendEntry?: Function }} pi
- * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number, processes?: { self: () => object, probe: (pid: number) => object }, directory?: ReturnType<typeof createDirectory>, markdown?: { kind: string, lines: Function } | null }} [options]
+ * @param {{ client?: PostboxClient, heartbeatIntervalMs?: number, onWake?: Function, onReply?: Function, onError?: Function, now?: () => number, directory?: ReturnType<typeof createDirectory>, markdown?: { kind: string, lines: Function } | null }} [options]
  */
 export default function registerPostboxExtension(pi, options = {}) {
   const client = options.client ?? new PostboxClient();
@@ -768,10 +715,13 @@ export default function registerPostboxExtension(pi, options = {}) {
   /** Watcher subscription id -> stable ledger key. */
   const watcherIdToKey = new Map();
   let sessionId = null;
-  /** This process, or null when it cannot be identified or the peer name is explicit. */
-  let holder = null;
+  /** The saved records of this session, and its key at the hub. */
+  let records = [];
+  let hubKey = null;
+  /** The address whose records `ledger` has. Null until the hub answers. */
+  let address = null;
+  let joining = null;
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
-  const processes = options.processes ?? { self: currentHolder, probe: probeProcess };
   const readTabLabel = typeof options.readTabLabel === "function" ? options.readTabLabel : () => readRexTabLabel();
   /** The terminal tab name, as of the last read that got an answer. */
   let tabLabel = null;
@@ -823,7 +773,7 @@ export default function registerPostboxExtension(pi, options = {}) {
   const inboxFeed = createInboxFeed({ onError: reportError });
 
   const persist = (op, data) => {
-    const entry = { op, sessionId, ...data };
+    const entry = { op, sessionId, at: client.peer ?? client.principal, ...data };
     try {
       pi.appendEntry?.(SUBSCRIPTION_ENTRY_TYPE, entry);
     } catch (err) {
@@ -833,35 +783,6 @@ export default function registerPostboxExtension(pi, options = {}) {
     transitionLedger(ledger, entry);
     return true;
   };
-
-  // Without the last address a session gets a new one, so a problem here is no error of the start.
-  const orNull = (what, run) => {
-    try {
-      return run();
-    } catch (err) {
-      if (process.env.POSTBOX_DEBUG === "1") {
-        process.stderr.write(`[postbox] ${what}: ${err instanceof Error ? err.message : String(err)}\n`);
-      }
-      return null;
-    }
-  };
-
-  // After a crash the hub can show the old address as online for a minute. Do not ask the hub:
-  // the process table tells if the holder is gone.
-  const reclaimLastAddress = (sm, file, released, claim) => orNull("last address unavailable", () => {
-    const all = () => sessionRecords(sm.getEntries?.() ?? sm.getBranch(), sessionId);
-    return reclaimAddress({
-      branch: sessionRecords(sm.getBranch?.() ?? sm.getEntries(), sessionId),
-      all: all(),
-      file,
-      self: holder,
-      probe: processes.probe,
-      released,
-      claim,
-      // Before the first prompt there is no file, and no other process can have it open.
-      reread: () => (file && existsSync(file) ? readSessionRecords(file, sessionId) : all()),
-    });
-  });
 
   const attachToWatcher = (spec) => {
     const handle = watcher.subscribe({ target: spec.target, since: spec.since, once: spec.once });
@@ -930,10 +851,7 @@ export default function registerPostboxExtension(pi, options = {}) {
       payload.model = activeModel;
     }
     return Promise.resolve(hbFn(payload)).then(() => { heartbeatFailures = 0; }, (err) => {
-      if (err?.status === 403 && !closed && lastRegisterInfo && typeof client.register === "function") {
-        return client.register({...lastRegisterInfo,forum_listening:canRecoverForum()}).catch(reportError);
-        return;
-      }
+      if ((err?.status === 403 || err?.status === 409) && !closed && sessionStarted) return join();
       heartbeatFailures += 1;
       if (typeof options.onError === "function") {
         options.onError(err);
@@ -1522,115 +1440,77 @@ export default function registerPostboxExtension(pi, options = {}) {
     },
   });
 
-  pi.on("session_start", async (_event, ctx) => {
-    const live = ctx?.mode !== "print" && ctx?.mode !== "json";
-    if (!live) return;
-    closed = false;
-    lastCtx = ctx ?? null;
-    const sm = ctx?.sessionManager;
-    sessionId =
-      typeof sm?.getSessionId === "function" ? (nonEmptyString(sm.getSessionId()) ?? null) : null;
-    ledger = restoreSubscriptionLedger([], sessionId);
+  /** Every watch of the session got its events up to here when the last window stopped. */
+  const savedCursor = () => validSeq(Number(ledger.cursor ?? NaN));
+
+  /** Fold the records of the address that this window has now. */
+  const takeAddress = (next, hold) => {
+    if (next === address) return;
+    // The waits of this running session go with it. The messages of its old address do not.
+    const waits = [...ledger.active.values()].filter((rec) => !rec.auto);
+    // Two windows of a session write in one file, and the hub gives each one its own address. A name that the user
+    // chose is for the whole session, and an old hub knows no windows.
+    const mine = hold && client.window ? records.filter((e) => e.data.at === next) : records;
+    address = next;
+    held.clear();
+    ledger = restoreSubscriptionLedger(mine, sessionId);
     volatile = createVolatileWakeState();
-    forumListening = false;
-    if (sessionId !== null) {
-      try {
-        const entries =
-          typeof sm.getBranch === "function"
-            ? sm.getBranch()
-            : typeof sm.getEntries === "function"
-              ? sm.getEntries()
-              : null;
-        ledger = restoreSubscriptionLedger(entries, sessionId);
-        // A pickup promises recoverable dispatch, not just an in-memory queue.
-        forumListening = Array.isArray(entries) && typeof pi.appendEntry === "function" &&
-          typeof pi.sendMessage === "function" &&
-          (typeof sm.getSessionFile !== "function" || nonEmptyString(sm.getSessionFile()) !== null);
-      } catch (err) {
-        reportError(err);
-      }
+    for (const rec of waits) {
+      if (!ledger.active.has(rec.key)) persist("add", { ...rec, since: rec.lastSeq });
     }
-    const { cursor, release } = ledger;
-    // An explicit name needs no hold: the next start gets the same name.
-    const automatic = client.hasExplicitPeer === false && typeof client.setPeer === "function";
-    holder = automatic && sessionId !== null ? orNull("address hold unavailable", processes.self) : null;
-    // A clean release is valid for one restart only. A later crash cannot reuse it.
-    if (release) persist("cursor", { cursor, holder });
-    if (typeof client.setHarness === "function" && !client.harness) {
-      client.setHarness("pi");
+    enqueue(...allLedgerWakes(ledger).filter((wake) => !wake.forum));
+  };
+
+  const resetJournal = (head) => {
+    lastCtx?.ui?.notify?.("The Postbox hub has a new or restored database.", "warning");
+    if (persist("reset", { head })) {
+      transitionVolatile(volatile, ledger, { op: "reset" });
+      flushForum();
     }
+  };
 
-    const sessionFile = nonEmptyString(sm?.getSessionFile?.());
-    // Not an environment variable: child processes would inherit it. Only address.mjs folds this entry.
-    const hold = (peer) => persist("hold", { peer, file: sessionFile, holder });
-    // Read the peer list before this session registers, so its own new registration does not count.
-    let peersBeforeRegister = null;
-    if (release && typeof client.listPeers === "function") {
-      try {
-        peersBeforeRegister = await client.listPeers();
-      } catch (err) {
-        if (typeof options.onError === "function") options.onError(err);
-      }
-    }
-    if (closed) return;
+  /**
+   * Ask the hub for the address of this session, then listen there. It runs at the start, and again when the
+   * hub says that this window does not have its address: after an outage, or when the hub has a new database.
+   */
+  const join = () => (joining ??= connect().catch(reportError).finally(() => { joining = null; }));
 
-    // With no explicit peer name, reuse the cleanly released address when no other active session
-    // claimed it in the gap. After a crash, or when the hub does not answer, the session file decides.
-    const free = decidePeerReplay({ release, currentPeer: release?.peer, peers: peersBeforeRegister }) === "replay";
-    const released = free ? release.peer : null;
-    const reclaimed = holder && (free || peersBeforeRegister === null)
-      ? reclaimLastAddress(sm, sessionFile, released, hold)
-      : null;
-    if (reclaimed) client.setPeer(reclaimed.peer);
-    else if (holder) hold(client.peer); // At once: a lost claim keeps the address from its owner.
-    else if (automatic && released) client.setPeer(released);
-
-    const currentPeer = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
-    const peerReplay = decidePeerReplay({
-      release,
-      currentPeer,
-      peers: peersBeforeRegister,
-    });
-
-    exportParentPeerEnv();
-    await refreshTabLabelBounded(ctx);
-    if (closed) return;
-    syncSessionDisplayName(ctx, { sendHeartbeat: false });
-    syncSessionModel(ctx, { sendHeartbeat: false });
-
-    const registerInfo = {
-      id: currentPeer ?? client.principal,
-      name: currentPeer ?? client.principal,
-      machine: os.hostname(),
-      cwd: ctx?.cwd ?? process.cwd(),
-      harness: nonEmptyString(client.harness) ?? "pi",
-      forum_listening: canRecoverForum(),
-      ...(client.displayName ? { displayName: client.displayName } : {}),
-      ...(client.model ? { model: client.model } : {}),
-    };
-    lastRegisterInfo = registerInfo;
-
-    let initialCursor = null;
+  async function connect() {
+    const automatic = Boolean(client.window);
+    let registration = null;
     try {
-      const registration = await client.register(registerInfo);
-      if (Number.isSafeInteger(registration?.event_seq) && registration.event_seq >= 0) {
-        initialCursor = String(registration.event_seq);
-      }
+      registration = await client.register({
+        ...lastRegisterInfo,
+        name: client.peer ?? client.principal,
+        forum_listening: canRecoverForum(),
+        ...(hubKey && {
+          session: {
+            session: hubKey,
+            last: savedAddresses(records, hubKey),
+            ...(automatic && { window: client.window, ...(address && { current: address }) }),
+          },
+        }),
+      });
     } catch (err) {
-      if (typeof options.onError === "function") {
-        options.onError(err);
-      } else if (typeof ctx?.ui?.notify === "function") {
-        const msg = err instanceof Error ? err.message : String(err);
-        ctx.ui.notify(`Postbox peer registration failed: ${msg}`, "warning");
+      // 503: the last window can still come back. The watcher asks again.
+      if (err?.status !== 503) {
+        if (typeof options.onError === "function") {
+          options.onError(err);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastCtx?.ui?.notify?.(`Postbox peer registration failed: ${msg}`, "warning");
+        }
       }
+      if (closed || watcher) return; // The watcher that runs tries again.
     }
-
     if (closed) return;
-    if (holder && client.peer !== currentPeer) hold(client.peer);
-    exportParentPeerEnv();
+    const { hold } = registration ?? {};
+    const self = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     sessionStarted = true;
+    if (registration || !automatic) takeAddress(self, hold);
+    exportParentPeerEnv();
 
-    let wakeAgent = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
+    let wakeAgent = self;
     if (typeof client.whoami === "function") {
       try {
         const me = await client.whoami();
@@ -1656,21 +1536,16 @@ export default function registerPostboxExtension(pi, options = {}) {
     watcherIdToKey.clear();
     // The stream has the events of every thread, so it starts at the head of the hub. Each
     // subscription replays its own events from the position that this session saved.
-    const cursorSeq = cursor ? Number(cursor) : null;
+    const start = validSeq(registration?.event_seq);
     watcher = client.createWatcher({
-      initialCursor,
-      lastSeen: Math.max(
-        cursorSeq ?? 0, reclaimed?.since ?? 0, ...ledger.delivered, ...ledger.skipped, ...ledger.pending.keys(),
-      ),
+      initialCursor: start === null ? null : String(start),
       selfPrincipal: selfIdentities.length > 1 ? selfIdentities : (selfIdentities[0] ?? null),
     });
     watcher.on("replay_error", reportError);
-    watcher.on("cursor_reset", (head) => {
-      lastCtx?.ui?.notify?.("The Postbox hub has a new or restored database. Messages to this session can be missing.", "warning");
-      if (persist("reset", { head })) {
-        transitionVolatile(volatile, ledger, { op: "reset" });
-        flushForum();
-      }
+    watcher.on("cursor_reset", resetJournal);
+    watcher.on("address_lost", join);
+    watcher.on("state", (state) => {
+      if (state.kind === "Live" && !registration) void join();
     });
     watcher.on("wake", (ev, cursor) => {
       if (typeof ev?.thread_id === "string") inboxFeed.notify(ev.thread_id, ev.seq, eventSeconds(ev));
@@ -1686,55 +1561,95 @@ export default function registerPostboxExtension(pi, options = {}) {
         handleReply(ev, null);
       }
     });
-    const autoPeerTarget = nonEmptyString(client.peer) ?? nonEmptyString(client.principal);
     if (typeof watcher.subscribe === "function") {
       // An old peer name may now belong to another session. Do not subscribe to it again.
       for (const rec of ledger.active.values()) {
-        if (rec.auto && rec.target.peer !== autoPeerTarget) persist("retire", { key: rec.key });
+        if (rec.auto && rec.target.peer !== self) persist("retire", { key: rec.key });
       }
       // Establish a baseline before exposing waits, even on a completely quiet stream.
       const head = typeof watcher.fetchHeadSeq === "function" ? await watcher.fetchHeadSeq() : null;
       if (closed) return;
-      let peerSince = initialCursor === null ? head : Number(initialCursor);
-      if (reclaimed) {
-        peerSince = reclaimed.since;
-      } else if (peerReplay === "replay") {
-        const prev = autoPeerTarget ? ledger.active.get(`auto-peer:${autoPeerTarget}`) : undefined;
-        peerSince = maxSeq(prev?.lastSeq ?? null, cursorSeq);
-      }
-      if (autoPeerTarget) {
-        const rec = {
-          key: `auto-peer:${autoPeerTarget}`,
+      if (address) {
+        const inboxKey = `auto-peer:${address}`;
+        const saved = () => maxSeq(ledger.active.get(inboxKey)?.lastSeq ?? null, ledger.cursorAt === address ? savedCursor() : null);
+        // The numbers of another database mean nothing here. A lower head is a restored backup.
+        if (hold && ledger.journal && ledger.journal !== hold.journal) resetJournal(0);
+        else if (hold && start !== null && saved() > start) resetJournal(start);
+        attachInbox({
+          key: inboxKey,
           target: normalizeSubscriptionTarget({
-            kind: "peer", peer: autoPeerTarget, wake_agent: wakeAgent, forum_listening: forumListening,
+            kind: "peer", peer: address, wake_agent: wakeAgent, forum_listening: forumListening,
           }),
-          since: peerSince,
+          since: hold ? maxSeq(saved(), hold.since) : (start ?? head),
           once: false,
           auto: true,
-        };
-        attachInbox(rec, selfIdentities);
-        // Without a hub at the start, the inbox begins at the head of the first stream.
-        if (peerSince === null) {
-          watcher.on("state", (state) => {
-            const inbox = ledger.active.get(rec.key);
-            if (state.kind === "Live" && state.cursor && inbox?.since === null) {
-              persist("add", { ...rec, target: inbox.target, since: Number(state.cursor) });
-            }
-          });
-        }
+          ...(hold && { session: hubKey, journal: hold.journal }),
+        }, selfIdentities);
       }
       for (const rec of ledger.active.values()) {
-        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq ?? cursorSeq });
+        if (!rec.auto) attachToWatcher({ ...rec, since: rec.lastSeq ?? savedCursor() });
       }
       for (const spec of pendingSubscriptions.splice(0)) {
         spec.since ??= head;
         if (persist("add", spec)) attachToWatcher(spec);
       }
-      enqueue(...allLedgerWakes(ledger).filter(wake => !wake.forum));
       flushForum();
     }
     watcher.start();
     identityRecovery?.retry();
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    const live = ctx?.mode !== "print" && ctx?.mode !== "json";
+    if (!live) return;
+    closed = false;
+    lastCtx = ctx ?? null;
+    const sm = ctx?.sessionManager;
+    sessionId =
+      typeof sm?.getSessionId === "function" ? (nonEmptyString(sm.getSessionId()) ?? null) : null;
+    ledger = restoreSubscriptionLedger([], sessionId);
+    volatile = createVolatileWakeState();
+    records = [];
+    address = hubKey = null;
+    forumListening = false;
+    if (sessionId !== null) {
+      try {
+        const entries = sm.getEntries?.() ?? sm.getBranch?.();
+        records = readRecords(entries ?? [], sm.getBranch?.() ?? entries ?? [], SUBSCRIPTION_ENTRY_TYPE, sessionId);
+        hubKey = sessionKey(sessionId, nonEmptyString(sm.getSessionFile?.()));
+        // A pickup promises recoverable dispatch, not just an in-memory queue.
+        forumListening = Array.isArray(entries) && typeof pi.appendEntry === "function" &&
+          typeof pi.sendMessage === "function" &&
+          (typeof sm.getSessionFile !== "function" || nonEmptyString(sm.getSessionFile()) !== null);
+      } catch (err) {
+        reportError(err);
+      }
+    }
+    if (typeof client.setHarness === "function" && !client.harness) {
+      client.setHarness("pi");
+    }
+    // Several windows can use a name that the user chose, so only a name from the hub has a window.
+    const automatic = hubKey !== null && client.hasExplicitPeer === false && usesHttpPresence(client);
+    client.window = automatic ? options.window ?? WINDOW : null;
+
+    exportParentPeerEnv();
+    await refreshTabLabelBounded(ctx);
+    if (closed) return;
+    syncSessionDisplayName(ctx, { sendHeartbeat: false });
+    syncSessionModel(ctx, { sendHeartbeat: false });
+
+    const currentPeer = nonEmptyString(client.peer) ?? client.principal;
+    lastRegisterInfo = {
+      id: currentPeer,
+      name: currentPeer,
+      machine: os.hostname(),
+      cwd: ctx?.cwd ?? process.cwd(),
+      harness: nonEmptyString(client.harness) ?? "pi",
+      ...(client.displayName ? { displayName: client.displayName } : {}),
+      ...(client.model ? { model: client.model } : {}),
+    };
+    await join();
+    if (closed) return;
 
     clearHeartbeat();
     const isHttpHub = usesHttpPresence(client);
@@ -1802,7 +1717,6 @@ export default function registerPostboxExtension(pi, options = {}) {
   }
 
   pi.on("session_shutdown", async () => {
-    const wasStarted = sessionStarted;
     stopEventPosts?.();
     closed = true;
     sessionStarted = false;
@@ -1837,35 +1751,17 @@ export default function registerPostboxExtension(pi, options = {}) {
     stopWatcher();
     await eventPosts.close(); // Before the disconnect, so the hub still knows who posts.
 
-    const isHttpHub = usesHttpPresence(client);
-    let releasedAt = null;
-    let releaseClock = null;
-    if (isHttpHub && typeof client.disconnect === "function") {
+    if (address) persist("cursor", { cursor: lastCursor }); // Before the next window can have the address.
+    if (usesHttpPresence(client) && typeof client.disconnect === "function") {
       try {
-        const disc = await client.disconnect({ peer: shutdownPeer });
-        if (typeof disc?.at === "number" && Number.isSafeInteger(disc.at) && disc.at >= 0) {
-          releasedAt = disc.at;
-          releaseClock = "hub";
-        }
+        await client.disconnect({ peer: shutdownPeer });
       } catch (err) {
         if (process.env.POSTBOX_DEBUG === "1") {
           process.stderr.write(`[postbox] shutdown disconnect failed: ${err?.code ?? err?.status ?? (err instanceof Error ? err.name : "error")}\n`);
         }
       }
-    } else if (!isHttpHub) {
-      releasedAt = Math.floor(nowMs() / 1000);
     }
 
-    // A start that did not finish has a hold too, and this process can live on.
-    if (wasStarted || holder) {
-      persist("cursor", {
-        cursor: lastCursor,
-        ...(releasedAt !== null ? { releasedAt } : {}),
-        ...(releaseClock ? { releaseClock } : {}),
-        peer: shutdownPeer,
-        holder,
-      });
-    }
     ledger = restoreSubscriptionLedger([], null);
     volatile = createVolatileWakeState();
     client.close();

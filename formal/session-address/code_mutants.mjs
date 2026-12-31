@@ -1,0 +1,68 @@
+// Change the address book one place at a time, in a copy, and replay the traces. Each change must fail inside a replay.
+// Usage: node formal/session-address/code_mutants.mjs [folder for the copy]
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const BOOK = "crates/postbox-core/src/address.rs";
+const changes = [
+  ["no-wait", "return Decision::Wait { until };", "let _ = until;"],
+  ["hub-start-frees", "None => self.back_until,", "None => 0,"],
+  ["late-close", "if !streams.remove(&stream) || !streams.is_empty() {", "if !streams.remove(&stream) {"],
+  ["no-stream-grace", "now + self.graces.stream", "now"],
+  ["no-start-grace", "now + self.graces.start", "now"],
+  ["beat-ignored", "Link::Beating { until: now + self.graces.back }", "Link::Beating { until: now }"],
+  ["oldest-first", "Phase::Free if latest(free, record) =>", "Phase::Free if free.is_none_or(|b: &AddressRecord| record.used_at < b.used_at) =>"],
+  ["forget-own", "if let Some(record) = own {", "if let Some(record) = own.filter(|_| false) {"],
+  ["take-at-once", "if now < self.back_until { Decision::Wait", "if false { Decision::Wait"],
+  ["skip-waiting", "} else { grant(address, 0) }", "} else { grant(address, head) }"],
+  ["current-waits", "if usage(address) == Usage::Unknown { grant(address, 0) } else", "if false { grant(address, 0) } else"],
+  ["open-unchecked", "pub fn open(&mut self, address: &str, principal: &str, window: &str) -> Result<u64, NotHeld> {\n        self.check(address, principal, window)?;", "pub fn open(&mut self, address: &str, principal: &str, window: &str) -> Result<u64, NotHeld> {\n        let _ = (principal, window);"],
+  ["any-principal", "record.principal != claim.principal || ", ""],
+  ["any-session", " || record.session != claim.session", ""],
+  ["old-client-takes", "Some(Phase::Connected | Phase::InDoubt { .. }) => Err(InUse)", "Some(Phase::Connected | Phase::InDoubt { .. }) => Ok(())"],
+  ["wrong-window", "if p == principal && w == window => Ok(())", "if p == principal => Ok(())"],
+  ["released-holds", "record.holder = Holder::Released { window: window.to_owned() };", ""],
+  ["claim-closes-stream", "if !matches!(self.links.get(&record.address), Some(Link::Open { .. })) {", "if true {"],
+  ["stop-is-no-use", "let used_at = self.next_use(now);\n        let record = self.records.get_mut(address).ok_or(NotHeld)?;", "let record = self.records.get_mut(address).ok_or(NotHeld)?;\n        let used_at = record.used_at;"],
+];
+
+function replay(work, name, control = false) {
+  const run = spawnSync("cargo", ["test", "--offline", "-p", "postbox-core", "--test", "session_address_conformance"], {
+    cwd: work, encoding: "utf8", maxBuffer: 1 << 26, env: { ...process.env, CARGO_TARGET_DIR: join(work, "target") },
+  });
+  if (run.error) throw run.error;
+  const output = run.stdout + run.stderr;
+  const mismatch = output.match(/MISMATCH trace [^\n]+/)?.[0];
+  if (control ? run.status !== 0 : !mismatch) {
+    console.error(`${name}: ${run.status === 0 ? "survived" : "failed outside the replay"}\n${output.slice(-1800)}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`${name}: ${control ? "pass" : mismatch.slice(0, 130)}`);
+}
+
+const parent = process.argv[2] ?? tmpdir();
+mkdirSync(parent, { recursive: true });
+const work = mkdtempSync(join(parent, "session-address-mutants-"));
+try {
+  const files = execFileSync("git", ["ls-files", "-z", "--", "Cargo.toml", "Cargo.lock", "crates", "formal/session-address"], { cwd: root, encoding: "utf8" });
+  for (const file of files.split("\0").filter(Boolean)) cpSync(join(root, file), join(work, file));
+  replay(work, "control", true);
+  const path = join(work, BOOK);
+  const clean = readFileSync(path, "utf8");
+  for (const [name, from, to] of changes) {
+    assert.equal(clean.split(from).length, 2, `${name}: read the changed code in ${BOOK}`);
+    writeFileSync(path, clean.replace(from, () => to));
+    replay(work, name);
+  }
+  writeFileSync(path, clean);
+  replay(work, "control", true);
+  if (!process.exitCode) console.log(`${changes.length} of ${changes.length} changes caught`);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

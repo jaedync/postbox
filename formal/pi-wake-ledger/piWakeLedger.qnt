@@ -8,17 +8,15 @@ module piWakeLedger {
   pure val SMALL_HEAD = 5
   pure val MAX_ATTEMPT = 2
   pure val BASE_DELAY = 250
-  pure val RELEASE = 20
-  pure val SLACK = 2
 
-  type Fixture = Topic | Busy | Collision | Compact | Pickup | EscGap | Spill | Pages | Transport | Access | Identity | Ahead | SendRetry
+  type Fixture = Topic | Busy | Collision | Compact | Pickup | EscGap | Spill | Pages | Transport | Identity | Ahead | SendRetry
   type Op = Begin | Receive | Same | Other | Second | Reset | Quiet | Refused | AsyncRefused | Rejected | Preempt | CheckIdle
           | Start | Request | Complete | FailedSend | Abort | Settle | Reload | Reoffer
           | CommitA | CommitB | ReplyA | ReplyB | Malformed | Lost | Retry | Rename | Invalidate | Late | CommitOld | ReplyOld
           | Open | Frame | More | Final | Short | Timeout | Single | Rebase | Close | AfterClose
           | Connect | Connected | Error | Early | Due | Self | Match | Digest | Disconnect
           | FirstReceipt | Escape | Followup | FinishEsc | Deadline | SecondReceipt | BeforeSettle
-          | Decide | Direct | Forum | Wrong | Verified | Obsolete | Inspect
+          | Direct | Forum | Wrong | Verified | Obsolete | Inspect
           | PriorStart | PriorSettle | OwnStart | OwnComplete | SendAgain
   type Run = Idle | Starting | Preparing | Running | Settling
   type Stage = Rest | Compaction | Preparation | Deferred | BeforeRequest | Reading | Finished | Stopped
@@ -47,8 +45,7 @@ module piWakeLedger {
   type Link = Disconnected | Connecting | Streaming | Backoff
   type Effect = None | Dial | Schedule | Ignore | Suppress | Deliver | Shut
   type Connection = { kind: Link, cursor: int, attempt: int, delay: int, effect: Effect, observed: int }
-  type Case = Exact | Local | Later | Online | Missing | Unknown | Foreign | NoRelease | NoClock | ShortName
-  type Peer = { example: Case, replay: bool, seen: int, verified: bool, wrong: bool,
+  type Peer = { seen: int, verified: bool, wrong: bool,
                 late: bool, since: int, rewind: int, direct: bool, forum: bool }
   type DeferredQueue = PendingStart | PriorRunning | AwaitOwn | OwnRunning | Consumed | Duplicated
   type RetryState = { failures: int, waitMs: int, warnings: int }
@@ -72,7 +69,7 @@ module piWakeLedger {
   // index.mjs:1186-1192,1217-1246,1488-1511,1676-1697; connection.mjs:25-30.
   // Pickup seeds two separate branches, each with an outstanding RPC for one delivery ID.
   action init = {
-    nondet f = Set(Topic, Busy, Collision, Compact, Pickup, EscGap, Spill, Pages, Transport, Access, Identity, Ahead, SendRetry).oneOf()
+    nondet f = Set(Topic, Busy, Collision, Compact, Pickup, EscGap, Spill, Pages, Transport, Identity, Ahead, SendRetry).oneOf()
     all {
       op' = Begin,
       s' = { fixture: f, queue: PendingStart, retryState: { failures: 0, waitMs: 0, warnings: 0 }, w: initialWake(f == Busy or f == Collision, f == Compact),
@@ -81,7 +78,7 @@ module piWakeLedger {
         g: { phase: FirstRPC, overlay: Absent, visible: false, early: false, calls: 1 },
         r: initialReplay(f == Spill),
         k: { kind: Disconnected, cursor: 0, attempt: 0, delay: 0, effect: None, observed: 0 },
-        p: { example: Exact, replay: false, seen: 0, verified: false, wrong: false,
+        p: { seen: 0, verified: false, wrong: false,
              late: false, since: 0, rewind: 0, direct: false, forum: false } }
     }
   }
@@ -453,16 +450,8 @@ module piWakeLedger {
     link({ ...k, kind: Disconnected, attempt: 0, delay: 0, effect: Shut }, Disconnect),
   }
 
-  // index.mjs:631-651,661-693. Keep release decisions separate from live identity checks.
+  // index.mjs:661-693. The live identity checks.
   action peer(x: Peer, e: Op): bool = record({ ...s, p: x }, e)
-  // index.mjs:631-651. Local releases tolerate two seconds; the hub clock has no allowance.
-  action decide(example: Case): bool = {
-    val seen = if (example == Local) RELEASE + SLACK else if (example == Later) RELEASE + 1 else RELEASE
-    val slack = if (example == Local) SLACK else 0
-    val ok = example != NoRelease and example != Foreign and example != Missing and example != Unknown
-      and example != Online and example != NoClock and example != ShortName and seen <= RELEASE + slack
-    peer({ ...p, example: example, replay: ok }, Decide)
-  }
   // index.mjs:988-1004,1311-1341; client.mjs:949-958. Direct and forum events remain active.
   action receivePeer(isForum: bool): bool = all {
     not(p.verified), if (isForum) not(p.forum) else not(p.direct),
@@ -527,9 +516,6 @@ module piWakeLedger {
     all { s.fixture == Transport, any {
       connect, connected, error, retryTimer(true), retryTimer(false), event(Self), event(Match), event(Digest), disconnect,
     } },
-    all { s.fixture == Access,
-      nondet example = Set(Exact, Local, Later, Online, Missing, Unknown, Foreign, NoRelease, NoClock, ShortName).oneOf()
-      decide(example) },
     all { s.fixture == Identity, any { receivePeer(true), receivePeer(false), verify(true), verify(false), obsolete } },
     inspect,
   }
@@ -573,7 +559,6 @@ module piWakeLedger {
   val SnapshotFence = not(Set(Short, Timeout).contains(op) and r.head > MAX_PENDING) or r.phase == Replaying
   val RebaseClearsQueue = op != Rebase or (r.phase == Waiting and r.count == 0 and r.after == 0)
   val ClosedIsFinal = not(Set(Close, AfterClose).contains(op)) or (r.phase == Closed and r.hi == 0 and r.count == 0)
-  val PeerReplayFailClosed = op != Decide or p.replay == Set(Exact, Local).contains(p.example)
   val VerifiedOnly = op != Wrong or not(p.verified)
   val InboxContinuity = p.rewind == 0 and (not(p.verified) or p.since == p.seen)
     and p.seen == (if (p.direct) 1 else 0) + (if (p.forum) 1 else 0)

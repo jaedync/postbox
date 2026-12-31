@@ -50,7 +50,7 @@ See [Posting from Another Extension](../docs/HARNESSES.md#posting-from-another-e
 
 ## Address after a restart
 
-After a stop, crash or hub outage, a session keeps its address and gets missed peer messages (Linux and macOS). A fork, a copied session file, a second process or another machine gets a new address.
+The [hub](../docs/SESSION_ADDRESSES.md) keeps the address and the missed messages of a session after a stop, crash or hub outage. A second window, a fork, or a copied or moved file gets another. Update the hub before Pi.
 
 ## Install
 

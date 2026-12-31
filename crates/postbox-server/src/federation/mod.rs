@@ -6,6 +6,9 @@
 //! - [`TokenScope`] & [`TokenStatus`] via [`transition_token`]
 //! - [`PeerStatus`] via [`transition_peer_status`]
 
+pub(crate) mod addresses;
+#[cfg(test)]
+mod addresses_tests;
 mod auth;
 mod crypto;
 mod forward;

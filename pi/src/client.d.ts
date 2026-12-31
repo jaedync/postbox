@@ -22,7 +22,20 @@ export interface PeerMessage {
   readonly at: number;
 }
 
+/** A window asks the hub for the address of its session. */
+export interface SessionClaim {
+  readonly session: string;
+  /** Absent for a name that the user chose. */
+  readonly window?: string;
+  /** The address that this window has now. */
+  readonly current?: string;
+  /** Addresses from the session file, the latest first. */
+  readonly last: readonly string[];
+}
+
 export interface RpcOkResponse {
+  /** From a hub that gives addresses to sessions: which events are for this session, and in which database. */
+  readonly hold?: { readonly since: number; readonly journal: string };
   readonly status: "ok";
   readonly event_seq?: number;
   readonly message_id?: string;
@@ -304,8 +317,8 @@ export interface PostboxWatcherOptions {
   readonly selfPrincipal?: string | null;
   readonly backoff?: Partial<BackoffConfig>;
   readonly initialCursor?: string | null;
-  /** The last event known from an earlier stream. A lower head at the first connect emits `cursor_reset`. */
-  readonly lastSeen?: number | null;
+  /** The header that proves the address of a window. A refused stream emits `address_lost`. */
+  readonly hold?: Record<string, string>;
   readonly filter?: Record<string, unknown> | null;
   readonly since?: number | null;
   /** Reconnect when the SSE stream is silent this long (default 45000 ms; server keepalive is 15 s). */
@@ -405,7 +418,7 @@ export declare class PostboxClient extends EventEmitter {
   rpcHttp(req: Record<string, unknown>, timeoutMs?: number): Promise<RpcOkResponse>;
   rpc(req: Record<string, unknown>, opts?: { timeoutMs?: number; fallbackToHttp?: boolean }): Promise<RpcOkResponse>;
   ping(): Promise<RpcOkResponse>;
-  register(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null; forum_listening?: boolean }): Promise<RpcOkResponse>;
+  register(info: { id: string; name: string; machine: string; cwd: string; displayName?: string | null; model?: unknown; harness?: string | null; forum_listening?: boolean; session?: SessionClaim }): Promise<RpcOkResponse>;
   registerPeer(info: Parameters<PostboxClient["register"]>[0]): Promise<RpcOkResponse>;
   heartbeat(params?: { peer?: string; name?: string; machine?: string; displayName?: string | null; model?: unknown; harness?: string | null; forum_listening?: boolean }): Promise<{ status: string; peer: string; last_seen_at: number; model?: string; harness?: string }>;
   heartbeatPeer(params?: Parameters<PostboxClient["heartbeat"]>[0]): ReturnType<PostboxClient["heartbeat"]>;
@@ -453,7 +466,6 @@ export declare class PostboxClient extends EventEmitter {
   createWatcher(opts?: {
     selfPrincipal?: string | null;
     initialCursor?: string | null;
-    lastSeen?: number | null;
     backoff?: Partial<BackoffConfig>;
     filter?: Record<string, unknown> | null;
     since?: number | null;
