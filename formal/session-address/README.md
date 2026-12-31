@@ -129,7 +129,7 @@ Each check runs separately, because all windows and clients together have too ma
 | `hub-start-order` | Three windows of one session with one stream each and one start of the hub with its database. No message, no lost connection and no lost answer. |
 | `shared-old-address` | Two windows of one session and one of another session with a common older address. The rest is as in `hub-start-order`. |
 | `questions` | Two windows of one session, one question to the owner and one hub start. |
-| `older-client-takes` | As in `questions`, with an older client that can take the address of a window. One stream for each address. |
+| `older-client-takes` | As in `questions`, with an older client that can take the address of a window. One stream for each address, and the hub starts with its database. |
 
 `hub-start-order-full` also has lost answers and a new database, and `two-messages-full` has a hub start. They are too large for a normal run.
 
@@ -155,22 +155,24 @@ The [process test](../../pi/test/session_address.test.mjs) runs real hubs and re
 
 ## Verification record
 
-The rule for the address of an older client is new in `9c21854`.
-In a fixture without an older client, each address with an owner has a record. So the rule changes nothing there, and a result from before it still counts.
+The rules for the address of an older client changed in `1f0059a`.
+In a fixture without an older client, each address with an owner has a record. So the rules change nothing there, and a result from before them still counts.
 
 | Check | Result |
 | --- | --- |
 | TLC, `questions` | All properties hold: 1,021,577 distinct states, depth 49. |
 | TLC, `two-messages` | All properties hold: 3,138,674 distinct states, depth 46. |
 | TLC, `hub-start-order` | All properties hold: 2,478,809 distinct states, depth 41. |
-| TLC, `at-sync` | All properties hold: 6,834,493 distinct states, depth 44. |
+| TLC, `at-sync` | Open on this version. All properties held before the change: 6,834,493 distinct states, depth 44. |
+| TLC, `older-client-takes` | Open. |
 | TLC, `shared-old-address` | All properties hold: 491,145 distinct states, depth 33. |
-| TLC, `other-session` and `three-windows` | Open. `NoSpareAddress` failed in `other-session` for another login after a new database. That is a known limit, and the property leaves it out now. |
+| TLC, `other-session` | All properties hold: 3,692,354 distinct states, depth 25. `NoSpareAddress` leaves out another login after a new database, which is a known limit. |
+| TLC, `three-windows` | Open. No violation in 6,349,051 distinct states up to depth 23. |
 | TLC, `hub-start-order-full` | Open. No violation in 9,665,578 distinct states up to depth 26. |
 | TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
-| Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. |
-| TLC, 24 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 19 are open. |
-| Rust replay | 311 traces and 9,217 steps match. |
+| Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. Last run at `9c21854`. |
+| TLC, 26 model mutants | `no-wait`, `beat-ends-doubt` and `claim-keeps-stream` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 21 are open. |
+| Rust replay | 311 traces and 9,216 steps match. |
 | [Rust mutation runner](code_mutants.mjs) | Open. The runner has 32 changes and has not run on this version yet. |
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.

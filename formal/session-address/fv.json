@@ -1,7 +1,7 @@
 {
   "spec": "sessionAddress.qnt",
   "quint": "0.33.1",
-  "syncCommit": "2e4d414db021f3e887c09b6998f6d2e0cc361ee3",
+  "syncCommit": "27e07fe635d360e82388fee27dcf239be2533fc5",
   "covers": [
     {
       "path": "crates/postbox-core/src/address.rs",
@@ -229,7 +229,7 @@
     {
       "name": "older-client-takes",
       "base": "at-sync",
-      "why": "Two windows of one session with one question to the owner, and an older client that can take the address of a window that sleeps or has ended. One hub start, no message, and one stream for each address.",
+      "why": "Two windows of one session with one question to the owner, and an older client that can take the address of a window that sleeps or has ended. One hub start with its database, no message, and one stream for each address.",
       "replace": [
         {
           "from": "MAX_MESSAGES = 1",
@@ -246,6 +246,10 @@
         {
           "from": "\"w1\" -> Set(\"a\"), \"w2\"",
           "to": "\"w1\" -> Set(\"a\", \"c\"), \"w2\""
+        },
+        {
+          "from": "nondet newDatabase = Set(true, false).oneOf()\n",
+          "to": "val newDatabase = false\n"
         }
       ],
       "expect": "pass"
