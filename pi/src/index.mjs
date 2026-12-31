@@ -32,7 +32,7 @@ import { eventSender, modelSenderText } from "./peer_names.mjs";
 import { REX_TIMEOUT_MS, readRexTabLabel } from "./rex_label.mjs";
 import { createMailbox } from "./mailbox.mjs";
 import { shareMessageTool } from "./message_route.mjs";
-import { WINDOW, fileMark, identify, olderAddress, readRecords, savedAddresses, savedEntries } from "./session_address.mjs";
+import { WINDOW, fileMark, identify, olderAddress, readRecords, savedAddresses, savedEntries, untold } from "./session_address.mjs";
 import { createMessageTool, createPostboxTools, createRetiredTools } from "./tools.mjs";
 
 export {
@@ -769,6 +769,8 @@ export default function registerPostboxExtension(pi, options = {}) {
   let hubKey = null;
   /** @type {ReturnType<typeof identify> | null} */
   let home = null;
+  /** What the agent must still hear about the address that this session left. @type {{ left: import("./session_address.mjs").Left, isSaved: boolean } | null} */
+  let notice = null;
   let manager = null;
   /** The address whose records `ledger` has. Null until the hub answers. */
   let address = null;
@@ -1397,7 +1399,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     const deferred = run === "Running" ? preparing : null;
     transitionRun("Settling", deferred);
     flushForum();
-    void tellCopy();
+    void tellLeft();
     // After Esc the session keeps the messages for its next request, but starts no run:
     // the owner has just stopped one.
     const start = event?.aborted !== true;
@@ -1694,22 +1696,32 @@ export default function registerPostboxExtension(pi, options = {}) {
     }
   };
 
-  /** Without a word, the agent of a copy waits for answers that go to the original. The next start knows its own key. */
-  const tellCopy = async () => {
+  /**
+   * Without a word, the agent waits for answers that go to the address that this session left. The next start knows its own
+   * key and would say nothing, so the file says what the agent did not hear yet.
+   */
+  const tellLeft = async () => {
+    if (!notice) return;
+    const { left, isSaved } = notice;
     const at = home;
-    if (!at?.original || !address) return;
-    const { original, isSame } = at;
-    const [why, where] = isSame
-      ? [`After its file or the host name changed, an earlier version of Postbox gave this session the address ${address}.`, "do not come here"]
-      : [`Nothing shows that this session file is the original and not a copy, so this session has the address ${address} now.`, "go to the original session"];
-    at.original = null;
+    notice = null;
     try {
-      await pi.sendMessage?.({
-        customType: REPLY_TYPE, display: true, details: {},
-        content: `[Postbox] ${why} Messages to ${original}, and the answers to what was published from there, ${where}. If you still need such an answer, publish your question again.`,
-      }, { triggerTurn: false });
+      if (isSaved && !untold(savedRecords(), hubKey)) return; // Another window said it.
+      const canTell = isSaved || persist("untold", { session: hubKey, ...left });
+      const [why, where] = left.isSame
+        ? [`After its file or the host name changed, an earlier version of Postbox gave this session the address ${address}.`, "do not come here"]
+        : [`Nothing shows that this session file is the original and not a copy, so this session has the address ${address} now.`, "go to the original session"];
+      try {
+        await pi.sendMessage?.({
+          customType: REPLY_TYPE, display: true, details: {},
+          content: `[Postbox] ${why} Messages to ${left.address}, and the answers to what was published from there, ${where}. If you still need such an answer, publish your question again.`,
+        }, { triggerTurn: false });
+      } catch (err) {
+        if (home === at) notice = { left, isSaved: canTell }; // The agent hears it after its next run.
+        throw err;
+      }
+      if (canTell && home === at) persist("told", { session: hubKey });
     } catch (err) {
-      at.original = original; // The agent hears it after its next run.
       reportError(err);
     }
   };
@@ -1867,7 +1879,13 @@ export default function registerPostboxExtension(pi, options = {}) {
           ...(hold && { session: hubKey, journal: hold.journal }),
         }, selfIdentities);
         if (hold) savePlace();
-        if (hold && client.window) void tellCopy();
+        if (hold && client.window) {
+          const saved = untold(records, hubKey);
+          if (home?.left) notice = { left: home.left, isSaved: false };
+          else if (saved) notice = { left: saved, isSaved: true };
+          if (home) home.left = null;
+          void tellLeft();
+        }
       }
       for (const rec of [...ledger.active.values()]) await bindOldWatch(rec, manager?.getEntries?.() ?? manager?.getBranch?.(), head);
       if (closed) return result;
@@ -1899,7 +1917,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     ledger = restoreSubscriptionLedger([], sessionId);
     volatile = createVolatileWakeState();
     records = [];
-    address = hubKey = home = null;
+    address = hubKey = home = notice = null;
     manager = sm ?? null;
     forumListening = false;
     if (sessionId !== null) {

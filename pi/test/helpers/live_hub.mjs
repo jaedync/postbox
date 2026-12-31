@@ -143,8 +143,8 @@ export async function startHub(t) {
      * A Pi session. `got` are the messages that reached its agent, `call` is a tool call of its agent. A `deaf` one saves
      * what comes, but its agent does not get it.
      */
-    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-"), file = null, url = baseUrl, deaf = false, wait = true, refuse = () => false } = {}) {
-      const client = file ? new PostboxClient({ baseUrl: url, token: token("agent", principal), transport: "http", homedir: dir, cwd: dir, env: {}, credentialsPath: null })
+    async session(address, { mode = "tui", entries = [], foreign = [], principal = address.replace("@", "-at-"), file = null, peer = undefined, url = baseUrl, deaf = false, wait = true, refuse = () => false } = {}) {
+      const client = file ? new PostboxClient({ baseUrl: url, token: token("agent", principal), transport: "http", homedir: dir, cwd: dir, env: {}, credentialsPath: null, ...(peer && { peer }) })
         : connect("agent", principal, address);
       if (file) {
         clients.push(client);

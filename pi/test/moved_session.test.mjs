@@ -121,22 +121,62 @@ test("a copy gets no address, message or answer of its original, also when it st
   assert.deepEqual([world.has(last, "answer 1"), world.has(last, "answer 2"), world.has(again, "answer 2")], [0, 1, 0]);
 });
 
-test("the agent of a copy hears about the original also when it was busy at the start", async (t) => {
+/** A copy of the file of a session that has an address. */
+async function copied(t) {
   const world = await setup(t);
-  const { hub, file } = world;
-  const a = await hub.window(file);
-  const copy = path.join(hub.dir, "copy.jsonl");
-  fs.copyFileSync(file, copy);
-  const b = await hub.window(copy, { deaf: true });
-  assert.deepEqual([world.has(b, NOTICE), b.errors], [0, ["the agent is busy"]]);
-  b.wake();
-  await world.settled(b); // Its agent reads a message and ends its run.
-  await until("the notice", () => world.has(b, NOTICE));
-  await world.settled(b);
-  assert.deepEqual([world.has(b, NOTICE), world.has(b, a.client.peer)], [1, 1]);
+  const { peer } = (await world.hub.window(world.file)).client;
+  const copy = path.join(world.hub.dir, "copy.jsonl");
+  fs.copyFileSync(world.file, copy);
+  return { ...world, copy, peer };
+}
+
+test("the agent of a copy hears about the original one time, also when it was busy at the start", async (t) => {
+  const { hub, copy, peer, has, settled } = await copied(t);
+  const busy = await hub.window(copy, { deaf: true });
+  assert.deepEqual([has(busy, NOTICE), busy.errors], [0, ["the agent is busy"]]);
+  busy.wake();
+  await settled(busy); // Its agent reads a message and ends its run.
+  await until("the notice", () => has(busy, NOTICE));
+  await settled(busy);
+  assert.deepEqual([has(busy, NOTICE), has(busy, peer)], [1, 1]);
+  await busy.stop();
+  const next = await hub.window(copy);
+  await settled(next);
+  assert.equal(has(next, NOTICE), 0);
 });
 
-test("a session that got another address from an earlier version, after a move and a step back, keeps it and hears about the first one", async (t) => {
+test("the next start of a copy tells what a busy agent did not hear", async (t) => {
+  const { hub, copy, peer, has, settled } = await copied(t);
+  const busy = await hub.window(copy, { deaf: true });
+  await busy.stop();
+  const next = await hub.window(copy);
+  assert.deepEqual([next.client.peer, has(next, NOTICE), has(next, peer)], [busy.client.peer, 1, 1]);
+  await next.stop();
+  const last = await hub.window(copy);
+  await settled(last);
+  assert.equal(has(last, NOTICE), 0);
+});
+
+test("of two windows of a copy, one agent hears about the original", async (t) => {
+  const { hub, copy, has, settled } = await copied(t);
+  const busy = await hub.window(copy, { deaf: true });
+  const other = await hub.window(copy);
+  assert.equal(has(other, NOTICE), 1);
+  busy.wake();
+  await settled(busy, other);
+  await settled(busy, other);
+  assert.deepEqual([has(busy, NOTICE), has(other, NOTICE)], [0, 1]);
+});
+
+test("the agent of a copy with a name that the user chose hears nothing", async (t) => {
+  const { hub, copy, has, settled } = await copied(t);
+  const named = await hub.window(copy, { peer: "chosen@desk" });
+  await settled(named);
+  await settled(named);
+  assert.deepEqual([named.client.peer, has(named, NOTICE)], ["chosen@desk", 0]);
+});
+
+for (const oldest of [false, true]) test(`a session that got another address from an earlier version, after a move and a step back, keeps it and hears about the first one${oldest ? ", also after a still older version" : ""}`, async (t) => {
   const world = await setup(t);
   const { hub, file } = world;
   const a = await hub.window(file);
@@ -155,12 +195,16 @@ test("a session that got another address from an earlier version, after a move a
   await older.stop();
   const its = fs.readFileSync(moved, "utf8").split("\n").filter((line) => !line.includes('"op":"place"'));
   fs.writeFileSync(moved, before + its.join("\n"));
+  // The records of a client from before the session keys say no session.
+  const old = "pi-old-1111@desk";
+  if (oldest) fs.appendFileSync(moved, JSON.stringify({ type: "custom", customType: "postbox-subscription", id: "old",
+    data: { op: "add", sessionId: "session", key: `auto-peer:${old}`, target: { kind: "peer", peer: old }, since: 0, once: false, auto: true } }) + "\n");
 
   const b = await hub.window(moved);
   assert.equal(b.client.peer, other);
   await world.answer(page, "answer 1");
   await until("the answer", () => world.has(b, "answer 1"));
-  assert.deepEqual([LEFT, peer, NOTICE].map((text) => world.has(b, text)), [1, 1, 0]);
+  assert.deepEqual([LEFT, peer, NOTICE, old].map((text) => world.has(b, text)), [1, 1, 0, 0]);
   await b.stop();
   const c = await hub.window(moved);
   await world.settled(c);

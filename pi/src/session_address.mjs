@@ -29,30 +29,45 @@ export function fileMark(file) {
  * The key of this session at the hub. The file says which key it had last, and where: at the same place, or in the same
  * file at another place or under another host name, it is still that session. Else nothing tells it from a copy. Then it
  * is the session that the file last had at this place, as after a copy to another machine and back, or a new one.
- * @returns {{ key: string, place: string, mark: string | null, original: string | null, isSame?: boolean }} `mark` is what
- * the file has for this place already, and `original` is the last address of the other session when this can be a copy of
- * it. With `isSame`, this very file was that session, before an earlier version gave it another key.
+ * @returns {{ key: string, place: string, mark: string | null, left: Left | null }} `mark` is what the file has for this
+ * place already.
+ * @typedef {{ address: string, isSame: boolean }} Left The last address of another key in the file, which this session does
+ * not go on with. With `isSame`, this very file had that key, before an earlier version made another one. Else it can be a copy.
  */
 export function identify(records, sessionId, file) {
   const place = sessionKey(sessionId, file);
   const mark = fileMark(file);
   const keys = [...new Set(records.map(({ data }) => data.session).filter(Boolean).reverse())];
   const [last] = keys;
-  if (!last) return { key: place, place, mark: null, original: null };
+  if (!last) return { key: place, place, mark: null, left: null };
   // A version before this one saved no place. Its key says where the file was.
   const whereIs = (key) => records.findLast(({ data }) => data.op === "place" && data.session === key)?.data ?? { place: key, file: null };
+  /** The records of a client from before the session keys do not say whose address they name. */
+  const leaves = (key, isSame) => {
+    const address = records.findLast(({ data }) => isInbox(data) && data.session === key)?.data.target.peer;
+    return address ? { address, isSame } : null;
+  };
   const was = whereIs(last);
   if (was.place === place) {
     // The version before this one saved no place, so after a move it made another key. That key has the latest questions.
     const first = mark === null || was.file !== null ? undefined : keys.find((key) => whereIs(key).file === mark);
-    return { key: last, place, mark: was.file, original: first ? savedAddresses(records, first)[0] ?? null : null, isSame: first !== undefined };
+    return { key: last, place, mark: was.file, left: first ? leaves(first, true) : null };
   }
-  if (mark !== null && was.file === mark) return { key: last, place, mark: null, original: null };
-  const original = savedAddresses(records, last)[0] ?? null;
+  if (mark !== null && was.file === mark) return { key: last, place, mark: null, left: null };
+  const left = leaves(last, false);
   const here = keys.find((key) => whereIs(key).place === place);
-  if (here) return { key: here, place, mark: whereIs(here).file, original };
+  if (here) return { key: here, place, mark: whereIs(here).file, left };
   // A copy can stand where the original was before it moved.
-  return { key: keys.includes(place) ? hash(place, mark ?? randomUUID()) : place, place, mark: null, original };
+  return { key: keys.includes(place) ? hash(place, mark ?? randomUUID()) : place, place, mark: null, left };
+}
+
+/**
+ * What the agent of this session must still hear about the address that the session left: the file says it with "untold",
+ * until "told". @returns {Left | null}
+ */
+export function untold(records, key) {
+  const last = records.findLast(({ data }) => (data.op === "untold" || data.op === "told") && data.session === key)?.data;
+  return last?.op === "untold" && typeof last.address === "string" ? { address: last.address, isSame: last.isSame === true } : null;
 }
 
 /** Pi makes the folder with the first prompt. The part that exists can already have links. */
