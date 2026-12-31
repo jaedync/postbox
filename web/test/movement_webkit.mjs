@@ -6,7 +6,6 @@ import { freshBrowser, startServer } from './lan_hub.mjs';
 
 const rowOf = (page, title) => page.locator('.thread-row').filter({ hasText: title });
 const plate = (page, title) => rowOf(page, title).locator('.thread-row-top-wrap');
-const moving = (page) => page.evaluate(() => document.getAnimations().filter((a) => a.playState === 'running').length);
 const atRest = (page) => page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running'));
 
 async function hub(t, profile, options) {
@@ -144,11 +143,26 @@ test('iPhone 15: a sheet that closes is out of reach at once and then gone', asy
   assert.deepEqual(await longMoves(page), []);
 });
 
-test('reduced motion: a choice changes the screen at once', async (t) => {
-  const { page } = await hub(t, 'desktop', { reducedMotion: 'reduce' });
-  await rowOf(page, 'First topic').locator('.thread-row-main').click();
-  await rowOf(page, 'Third topic').locator('.thread-row-main').click();
-  assert.equal(await moving(page), 0);
+test('iPhone 15: with reduced motion a topic and a sheet open and close without a movement', async (t) => {
+  /** The movements that a reader can see. With reduced motion styles.css gives an animation 0.01 ms. */
+  const visibleMoves = async (reducedMotion) => {
+    const { page } = await hub(t, 'iPhone 15', { reducedMotion, prepare: watch });
+    await rowOf(page, 'Second topic').locator('.thread-row-main').tap();
+    await page.locator('.thread-detail-title').filter({ hasText: 'Second topic' }).waitFor();
+    await atRest(page);
+    await page.locator('[aria-haspopup="menu"]').filter({ visible: true }).first().tap();
+    await page.locator('.overlay [role="menuitem"]').first().waitFor();
+    await atRest(page);
+    await page.touchscreen.tap(100, 60);
+    await page.locator('.overlay').waitFor({ state: 'detached' });
+    await page.locator('#mobile-back-btn').tap();
+    await rowOf(page, 'Second topic').waitFor();
+    await atRest(page);
+    return page.evaluate(() => [...window.moves].filter(([, ms]) => ms > 1).map(([what]) => what));
+  };
+  const usual = await visibleMoves('no-preference');
+  for (const kind of [/ animate$/, / sheet-up$/]) assert.ok(usual.some((what) => kind.test(what)), `the test sees ${kind} in ${usual}`);
+  assert.deepEqual(await visibleMoves('reduce'), []);
 });
 
 test('desktop: a press at the edge of a control and a press on what is in it both arrive', async (t) => {
