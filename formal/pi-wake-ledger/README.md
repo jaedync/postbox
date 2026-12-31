@@ -117,7 +117,7 @@ The [Pi probe](live.mjs) and the [hub probe](hub.mjs) verified the runtime behav
 
 ## Safety properties
 
-Each of the 34 invariants has a model mutant and a matching change to the JavaScript code.
+Each of the 33 invariants has a model mutant and a matching change to the JavaScript code.
 The last column gives the source line at `980fc5e`.
 
 | Property | Safety Guarantee | Mutant | Seeded Mutation |
@@ -145,7 +145,6 @@ The last column gives the source line at `980fc5e`.
 | `SnapshotFence` | A timeout or snapshot below the spill cannot end replay. | `early-drain` | `replay.mjs:72` treats an old timeout as current. |
 | `RebaseClearsQueue` | A stream rebase clears buffered frames from the previous sequence space. | `ignore-rebase` | `replay.mjs:35` ignores the reset boundary. |
 | `ClosedIsFinal` | After cancellation closes replay, replay stays closed and never enters the live state. | `live-close` | `replay.mjs:33` switches to live on cancellation. |
-| `PeerReplayFailClosed` | Only a matching release and sufficient offline evidence allow replay in the ten peer cases. | `hub-slack` | `index.mjs:609` gives hub timestamps local slack. |
 | `VerifiedOnly` | An identity for a different peer cannot enable handoff replay. | `wrong-peer` | `index.mjs:655` accepts a mismatched identity. |
 | `InboxContinuity` | Recovery keeps direct and forum wakes while it rewinds handoffs to registration. | `skip-rewind` | `index.mjs:945` resumes at the latest message instead of registration. |
 | `SuppressSelf` | The connection checks the canonical actor and drops self-authored wakes. | `self-wake` | `connection.mjs:93` ignores the canonical actor. |
@@ -186,7 +185,7 @@ The 17 additional mutants cover the four defects and the follow-up checks. Each 
 The covered JavaScript files are [index.mjs](../../pi/src/index.mjs), [forum.mjs](../../pi/src/forum.mjs), [replay.mjs](../../pi/src/replay.mjs), [connection.mjs](../../pi/src/connection.mjs), and [client.mjs](../../pi/src/client.mjs).
 [notifications.rs](../../crates/postbox-store/src/notifications.rs) defines pickup ownership, and [events.rs](../../crates/postbox-server/src/events.rs) defines snapshot cursors.
 
-TLC checks 13 separate bounded fixtures:
+TLC checks 12 separate bounded fixtures:
 
 1. `Topic`, `Busy`, `Collision`, and `Compact` use two wake IDs, one reset to zero, and at most one send or preparation fault.
    They cover a fresh post on either topic, a completed or aborted turn, a deferred start, and a compaction boundary.
@@ -200,36 +199,33 @@ TLC checks 13 separate bounded fixtures:
 5. `Pages` opens at head 5 and checks smaller pages, reset, overlap, and cancellation.
    Both replay fixtures use consecutive sequences.
 6. `Transport` allows two frames and two attempts per retry sequence.
-7. `Access` checks ten release and presence cases.
-8. `Identity` allows one direct message and one forum reply before verification.
-9. `Ahead` runs one earlier action and one deferred Postbox action. The earlier turn must not append the deferred message.
-10. `SendRetry` checks ten consecutive refusals. The test checks both sides of each retry deadline before the next refusal.
+7. `Identity` allows one direct message and one forum reply before verification.
+8. `Ahead` runs one earlier action and one deferred Postbox action. The earlier turn must not append the deferred message.
+9. `SendRetry` checks ten consecutive refusals. The test checks both sides of each retry deadline before the next refusal.
 
 The model checks bounded safety only.
 It excludes eventual progress, arbitrary sequence gaps, storage failures, live model providers, and combinations across fixtures.
-It also excludes the address that a session takes again from its session file ([address.mjs](../../pi/src/address.mjs)), after a crash or without an answer from the hub.
-`PeerReplayFailClosed` covers only a start after a clean release that the hub confirms.
-The [event-order test](../../pi/test/keep_address.test.mjs) runs crash, restart, second process, fork, copied file, reboot, hub outage, replaced hub database and second machine orders against the extension.
+Another model covers [who has the address of a session](../session-address/README.md).
 Separate Node tests cover `Keep` retries after Esc, promise rejections at `turn_end` and HTTP errors during a spill.
 The Esc fixture uses the aborted `turn_end` callback as the cutoff for fresh posts.
 A wake requires a matching request before completion, because a send attempt alone does not establish completion.
 
 ## Verification record
 
-| Check | Result at `980fc5e` |
+| Check | Result at `4cd2076` |
 | --- | --- |
-| TLC, `at-sync` | All 34 properties hold. TLC checked 3,320 distinct states to depth 18. |
-| TLC, 51 model mutants | Each mutant violated its named property. |
-| [Node conformance test](../../pi/test/pi_wake_ledger_conformance.test.mjs) | 310 traces, 6,237 steps and 68 event kinds match. |
-| [JavaScript mutation runner](code_mutants.mjs) | The replay detects all 62 changes. Both clean controls pass. |
+| TLC, `at-sync` | All 33 properties hold. TLC checked 3,298 distinct states to depth 18. |
+| TLC, 50 model mutants | Each mutant violated its named property. |
+| [Node conformance test](../../pi/test/pi_wake_ledger_conformance.test.mjs) | 310 traces, 6,219 steps and 67 event kinds match. |
+| [JavaScript mutation runner](code_mutants.mjs) | The replay detects all 59 changes. Both clean controls pass. |
 | [Pi 1.12.0 probe](live.mjs) | All four regression checks pass. |
 | [Hub probe](hub.mjs) | One winner per notification, stable receipts and 201 ordered matches in three pages. |
 
 The [corpus](traces.itf.jsonl.gz) contains 260 random walks and 50 witnesses from `at-sync`.
 Quint used seed `0x5eed` and at most 22 steps per trace.
-The SHA-256 of `traces.itf.jsonl.gz` is `5bb43358c0729e7b1afae2d3f59af17aae3a2a2fef80b1993aa8374d4ec986c3`.
+The SHA-256 of `traces.itf.jsonl.gz` is `ad09b6bd202399252294242ca366a3f6cbd46d2d02a505d6a201d7ea5a196221`.
 
-The conformance test checks 2,360 transitions and 3,877 read-only inspections.
+The conformance test checks 2,371 transitions and 3,848 read-only inspections.
 It compares the live ledger with the entries on the active branch.
 The [session fixture](session.mjs) controls transport, timers, pending responses and Pi callbacks.
 The test checks each delivery in order. A cursor of 130 alone cannot establish delivery of earlier frames.

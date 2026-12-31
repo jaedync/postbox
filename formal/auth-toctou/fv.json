@@ -9,7 +9,7 @@
     "NoForeignPeerLeak",
     "RevokedTokenClosesOpenStream"
   ],
-  "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
+  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
   "covers": [
     {
       "path": "crates/postbox-server/src/password_auth.rs",
@@ -123,7 +123,7 @@
     {
       "name": "mutant-pb-fv01-mint-toctou",
       "base": "faithful",
-      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:937-974 omitting token_cache.generation() check under event_tickets.lock()",
+      "mirrors": "PB-FV01: federation/auth.rs:388-422 and federation/state.rs:939-976 omitting token_cache.generation() check under event_tickets.lock()",
       "replace": [
         {
           "from": "pure val FIX_PB_FV01_MINT_GEN = true",
@@ -193,7 +193,7 @@
     {
       "name": "mutant-pb-b02-all-mutates-delivery",
       "base": "faithful",
-      "mirrors": "PB-B02: events.rs:2959 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
+      "mirrors": "PB-B02: events.rs:2964 calling mark_delivery_delivered on GET /api/events/replay with SubscriptionTarget::All",
       "replace": [
         {
           "from": "val requireExplicitTargetForDelivery = true",
@@ -221,7 +221,7 @@
     {
       "name": "mutant-pb-b04-ticket-reusable",
       "base": "faithful",
-      "mirrors": "PB-B04: federation/state.rs:987 using tickets.get() instead of tickets.remove() (multi-use ticket)",
+      "mirrors": "PB-B04: federation/state.rs:989 using tickets.get() instead of tickets.remove() (multi-use ticket)",
       "replace": [
         {
           "from": "val consumeSingleUse = true",

@@ -32,7 +32,7 @@
     "targetExact",
     "visibility"
   ],
-  "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
+  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
   "covers": [
     {
       "path": "crates/postbox-server/src/events.rs",
@@ -256,7 +256,7 @@
     {
       "name": "mutant-timeout-zero",
       "base": "at-sync",
-      "mirrors": "events.rs:3220: timeout zero",
+      "mirrors": "events.rs:3225: timeout zero",
       "replace": [
         {
           "from": "phase: TimedOut, pool: release(s.pool, 2)",
@@ -270,7 +270,7 @@
     {
       "name": "mutant-wait-continues",
       "base": "at-sync",
-      "mirrors": "events.rs:3232: wait continues",
+      "mirrors": "events.rs:3237: wait continues",
       "replace": [
         {
           "from": "val once = s.fixture == Poll and batch.length() > 0",
@@ -382,7 +382,7 @@
     {
       "name": "mutant-failed-open",
       "base": "at-sync",
-      "mirrors": "events.rs:1959,3145: failed open",
+      "mirrors": "events.rs:1959,3150: failed open",
       "replace": [
         {
           "from": "pool: release(acquire(p, i), i)",
@@ -452,7 +452,7 @@
     {
       "name": "mutant-skip-grace",
       "base": "at-sync",
-      "mirrors": "events.rs:3218: skip grace",
+      "mirrors": "events.rs:3223: skip grace",
       "replace": [
         {
           "from": "grace: true, phase: TimedOut",
@@ -704,7 +704,7 @@
     {
       "name": "mutant-short-sse",
       "base": "at-sync",
-      "mirrors": "events.rs:3424: short sse",
+      "mirrors": "events.rs:3432: short sse",
       "replace": [
         {
           "from": "pending: if (immediate) [] else matches",

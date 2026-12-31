@@ -6,7 +6,7 @@ module peerWaitGraph {
   pure val IDS = Set(0, 1, 2, 3)
   pure val CAP = 2 // liveness.rs:28,308-318. Fourth ID can stay pending through eviction.
   pure val TIMES = Set(30, 60, 180, 300, 600)
-  pure val STALE = 60 // federation/peers.rs:28-33, seconds since last heartbeat
+  pure val STALE = 60 // federation/peers.rs:29-34, seconds since last heartbeat
   pure val OFFLINE = 180
   pure val PRUNE = 300
   pure val DEFAULT_MS = 30000 // liveness.rs:21-22,330-341
@@ -16,7 +16,7 @@ module peerWaitGraph {
   pure val RESERVE_RETURN = true // F5: federation/relay.rs:1157-1170,1186-1198
   pure val CHECK_BEFORE_WAIT = true // F4: federation/relay.rs:701-782
   pure val REJECT_TERMINAL_REUSE = true // F3: liveness.rs:359-361
-  pure val FAIL_REMOVED_ROUTE = true // F2: federation/peers.rs:1735-1798
+  pure val FAIL_REMOVED_ROUTE = true // F2: federation/peers.rs:1745-1808
   pure val REJECT_UNKNOWN = false // F1 policy variant: live hub queues unknown local targets.
 
   type Pair = AB | BC | CA | AA | BA | Empty
@@ -61,7 +61,7 @@ module peerWaitGraph {
   pure def down(p: Presence): bool = p == Stale or p == Offline or p == Pruned
   pure def unavailable(p: Presence): Reason = if (p == Stale) PeerStale else PeerOffline
 
-  // LivenessInner::new (liveness.rs:299-306), registration (federation/peers.rs:599-632),
+  // LivenessInner::new (liveness.rs:299-306), registration (federation/peers.rs:607-640),
   // disconnect (1493) or a tick (federation/types.rs:262-284) before admission.
   action create(f: Fixture): bool = all {
     s' = {
@@ -266,7 +266,7 @@ module peerWaitGraph {
       finish(w, i, failure(unavailable(status), w.now))
     else w
   }
-  // federation/state.rs:656-706, peers.rs:77-148, liveness.rs:951-1015.
+  // federation/state.rs:658-708, peers.rs:78-149, liveness.rs:951-1015.
   // Only Local has a SQLite handle under test. Traffic protects both endpoints
   // (crates/postbox-store/src/forum.rs:429-480,1130-1204), even after resolution.
   pure def sweep(w: State, t: int, p: Presence): State = {
@@ -282,21 +282,21 @@ module peerWaitGraph {
     s.fixture == Timers or s.fixture == Local or s.fixture == Remote,
     t > s.now, commit(sweep(s, t, tickPeer(s, t)), Swept, true),
   }
-  // federation/peers.rs:1493-1497,1573-1579 (leading edge of the sweep).
+  // federation/peers.rs:1502-1506,1582-1588 (leading edge of the sweep).
   action disconnect = all {
     s.fixture == Timers or (s.fixture == Local and s.now == 0), s.peer == Online,
     commit(sweep(s, s.now, Offline), Swept, true),
   }
-  // federation/peers.rs:1200-1202,1285-1315 and 599-632. Neither operation
+  // federation/peers.rs:1209-1211,1294-1324 and 599-632. Neither operation
   // calls register_ask. A pruned peer needs a new registry entry.
-  // A fast unchanged heartbeat skips the SQLite touch (peers.rs:972-980,
+  // A fast unchanged heartbeat skips the SQLite touch (peers.rs:981-989,
   // 1044-1051,1232-1247). A new registration always touches the row.
   action revive(touch: bool): bool = commit({ ...s, peer: Online, seen: s.now, handle: true,
     touched: if (touch) s.now else s.touched }, Revived, true)
   action heartbeat = all { s.fixture == Timers or s.fixture == Local, s.peer == Stale or s.peer == Offline,
     revive(s.peer == Offline or s.now - s.touched >= 300) }
   action register = all { s.fixture == Timers or s.fixture == Local, down(s.peer), revive(true) }
-  // federation/peers.rs:1735-1798 and liveness.rs:664-730. Removing a remote
+  // federation/peers.rs:1745-1808 and liveness.rs:664-730. Removing a remote
   // route fails pending asks for that address immediately with PeerOffline.
   action removeRoute = all {
     s.fixture == Remote, s.peer == Online, s.asks.get(0).phase == Pending,

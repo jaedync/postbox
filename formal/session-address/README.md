@@ -42,7 +42,7 @@ Each check runs separately, because all windows and clients together have too ma
 | --- | --- |
 | `at-sync` | Two windows of one session, a client from before this rule, one hub start and one message. |
 | `other-session` | One window of the session, a window of another principal or of a copied file, one hub start and one message. |
-| `three-windows` | Three windows of one session and one message, without a hub start. |
+| `three-windows` | Three windows of one session with one stream each, without a hub start or a message. |
 | `two-messages` | Two windows of one session, one hub start and two messages. |
 
 A hub start keeps the database or has a new one.
@@ -65,11 +65,11 @@ The [process test](../../pi/test/session_address.test.mjs) runs real hubs and re
 | Check | Result |
 | --- | --- |
 | TLC, `at-sync` | All 7 properties hold: 2,060,593 distinct states, depth 35. |
-| TLC, `other-session` | @OTHER@ |
-| TLC, `three-windows` | @THREE@ |
-| TLC, `two-messages` | @TWO@ |
+| TLC, `other-session` | All 7 properties hold: 1,765,296 distinct states, depth 24. |
+| TLC, `three-windows` | All 7 properties hold: 4,092,479 distinct states, depth 39. |
+| TLC, `two-messages` | All 7 properties hold: 3,113,512 distinct states, depth 31. |
 | TLC, 16 model mutants | Each mutant violated its named property. |
-| Rust replay | @TRACES@ |
+| Rust replay | 311 traces and 9,225 steps match. |
 | [Rust mutation runner](code_mutants.mjs) | The replay detects all 19 changes. Both clean controls pass. |
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.
@@ -77,7 +77,7 @@ It is too large for TLC, so it only makes traces.
 
 ## Run the checks
 
-Set `FV_MJS` to `fv.mjs` of the `formal-verification` skill, and use Quint `0.33.1`. The checks take about @MIN@ minutes.
+Set `FV_MJS` to `fv.mjs` of the `formal-verification` skill, and use Quint `0.33.1`. The checks take about 25 minutes.
 
 ```sh
 node "$FV_MJS" check formal/session-address/fv.json --workers 4

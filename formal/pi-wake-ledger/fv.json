@@ -1,7 +1,7 @@
 {
   "spec": "piWakeLedger.qnt",
   "quint": "0.33.1",
-  "syncCommit": "1f497ff609dd75cb6d79290dcf6813b9be24618e",
+  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
   "covers": [
     {
       "path": "pi/src/index.mjs",
@@ -76,7 +76,7 @@
     {
       "name": "mutant-discard-archive",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:455 drops the evacuation write.",
+      "mirrors": "pi/src/index.mjs:432 drops the evacuation write.",
       "replace": [
         {
           "from": "archive: w.pending",
@@ -90,7 +90,7 @@
     {
       "name": "mutant-omit-retain",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:555 omits the retention transition.",
+      "mirrors": "pi/src/index.mjs:532 omits the retention transition.",
       "replace": [
         {
           "from": "val retain = same and interrupted",
@@ -104,7 +104,7 @@
     {
       "name": "mutant-skip-archive",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1291 skips every archived recovery.",
+      "mirrors": "pi/src/index.mjs:1209 skips every archived recovery.",
       "replace": [
         {
           "from": "if (keep) x else enqueue",
@@ -118,7 +118,7 @@
     {
       "name": "mutant-reuse-epoch",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:446 reuses the old epoch.",
+      "mirrors": "pi/src/index.mjs:423 reuses the old epoch.",
       "replace": [
         {
           "from": "epoch: w.epoch + 1",
@@ -132,7 +132,7 @@
     {
       "name": "mutant-forget-delivered",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:381 forgets the delivered sequence.",
+      "mirrors": "pi/src/index.mjs:358 forgets the delivered sequence.",
       "replace": [
         {
           "from": "marked: w.marked.union(seqs)",
@@ -146,7 +146,7 @@
     {
       "name": "mutant-drop-queued",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1275 marks the batch without scheduling it.",
+      "mirrors": "pi/src/index.mjs:1193 marks the batch without scheduling it.",
       "replace": [
         {
           "from": "enqueue({ ...w, ready: true, overlay: Queued }, 1, refuse)",
@@ -160,7 +160,7 @@
     {
       "name": "mutant-no-idle-watch",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1206 skips the idle watch during compaction.",
+      "mirrors": "pi/src/index.mjs:1124 skips the idle watch during compaction.",
       "replace": [
         {
           "from": "timer: x.runState == Idle or x.runState == Starting",
@@ -174,7 +174,7 @@
     {
       "name": "mutant-current-only",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1403 rejects archived context matches.",
+      "mirrors": "pi/src/index.mjs:1321 rejects archived context matches.",
       "replace": [
         {
           "from": "turn: members(w.history).intersect(w.pending.union(w.archive))",
@@ -188,7 +188,7 @@
     {
       "name": "mutant-no-continuation",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1453 omits the continuation request.",
+      "mirrors": "pi/src/index.mjs:1371 omits the continuation request.",
       "replace": [
         {
           "from": "turn: Set(), more: runnable",
@@ -202,7 +202,7 @@
     {
       "name": "mutant-ignore-abort",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:574 keeps a stopped request queued.",
+      "mirrors": "pi/src/index.mjs:551 keeps a stopped request queued.",
       "replace": [
         {
           "from": "and w.overlay == Queued) Interrupted",
@@ -216,7 +216,7 @@
     {
       "name": "mutant-double-send",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1140 submits the same message twice.",
+      "mirrors": "pi/src/index.mjs:1058 submits the same message twice.",
       "replace": [
         {
           "from": "history: x.history.concat(sent)",
@@ -230,7 +230,7 @@
     {
       "name": "mutant-no-start-watch",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1110 forgets the deferred start watchdog.",
+      "mirrors": "pi/src/index.mjs:1028 forgets the deferred start watchdog.",
       "replace": [
         {
           "from": "timer: trigger or (retry.length()",
@@ -244,7 +244,7 @@
     {
       "name": "mutant-ignore-owner",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:433 also dispatches rejected notifications.",
+      "mirrors": "pi/src/index.mjs:410 also dispatches rejected notifications.",
       "replace": [
         {
           "from": "val won = c.owner == A",
@@ -272,7 +272,7 @@
     {
       "name": "mutant-late-receipt",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1228 ignores the epoch after the pickup await.",
+      "mirrors": "pi/src/index.mjs:1146 ignores the epoch after the pickup await.",
       "replace": [
         {
           "from": "a: Retired, recorded: c.recorded",
@@ -286,7 +286,7 @@
     {
       "name": "mutant-old-address",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1226 omits the previous peer address.",
+      "mirrors": "pi/src/index.mjs:1144 omits the previous peer address.",
       "replace": [
         {
           "from": "renamed: true, recover: true",
@@ -300,7 +300,7 @@
     {
       "name": "mutant-omit-pickup",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1230 skips the pickup entry.",
+      "mirrors": "pi/src/index.mjs:1148 skips the pickup entry.",
       "replace": [
         {
           "from": "accepted: won, recorded: c.recorded + 1",
@@ -398,7 +398,7 @@
     {
       "name": "mutant-wrong-peer",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:711 accepts a mismatched identity.",
+      "mirrors": "pi/src/index.mjs:658 accepts a mismatched identity.",
       "replace": [
         {
           "from": "val accept = not(wrong)",
@@ -412,7 +412,7 @@
     {
       "name": "mutant-skip-rewind",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1033 resumes at the latest message instead of registration.",
+      "mirrors": "pi/src/index.mjs:951 resumes at the latest message instead of registration.",
       "replace": [
         {
           "from": "rewind: if (accept) p.since",
@@ -482,7 +482,7 @@
     {
       "name": "mutant-duplicate-context",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1391 keeps multiple copies in the request.",
+      "mirrors": "pi/src/index.mjs:1309 keeps multiple copies in the request.",
       "replace": [
         {
           "from": "visible: members(w.history).size()",
@@ -496,7 +496,7 @@
     {
       "name": "mutant-omit-rescue",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1310 omits the last continuation for unread text.",
+      "mirrors": "pi/src/index.mjs:1228 omits the last continuation for unread text.",
       "replace": [
         {
           "from": "rescued: w.unread",
@@ -538,7 +538,7 @@
     {
       "name": "mutant-pending-only",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:549 skips interrupted batches in the archive.",
+      "mirrors": "pi/src/index.mjs:526 skips interrupted batches in the archive.",
       "replace": [
         {
           "from": "w.pending.contains(1) or w.archive.contains(1)",
@@ -566,7 +566,7 @@
     {
       "name": "mutant-drop-refused",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1120 drops a refused wake instead of holding it.",
+      "mirrors": "pi/src/index.mjs:1038 drops a refused wake instead of holding it.",
       "replace": [
         {
           "from": "val retry = if (refuse) [items.head()] else []",
@@ -580,7 +580,7 @@
     {
       "name": "mutant-drop-rejected",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1193 skips the retry when preparation returns to idle.",
+      "mirrors": "pi/src/index.mjs:1111 skips the retry when preparation returns to idle.",
       "replace": [
         {
           "from": "history: [], held: [1], overlay: Absent",
@@ -594,7 +594,7 @@
     {
       "name": "mutant-drop-promise",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1149 reports a rejected promise without a retry.",
+      "mirrors": "pi/src/index.mjs:1067 reports a rejected promise without a retry.",
       "replace": [
         {
           "from": "fault: PromiseFault, ready: true, held: [1]",
@@ -608,7 +608,7 @@
     {
       "name": "mutant-empty-continuation",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1451 requests a continuation even if all appends fail.",
+      "mirrors": "pi/src/index.mjs:1369 requests a continuation even if all appends fail.",
       "replace": [
         {
           "from": "turn: Set(), more: runnable",
@@ -664,7 +664,7 @@
     {
       "name": "mutant-skip-gap",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1335 leaves posts after Esc blocked at settlement.",
+      "mirrors": "pi/src/index.mjs:1253 leaves posts after Esc blocked at settlement.",
       "replace": [
         {
           "from": "val resume = fresh",
@@ -678,7 +678,7 @@
     {
       "name": "mutant-no-deferred-retry",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1145 drops a deferred direct wake after preparation fails.",
+      "mirrors": "pi/src/index.mjs:1063 drops a deferred direct wake after preparation fails.",
       "replace": [
         {
           "from": "held: [1], overlay: Absent }",
@@ -692,7 +692,7 @@
     {
       "name": "mutant-other-trigger",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1782 skips recovery when another extension starts a turn.",
+      "mirrors": "pi/src/index.mjs:1697 skips recovery when another extension starts a turn.",
       "replace": [
         {
           "from": "overlay: Absent, held: [1] }, Preempt",
@@ -706,7 +706,7 @@
     {
       "name": "mutant-premature-retry",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1787 retries before Pi runs its deferred action.",
+      "mirrors": "pi/src/index.mjs:1702 retries before Pi runs its deferred action.",
       "replace": [
         {
           "from": "queue: PriorRunning }, PriorStart",
@@ -720,7 +720,7 @@
     {
       "name": "mutant-flat-backoff",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1184 retries every 250 ms.",
+      "mirrors": "pi/src/index.mjs:1102 retries every 250 ms.",
       "replace": [
         {
           "from": "else 2 * prev.waitMs",
@@ -734,7 +734,7 @@
     {
       "name": "mutant-repeat-warning",
       "base": "at-sync",
-      "mirrors": "pi/src/index.mjs:1124 reports the same failure again.",
+      "mirrors": "pi/src/index.mjs:1042 reports the same failure again.",
       "replace": [
         {
           "from": "else prev.warnings",

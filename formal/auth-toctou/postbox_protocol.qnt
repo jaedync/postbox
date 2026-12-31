@@ -30,7 +30,7 @@ module postbox_protocol {
   pure val STAGE_PICKED_UP = 3
 
   // TOCTOU and password setup checks at 92acdec:
-  // - PB-FV01 (federation/auth.rs:379-424, federation/state.rs:380-388,878-915):
+  // - PB-FV01 (federation/auth.rs:379-424, federation/state.rs:381-390,880-917):
   //     snapshot token_cache.generation() before resolve_token and verify under event_tickets.lock()
   // - PB-FV02 (password_auth.rs:565-632):
   //     re-check admin_password_hash under state.store.lock() after PBKDF2
@@ -96,7 +96,7 @@ module postbox_protocol {
     holder: str
   }
 
-  // Auth & password state (auth_settings.rs:280-599, password_auth.rs:511-907, postbox-store/src/lib.rs:1203-1338)
+  // Auth & password state (auth_settings.rs:280-599, password_auth.rs:511-907, postbox-store/src/lib.rs:1206-1341)
   var hasConfiguredPassword: bool // SQLite admin_password_hash or POSTBOX_ADMIN_PASSWORD configured
   var pwEpoch: int                // increments each time admin_password_hash is rotated
   var tokenCacheGen: int          // TokenAuthCache.generation (federation/state.rs:23,288)
@@ -747,7 +747,7 @@ module postbox_protocol {
 
   // Action 5b: POST /api/events/ticket — Segment 2: FederationState::mint_event_ticket verifies
   // token_cache.generation() == expected_gen under event_tickets.lock() (PB-FV01)
-  // (federation/auth.rs:402-422, federation/state.rs:878-915).
+  // (federation/auth.rs:402-422, federation/state.rs:880-917).
   action ticketFinishMint = all {
     pendingMint.in_flight,
     val genStillFresh = (not(FIX_PB_FV01_MINT_GEN) or (pendingMint.gen_seen == tokenCacheGen))
@@ -796,7 +796,7 @@ module postbox_protocol {
   }
 
   // Action 6: Open GET /api/events or /api/events/replay with ?ticket=<tk>
-  // (federation/state.rs:919-943 resolve_event_ticket; auth.rs:287-292).
+  // (federation/state.rs:921-945 resolve_event_ticket; auth.rs:287-292).
   action openStreamWithTicket(tk: int): bool = all {
     Set(1, 2).contains(tk),
     val rec = tickets.get(tk)

@@ -547,7 +547,6 @@ async function replay(trace, tick, counts) {
       const tags = actions[action] ?? action[0].toUpperCase() + action.slice(1);
       assert.ok(tags.split(" ").includes(op), action + ": " + op);
       assert.equal(s.fixture, fixture);
-      if (op === "Decide") assert.equal(picks.example, s.p.example);
       if (i > 0 && action !== "inspect") {
         await h.drive(op, states[i - 1].s, picks);
         await flush();

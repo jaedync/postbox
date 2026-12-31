@@ -30,7 +30,7 @@
     "failOffline",
     "removalCloses"
   ],
-  "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
+  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
   "covers": [
     {
       "path": "crates/postbox-server/src/federation/relay.rs",
@@ -459,7 +459,7 @@
     {
       "name": "mutant-drain-ended",
       "base": "fixed",
-      "mirrors": "peers.rs:422: drain ended",
+      "mirrors": "peers.rs:425: drain ended",
       "replace": [
         {
           "from": "s.queued and not(terminal(s))",
@@ -599,7 +599,7 @@
     {
       "name": "mutant-orphan-wait",
       "base": "fixed",
-      "mirrors": "peers.rs:1807: orphan wait",
+      "mirrors": "peers.rs:1817: orphan wait",
       "replace": [
         {
           "from": "val fails = s.life == Waiting",
@@ -627,7 +627,7 @@
     {
       "name": "mutant-retarget-flight",
       "base": "fixed",
-      "mirrors": "peers.rs:679: also replace the captured endpoint of an active POST on registration",
+      "mirrors": "peers.rs:687: also replace the captured endpoint of an active POST on registration",
       "replace": [
         {
           "from": "{ ...s, link:Second }",

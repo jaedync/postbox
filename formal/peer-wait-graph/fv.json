@@ -15,7 +15,7 @@
     "targetRouting",
     "checkBeforeWait"
   ],
-  "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
+  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
   "covers": [
     {
       "path": "crates/postbox-server/src/liveness.rs",
@@ -289,7 +289,7 @@
     {
       "name": "mutant-removed-route",
       "base": "at-sync",
-      "mirrors": "F2: federation/peers.rs:1805-1813 removes a remote route without failing pending asks",
+      "mirrors": "F2: federation/peers.rs:1815-1823 removes a remote route without failing pending asks",
       "replace": [
         {
           "from": "pure val FAIL_REMOVED_ROUTE = true",
@@ -331,7 +331,7 @@
     {
       "name": "mutant-prune-early",
       "base": "at-sync",
-      "mirrors": "federation/peers.rs:124 uses the offline TTL for prune",
+      "mirrors": "federation/peers.rs:125 uses the offline TTL for prune",
       "replace": [
         {
           "from": "age >= PRUNE",

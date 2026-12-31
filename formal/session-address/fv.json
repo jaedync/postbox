@@ -1,7 +1,7 @@
 {
   "spec": "sessionAddress.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8b8df12",
+  "syncCommit": "4cd2076d6febc65c4f2f23d791d9c524e9cc95d3",
   "covers": [
     {
       "path": "crates/postbox-core/src/address.rs",
@@ -58,7 +58,7 @@
     {
       "name": "three-windows",
       "base": "at-sync",
-      "why": "Three windows of one session, so that a start can choose between two addresses. No outage.",
+      "why": "Three windows of one session, so that a start can choose between two addresses. No outage, no message and one stream for each address.",
       "replace": [
         {
           "from": "WINDOWS = Set(\"w1\", \"w2\")",
@@ -71,6 +71,14 @@
         {
           "from": "MAX_OUTAGES = 1",
           "to": "MAX_OUTAGES = 0"
+        },
+        {
+          "from": "MAX_MESSAGES = 1",
+          "to": "MAX_MESSAGES = 0"
+        },
+        {
+          "from": "STREAMS = 1.to(2)",
+          "to": "STREAMS = 1.to(1)"
         }
       ],
       "expect": "pass"

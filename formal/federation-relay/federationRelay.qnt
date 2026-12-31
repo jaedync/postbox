@@ -39,7 +39,7 @@ module federationRelay {
   pure def active(w: State): bool = w.job != Idle and w.job != WaitingRx
   pure def inc(b: bool): int = if (b) 1 else 0
 
-  // ../lib.rs:173-276, peers.rs:397-435,515-531,609-632,686.
+  // ../lib.rs:173-276, peers.rs:400-440,523-539,617-640,694.
   // Return fixtures start just after forward.rs:519-664. Prime other origins with
   // one unrelated peer_send (forward.rs:478-516) to distinguish a cursor from zero.
   pure def initial(f: Fixture): State = {
@@ -64,7 +64,7 @@ module federationRelay {
   pure def failWait(w: State, reason: Life): State =
     { ...w, life:reason, head:w.head + 1 } // ../liveness.rs:920-950
 
-  // peers.rs:1397-1580,1584-1646; ../liveness.rs:664-730,1003-1018.
+  // peers.rs:1406-1589,1593-1656; ../liveness.rs:664-730,1003-1018.
   // Directory writes and their notifications finish before the next client operation.
   action remove = all {
     s.link == First,
@@ -72,12 +72,12 @@ module federationRelay {
     val removed = if (fails) failWait(s, Offline) else s
     record(Remove, 0, { ...removed, link:Down }, 200, inc(fails))
   }
-  // peers.rs:515-531,609-632,686. A new directory entry leaves a captured URL alone.
+  // peers.rs:523-539,617-640,694. A new directory entry leaves a captured URL alone.
   action connect = all {
     s.fixture != Wall, s.link != Second,
     record(Connect, 0, { ...s, link:Second }, 200, s.head)
   }
-  // ../lib.rs:207-213,222-226,247-276; state.rs:342-373. Quiescent sender reload only.
+  // ../lib.rs:207-213,222-226,247-276; state.rs:342-374. Quiescent sender reload only.
   action restart = all {
     s.fixture == OutSend, s.job == Idle, not(s.restarted),
     record(Restart, 0, { ...s, restarted:true }, 0, 0)
@@ -112,7 +112,7 @@ module federationRelay {
     s.fixture == OutSend, s.link != Down, s.job == Idle, s.attempts < MAX_ATTEMPTS,
     record(Begin, 0, { ...s, job:Posting, wire:s.link, attempts:s.attempts+1 }, 0, 0)
   }
-  // forward.rs:71-128,215-248,281-292,478-516; peers.rs:242-289.
+  // forward.rs:71-128,215-248,281-292,478-516; peers.rs:243-292.
   // Two fresh transport nonces, one send correlation key, within the cache TTL.
   action receive = all {
     s.fixture == OutSend, s.job == Posting,
@@ -196,7 +196,7 @@ module federationRelay {
     s.life == Waiting, not(s.reverse),
     record(Reverse, 0, { ...s, reverse:true, head:s.head+1 }, 409, 0)
   }
-  // ../liveness.rs:736-812,891-902,1003-1018; state.rs:224-238,656-692.
+  // ../liveness.rs:736-812,891-902,1003-1018; state.rs:224-238,658-694.
   // A POST can start just before the TTL. After rollback at the boundary the next sweep
   // must collect the pending route. The sweep time is explicit in the Rust API.
   action sweep = all {
@@ -217,14 +217,14 @@ module federationRelay {
     if (MARK_BEFORE_REUSE) record(ReuseAtExpiry, TTL, { ...expired, route:Absent }, 409, 0)
     else record(ReuseAtExpiry, TTL, { ...expired, route:Pending, head:s.head+1, queued:true }, 200, 0)
   }
-  // relay.rs:1326-1354; peers.rs:329-388. Terminal asks disappear at drain,
+  // relay.rs:1326-1354; peers.rs:332-391. Terminal asks disappear at drain,
   // but a send remains visible even if the sender lost the acknowledgement.
   action drain = all {
     not(outbound(s)), not(s.age == TTL and s.route == Pending and s.fixture != Wall),
     val visible = s.queued and not(terminal(s))
     record(Drain, 0, { ...s, queued:false }, 200, inc(visible))
   }
-  // peers.rs:689-748; ../events.rs:1370-1376. Directory ticks are inert here.
+  // peers.rs:697-756; ../events.rs:1370-1376. Directory ticks are inert here.
   action inspect = record(Inspect, 0, s, 200, s.head)
 
   // Interleave mod.rs:81-96 with ../liveness.rs:1003-1018 and suspended calls.
