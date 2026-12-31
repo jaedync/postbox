@@ -169,7 +169,7 @@ impl Fixture {
         let request = self.sent.try_recv().expect("missing push");
         let body = web_push_native::decrypt(request.into_body(), &self.device, &AUTH).unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value, json!({"thread_id": tid, "url": format!("/#thread/{tid}"), "count": count}));
+        assert_eq!(value, json!({"thread_id": tid, "url": format!("/#/thread/{tid}"), "count": count}));
         assert!(self.sent.try_recv().is_err(), "duplicate push");
     }
 
@@ -225,7 +225,7 @@ impl Fixture {
 #[tokio::test]
 async fn a_channel_sends_each_post_one_time_until_the_person_reads_it() {
     let mut f = Fixture::in_channel(StatusCode::CREATED).await;
-    let post = json!({"thread_id": f.tid, "channel": "infra", "url": format!("/channels#/c/infra/t/{}", f.tid), "count": 0});
+    let post = json!({"thread_id": f.tid, "channel": "infra", "url": format!("/#/c/infra/t/{}", f.tid), "count": 0});
     let read = format!("/api/threads/{}/read", f.tid);
 
     f.post(&f.human, "message").await;
@@ -252,7 +252,7 @@ async fn a_channel_sends_each_post_one_time_until_the_person_reads_it() {
 #[tokio::test]
 async fn a_person_chooses_which_posts_of_a_channel_send_a_push() {
     let mut f = Fixture::in_channel(StatusCode::CREATED).await;
-    let question = (json!({"thread_id": f.tid, "url": format!("/#thread/{}", f.tid), "count": 1}), "high".to_string());
+    let question = (json!({"thread_id": f.tid, "url": format!("/#/thread/{}", f.tid), "count": 1}), "high".to_string());
     f.choose("questions").await;
     f.post(&f.agent, "message").await;
     assert_eq!(f.sent().await, []);
@@ -425,7 +425,7 @@ async fn signed_and_encrypted_only_for_new_human_requests() {
     assert_eq!(serde_json::to_value(claims).unwrap()["aud"], "https://fcm.googleapis.com");
     let payload = web_push_native::decrypt(request.into_body(), &f.device, &AUTH).unwrap();
     let value: Value = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(value, json!({"thread_id": f.tid, "url": format!("/#thread/{}", f.tid), "count": 1}));
+    assert_eq!(value, json!({"thread_id": f.tid, "url": format!("/#/thread/{}", f.tid), "count": 1}));
 }
 
 #[tokio::test]

@@ -56,6 +56,22 @@ test("push displays only fixed copy and collapses retries, not different request
   }
 });
 
+test("a tap on an alert uses each page of the app, also one that opened from the link of an artifact", async () => {
+  const seen = [];
+  const page = (path) => ({ url: origin + path, postMessage: (data) => seen.push([path, data.threadId]), focus: async () => {} });
+  const tap = (w) => w.send("notificationclick", { notification: { close() {}, data: { threadId: "t-1" } } });
+  for (const path of ["/", "/#/you", "/channels", "/?artifact=a-1", "/?artifact=a-1#/artifacts"]) {
+    const w = worker([page(path)]);
+    await tap(w);
+    assert.deepEqual([seen.splice(0), w.opened], [[[path, "t-1"]], []], path);
+  }
+  for (const path of ["/mail", "/a/a-1/", "/?demo=1", "/?artifact=a-1&demo=1"]) {
+    const w = worker([page(path)]);
+    await tap(w);
+    assert.deepEqual([seen.splice(0), w.opened], [[], [origin + "/#/thread/t-1"]], path);
+  }
+});
+
 test("push updates the badge only for integer counts in range, on either Badging API", async () => {
   for (const host of ["registration", "navigator"]) {
     const w = worker();
@@ -135,7 +151,7 @@ test("notification click closes the alert and opens a validated thread in a new 
     let closed = false;
     await w.send("notificationclick", { notification: { ...n, close() { closed = true; } } });
     assert.ok(closed);
-    assert.equal(w.opened.at(-1), `${origin}/#thread/${id}`);
+    assert.equal(w.opened.at(-1), `${origin}/#/thread/${id}`);
   }
 });
 
@@ -150,30 +166,35 @@ test("a post has its own alert, and a click opens it in its channel", async () =
   assert.equal(alert.renotify, true);
   const click = (data) => w.send("notificationclick", { notification: { data, close() {} } });
   await click(alert.data);
-  assert.deepEqual(w.opened, [`${origin}/channels#/c/infra/t/t-1`]);
+  assert.deepEqual(w.opened, [`${origin}/#/c/infra/t/t-1`]);
 
   // A name that no channel can have opens the thread in Mail, and a post without a thread opens the inbox.
   for (const channel of ["../x", "Infra", "", "a".repeat(41), 7, null]) {
     await w.push({ ...post, thread_id: "t-2", channel });
     await click(w.visible.get("postbox-thread-t-2").data);
-    assert.equal(w.opened.at(-1), `${origin}/#thread/t-2`);
+    assert.equal(w.opened.at(-1), `${origin}/#/thread/t-2`);
   }
   await click({ threadId: "../", channel: "infra" });
   assert.equal(w.opened.at(-1), `${origin}/`);
 });
 
-test("a click on a post uses the open page of the channels, and not the page of Mail", async () => {
+test("a click uses the open app, also at its earlier address, and not Mail", async () => {
   const posted = [];
   const page = (path) => ({ url: origin + path, postMessage: (data) => posted.push([path, { ...data }]), async focus() {} });
-  const w = worker([page("/"), page("/channels")]);
-  const click = (data) => w.send("notificationclick", { notification: { data, close() {} } });
-  await click({ threadId: "t-1", channel: "infra" });
-  await click({ threadId: "t-1" });
-  assert.deepEqual(posted, [
-    ["/channels", { type: "postbox:open-post", threadId: "t-1", channel: "infra" }],
-    ["/", { type: "postbox:open-thread", threadId: "t-1" }],
-  ]);
-  assert.deepEqual(w.opened, []);
+  const click = (w, data) => w.send("notificationclick", { notification: { data, close() {} } });
+  for (const path of ["/", "/channels"]) {
+    const w = worker([page("/mail"), page(path)]);
+    await click(w, { threadId: "t-1", channel: "infra" });
+    await click(w, { threadId: "t-1" });
+    assert.deepEqual(posted.splice(0), [
+      [path, { type: "postbox:open-post", threadId: "t-1", channel: "infra" }],
+      [path, { type: "postbox:open-thread", threadId: "t-1" }],
+    ]);
+    assert.deepEqual(w.opened, []);
+  }
+  const w = worker([page("/mail")]);
+  await click(w, { threadId: "t-1" });
+  assert.deepEqual([posted, w.opened], [[], [`${origin}/#/thread/t-1`]]);
 });
 
 test("the page takes away the alerts of the posts that its reader sees", async () => {

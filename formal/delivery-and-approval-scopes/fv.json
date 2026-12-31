@@ -22,13 +22,14 @@
     "pickupAcrossSwitch",
     "withdrawalAfterRestore",
     "sameSecondReask",
-    "revisionClearsApproval"
+    "revisionClearsApproval",
+    "wordsClose"
   ],
   "syncCommit": "c71b08e056eed2a4606f681b45703e963b82cc29",
   "covers": [
     {
       "path": "crates/postbox-store/src/delivery.rs",
-      "what": "14-74,76-295,297-384,386-644,646-774,776-997,1289-1336: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
+      "what": "14-74,76-295,297-384,386-644,646-779,781-1002,1294-1341: live order, scope, receipts, consent, migration, acknowledgments and legacy fixture"
     },
     {
       "path": "crates/postbox-store/src/trash.rs",
@@ -44,7 +45,11 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "540-588,949-1022,1752-1885,2126-2130,2156-2312: thread creation, commands, transactions and views"
+      "what": "544-592,955-1028,1758-1905,2146-2150,2176-2332: thread creation, commands, transactions and views"
+    },
+    {
+      "path": "crates/postbox-store/src/questions.rs",
+      "what": "64-137: an answer in words and the forms that wait"
     },
     {
       "path": "crates/postbox-core/src/machine.rs",
@@ -56,7 +61,7 @@
     },
     {
       "path": "crates/postbox-server/src/artifacts_api.rs",
-      "what": "42-114,283-473,849-1113: publication, form decisions and HTTP receipts"
+      "what": "42-114,283-474,850-1114: publication, form decisions and HTTP receipts"
     },
     {
       "path": "crates/postbox-server/src/lib.rs",
@@ -78,7 +83,7 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Check all 21 safety invariants on the synchronized store and server.",
+      "why": "Check all 22 safety invariants on the synchronized store and server.",
       "expect": "pass"
     },
     {
@@ -112,7 +117,7 @@
     {
       "name": "mutant-wrong-version",
       "base": "at-sync",
-      "mirrors": "delivery.rs:694 joins by ID alone",
+      "mirrors": "delivery.rs:699 joins by ID alone",
       "replace": [
         {
           "from": "r.id == id and r.server == f.server) r",
@@ -126,7 +131,7 @@
     {
       "name": "mutant-borrow-row",
       "base": "at-sync",
-      "mirrors": "delivery.rs:694 joins by server revision alone",
+      "mirrors": "delivery.rs:699 joins by server revision alone",
       "replace": [
         {
           "from": "val r = if (KEEP_BOTH and w.reserve.id == id) w.reserve else w.row",
@@ -228,7 +233,7 @@
     {
       "name": "mutant-allow-older",
       "base": "at-sync",
-      "mirrors": "delivery.rs:796 omits live form selection",
+      "mirrors": "delivery.rs:801 omits live form selection",
       "replace": [
         {
           "from": "live(w) == id and not(first",
@@ -242,7 +247,7 @@
     {
       "name": "mutant-floor-edge",
       "base": "at-sync",
-      "mirrors": "delivery.rs:811 excludes the answer at the floor",
+      "mirrors": "delivery.rs:816 excludes the answer at the floor",
       "replace": [
         {
           "from": "first <= floor",
@@ -256,7 +261,7 @@
     {
       "name": "mutant-unbound",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:927,941 omits the revision binding",
+      "mirrors": "Server artifacts_api.rs:928,942 omits the revision binding",
       "replace": [
         {
           "from": "bound(a) and c == Positive",
@@ -284,7 +289,7 @@
     {
       "name": "mutant-partial",
       "base": "at-sync",
-      "mirrors": "delivery.rs:421 and Server artifacts_api.rs:872 accept a missing required answer",
+      "mirrors": "delivery.rs:421 and Server artifacts_api.rs:873 accept a missing required answer",
       "replace": [
         {
           "from": "Set(Yes, UnboundYes).contains(a)",
@@ -298,7 +303,7 @@
     {
       "name": "mutant-no-decline",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:942 reports a decline as a plain answer",
+      "mirrors": "Server artifacts_api.rs:943 reports a decline as a plain answer",
       "replace": [
         {
           "from": "if (c == Negative) Declined else Answered",
@@ -312,7 +317,7 @@
     {
       "name": "mutant-skip-withdrawal",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:961 skips the revoke command",
+      "mirrors": "Server artifacts_api.rs:962 skips the revoke command",
       "replace": [
         {
           "from": "c != Positive and matches",
@@ -340,7 +345,7 @@
     {
       "name": "mutant-other-artifact",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:963 compares only the revision",
+      "mirrors": "Server artifacts_api.rs:964 compares only the revision",
       "replace": [
         {
           "from": "g.id == id and g.rev == w.forms.get(id).rev",
@@ -400,7 +405,7 @@
     {
       "name": "mutant-accept-waiting",
       "base": "at-sync",
-      "mirrors": "delivery.rs:968 skips the waiting check",
+      "mirrors": "delivery.rs:973 skips the waiting check",
       "replace": [
         {
           "from": "else if (r.stage == WaitingHuman) Invalid",
@@ -414,7 +419,7 @@
     {
       "name": "mutant-no-live-answer",
       "base": "at-sync",
-      "mirrors": "delivery.rs:958 returns invalid for a missing versioned target",
+      "mirrors": "delivery.rs:963 returns invalid for a missing versioned target",
       "replace": [
         {
           "from": "if (versioned) Stale else Invalid",
@@ -568,7 +573,7 @@
     {
       "name": "mutant-one-slot",
       "base": "at-sync",
-      "mirrors": "delivery.rs:693 reads only the legacy thread row",
+      "mirrors": "delivery.rs:698 reads only the legacy thread row",
       "replace": [
         {
           "from": "pure val KEEP_BOTH = true",
@@ -582,7 +587,7 @@
     {
       "name": "mutant-discard-hidden",
       "base": "at-sync",
-      "mirrors": "Server artifacts_api.rs:883 skips withdrawal for a hidden parent",
+      "mirrors": "Server artifacts_api.rs:884 skips withdrawal for a hidden parent",
       "replace": [
         {
           "from": "pure val REVOKE_HIDDEN = true",
@@ -610,7 +615,7 @@
     {
       "name": "mutant-forget-pickup",
       "base": "at-sync",
-      "mirrors": "delivery.rs:690 drops the pickup handle when the live form changes",
+      "mirrors": "delivery.rs:695 drops the pickup handle when the live form changes",
       "replace": [
         {
           "from": "w.reserve.id == id) w.reserve else w.row",
@@ -619,6 +624,48 @@
       ],
       "expect": {
         "violates": "pickupAcrossSwitch"
+      }
+    },
+    {
+      "name": "mutant-words-over-form",
+      "base": "at-sync",
+      "mirrors": "questions.rs answer_in_words ignores a form that waits",
+      "replace": [
+        {
+          "from": "val closes = not(formWaits(s))",
+          "to": "val closes = true"
+        }
+      ],
+      "expect": {
+        "violates": "wordsClose"
+      }
+    },
+    {
+      "name": "mutant-words-grant",
+      "base": "at-sync",
+      "mirrors": "questions.rs answer_in_words approves in place of answers",
+      "replace": [
+        {
+          "from": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate",
+          "to": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false, approved: true } else s.gate"
+        }
+      ],
+      "expect": {
+        "violates": "wordsClose"
+      }
+    },
+    {
+      "name": "mutant-words-keep-gate",
+      "base": "at-sync",
+      "mirrors": "questions.rs answer_in_words leaves the question open",
+      "replace": [
+        {
+          "from": "if (closes) { ...s.gate, phase: WaitingAgent, pending: false } else s.gate",
+          "to": "s.gate"
+        }
+      ],
+      "expect": {
+        "violates": "wordsClose"
       }
     }
   ],
@@ -668,7 +715,9 @@
       "witnessLegacyMalformed",
       "witnessOldWrite",
       "witnessRestoredPickup",
-      "witnessEqualVersions"
+      "witnessEqualVersions",
+      "witnessWords",
+      "witnessWordsFormWaits"
     ]
   }
 }

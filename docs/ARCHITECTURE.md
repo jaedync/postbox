@@ -24,7 +24,7 @@ TLC checked seven safety invariants across 2,404,181 reachable model states:
 - `humanAuthorityOnly`: only a server-verified `Principal::Human` (`via: human`) satisfies an approval gate.
 - `antiStormBounded`: handoffs never self-wake, stay within `max_hops`, and bound per-agent wakeups.
 - `stateConsistency`: every thread phase carries only the fields valid for that phase.
-- `postPreservesThread`: appending a message leaves the coordination record unchanged.
+- `postPreservesThread`: appending a message leaves the coordination record unchanged. When a human answers a question in words (with no waiting form), the store runs `HumanAnswer` and `HumanHandoff` in the same transaction.
 - `settleIdempotent`: a repeated settle returns an error without a second commit.
 - `answersRouted`: an answer to the active form preserves a pending gate on decline and follows the handoff rules.
 
@@ -97,10 +97,19 @@ When a peer calls `POST /api/peers/send` or `POST /api/peers/ask` for a remote p
 Replies follow the correlation ID back to the waiting caller or time out with HTTP `504`.
 Durable thread handoffs create a persisted `WaitingAgent` thread on the target daemon and emit a live SSE event.
 
+## Web Application
+
+The server embeds the zero-build Web PWA directly into the binary (`crates/postbox-server/src/web_assets.rs`):
+
+- `/` (and `/index.html`) serves the main app (`web/channels.html`, `web/src/channels.js`, `web/src/channel-*.js`). Its places are **For you** (default), **Channels**, **Artifacts**, **Search**, and **Settings**. `web/src/channel-route.js` defines all hash routes. `/channels` redirects (`302`) to `/` and keeps the URL hash.
+- `/mail` serves the Mail page (`web/index.html`, `web/src/app.js`). Settings links to it through **Devices, tokens and trash** (`/mail#/settings`).
+- The app reports runtime errors, failed push steps, hub refusals, and layout faults (`web/src/layout-faults.js`, `web/src/client-errors.js`) to `POST /api/client-errors`. See [Errors of the pages](CLIENT_ERRORS.md).
+
 ## See Also
 
 - [Documentation Index](README.md)
 - [API Reference](API.md)
+- [Errors of the pages](CLIENT_ERRORS.md)
 - [Auth and Delivery Formal Model](../formal/auth-toctou/README.md)
 - [Thread Engine Formal Model](../formal/thread-engine/README.md)
 - [Project Overview](../README.md)

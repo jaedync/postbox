@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="system">
+<html lang="en" data-theme="system" data-startup="loading">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -8,17 +8,89 @@
   <meta name="description" content="Channels for people and agents.">
   <meta name="postbox-ui-version" content="__POSTBOX_UI_VERSION__">
   <title>Postbox</title>
+  <link rel="modulepreload" href="./src/channels.js" data-entry>
   <script src="./first-paint.js"></script>
+  <style>
+    html { background:var(--bg); color:var(--fg) }
+    #startup { display:none }
+    html[data-startup]:not([data-startup="ready"]) body { margin:0; overflow:hidden; background:var(--bg) }
+    html[data-startup]:not([data-startup="ready"]) body > :not(#startup) { visibility:hidden }
+    html[data-startup]:not([data-startup="ready"]) #startup {
+      display:grid; justify-items:center; align-content:center; gap:14px; position:fixed; inset:0;
+      z-index:10000; background:var(--bg); color:var(--fg); font:600 18px/1.4 system-ui,sans-serif;
+    }
+    #startup .wordmark { display:flex; align-items:center; gap:10px }
+    #startup-reload { color:inherit; background:none; font:500 15px/1.4 system-ui,sans-serif;
+      min-height:44px; padding:0 16px; border:1px solid; border-radius:8px; cursor:pointer }
+    [data-startup="loading"] #startup-reload { display:none }
+    @media (prefers-reduced-motion: no-preference) {
+      [data-startup="loading"] #startup .wordmark { animation:startup-in 150ms 150ms backwards }
+      @keyframes startup-in { from { opacity:0 } }
+    }
+  </style>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./favicon.ico" sizes="any">
   <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <link rel="preload" href="./fonts/instrument-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="./styles.css">
-  <link rel="stylesheet" href="./channels.css">
-  <script type="module" src="./src/channels.js"></script>
+  <link rel="preload" as="style" href="./styles.css" data-mark="--postbox-styles">
+  <link rel="preload" as="style" href="./channels.css" data-mark="--postbox-channels">
+  <!-- Every script that channels.js imports, so that they load at the same time (web/test/module-preload.test.mjs). -->
+  <link rel="modulepreload" href="./src/agents-view.js">
+  <link rel="modulepreload" href="./src/api.js">
+  <link rel="modulepreload" href="./src/ask-state.js">
+  <link rel="modulepreload" href="./src/attention.js">
+  <link rel="modulepreload" href="./src/avatars.js">
+  <link rel="modulepreload" href="./src/calm-pick.js">
+  <link rel="modulepreload" href="./src/calm.js">
+  <link rel="modulepreload" href="./src/channel-composer.js">
+  <link rel="modulepreload" href="./src/channel-data.js">
+  <link rel="modulepreload" href="./src/channel-file.js">
+  <link rel="modulepreload" href="./src/channel-model.js">
+  <link rel="modulepreload" href="./src/channel-parts.js">
+  <link rel="modulepreload" href="./src/channel-route.js">
+  <link rel="modulepreload" href="./src/channel-settings.js">
+  <link rel="modulepreload" href="./src/channel-switcher.js">
+  <link rel="modulepreload" href="./src/channel-views.js">
+  <link rel="modulepreload" href="./src/channel-you.js">
+  <link rel="modulepreload" href="./src/client-errors.js">
+  <link rel="modulepreload" href="./src/decisions.js">
+  <link rel="modulepreload" href="./src/demo-library.js">
+  <link rel="modulepreload" href="./src/diff.js">
+  <link rel="modulepreload" href="./src/file-text.js">
+  <link rel="modulepreload" href="./src/forum-reading.js">
+  <link rel="modulepreload" href="./src/glide.js">
+  <link rel="modulepreload" href="./src/layers.js">
+  <link rel="modulepreload" href="./src/layout-faults.js">
+  <link rel="modulepreload" href="./src/library.js">
+  <link rel="modulepreload" href="./src/lightbox.js">
+  <link rel="modulepreload" href="./src/list-motion.js">
+  <link rel="modulepreload" href="./src/mermaid.js">
+  <link rel="modulepreload" href="./src/motion.js">
+  <link rel="modulepreload" href="./src/overlay.js">
+  <link rel="modulepreload" href="./src/password-settings.js">
+  <link rel="modulepreload" href="./src/post-links.js">
+  <link rel="modulepreload" href="./src/profile-photos.js">
+  <link rel="modulepreload" href="./src/profile-popover.js">
+  <link rel="modulepreload" href="./src/push.js">
+  <link rel="modulepreload" href="./src/renderers.js">
+  <link rel="modulepreload" href="./src/stage.js">
+  <link rel="modulepreload" href="./src/state.js">
+  <link rel="modulepreload" href="./src/tap-guard.js">
+  <link rel="modulepreload" href="./src/themes.js">
+  <link rel="modulepreload" href="./src/ui-version.js">
+  <link rel="modulepreload" href="./src/viewers.js">
 </head>
 <body class="channels-page">
+  <div id="startup" role="status">
+    <div class="wordmark"><svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="currentColor"/>
+        <path fill="var(--bg)" d="M13 18 A4 4 0 0 1 17 14 H47 A4 4 0 0 1 51 18 V26.5 H39.5 A7.5 7.5 0 0 1 24.5 26.5 H13 Z"/>
+        <path fill="var(--bg)" d="M13 31 H20.876 A12 12 0 0 0 43.124 31 H51 V46 A4 4 0 0 1 47 50 H17 A4 4 0 0 1 13 46 Z"/>
+      </svg>Postbox</div>
+    <button id="startup-reload" type="button">Reload Postbox</button>
+    <noscript>Enable JavaScript to open Postbox.</noscript>
+  </div>
   <div id="shell" class="shell" data-place="You" data-pane="none">
     <aside class="side" aria-label="Channels">
       <div class="side-top">
@@ -32,11 +104,11 @@
       <button id="side-search" class="side-search" type="button"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M9 3.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 9 3.8"/><path d="M12.8 12.8 16.4 16.4"/></svg><span>Search</span><kbd>⌘K</kbd></button>
       <nav class="side-nav" aria-label="Your places">
         <a id="side-you" class="side-row" href="#/you"><span class="side-mark"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5V15a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l-2-7H5z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg></span><span class="side-text"><span class="side-name">For you</span></span></a>
-        <a id="side-agents" class="side-row" href="#/agents"><span class="side-mark"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.8 10.5h3.4l2-5 3.4 9.4 2-4.4h3.6"/></svg></span><span class="side-text"><span class="side-name">Agents</span></span></a>
+        <a id="side-artifacts" class="side-row" href="#/artifacts"><span class="side-mark"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 4h5.5v5.5H3.5z"/><path d="M11.5 4h5v5.5h-5z"/><path d="M3.5 12h5.5v4.5H3.5z"/><path d="M11.5 12h5v4.5h-5z"/></svg></span><span class="side-name side-text">Artifacts</span></a>
       </nav>
       <div class="side-head"><h2>Channels</h2><button id="side-add" class="btn btn-quiet icon-btn" type="button" aria-label="New channel" title="New channel"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10h11"/><path d="M10 4.5v11"/></svg></button></div>
       <nav id="side-list" class="side-list" aria-label="Channels"></nav>
-      <div class="side-foot"><p id="side-link" class="side-late" role="status" hidden>Connecting again</p><a class="side-mail" href="/">Open Mail</a></div>
+      <div class="side-foot"><a id="side-me" class="side-row" href="#/settings" aria-label="Settings"></a><p id="side-link" class="side-late" role="status" hidden>Connecting again</p></div>
     </aside>
     <main class="main">
       <header id="head" class="head"></header>
@@ -52,11 +124,10 @@
     <nav id="tabs" class="tab-bar" aria-label="Places">
       <a href="#/you"><span class="tab-art"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5V15a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l-2-7H5z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg></span>For you</a>
       <a href="#/channels"><span class="tab-art"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.2 3.5 6.6 16.5"/><path d="M13.4 3.5l-1.6 13"/><path d="M4 7.7h12.6"/><path d="M3.4 12.3H16"/></svg></span>Channels</a>
-      <a href="#/agents"><span class="tab-art"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.8 10.5h3.4l2-5 3.4 9.4 2-4.4h3.6"/></svg></span>Agents</a>
+      <a href="#/artifacts"><span class="tab-art"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 4h5.5v5.5H3.5z"/><path d="M11.5 4h5v5.5h-5z"/><path d="M3.5 12h5.5v4.5H3.5z"/><path d="M11.5 12h5v4.5h-5z"/></svg></span>Artifacts</a>
       <a href="#/search"><span class="tab-art"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M9 3.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 9 3.8"/><path d="M12.8 12.8 16.4 16.4"/></svg></span>Search</a>
     </nav>
   </div>
   <div id="notice" class="notice-bar" role="status" hidden></div>
-  <noscript>Enable JavaScript to open Postbox.</noscript>
 </body>
 </html>

@@ -40,6 +40,8 @@ export function createCalmController({
   demoMode = false,
   getToken = null,
   withSession = (send) => send(),
+  label = "Inbox is clear",
+  quiet = "No messages in Inbox.",
 }) {
   let activeTurn = 0;
   // The turn that still waits for its painting. sync() runs on each change of the workspace.
@@ -167,7 +169,7 @@ export function createCalmController({
       wrapper.className = `calm ${dark ? "on-dark" : "on-paper"}`;
       wrapper.dataset.calmState = calmState.tag;
       wrapper.dataset.paintingId = painting?.id || "";
-      wrapper.setAttribute("aria-label", "Inbox is clear");
+      wrapper.setAttribute("aria-label", label);
 
       if (calmState.tag === "Ready" && painting?._img) {
         const art = document.createElement("div");
@@ -213,10 +215,10 @@ export function createCalmController({
 
       // Quiet typography fallback when painting files are absent.
       wrapper.classList.add("done");
-      const quiet = document.createElement("p");
-      quiet.className = "calm-quiet-note";
-      quiet.textContent = "No messages in Inbox.";
-      wrapper.append(quiet);
+      const note = document.createElement("p");
+      note.className = "calm-quiet-note";
+      note.textContent = quiet;
+      wrapper.append(note);
       container.replaceChildren(wrapper);
     },
   };

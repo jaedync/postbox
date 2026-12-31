@@ -433,13 +433,13 @@ impl Service {
     fn build(&self, target: &PushTarget, thread_id: &str) -> Option<Request<Vec<u8>>> {
         let uri = endpoint(&target.endpoint)?;
         let (ua_public, ua_auth) = subscription_keys(&target.p256dh, &target.auth_key)?;
-        // A post opens in its channel, and a request opens in the inbox.
+        // A post opens in its channel, and a request opens on the start page.
         let (payload, urgency) = match &target.channel {
             Some(channel) => (
                 json!({
                     "thread_id": thread_id,
                     "channel": channel,
-                    "url": format!("/channels#/c/{channel}/t/{thread_id}"),
+                    "url": format!("/#/c/{channel}/t/{thread_id}"),
                     "count": target.count,
                 }),
                 "normal",
@@ -447,7 +447,7 @@ impl Service {
             None => (
                 json!({
                     "thread_id": thread_id,
-                    "url": format!("/#thread/{thread_id}"),
+                    "url": format!("/#/thread/{thread_id}"),
                     "count": target.count,
                 }),
                 "high",

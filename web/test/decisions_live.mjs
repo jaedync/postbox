@@ -89,7 +89,7 @@ async function fixture(t) {
     page = await browser.newPage({ viewport: { width: 1280, height: 860 }, serviceWorkers: "block" });
     page.setDefaultTimeout(10_000);
     await page.route(url => url.origin !== origin, route => route.abort());
-    await page.goto(origin);
+    await page.goto(origin + '/mail');
     // A Playwright fill error can contain the input value.
     try {
       await page.locator("#password-input").fill(password);

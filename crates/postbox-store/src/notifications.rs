@@ -1,5 +1,5 @@
 //! One current attempt per addressed post. A pickup confirms dispatch, not completion.
-use postbox_core::Principal;
+use postbox_core::{Principal, TransitionOutcome};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
@@ -117,11 +117,25 @@ pub enum NotificationRequest<'a> {
 pub struct NotificationBatch<'a> {
     tx: Transaction<'a>,
     replies: Vec<(StoredMessage, ForumNotification)>,
+    answered: Option<TransitionOutcome>,
 }
 
 impl NotificationBatch<'_> {
     pub fn replies(&self) -> &[(StoredMessage, ForumNotification)] {
         &self.replies
+    }
+
+    /// The new state of the thread when the post answered its question in words. Its event follows the replies.
+    pub fn answered(&self) -> Option<&TransitionOutcome> {
+        self.answered.as_ref()
+    }
+
+    /// Keep the event of the new state only for the subscribers that do not get the post. The post tells the others.
+    pub fn tell_only(&mut self, needs_event: impl Fn(&str) -> bool) {
+        if let Some(change) = &mut self.answered {
+            change.deliveries.retain(|to| needs_event(&to.agent));
+        }
+        self.answered.take_if(|change| change.deliveries.is_empty());
     }
 
     /// Return the persisted journal sequence head observed inside this `IMMEDIATE` transaction.
@@ -161,17 +175,15 @@ impl NotificationBatch<'_> {
         keep_froms: &[u64],
         replay: &[String],
     ) -> Result<Vec<(StoredMessage, ForumNotification)>, StoreError> {
-        if replay.len() != self.replies.len() || keep_froms.len() != self.replies.len() {
+        let events = self.replies.len() + usize::from(self.answered.is_some());
+        if replay.len() != events || keep_froms.len() != events {
             return Err(StoreError::InvalidInput(
                 "incomplete notification replay".into(),
             ));
         }
-        for (i, ((json, &keep_from), (_, receipt))) in replay
-            .iter()
-            .zip(keep_froms)
-            .zip(&self.replies)
-            .enumerate()
-        {
+        // All replies are of one post or of one reroute.
+        let requested_at = self.replies.first().map_or(0, |(_, receipt)| receipt.requested_at);
+        for (i, (json, &keep_from)) in replay.iter().zip(keep_froms).enumerate() {
             let seq = first_seq + i as u64;
             if keep_from > seq.saturating_add(1) {
                 return Err(StoreError::InvalidInput(
@@ -181,7 +193,7 @@ impl NotificationBatch<'_> {
             if !Store::persist_publication_on_tx(
                 &self.tx,
                 seq,
-                receipt.requested_at,
+                requested_at,
                 json,
                 keep_from,
                 None,
@@ -353,9 +365,11 @@ impl Store {
         now: u64,
         max_bytes: usize,
     ) -> Result<NotificationBatch<'_>, StoreError> {
+        let cfg = self.cfg;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut answered = None;
         let deliveries = match request {
             NotificationRequest::Post {
                 kind,
@@ -364,6 +378,7 @@ impl Store {
             } => {
                 let principal = Principal::Human { id: sender.into() };
                 let msg = Self::append_message_on_tx(&tx, thread, &principal, kind, body, now)?;
+                answered = Self::answer_in_words_on_tx(&tx, cfg, thread, &principal, now)?;
                 recipients
                     .iter()
                     .map(|recipient| (msg.clone(), *recipient))
@@ -384,7 +399,7 @@ impl Store {
                 Ok((msg, receipt))
             })
             .collect::<Result<_, StoreError>>()?;
-        Ok(NotificationBatch { tx, replies })
+        Ok(NotificationBatch { tx, replies, answered })
     }
 }
 

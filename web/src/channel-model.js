@@ -29,13 +29,39 @@ export function takesPart(thread) {
 
 /**
  * A question for the reader: a form that nobody answered, or a question in words. Mail counts it only in the Inbox and
- * only as the newest file of its thread. In a channel it waits until the reader answers it. A reply answers words.
+ * only as the newest file of its thread. In a channel it waits until the reader answers it. The hub closes a question
+ * in words when a person writes in the thread, so later news of the agent does not bring it back.
  */
 export function asksMe(thread) {
   const phase = thread.record?.state?.phase;
   if (phase === 'settled' || phase === 'snoozed') return false;
   if (thread.delivery?.stage === 'waiting_human') return true;
-  return thread.record?.approval?.pending === true && !isPerson(thread.contributors?.[0]);
+  return thread.record?.approval?.pending === true;
+}
+
+/**
+ * True when the question of a thread is its form. A thread with an answered form can ask again in words. `form` is the
+ * loaded form. Without it a delivery says that an answer went out.
+ */
+export function asksInForm(thread, form = null) {
+  if (!asksMe(thread) || thread.artifact_kind !== 'form') return false;
+  return thread.delivery?.stage === 'waiting_human' || !(form ? form.submittedAt : thread.delivery);
+}
+
+const isText = ({ via, kind }) => via === 'agent' && !['progress', 'form', 'form_answer', 'file'].includes(kind);
+
+/**
+ * The texts of a question in words: what its agent wrote as it asked, and the newest text that it wrote after it. The
+ * news of another agent is not the question. `question` comes from the hub (questions.rs). Its clock has seconds, so
+ * each text of the second of the question can be the question.
+ */
+export function wordsOf(messages, question) {
+  const texts = messages.filter(isText);
+  const own = texts.filter(({ author }) => author === question?.author);
+  if (!own.length) return texts.slice(-1);
+  const asked = own.filter(({ created_at: at }) => at === question.asked_at);
+  if (!asked.length) asked.push(own.findLast(({ created_at: at }) => at < question.asked_at) ?? own[0]);
+  return [...new Set([...asked, own.at(-1)])];
 }
 
 /**
@@ -418,11 +444,12 @@ const MAX_WOKEN = 64;
 export const knownAgents = (peers, homes) => new Map([...peers.map((peer) => peer.handle), ...homes.keys()].filter(Boolean).map((handle) => [handle.toLowerCase(), handle]));
 
 /**
- * Who gets a new post. Names in the text win, then the choice of the reader. A reply goes to the agents of its thread:
- * the ones that wrote, or before that the ones that got the post (`notified`). A new post goes to all agents of its
- * channel, `home`. Only an agent that listens can get it. A post for an agent that is gone goes to no other agent.
+ * Who gets a new post. Names in the text win, then the choice of the reader. The answer to a question goes to the agent
+ * that asks, `asker`. A reply goes to the agents of its thread: the ones that wrote, or before that the ones that got
+ * the post (`notified`). A new post goes to all agents of its channel, `home`. Only an agent that listens
+ * can get it. A post for an agent that is gone goes to no other agent.
  */
-export function recipientsFor({ text = '', agents, known = new Map(), thread = null, notified = [], home = null, chosen = null }) {
+export function recipientsFor({ text = '', agents, known = new Map(), thread = null, notified = [], home = null, chosen = null, asker = null }) {
   const byName = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent]));
   const pick = (names, why) => {
     const wanted = [...new Set(names.filter(Boolean).map((name) => String(name).toLowerCase()))];
@@ -439,7 +466,7 @@ export function recipientsFor({ text = '', agents, known = new Map(), thread = n
   // A slash comes after the name of a package, not of an agent.
   const first = /^(?:\d+[.)])?[\s([{<>"'“‘*_~`¡¿#+•-]*@([a-z0-9](?:[\w.-]*\w)?)(?![\w/])/i.exec(String(text).trim())?.[1];
   if (first) return { tag: 'Away', handles: [first], why: 'named' };
-  const wrote = thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
+  const wrote = asker ? [asker] : thread ? [thread.owner_handle, ...[...(thread.contributors ?? []), thread.artifact_author].filter(isAgent).map((person) => person.handle)].filter(Boolean) : [];
   const near = thread
     ? wrote.length ? wrote : agents.filter((agent) => notified.includes(agent.address)).map((agent) => agent.handle)
     : agents.filter((agent) => home && agent.listening && agent.channel === home).map((agent) => agent.handle).sort((a, b) => a.localeCompare(b));

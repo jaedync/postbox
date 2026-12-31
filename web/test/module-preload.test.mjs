@@ -1,4 +1,4 @@
-// index.html preloads the scripts that app.js needs to start, so the browser asks for all of them at once.
+// Each page preloads the scripts that its entry needs to start, so the browser asks for all of them at once.
 // Without the list it finds them one level of imports at a time.
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -18,10 +18,18 @@ function staticGraph(entry) {
   return [...found].sort();
 }
 
-test('index.html preloads each script of the static import graph of app.js once, and no other', () => {
-  const links = [...read('index.html').matchAll(/<link rel="modulepreload" href="([^"]+)"/g)].map(([, href]) => href);
-  assert.deepEqual(links.toSorted(), staticGraph('app.js').map((name) => `./src/${name}`));
-});
+for (const [page, entry] of [['index.html', 'app.js'], ['channels.html', 'channels.js']]) {
+  test(`${page} preloads each script of the static import graph of ${entry} once, and no other`, () => {
+    const links = [...read(page).matchAll(/<link rel="modulepreload" href="([^"]+)"/g)].map(([, href]) => href);
+    assert.deepEqual(links.toSorted(), staticGraph(entry).map((name) => `./src/${name}`));
+  });
+
+  test(`each style sheet that ${page} preloads sets its own mark`, () => {
+    const sheets = [...read(page).matchAll(/<link rel="preload" as="style" href="\.\/([^"]+)" data-mark="([^"]+)">/g)];
+    assert.equal(sheets.length, 2);
+    for (const [, file, mark] of sheets) assert.match(read(file), new RegExp(`${mark}: 1;`), file);
+  });
+}
 
 test('the graph sees every import between the scripts', () => {
   for (const name of files) {

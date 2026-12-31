@@ -43,7 +43,7 @@ for (const device of ['iPad Pro 11', 'iPhone 15']) {
         title: tail ? 'Decision' : 'History', kind: tail ? 'form' : 'html' };
       return route.fulfill({ json: tail ? { artifacts: [item] } : { artifacts: [item], has_more: true, next_offset: 1 } });
     });
-    await page.goto(hub.origin);
+    await page.goto(hub.origin + '/mail');
     await page.locator('#password-input').fill(password);
     await page.getByRole('button', { name: 'Sign in' }).tap();
     await page.locator('#password-input').waitFor({ state: 'detached' });

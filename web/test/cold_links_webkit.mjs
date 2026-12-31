@@ -1,4 +1,5 @@
-// Links that open first in a browser without a session, on a real server without a password.
+// Links to Mail that open first in a browser without a session, on a real server without a password.
+// cold_app_webkit.mjs has the same for the app.
 //   cargo build -p postbox-cli && node --test web/test/cold_links_webkit.mjs
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -14,10 +15,9 @@ const KINDS = {
   gallery: { payload: { items: [{ id: 'one', title: 'Picture one', src: PIXEL }] } },
 };
 const ADDRESSES = {
-  'the short link': ({ artifact }) => `/a/${artifact.id}`,
-  'the query address': ({ artifact }) => `/?artifact=${artifact.id}`,
-  'the artifact address': ({ artifact }) => `/#/artifact/${artifact.id}`,
-  'the thread address': ({ artifact }) => `/#/thread/${artifact.thread_id}`,
+  'the query address': ({ artifact }) => `/mail?artifact=${artifact.id}`,
+  'the artifact address': ({ artifact }) => `/mail#/artifact/${artifact.id}`,
+  'the thread address': ({ artifact }) => `/mail#/thread/${artifact.thread_id}`,
 };
 const ARTIFACTS = (path) => (url) => new RegExp(`^/api/artifacts/[^/]+${path}$`).test(url.pathname);
 
@@ -46,19 +46,19 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
     }
     await t.test('a cookie that ended', async (t) => {
       const { page } = await freshBrowser(t, server, profile, {
-        path: ADDRESSES['the short link'](made),
+        path: ADDRESSES['the query address'](made),
         prepare: (_page, context) => context.addCookies([{ name: 'postbox_session', value: 'pbx_ended', url: server.origin }]),
       });
       await assertOpen(page, 'Release decision');
     });
   });
 
-  test(`${profile}: each kind of private artifact opens from its short link`, async (t) => {
+  test(`${profile}: each kind of private artifact opens from its address`, async (t) => {
     const server = await startServer(t, '--mode', 'local');
     for (const kind of Object.keys(KINDS)) {
       await t.test(kind, async (t) => {
         const made = await publish(server, kind, `A ${kind} to read`);
-        const { page } = await freshBrowser(t, server, profile, { path: `/a/${made.artifact.id}` });
+        const { page } = await freshBrowser(t, server, profile, { path: ADDRESSES['the query address'](made) });
         await assertOpen(page, `A ${kind} to read`);
       });
     }
@@ -67,7 +67,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
   test(`${profile}: an answer goes out after the session of the page ended`, async (t) => {
     const server = await startServer(t, '--mode', 'local');
     const made = await publish(server, 'form', 'Release decision');
-    const { page, context } = await freshBrowser(t, server, profile, { path: `/a/${made.artifact.id}` });
+    const { page, context } = await freshBrowser(t, server, profile, { path: ADDRESSES['the query address'](made) });
     await assertOpen(page, 'Release decision');
     await press(page.getByText('Yes', { exact: true }).first());
     await context.clearCookies();
@@ -89,7 +89,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
     const linked = await server.post('/api/artifacts', { title: 'Question on a thread', kind: 'form', create_thread: true, payload });
     const pages = [];
     for (const [made, text] of [[own, 'Standalone question'], [linked, 'Question on a thread']]) {
-      const { page } = await freshBrowser(t, server, profile, { path: `/a/${made.artifact.id}` });
+      const { page } = await freshBrowser(t, server, profile, { path: ADDRESSES['the query address'](made) });
       const box = page.getByLabel('Why?').filter({ visible: true }).first();
       await box.fill('The tests pass.');
       pages.push({ page, box, text });
@@ -124,7 +124,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11', 'desktop']) {
     ]) {
       await t.test(name, async (t) => {
         const { page } = await freshBrowser(t, server, profile, {
-          path: `/a/${made.artifact.id}`, prepare: (page) => page.route(url, down, { times }),
+          path: ADDRESSES['the query address'](made), prepare: (page) => page.route(url, down, { times }),
         });
         await assertOpen(page, 'Findings of today');
       });
@@ -136,7 +136,7 @@ test('iPhone 15: a notice about a failed answer leaves Submit free', async (t) =
   const server = await startServer(t, '--mode', 'local');
   const made = await publish(server, 'form', 'Release decision');
   const { page } = await freshBrowser(t, server, 'iPhone 15', {
-    path: `/a/${made.artifact.id}`, prepare: (page) => page.route(ARTIFACTS('/answers'), (route) => (route.request().method() === 'POST' ? route.abort() : route.continue()), { times: 3 }),
+    path: ADDRESSES['the query address'](made), prepare: (page) => page.route(ARTIFACTS('/answers'), (route) => (route.request().method() === 'POST' ? route.abort() : route.continue()), { times: 3 }),
   });
   await assertOpen(page, 'Release decision');
   await page.getByText('Yes', { exact: true }).first().tap();
@@ -151,10 +151,10 @@ test('a link that the hub cannot open says so, and does not blame a permission',
   const server = await startServer(t, '--mode', 'local');
   const made = await publish(server, 'markdown', 'Findings of today');
   const { page } = await freshBrowser(t, server, 'iPhone 15', {
-    path: `/a/${made.artifact.id}`, prepare: (page) => page.route(ARTIFACTS(''), (route) => route.fulfill({ status: 502, body: '' })),
+    path: ADDRESSES['the query address'](made), prepare: (page) => page.route(ARTIFACTS(''), (route) => route.fulfill({ status: 502, body: '' })),
   });
   await page.getByText('Could not open this artifact. The hub did not answer.').first().waitFor();
-  const gone = await freshBrowser(t, server, 'iPhone 15', { path: '/a/01a00000-0000-7000-8000-000000000000' });
+  const gone = await freshBrowser(t, server, 'iPhone 15', { path: '/mail?artifact=01a00000-0000-7000-8000-000000000000' });
   await gone.page.getByText('Artifact not found. It may have been deleted.').first().waitFor();
 });
 
@@ -164,7 +164,7 @@ test('a sign-in screen closes when another tab signs in', async (t) => {
   await page.locator('.thread-row').first().waitFor();
   const secret = 'first-secret-11';
   const other = await context.newPage();
-  await other.goto(server.origin);
+  await other.goto(server.origin + '/mail');
   await other.locator('.thread-row').first().waitFor();
   const post = (path, body) => other.evaluate(async ([to, json]) => (await fetch(to, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(json),

@@ -1,5 +1,6 @@
 // The box at the bottom of a conversation. It always says which agent gets the text, before the reader sends it.
 
+import { holds } from './channel-data.js';
 import { onlyNames, recipientsFor } from './channel-model.js';
 import { ART, button, face } from './channel-parts.js';
 import { BOXES_KEY } from './decisions.js';
@@ -149,6 +150,8 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
 
   function changed() {
     draft.text = input.value;
+    // The reader took the text back, so the same words later are another post (sendText).
+    if (state !== 'Sending' && !draft.text.trim()) draft.open = null;
     grow();
     sync();
   }
@@ -167,7 +170,7 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
       changed();
     } catch (error) {
       state = transitionComposer(state, 'failed');
-      sync();
+      changed();
       onError(error);
     }
   }
@@ -201,6 +204,21 @@ export function createComposer({ id, placeholder, drafts, context, send, onError
   return {
     id, node, sync, grow,
     focus: () => input.focus(),
+    isSending: () => state === 'Sending',
+    /** Takes the text of a box that went away. `open` is that text when it had no answer. */
+    add(text, open) {
+      const empty = !input.value.trim();
+      input.value = empty ? text : `${input.value}\n\n${text}`;
+      changed();
+      if (empty) draft.open = open;
+    },
+    /** The text that had no answer is in the thread now, so it is not waiting here. */
+    settle(messages, me) {
+      if (state === 'Sending' || !draft.open || !holds({ messages, viewer_handle: me }, draft.open.text, draft.open.known)) return;
+      if (input.value.trim() === draft.open.text) input.value = '';
+      draft.open = null;
+      changed();
+    },
     /** Starts a post to one agent, from its row in a list. */
     address(handle) {
       if (!input.value.includes('@' + handle)) input.value = `@${handle} ${input.value}`;

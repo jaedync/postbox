@@ -155,7 +155,7 @@ test('desktop: a press at the edge of a control and a press on what is in it bot
   const server = await startServer(t, '--mode', 'local');
   const fields = [{ id: 'go', type: 'choice', label: 'Go ahead?', options: ['Yes', 'No'] }];
   const made = await server.post('/api/artifacts', { title: 'Release', kind: 'form', create_thread: true, payload: { fields } });
-  const { page } = await freshBrowser(t, server, 'desktop', { path: `/a/${made.artifact.id}` });
+  const { page } = await freshBrowser(t, server, 'desktop', { path: `/mail?artifact=${made.artifact.id}` });
   const no = page.locator('.choice-item').filter({ hasText: 'No' });
   await no.waitFor();
   await atRest(page);
@@ -198,7 +198,7 @@ test('desktop: a bound link on the only Inbox topic stays visible while Trash or
   const server = await startServer(t, '--mode', 'local');
   const topic = await server.post('/api/threads', { slug: 'only-bound', title: 'Bound solo', initial_phase: 'inbox', body: 'Bound solo body' });
   const boundId = topic.id ?? topic.thread.id;
-  const { page } = await freshBrowser(t, server, 'desktop', { path: `/#/thread/${boundId}` });
+  const { page } = await freshBrowser(t, server, 'desktop', { path: `/mail#/thread/${boundId}` });
   await page.locator('.thread-detail-title').filter({ hasText: 'Bound solo' }).waitFor();
   // Remove any other inbox topics via the browser session so only Bound solo remains in Inbox.
   await page.evaluate(async (keepId) => {

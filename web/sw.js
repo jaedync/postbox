@@ -45,7 +45,7 @@ self.addEventListener("push", (event) => {
     payload = null;
   }
   const threadId = validThreadId(payload?.thread_id);
-  // Only a post names its channel. A request opens in the inbox.
+  // Only a post names its channel. The app finds the place of a request (channels.js placeOf).
   const channel = threadId && validChannel(payload?.channel);
   // Start the required visible alert independently of optional badge support.
   const alert = self.registration.showNotification("Postbox", channel ? {
@@ -64,21 +64,23 @@ self.addEventListener("push", (event) => {
   event.waitUntil(Promise.all([alert, updateAppBadge(payload?.count)]));
 });
 
-async function appWindows(path = "/") {
+// A page that was open before Postbox became one app can still have the address /channels. A page that opened from the
+// link of an artifact keeps ?artifact= as its address here.
+async function appWindows() {
   const windows = await self.clients.matchAll({ type: "window" });
   return windows.filter((client) => {
     const url = new URL(client.url);
-    return url.origin === self.location.origin && url.pathname === path && !url.search;
+    return url.origin === self.location.origin && ["/", "/channels"].includes(url.pathname) &&
+      [...url.searchParams.keys()].every((key) => key === "artifact");
   });
 }
 
-// Mail opens a request, and the page of the channels opens a post.
 async function openAlert(threadId, channel) {
-  const [path, hash, message] = channel
-    ? ["/channels", `#/c/${channel}/t/${threadId}`, { type: "postbox:open-post", threadId, channel }]
-    : ["/", threadId ? `#thread/${threadId}` : "", threadId && { type: "postbox:open-thread", threadId }];
-  const url = new URL(path + hash, self.location.origin);
-  for (const client of await appWindows(path)) {
+  const [hash, message] = channel
+    ? [`#/c/${channel}/t/${threadId}`, { type: "postbox:open-post", threadId, channel }]
+    : [threadId ? `#/thread/${threadId}` : "", threadId && { type: "postbox:open-thread", threadId }];
+  const url = new URL("/" + hash, self.location.origin);
+  for (const client of await appWindows()) {
     try {
       // Do not reload a running app or discard a draft. The page handles hashchange.
       if (message) client.postMessage(message);

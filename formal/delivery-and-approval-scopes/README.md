@@ -9,9 +9,9 @@ At `e521184`, the store and server include the fixes for `F1`, `F2`, and `F3`.
 The [Rust replay](../../crates/postbox-server/tests/delivery_approval_scopes_model.rs) checks traces against the Axum router and SQLite.
 TLC checks safety within the stated bounds. The model excludes progress guarantees and Rust thread schedules.
 
-## Twenty-one safety checks
+## Twenty-two safety checks
 
-The last column lists [manifest](fv.json) mutant names without the `mutant-` prefix. All 38 mutants start from `at-sync` and must violate their listed invariant.
+The last column lists [manifest](fv.json) mutant names without the `mutant-` prefix. All 41 mutants start from `at-sync` and must violate their listed invariant.
 
 | Invariant | Requirement | Model mutants |
 |---|---|---|
@@ -36,6 +36,7 @@ The last column lists [manifest](fv.json) mutant names without the `mutant-` pre
 | `withdrawalAfterRestore` | A matching withdrawal during trash clears the approval before restore. | `discard-hidden` |
 | `sameSecondReask` | Backfill keeps `pending: true` when a legacy ask shares the second of an accepted answer. | `trust-tie` |
 | `revisionClearsApproval` | Publishing a new artifact revision clears prior human approval and its approval scope. | `revision-keeps-approval` |
+| `wordsClose` | A human post in a thread that asks closes a question in words without approval and returns the thread to `WaitingAgent`. A waiting form keeps its question. | `words-over-form`, `words-grant`, `words-keep-gate` |
 
 ## Regression cases fixed at `e521184`
 
@@ -69,7 +70,7 @@ An immediate purge also updates the live row. Rust tests cover both cases outsid
 7. Restore the thread.
 
 Fixed result: `withdrawal_during_thread_trash_at_sync` confirms step 6 returns `gate_decision: "withdrawn"`, omits `thread`, and records `"withdrawn"` in `form_answer_events`. Step 7 restores the thread with `approved_by` cleared at `server_rev 2`.
-For a human answer without consent, `post_answers` calls `revoke_trashed_form_approval` on `ThreadNotFound` (`crates/postbox-server/src/artifacts_api.rs:808-1072`).
+For a human answer without consent, `post_answers` calls `revoke_trashed_form_approval` on `ThreadNotFound` (`crates/postbox-server/src/artifacts_api.rs:850-1114`).
 `revoke_trashed_form_approval` checks `(artifact_id, artifact_rev)` against `approval_scopes` on the trashed thread and runs `HumanRevoke` without ticking a hidden lease (`lib.rs:1536-1560`).
 Answer and revocation share one transaction, so a failed revoke rolls back the answer (`crates/postbox-server/tests/integration/consent_semantics.rs`).
 `witnessHiddenEdit` covers hidden withdrawal followed by restore. Mutant `discard-hidden` guards this fix.
@@ -92,9 +93,9 @@ The model runs five separate fixtures (`Scope`, `Archive`, `Receipts`, `Combined
 - Bounds: two form slots (`FORMS = Set(1, 2)`), `MAX_REV = 2`, and `MAX_GATES = 2`.
 - Operations: `Legacy` allows 3, `Receipts` allows 7, and `Scope`, `Archive`, and `Combined` allow 8.
 - Answers: `Archive` allows 3, other nonlegacy fixtures allow 2, and `Legacy` seeds 1. Only read-only `inspect` runs at the operation bound.
-- `Scope`: two forms, form trash, claim, ask, and all eight answer inputs.
-- `Combined`: two forms, trash for form 2, claim, ask, `Yes`, `No`, and `Current` acknowledgments.
-- `Archive`: one form, thread trash, claim, ask, all eight inputs, and `Current` acknowledgments on trashed threads.
+- `Scope`: two forms, form trash, claim, ask, `words`, and all eight answer inputs.
+- `Combined`: two forms, trash for form 2, claim, ask, `words`, `Yes`, `No`, and `Current` acknowledgments.
+- `Archive`: one form, thread trash, claim, ask, `words`, all eight inputs, and `Current` acknowledgments on trashed threads.
 - `Receipts`: two forms, form trash, rejected writes, six target cases, and automatic marks with `Yes` answers.
 - `Legacy`: `Accepted`, `Rejected`, and `Malformed` answers with `Earlier`, `Later`, and `SameSecond` asks and optional agent replies.
 
@@ -114,7 +115,7 @@ The scope row keeps the historical stamp after withdrawal, and the next ask clea
 Without a live form, `Answer` returns 409, and `Current` and `Artifact` return 400.
 The model tracks delivery and pickup identities, not wall-clock timestamps. Rust also checks timestamp presence.
 
-The replay calls the Axum router for publication, commands, answers, acknowledgments, trash, and restore. It calls the store for automatic marks and legacy backfill.
+The replay calls the Axum router for publication, commands, human messages (`POST /api/threads/{id}/messages` for `words`), answers, acknowledgments, trash, and restore. It calls the store for automatic marks and legacy backfill.
 A second connection reads committed rows, including both `form_deliveries` and `form_delivery_receipts`. Each action represents one completed operation.
 Answer and decision share one immediate transaction (`crates/postbox-server/src/events.rs:1599-1736`) with savepoints for nested writes (`lib.rs:830-883`).
 The model assumes no competing writer between the migration precheck and transaction. Trace walks use shared in-memory SQLite. The three regression tests use on-disk files.
@@ -122,17 +123,17 @@ The model excludes purge, expiry, other answer writers, SQLite contention, start
 
 ## Verification record
 
-The [manifest](fv.json) configures Quint `0.33.1` and 39 TLC outcomes.
-`at-sync` satisfies all 21 safety invariants across 43,423 distinct states (depth 10), and each of the 38 model mutants violates its target invariant.
+The [manifest](fv.json) configures Quint `0.33.1` and 42 TLC outcomes.
+`at-sync` satisfies all 22 safety invariants across 48,266 distinct states (depth 10), and each of the 41 model mutants violates its target invariant.
 
-The generated corpus from `at-sync` with seed `0x5eed` contains 280 traces: 240 eight-step random walks and 40 named witnesses.
-The witnesses cover revision approval clearing (`witnessRevisionClearsApproval`), pickup returns (`witnessPickupReturn`, `witnessRestoredPickup`), hidden withdrawal followed by restore (`witnessHiddenEdit`), and equal versions (`witnessEqualVersions`).
-The corpus covers 2,137 steps across 11 actions. `replay_quint` checks every state, both receipt tables, and the final transition of each witness.
+The generated corpus from `at-sync` with seed `0x5eed` contains 282 traces: 240 eight-step random walks and 42 named witnesses.
+The witnesses cover revision approval clearing (`witnessRevisionClearsApproval`), pickup returns (`witnessPickupReturn`, `witnessRestoredPickup`), hidden withdrawal followed by restore (`witnessHiddenEdit`), equal versions (`witnessEqualVersions`), and word answers (`witnessWords`, `witnessWordsFormWaits`).
+The corpus covers 2,140 steps across 12 actions. `replay_quint` checks every state, both receipt tables, and the final transition of each witness.
 
-The [mutation runner](code_mutants.py) checks `replay_quint` against isolated source changes in `delivery.rs`, `artifacts/publish.rs`, `trash.rs`, and `artifacts_api.rs`.
-It copies tracked workspace inputs to a temporary folder outside the checkout and runs 43 isolated Rust changes plus two clean controls.
+The [mutation runner](code_mutants.py) checks `replay_quint` against isolated source changes in `delivery.rs`, `artifacts/publish.rs`, `trash.rs`, `questions.rs`, and `artifacts_api.rs`.
+It copies tracked workspace inputs to a temporary folder outside the checkout and runs 46 isolated Rust changes plus two clean controls.
 Each change must cause a `MISMATCH trace` assertion inside `replay_quint`. Both clean controls must pass.
-All 38 model mutants have matching Rust changes. Five extra Rust changes cover form trash, thread restore, form identity in answers, pickup handles, and hidden-thread acknowledgments.
+All 41 model mutants have matching Rust changes. Five extra Rust changes cover form trash, thread restore, form identity in answers, pickup handles, and hidden-thread acknowledgments.
 
 ## Run the checks
 

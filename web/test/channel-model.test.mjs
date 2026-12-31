@@ -4,7 +4,7 @@ import {
   asksMe, withQuestion,
   homesOf, talkOf,
   ATTENTION, GENERAL, MAX_FILES, knownAgents, seenAtOf, agentRows, agentStateOf, attentionOf, authorOf, channelRows, channelTimeline, mentionsIn, parseProgress,
-  isPosted, onlyNames, openingOf, postTime, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom,
+  isPosted, onlyNames, openingOf, postTime, receiptOf, receiptOfPost, recipientsFor, replyCount, repliesOf, splitPost, switchTargets, lastWordOf, talkSummary, threadFiles, threadOfAgent, threadRows, titleFrom, wordsOf,
 } from '../src/channel-model.js';
 
 const NOW = 1_800_000_000;
@@ -60,7 +60,8 @@ test('a question waits until the reader answers it, also outside the Inbox and b
   assert.equal(asksMe(withQuestion(below, Array(MAX_FILES).fill(report))), true, 'the form can be older than all files that the hub gives');
   const words = form('w', { artifact_id: null, artifact_kind: null, message_count: 1 });
   assert.equal(asksMe(words), true, 'a question in words');
-  assert.equal(asksMe({ ...words, contributors: [owner, bot('builder')] }), false, 'my reply is the answer');
+  assert.equal(asksMe({ ...words, contributors: [owner, bot('builder')] }), true, 'the hub says when an answer came, also after a changed form');
+  assert.equal(asksMe({ ...words, record: { ...words.record, approval: { pending: false } } }), false, 'the hub took my reply as the answer');
   assert.equal(asksMe({ ...asked, contributors: [owner, bot('builder')] }), true, 'a reply does not answer a form');
   const answered = { ...below, delivery: { ...waits, stage: 'sent' } };
   assert.equal(withQuestion(answered), answered);
@@ -282,6 +283,9 @@ test('a post goes to the agents that it names, to the agents of its thread, or t
   assert.deepEqual(reply({ contributors: [owner], artifact_author: bot('builder') }), ['Agents', 'builder']);
   assert.deepEqual(reply({ contributors: [bot('late')] }), ['Away', 'late'], 'a reply does not wake a channel that has no part in the thread');
   assert.deepEqual(reply({ contributors: [owner] }), ['Nobody', undefined]);
+  const answer = (asker) => to({ home: null, asker, thread: thread('t', { contributors: [bot('reviewer'), bot('late'), bot('builder')] }) });
+  assert.deepEqual(answer('builder'), ['Agents', 'builder'], 'an answer goes to the agent that asks');
+  assert.deepEqual(answer('late'), ['Away', 'late'], 'and to no other agent when that one does not listen');
   assert.equal(recipientsFor({ agents, text: '@builder' }).agents[0].address, 'builder@m');
   const known = knownAgents([{ handle: 'Mira' }, { handle: null }], new Map([['old-one', 'infra']]));
   assert.deepEqual(to({ known, text: '@mira delete the old backups' }), ['Away', 'Mira'], 'a post for an agent that is offline goes to no other agent');
@@ -367,6 +371,21 @@ test('an archived channel shows again while a question waits in it', () => {
   const names = (threads) => channelRows({ directory: place, threads, viewer: owner, now: NOW }).map((row) => row.name);
   assert.ok(names([form('f')]).includes('postbox'));
   assert.ok(!names([]).includes('postbox'));
+});
+
+test('a question in words shows the text of its agent, and not the news of another one', () => {
+  const said = (author, body, created_at, more) => ({ author, body, created_at, via: 'agent', kind: 'message', ...more });
+  const texts = (messages, question = { id: 7, author: 'mira', asked_at: 100 }) => wordsOf(messages, question).map(({ body }) => body);
+  const start = [said('mira', 'I look.', 50), said('mira', 'May I delete the backups?', 99)];
+  assert.deepEqual(texts(start), ['May I delete the backups?']);
+  assert.deepEqual(texts([...start, said('jon', 'The build is green.', 110)]), ['May I delete the backups?']);
+  const more = [said('mira', '2/5 Look', 111, { kind: 'progress' }), said('mira', 'They are old.', 112), said('mira', 'They use 40 GB.', 113)];
+  assert.deepEqual(texts([...start, ...more]), ['May I delete the backups?', 'They use 40 GB.']);
+  const second = ['I look.', 'May I?', 'It is old.'];
+  assert.deepEqual(texts([said('mira', 'Hello.', 50), ...second.map((body) => said('mira', body, 100))]), second, 'the clock has seconds');
+  assert.deepEqual(texts([said('jon', 'Look at this.', 90)]), ['Look at this.'], 'the agent that asks wrote nothing');
+  assert.deepEqual(texts(start, undefined), ['May I delete the backups?']);
+  assert.deepEqual(texts([]), []);
 });
 
 test('quick switch puts channels first and takes # and @', () => {

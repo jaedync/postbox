@@ -1,7 +1,7 @@
 # Private Web Push
 
-Postbox sends a notification when a request waits in the Inbox, or when an agent posts in a channel set to all posts.
-The notification opens the thread in Mail or in its channel. It cannot approve a request.
+Postbox sends a notification when a request waits for you, or when an agent posts in a channel set to all posts.
+Both notification kinds open the app at `/`. A notification cannot approve a request.
 
 ## Turn on notifications
 
@@ -10,13 +10,13 @@ On an iPhone or iPad, use iOS or iPadOS 16.4 or later.
 Add Postbox to the Home Screen. Open the app from that icon, not a browser tab.
 
 Sign in with the configured human account.
-In Mail **Settings**, select **Turn on** under **Push notifications**. Allow notifications when the browser asks.
+In **Settings**, select **Turn on** under **Push notifications**. Allow notifications when the browser asks.
 Repeat these steps on each device that needs alerts.
 If a device cannot turn push on, **Settings** shows the reason. The page sends the failed step and the error to the hub. When saving a subscription fails, the report includes only the host of the push service. See [Errors of the pages](CLIENT_ERRORS.md).
 
 Each channel sends alerts only for waiting questions and forms by default.
 To change one channel, open **Channel options** in that channel. Select **Push all posts**, **Push only questions** or **Push nothing**.
-In Mail **Settings**, **Push notifications** lists each channel with its own choice. Select **Questions only** to reset all channels.
+In **Settings**, **Push notifications** lists each channel with its own choice. Select **Questions only** to reset all channels.
 
 ## Configure the server
 
@@ -102,14 +102,14 @@ In a channel set to `all`, a new agent message or a newly linked file starts a p
 The encrypted payload for a request has three fields:
 
 - `thread_id`: the thread ID.
-- `url`: the relative link `/#thread/<uuid>`. The app builds its own link from the validated ID.
+- `url`: the relative link `/#/thread/<uuid>`. The app builds its own link from the validated ID.
 - `count`: the number of threads with requests in the Inbox when the server sends the alert. The value is an integer from 0 to 999.
 
 The encrypted payload for a channel post has four fields:
 
 - `thread_id`: the thread ID.
 - `channel`: the channel name.
-- `url`: the relative link `/channels#/c/<channel>/t/<uuid>`. The app builds its own link from the validated channel and ID.
+- `url`: the relative link `/#/c/<channel>/t/<uuid>`. The app builds its own link from the validated channel and ID.
 - `count`: the Inbox request count (0 to 999) when the server sends the alert.
 
 A pending approval and an unanswered current form on the same thread count once.
@@ -118,8 +118,8 @@ A missing or invalid count leaves the badge unchanged.
 Each push shows a notification, even if the device cannot update the badge.
 A badge alone does not meet the iOS requirement for a visible notification.
 The lock screen shows no thread title, agent name or message text.
-A request alert displays `Open Postbox to check your inbox.` and opens the thread in Mail.
-A channel post alert displays `Open Postbox to read a new post.` and opens the thread in its channel.
+A request alert displays `Open Postbox to check your inbox.` and opens the app at `/` (`/#/thread/<uuid>`). A waiting question opens in **For you**; other threads open in their channel.
+A channel post alert displays `Open Postbox to read a new post.` and opens the thread in its channel at `/` (`/#/c/<channel>/t/<uuid>`).
 A new alert for the same thread replaces the previous alert where the browser supports notification tags.
 The provider can see the delivery time and the size of the encrypted message.
 

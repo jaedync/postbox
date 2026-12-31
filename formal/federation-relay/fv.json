@@ -86,7 +86,7 @@
     },
     {
       "path": "crates/postbox-store/src/lib.rs",
-      "what": "1029-1039,1062-1194: SQLite journal head, publication transaction and replay window"
+      "what": "1035-1045,1068-1200: SQLite journal head, publication transaction and replay window"
     }
   ],
   "checks": [

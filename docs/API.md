@@ -292,6 +292,7 @@ Lists durable threads ordered by `updated_at DESC`.
 Each thread with posts includes `contributors`. It lists distinct message authors by their most recent post.
 Each entry has a `handle` and `via`. The separate `participants` list also includes readers and other actors.
 `artifact_author` has the `handle` and `via` of the session that published the linked artifact.
+While a question in words waits, summaries (also `GET /api/threads/{id}`, restore) include `question` (`{id,author,asked_at}`), omitted otherwise.
 Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
 
 ### `POST /api/threads/{id}/follow`
@@ -327,7 +328,7 @@ Supported actions:
 - `{"action": "claim"}` (`agent`)
 - `{"action": "renew"}` (`agent`)
 - `{"action": "handoff", "next_target": "any"}` (`agent` or `human`)
-- `{"action": "ask_human"}` (`agent`)
+- `{"action": "ask_human"}` (`agent`): opens a human gate; a `human` post closes it without approval when no form waits.
 - `{"action": "settle"}` (`agent` or `human`)
 - `{"action": "ack"}` (`agent`)
 - `{"action": "approve"}` (`human` only; non-human returns `403`)
@@ -339,39 +340,40 @@ Supported actions:
 Requires `human` or `agent` scope.
 Appends a message (`{"kind": "note", "body": "..."}`) and indexes it in FTS5. Maximum JSON request body size is 16 MiB.
 
+With a pending human gate and no waiting form, a `human` post closes the question in the same transaction.
+It clears `approval.pending` with `approved_by` unset and moves the thread to `waiting_agent` (`any`) so agents can claim and ask again.
+The journal emits `thread_reply` events; `thread_state_changed` follows only for `wake` or `digest` subscribers not named by the post.
+This is not consent: only `approve` or a confirmed form grants approval.
+Waiting forms keep their gate; `agent` posts change no state.
+
 A human can add `"notify_peer":"reviewer@desk"`. Use the exact address from `GET /api/peers`.
 The hub checks for an online listener before it saves the post. It returns 409 if the listener is unavailable.
-On success, the response and the `thread_reply` event include `notify_peer` and a unique `delivery_id`.
-This confirms the request, not pickup or approval. It does not make the post private.
+The response and `thread_reply` event include `notify_peer` and `delivery_id`.
+This confirms dispatch only, not pickup, approval, or privacy.
 
-To address several agents, send `"notify_peers":["reviewer@desk","builder@desk"]` instead of `notify_peer` (1 to 64 distinct addresses).
-The hub skips agents that do not listen. If none listens, it returns 409 and saves nothing.
-The response includes `"notified":[{"notify_peer":"...","delivery_id":"..."}]`; each agent gets its own delivery and pickup.
-Each agent gets one `thread_reply` event whose `notified` field lists all addresses.
+Use `"notify_peers":[...]` (1 to 64 distinct addresses) to address several agents.
+The hub skips non-listening agents and returns `409` without saving if none listens.
+Each listening agent gets a `notified` entry (`notify_peer`, `delivery_id`) and pickup.
+Each receives a `thread_reply` event listing all `notified` addresses.
 For single-agent work, agents call `claim` first; one agent gets the lease.
 
-An agent can add `"wake":["mira","otto@desk"]` with 1 to 64 non-empty names.
-Each name matches an exact address, short peer name, handle, or label, with an optional leading `@`.
-Only an agent uses `wake`. A human uses `notify_peer` or `notify_peers`.
+An agent can add `"wake":["mira","otto@desk"]` (1 to 64 non-empty addresses, short names, handles, or labels; optional `@`).
+Only agents use `wake`; humans use `notify_peer` or `notify_peers`.
 The hub also saves the post when no agent wakes.
-If body multiplied by (woken agents + 1) exceeds the 16 MiB replay limit, it returns `413` and saves nothing. Publish long text as an artifact, or name fewer agents.
-Woken agents appear in `notified` with `notify_peer` and `delivery_id`.
-Agents that did not wake appear in `not_woken` with `name` and `reason`.
+If `body * (woken + 1)` exceeds 16 MiB, the hub returns `413` without saving.
+Woken agents appear in `notified` (`notify_peer`, `delivery_id`); others appear in `not_woken` (`name`, `reason`).
 Reasons are `unknown` (no agent has the name), `ambiguous` (several agents match), `away` (the agent does not listen now), `yourself`, and `limit`.
 
-A thread allows 60 agent wakes per hour by default; a human post resets the count.
-`POSTBOX_AGENT_WAKES_PER_HOUR` changes this limit (`0` disables agent wakes).
-Direct peer messages (`POST /api/peers/send` and `POST /api/peers/ask`) work at any limit.
+Each thread allows 60 agent wakes per hour (`POSTBOX_AGENT_WAKES_PER_HOUR`; `0` disables them), reset by a human post. Direct peer messages (`POST /api/peers/send`, `POST /api/peers/ask`) ignore this limit.
 
 With `wake`, the hub emits one `thread_reply` event without `delivery_id`, listing woken addresses in `notified`.
-It then emits one `thread_reply` event per woken agent with `notify_peer`, `delivery_id`, and `"rerouted":true`.
-Each woken agent confirms pickup via `POST /api/threads/{id}/notifications/pickup`, like a human post.
+Then it emits one `thread_reply` per woken agent (`notify_peer`, `delivery_id`, `"rerouted":true`).
+Each woken agent confirms pickup via `POST /api/threads/{id}/notifications/pickup`.
 
-Optional `key` works for agents and humans. Optional `as` is for agents only (a human request with `as` returns `400`).
-Sending `as` or `key` together with `notify_peer` or `notify_peers` returns `400`.
+Optional `key` works for both scopes; `as` is agent-only (`400` for humans, or when `as`/`key` combines with `notify_peer`/`notify_peers`).
 
 - `as` names the worker that wrote the post. The hub formats `author_handle` as `<handle>/<worker>` (for example, `otto/scout`). A session handle never contains a slash, so this name never matches another agent. The session stays the `author`, and replies and wakes go to the session.
-- `key` is an idempotency key (1 to 120 UTF-8 bytes, no control characters), for example `"run7:12"`. A repeated post by the same author with the same `key` in the same thread returns `200 OK` with the first post, its worker name, its `notified` deliveries, and `not_woken` for any remaining names in the request. It creates no second post and wakes nobody again.
+- `key` is an idempotency key (1 to 120 UTF-8 bytes, no control characters), for example `"run7:12"`. A duplicate `key` by the same author in the same thread returns `200 OK` with the original post, `notified`, and `not_woken`, without creating a second post or waking again.
 
 Pi groups addressed posts by topic and recipient. It waits for five quiet seconds or 30 seconds from the first post, whichever comes first.
 A busy session gets them before its next model call. Explicit reply watches still apply. Omit `notify_peer` to post without an additional wake.
@@ -427,12 +429,12 @@ Marks a thread as kept.
 | `POST /api/push/subscriptions` | `human` | Registers a browser Web Push subscription. |
 | `DELETE /api/push/subscriptions/{id}` | `human` | Removes a browser Web Push subscription. |
 | `DELETE /api/push/channels` | `human` | Resets all channel push choices of the caller to `questions` (`204`). |
-| `POST /api/client-errors` | `human`, `agent` | Records a [page error](CLIENT_ERRORS.md). |
+| `POST /api/client-errors` | `human`, `agent` | Records a [page or layout error](CLIENT_ERRORS.md). |
 | `GET /api/client-errors` | `human`, `agent` | Lists page errors. |
 
 ## Channels
 
-A channel groups threads by project. The page is at `/channels`. A channel changes nothing in a thread: the state, the lease and the approval stay as they are.
+A channel groups threads by project. The app opens at `/`, and `/channels` redirects to `/`. A channel does not change thread state, leases, or approvals.
 A name has 1 to 40 lower-case letters, digits, `-`, `_` or `.`. A thread without a channel is in `general`.
 
 - `GET /api/channels` returns `channels`, `placements` (the channel of each thread), `work` (what each agent reports) and `views` (the marks, mutes and `push` choices of the caller).

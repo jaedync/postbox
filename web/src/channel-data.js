@@ -1,15 +1,35 @@
 // The data of the channel page: what the hub said last, and one refresh at a time for each part of it.
 
 import { normalizeActivityPayload } from './agents-view.js';
-import { normalizeArtifact } from './api.js';
+import { isTransientError, normalizeArtifact } from './api.js';
 import { GENERAL, MAX_FILES, newestFileOf, withQuestion } from './channel-model.js';
 import { noAnswer } from './decisions.js';
 
 const SETTLE_MS = 120;
 const RETRY_MS = 4000;
 const MAX_RETRY_MS = 60_000;
+const FIRST_WAIT_MS = 500;
+const MAX_WAIT_MS = 2000;
 const PARTS = Object.freeze(['threads', 'directory', 'peers', 'talk']);
 const TALK_KINDS = new Set(['send', 'ask', 'reply', 'peer_send', 'peer_ask', 'peer_reply']);
+
+/**
+ * Runs `load` until the hub answers, because a hub that restarts gives no answer for some seconds. `onWait` gets the
+ * number of tries before each wait. A refusal is an answer and throws. The result is null after `goesOn` says no.
+ */
+export async function untilAnswer(load, { goesOn = () => true, onWait = () => {}, firstMs = FIRST_WAIT_MS } = {}) {
+  for (let tries = 1; goesOn(); tries++) {
+    try {
+      return await load();
+    } catch (error) {
+      if (!isTransientError(error)) throw error;
+      if (!goesOn()) break;
+      onWait(tries);
+      await new Promise((done) => setTimeout(done, Math.min(firstMs * 2 ** (tries - 1), MAX_WAIT_MS)));
+    }
+  }
+  return null;
+}
 
 /** Which parts one event can change. An unknown event reloads everything. */
 export function partsOf(type, threadId = null) {
@@ -41,8 +61,11 @@ export function transitionLink(link, event) {
 }
 
 /** True when I wrote this text in the thread, in a message that is not in `known`. */
-const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messages.some((message) =>
+export const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messages.some((message) =>
   message.via === 'human' && (!me || message.author_handle === me) && !known.includes(message.id) && message.body.trim() === text.trim());
+
+/** Asks the hub for a text that had no answer. */
+export const textCame = async (api, { id, text, known }) => holds(await api.getThreadTimeline(id), text, known);
 
 /**
  * Sends a text to a thread one time. When the answer gets lost, the messages of the thread say whether the text came,
@@ -51,7 +74,7 @@ const holds = ({ messages = [], viewer_handle: me }, text, known = []) => messag
  */
 export async function sendText(api, draft, { id, text, known = [], deliver }) {
   const before = draft.open?.id === id && draft.open.text === text ? draft.open : null;
-  const came = async () => holds(await api.getThreadTimeline(id), text, draft.open.known);
+  const came = () => textCame(api, draft.open);
   if (before && await came()) { draft.open = null; return; }
   draft.open = before ?? { id, text, known: known ?? ((await api.getThreadTimeline(id)).messages ?? []).map((message) => message.id) };
   try {
@@ -107,7 +130,18 @@ export async function sendPost(api, draft, { title, text, channel, deliver }) {
   return id;
 }
 
-export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }) {
+/** A file without a thread, in the shape of a thread, so each view of a file can show it. */
+export function aloneAsThread(id, artifact, version) {
+  const { title = '', kind = null, view = null, author_handle: handle, artifact_rev: rev = 1 } = artifact ?? {};
+  return {
+    id: null, alone: version, title, artifact_id: id, artifact_kind: kind, artifact_view: view, artifact_rev: rev, message_count: 0,
+    artifact_author: handle || artifact?.author ? { handle: handle ?? artifact.author, via: artifact.via ?? 'agent' } : null,
+    created_at: artifact?.created_at ?? 0, updated_at: artifact?.updated_at ?? artifact?.created_at ?? 0, contributors: [], record: null, delivery: null,
+  };
+}
+
+/** `onFiles` runs when the list of files can have changed at the hub. */
+export function createChannelData(api, { onChange, onError, onFiles = null, retryMs = RETRY_MS }) {
   const data = {
     link: 'Loading', me: null, threads: [], peers: [], talk: [],
     directory: { channels: [], placements: {}, work: [], views: [] },
@@ -217,14 +251,15 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
 
   const threadSig = (thread, stamp) => [thread.message_count, thread.updated_at, stamp].join(':');
   const stamps = new Map();
+  let looseFiles = 0;
   let lastChange = Promise.resolve();
   let stop = null;
 
   return {
     get: () => data,
     loadFile,
-    async start() {
-      const [me] = await Promise.all([api.getMe(), ...PARTS.map((part) => loaders[part]())]);
+    async start({ onWait } = {}) {
+      const [me] = await untilAnswer(() => Promise.all([api.getMe(), ...PARTS.map((part) => loaders[part]())]), { onWait });
       data.me = me;
       move('loaded');
       onChange('data');
@@ -243,13 +278,21 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
         onEvent: (event, type) => {
           const id = event?.thread_id;
           if (id) stamps.set(id, (stamps.get(id) ?? 0) + 1); // A reaction changes no count and no time.
-          refresh(partsOf(type, id));
+          else if (type === 'artifact_updated') looseFiles += 1; // The event of a file without a thread does not name it.
+          const parts = partsOf(type, id);
+          if (parts.includes('threads')) onFiles?.();
+          refresh(parts);
         },
       });
     },
     stop: () => stop?.(),
     resume: () => { stop?.checkLiveness?.(); retryNow(); refresh(); },
     refresh,
+    /** Loads these parts now, for a link to something that the page does not have yet. */
+    async reload(parts) {
+      await Promise.all(parts.map((part) => loaders[part]()));
+      onChange('data');
+    },
     threads: () => data.threads.map(asked),
     thread(id) {
       const thread = data.threads.find((entry) => entry.id === id);
@@ -266,8 +309,19 @@ export function createChannelData(api, { onChange, onError, retryMs = RETRY_MS }
       return filesOf(thread);
     },
     file(thread) {
-      const sig = [thread.artifact_rev, thread.artifact_server_rev, thread.delivery?.stage === 'waiting_human'].join(':');
-      return cached(files, thread.artifact_id, sig, () => loadFile(thread.artifact_id));
+      if (thread.alone) return cached(files, thread.artifact_id, thread.alone, () => loadFile(thread.artifact_id));
+      const sig = [thread.artifact_rev, thread.artifact_server_rev, (thread.delivery?.before ?? thread.delivery?.stage) === 'waiting_human'].join(':');
+      return cached(files, thread.artifact_id, sig, async () => {
+        const fresh = await loadFile(thread.artifact_id);
+        // The reader opened the form again. A newer version of the same answer must not close it.
+        const now = files.get(thread.artifact_id)?.value;
+        return now?.editing && now.server_rev === fresh.server_rev ? { ...fresh, editing: true } : fresh;
+      });
+    },
+    /** A file that has no thread. Its value is null until it loads. */
+    alone(id) {
+      const version = 'alone:' + looseFiles;
+      return aloneAsThread(id, cached(files, id, version, () => loadFile(id)).value, version);
     },
     /** The page changed a form before the hub did: an edit, a conflict or an answer that it just sent. */
     putFile(artifact, sig) {

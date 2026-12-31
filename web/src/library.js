@@ -117,10 +117,11 @@ function picture(src, onFail) {
   return image;
 }
 
-function createCard(item, { age }) {
+function createCard(item, { age, hrefOf }) {
   const node = el('a', 'card');
   const view = el('div', 'card-view');
   view.setAttribute('aria-hidden', 'true');
+  view.dataset.layoutOk = 'the start of a file';
   const title = el('span', 'card-title'), dot = el('span', 'unread-dot'), meta = el('span', 'card-meta'), by = el('span', 'card-by'), when = el('span', 'card-age');
   meta.append(by, when);
   dot.setAttribute('aria-label', 'Unread');
@@ -164,7 +165,7 @@ function createCard(item, { age }) {
       // The hub gives new links each hour. The content changes only with the revision.
       const sign = [item.id, item.current_rev, item.view?.poster_url?.split('?v=')[1]].join(':');
       if (sign !== shown || renewed) { shown = sign; paint(); }
-      node.href = itemHref(item);
+      node.href = hrefOf(item);
       title.textContent = item.title;
       dot.hidden = !unread;
       by.textContent = item.author_handle || item.author || '';
@@ -192,7 +193,7 @@ function arrange(parent, nodes) {
  * `onType` is a choice of the reader. `age` gives a short time.
  * `pane` scrolls the view.
  */
-export function createLibrary({ load, onType, age, pane }) {
+export function createLibrary({ load, onType, age, pane, hrefOf = itemHref }) {
   const node = el('div', 'library');
   const bar = el('div', 'library-bar'), chips = el('div', 'library-types'), results = el('div', 'library-results'), end = el('div', 'library-end');
   chips.setAttribute('role', 'group');
@@ -249,7 +250,7 @@ export function createLibrary({ load, onType, age, pane }) {
   function cardOf(item) {
     let card = cards.get(item.id);
     if (!card) {
-      cards.set(item.id, card = createCard(item, { age }));
+      cards.set(item.id, card = createCard(item, { age, hrefOf }));
       card.node.dataset.artifact = item.id;
       nearby.observe(card.node);
     }

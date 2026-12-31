@@ -3,6 +3,7 @@
      sheet (--bg)     the conversation
      tray (--stock)   what an agent brought: files and forms
    Vermilion (--signal) means only: it waits for you, or it is new. */
+:root { --postbox-channels: 1; }
 
 .channels-page { height: var(--page-h, 100dvh); overflow: hidden; }
 .shell { display: grid; grid-template-columns: 248px minmax(0, 1fr); height: var(--page-h, 100dvh); background: var(--rail); }
@@ -41,7 +42,6 @@
 .side-fold { min-height: var(--ctrl-h-sm); padding: 0 8px 0 36px; border: 0; background: none; color: var(--fg-2); font-size: 14px; cursor: pointer; }
 .side-foot { flex: none; display: flex; align-items: center; justify-content: space-between; min-height: var(--ctrl-h); padding: 0 8px; font-size: 14px; }
 .side-late { margin: 0; color: var(--err-fg); }
-.side-mail { display: inline-flex; align-items: center; min-height: var(--ctrl-h); color: var(--fg-2); }
 
 /* ---------------------------------------------------------------- the conversation */
 .main, .pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 8px 8px 8px 0; border-radius: var(--r-lg); background: var(--bg); box-shadow: var(--shadow-sheet); overflow: hidden; }
@@ -89,7 +89,8 @@
 .post-tag.is-needs { color: var(--signal-ink); }
 .post-title { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; overflow-wrap: anywhere; }
 .post-body { font-size: 15px; line-height: 22px; overflow-wrap: anywhere; }
-.post-body.is-cut { max-height: 154px; overflow: hidden; }
+:is(.post-body, .form-brief).is-cut { overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.post-body.is-cut { max-height: 154px; }
 .post-body .md-block > :first-child { margin-top: 0; }
 .post-body .md-block > :last-child { margin-bottom: 0; }
 .post-body .md-block + .md-block { margin-top: 8px; }
@@ -174,7 +175,7 @@
 .form-card .form-label { margin-bottom: 8px; font-size: 15px; line-height: 20px; }
 .form-card .choice-item { min-height: 44px; padding: 10px 12px; background: var(--bg); font-size: 15px; line-height: 20px; box-shadow: inset 0 0 0 1px var(--hair); }
 .form-card .choice-item.is-checked { background: var(--accent-tint); box-shadow: inset 0 0 0 2px var(--accent-ink); }
-.form-card .postbox-form textarea { min-height: 44px; height: 44px; field-sizing: content; max-height: 220px; resize: none; }
+.form-card .postbox-form textarea { min-height: 44px; height: 44px; padding-block: 9px; field-sizing: content; max-height: 220px; resize: none; }
 .form-card .form-actions { position: static; margin: 0; padding: 0; background: none; box-shadow: none; }
 .form-card .form-actions .btn { min-height: 44px; font-size: 15px; }
 .answer-line { display: flex; align-items: flex-start; gap: 6px; max-width: 100%; margin: 2px 0 0 -8px; padding: 4px 8px; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg); font-size: 15px; line-height: 22px; text-align: left; cursor: pointer; }
@@ -209,16 +210,9 @@
 .row-title { font-size: 15px; line-height: 20px; overflow-wrap: anywhere; }
 .row.is-file .row-title { font-weight: 550; }
 .row-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; color: var(--fg-2); }
-.now { margin: 0 20px 4px; border-radius: var(--r-md); background: var(--agent-tint); overflow: hidden; }
-.now-head { display: flex; align-items: center; gap: 12px; min-height: var(--ctrl-h); padding: 8px 16px; color: var(--agent-fg); font-size: 15px; line-height: 20px; font-weight: 600; text-decoration: none; }
-.now-head .faces > .avatar { box-shadow: 0 0 0 2px var(--agent-tint); }
-.now-silent { margin-left: auto; color: var(--err-fg); font-weight: 550; }
 .agent-row { display: flex; align-items: center; gap: 4px; padding: 0 12px 0 20px; color: var(--fg); }
 .agent-open { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 12px; min-height: var(--ctrl-h); padding: 8px 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
 .agent-message.icon-btn { flex: none; color: var(--fg-3); }
-.now .agent-row { padding: 0 8px 0 16px; }
-.now .agent-open { padding: 6px 0; }
-.now .agent-row:last-child { padding-bottom: 6px; }
 @media (hover: hover) { .agent-row:hover { background: var(--hover); } }
 .agent-text { flex: 1; min-width: 0; }
 .agent-head { display: flex; align-items: baseline; gap: 8px; font-size: 15px; line-height: 20px; }
@@ -240,8 +234,6 @@
 .file-head h2 { margin: 0; font-size: 20px; line-height: 26px; font-weight: 600; overflow-wrap: anywhere; }
 .file-head.is-stage h2 { font-size: 16px; line-height: 22px; }
 .file-head .file-facts { margin: 4px 0 0; }
-.mail-link { color: inherit; }
-.mail-link .icon { display: none; }
 .file-body { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 0 24px 24px; }
 .file-body:is(.is-html, .is-files) { padding: 0; }
 .file-body .artifact-form { flex: 1; display: flex; flex-direction: column; }
@@ -301,6 +293,58 @@
 .new-channel { display: flex; flex-direction: column; gap: 12px; width: min(340px, calc(100vw - 48px)); padding: 12px; }
 .new-channel h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 600; }
 
+/* ---------------------------------------------------------------- For you */
+.flow-list[data-place="You"] { display: flex; flex-direction: column; max-width: 680px; min-height: 100%; margin: 0 auto; padding: 16px 20px 32px; }
+.ask { position: relative; margin-bottom: 16px; padding: 14px 16px 16px; border-radius: 16px; background: var(--stock); }
+.ask-head { display: flex; align-items: center; gap: 8px; min-height: 28px; padding-right: 36px; }
+.ask-head .post-place { min-width: 0; color: var(--fg-2); text-decoration: none; }
+@media (hover: hover) { .ask-head .post-place:hover { text-decoration: underline; } }
+.ask-head .post-time { margin-left: auto; }
+.ask-head .post-tool { position: absolute; top: 12px; right: 8px; } /* Its middle is the middle of the line. */
+@media (hover: none) { .ask-head .post-tool { top: 6px; right: 2px; } }
+.ask-title { margin: 6px 0 0; font-size: 18px; line-height: 24px; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; text-wrap: pretty; }
+.ask .post-body { margin-top: 4px; }
+.ask .form-card { max-width: none; margin-top: 12px; padding: 0; border-radius: 0; background: none; }
+.ask .form-card.is-loading { min-height: 140px; }
+.ask .post-body.is-loading { min-height: 24px; }
+.ask .form-brief { margin: 0 0 4px; max-width: none; font-size: 15px; line-height: 22px; }
+.ask .form-brief + .post-more { margin-bottom: 8px; }
+.form-brief.is-cut { max-height: 110px; }
+.ask .postbox-form textarea { background: var(--bg); }
+.ask .composer { padding: 0; }
+.ask .composer-box { background: var(--bg); }
+.ask .reply-bar { margin-top: 8px; }
+.channels-page .optional-label, .form-card .form-feedback > .form-label { display: none; }
+.leaving { position: absolute; z-index: 0; overflow: hidden; pointer-events: none; }
+.leaving > .ask { margin: 0; }
+.flow-list[data-place="You"] .calm-mount { flex: 1 0 auto; min-height: 320px; padding: 16px 0 24px; }
+.calm-cap { max-width: 44ch; text-wrap: balance; }
+.flow-list[data-place="You"] :is(.row, .list-title) { padding-inline: 16px; }
+.flow-list[data-place="You"] .row { border-radius: var(--r-md); }
+.post.is-target > .post-main { border-radius: var(--r-sm); background: var(--accent-tint); box-shadow: 0 0 0 6px var(--accent-tint); }
+.notice-action { flex: none; min-height: 36px; margin: -4px -8px -4px 0; padding: 0 12px; border: 0; border-radius: var(--r-sm); background: none; color: inherit; font: inherit; font-weight: 650; cursor: pointer; }
+@media (hover: hover) { .notice-action:hover { background: color-mix(in srgb, currentColor 16%, transparent); } }
+@media (pointer: coarse) { .notice-action { min-height: 44px; } }
+
+/* ---------------------------------------------------------------- artifacts and settings */
+.flow-list:is([data-place="Artifacts"], [data-place="Settings"]) { max-width: none; padding: 8px 24px 40px; }
+.flow-list[data-place="Artifacts"] { container: files / inline-size; }
+.flow-list[data-place="Artifacts"] .library-bar { position: sticky; top: 0; z-index: 2; margin-inline: -24px; padding: 8px 24px; background: var(--bg); }
+@container files (max-width: 600px) { /* An open file takes half of a tablet. */
+  .library { --card: 150px; }
+  .library-bar { flex-direction: column-reverse; align-items: stretch; }
+  .library-find, .library-types { flex: none; }
+  .library-grid { gap: 24px 14px; }
+}
+.settings { display: flex; flex-direction: column; gap: 16px; max-width: 680px; margin: 0 auto; }
+.settings .settings-card { margin: 0; }
+.settings .theme-options { margin-bottom: 16px; }
+.settings-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.settings-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--fg-2); }
+.side-foot .side-row { flex: 1; min-width: 0; min-height: var(--ctrl-h); }
+.side-person { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.head-me .avatar { border-radius: 50%; }
+
 /* ---------------------------------------------------------------- an upright tablet: an open pane takes the place of the list */
 @media (min-width: 768px) and (max-width: 1279.98px) {
   .shell { grid-template-columns: 224px minmax(0, 1fr); }
@@ -319,7 +363,7 @@
   .main, .pane { flex: 1; margin: 0; border-radius: 0; box-shadow: none; }
   .shell:is([data-pane="side"], [data-pane="wide"]) .main { display: none; }
   .head { padding: env(safe-area-inset-top) 4px 0 16px; }
-  .head:has(.phone-only) { padding-left: 4px; }
+  .head:has(.head-back) { padding-left: 4px; }
   .head-row { min-height: 52px; }
   .shell:not([data-place="Channel"]) .main .head { border-bottom: 0; }
   .shell:not([data-place="Channel"]) .main .head-title { font-size: 24px; line-height: 32px; }
@@ -328,7 +372,6 @@
   .talk-count { display: none; }
   .form-lead { -webkit-line-clamp: 2; }
   .agent-row { padding: 0 8px 0 16px; }
-  .now { margin-inline: 16px; }
   /* The keyboard leaves little room, so only the form that has it stays. */
   .shell:has(.form-card :is(textarea, input:not([type="radio"], [type="checkbox"])):focus) :is(.news-bar, .main .dock, .tab-bar) { display: none; }
   .news-bar { padding-inline: 16px; }
@@ -353,4 +396,9 @@
   .switch-note { grid-column: 2; text-align: left; }
   .switch-note:empty { display: none; }
   .new-channel { width: auto; }
+  .flow-list[data-place="You"] { padding: 4px 12px 24px; }
+  .flow-list[data-place="You"] :is(.row, .list-title) { padding-inline: 4px; } /* In line with the title of the page. */
+  .ask { margin-bottom: 12px; }
+  .flow-list:is([data-place="Artifacts"], [data-place="Settings"]) { padding: 0 16px 24px; }
+  .flow-list[data-place="Artifacts"] .library-bar { margin-inline: -16px; padding: 4px 16px 8px; }
 }

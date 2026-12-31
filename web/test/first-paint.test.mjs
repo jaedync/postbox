@@ -55,7 +55,8 @@ test('delayed startup can finish but an error cannot reveal a partial interface'
 test('the app starts when the styles apply late, and stops when a sheet stays without its mark', async () => {
   const launch = async (appliesAfter) => {
     const root = {style:{setProperty(){}},dataset:{startup:'loading'},hasAttribute:()=>true};
-    const sheets = ['styles.css','agents.css'].map(href=>({href}));
+    const sheets = ['styles','channels'].map(name=>({href:name + '.css',dataset:{mark:'--postbox-' + name}}));
+    const marks = [];
     const scripts = [];
     let asked = 0;
     let started;
@@ -67,11 +68,12 @@ test('the app starts when the styles apply late, and stops when a sheet stays wi
         head: {append(node) {if (node.rel) node.onload(); else scripts.push(node.src);}},
       },
       window: {addEventListener(){},removeEventListener(){}},
-      getComputedStyle:()=>({getPropertyValue:()=>asked++ < appliesAfter ? '' : '1'}),
+      getComputedStyle:()=>({getPropertyValue:mark=>{marks.push(mark); return asked++ < appliesAfter ? '' : '1';}}),
       setTimeout:(fn, ms)=>{if (ms < 1000) queueMicrotask(fn);}, clearTimeout(){},
       matchMedia:()=>({matches:false}),localStorage:{getItem:()=>null},
     });
     await started();
+    assert.deepEqual([...new Set(marks)].toSorted(), appliesAfter === Infinity ? ['--postbox-styles'] : ['--postbox-channels','--postbox-styles']);
     return {scripts, phase:root.dataset.startup};
   };
   assert.deepEqual(await launch(0), {scripts:['app.js'],phase:'loading'});

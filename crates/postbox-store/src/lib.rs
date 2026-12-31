@@ -30,6 +30,7 @@ pub mod delivery;
 pub mod forum;
 pub mod notifications;
 pub mod profile_photos;
+pub mod questions;
 pub mod read_pool;
 pub mod remote_routes;
 pub mod session_history;
@@ -304,6 +305,9 @@ pub struct ThreadSummary {
     pub last_message_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryView>,
+    /// The question that waits for words of a person. A form that waits is not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<questions::OpenQuestion>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -801,6 +805,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
+        questions::close_answered(&conn, cfg)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
@@ -859,6 +864,7 @@ impl Store {
         delivery::init_schema(&conn)?;
         auth_settings::init_schema(&conn)?;
         delivery::backfill_answered_forms(&conn)?;
+        questions::close_answered(&conn, cfg)?;
         activity::init_activity_schema(&conn)?;
         remote_routes::init_schema(&conn)?;
         forum::migrate_legacy_agent_handles(&conn)?;
@@ -1765,6 +1771,7 @@ impl Store {
         tx.commit()?;
 
         Ok(ThreadSummary {
+            question: None,
             id,
             slug: slug.to_string(),
             title: title.to_string(),
@@ -1854,10 +1861,24 @@ impl Store {
         actor: &Principal,
         now: u64,
     ) -> Result<TransitionOutcome, StoreError> {
+        let outcome = Self::write_command(&tx, cfg, thread_id, current, cmd, actor, now)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn write_command(
+        tx: &Connection,
+        cfg: Config,
+        thread_id: &str,
+        current: ThreadRecord,
+        cmd: &Command,
+        actor: &Principal,
+        now: u64,
+    ) -> Result<TransitionOutcome, StoreError> {
         let outcome = apply(&current, cmd, cfg)?;
         if matches!(cmd, Command::AgentAskHuman { .. }) {
             // A new gate gets a new decision scope (old answers cannot decide it).
-            delivery::open_approval_scope(&tx, thread_id)?;
+            delivery::open_approval_scope(tx, thread_id)?;
         }
         let next_json = serde_json::to_string(&outcome.next)?;
         let next_phase = phase_label(&outcome.next.state);
@@ -1880,7 +1901,6 @@ impl Store {
             "INSERT INTO audit(at, thread_id, via, actor, action, detail) VALUES(?1,?2,?3,?4,'command',?5)",
             params![now as i64, thread_id, actor.via_label(), actor_id, detail],
         )?;
-        tx.commit()?;
         Ok(outcome)
     }
 
@@ -2420,7 +2440,14 @@ impl Store {
             };
             let delivery = deliveries.remove(&row.id);
             let (participants, contributors) = people.remove(&row.id).unwrap_or_default().into_lists();
+            let form_waits = delivery.as_ref().is_some_and(|form| form.stage == DeliveryStage::WaitingHuman);
+            let question = if record.approval.pending && !form_waits {
+                questions::last_request(&self.conn, &row.id)?
+            } else {
+                None
+            };
             out.push(ThreadSummary {
+                question,
                 participants,
                 contributors,
                 id: row.id,

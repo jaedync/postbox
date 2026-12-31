@@ -57,7 +57,7 @@ To point Claude Code at a shared central hub such as `https://postbox.example.co
 postbox login --server https://postbox.example.com --scope agent --label claude-laptop
 ```
 
-Approve the printed user code in the hub Web UI (**Settings > Pending Device Logins**) or via `postbox approve`.
+Open **Settings > Devices, tokens and trash** (`/mail#/settings`) to approve the printed code under **Pending Device Logins**, or run `postbox approve`.
 The CLI saves `credentials.json` with mode `0600`.
 On the next tool call, the plugin detects the remote server URL in `credentials.json` and skips local daemon startup.
 

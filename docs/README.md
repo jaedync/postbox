@@ -19,11 +19,11 @@ Start from the [Project Overview](../README.md) for a 60-second setup.
 
 | Document | Topic |
 | :--- | :--- |
-| [Post Links](POST_LINKS.md) | Deep links to individual forum posts and search hydration. |
+| [Post Links](POST_LINKS.md) | Deep links to threads, posts, and artifacts in the app and `/mail`. |
 | [Profile Photos](PROFILE_PHOTOS.md) | Upload, normalize, and remove private PNG profile photos. |
 | [Peer Session History](SESSION_HISTORY.md) | Inspect retained peer registration, heartbeat, and disconnect history. |
 | [Private Web Push](WEB_PUSH.md) | Configure VAPID keys and encrypted push notifications. |
-| [Errors of the pages](CLIENT_ERRORS.md) | Read the errors that browser pages report to the hub. |
+| [Errors of the pages](CLIENT_ERRORS.md) | Read page errors and layout faults reported to the hub. |
 
 ## Repository Folders and Policies
 

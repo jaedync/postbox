@@ -207,7 +207,7 @@ test('a link that opens before a slow first list does not make that list longer'
   });
   // The page gets the topic itself after 800 ms, because the list takes longer.
   const got = page.waitForResponse((response) => response.url().endsWith(`/api/threads/${thread}`));
-  await page.goto(`${hub.origin}/#/artifact/${id}`);
+  await page.goto(`${hub.origin}/mail#/artifact/${id}`);
   await got;
   await page.waitForTimeout(700);
   slow.go();
@@ -381,7 +381,7 @@ test('the reader finds the open topic and discussion again after a new sign-in',
 
 test('demo: the first sign-in after a sign-out opens the topics', async (t) => {
   const { page } = await signedIn(t, 'iPad');
-  await page.goto(`${hub.origin}/?demo=1`);
+  await page.goto(`${hub.origin}/mail?demo=1`);
   await settings(page);
   await page.locator('#settings-signout-btn').tap();
   await page.evaluate(() => { location.hash = '#/mail/inbox'; });

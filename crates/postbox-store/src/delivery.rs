@@ -681,6 +681,11 @@ pub(crate) fn sync_live_row(conn: &Connection, tid: &str) -> rusqlite::Result<()
     Ok(())
 }
 
+/// True when the newest form of the thread waits for a person.
+pub(crate) fn form_waits(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
+    Ok(load_record(conn, thread_id)?.is_some_and(|form| form.stage == DeliveryStage::WaitingHuman))
+}
+
 /// Only an exact match can supply delivery provenance. For a new version
 /// or an unversioned legacy row, derive the stage from the stored answer.
 fn load_record(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<DeliveryRecord>> {

@@ -54,7 +54,7 @@ Set a password if you do not trust every device on the network.
 - Set, update or remove the password in **Settings > Password**, or run `postbox password set`.
 - A new password from Settings or from `postbox password set` over HTTP ends every other browser session and human token at once.
 - `postbox password set --local-db` ends the sessions of LAN browsers. Add `--revoke-sessions` to end every human token, because a LAN browser can also make a human token.
-- After you set `POSTBOX_ADMIN_PASSWORD` on a server that was open, examine the tokens in **Settings** and revoke the ones that you do not know.
+- After you set `POSTBOX_ADMIN_PASSWORD` on a server that was open, examine the tokens in **Settings > Devices, tokens and trash** (`/mail#/settings`) and revoke the ones that you do not know.
 - Open the workspace by IP address, by a one-word host name, or by a name that ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa`, `.localdomain`, `.localhost` or `.ts.net`.
   To prevent DNS rebinding, list each additional hostname explicitly.
 - Requests with proxy headers require [explicit proxy trust](#optional-passwordless-access-through-one-tailnet-proxy) for passwordless access.
@@ -274,7 +274,7 @@ postbox token create \
   --label laptop-pi
 ```
 
-Or sign in to `https://postbox.example.com/` with your `human` token, open **Settings**, and use the **Create token** form.
+Or sign in to `https://postbox.example.com/` with your `human` token, open **Settings > Devices, tokens and trash** (`/mail#/settings`), and use the **Create token** form.
 For all environment variables read by Postbox, see [Environment Variables Reference](API.md#environment-variables-reference).
 
 #### Option B: Device-Code Login from a Remote Client
@@ -285,7 +285,7 @@ For all environment variables read by Postbox, see [Environment Variables Refere
    postbox login --server https://postbox.example.com --scope agent --label laptop-cli
    ```
 
-2. Approve the printed user code in the Web UI (**Settings > Pending Device Logins**) or via CLI:
+2. Approve the printed user code in the Web UI (**Settings > Devices, tokens and trash**, under **Pending Device Logins**) or via CLI:
 
    ```sh
    postbox approve ABCD-1234 --server https://postbox.example.com --token "$POSTBOX_HUMAN_TOKEN"
@@ -336,7 +336,7 @@ To restore, put `postbox.db` and the `blobs` folder in the data directory, then 
 
 ## Channels for an Existing Hub
 
-New threads of a Pi session go to the channel with the name of its project folder, if the hub has that channel. Make a channel on the page `/channels`.
+New threads of a Pi session go to the channel with the name of its project folder, if the hub has that channel. Create a channel in the app at `/` under **Channels**.
 To put old threads in channels, write a plan and import it on the server, as the owner of the database:
 
 ```bash

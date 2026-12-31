@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { matchingAgents, nameAtCaret, recipientText, stashBoxes, transitionComposer, unstashBoxes } from '../src/channel-composer.js';
-import { createChannelData, partsOf, sendPost, sendText, transitionLink } from '../src/channel-data.js';
+import { createChannelData, partsOf, sendPost, sendText, transitionLink, untilAnswer } from '../src/channel-data.js';
 
 const refused = (status) => Object.assign(new Error('refused'), { status });
 /** The storage of a tab. */
@@ -257,4 +257,17 @@ test('the link shows Late after a loss and never leaves SignedOut', () => {
   assert.equal(transitionLink('Live', 'loaded'), 'Live');
   assert.equal(transitionLink('Live', 'lost'), 'Late');
   assert.equal(transitionLink('SignedOut', 'live'), 'SignedOut');
+});
+
+test('a request runs until the hub answers, and a refusal or a reader who went on ends it', async () => {
+  const failure = (status) => Object.assign(new Error('no'), { status });
+  const answers = (...list) => async () => { const next = list.shift(); if (next instanceof Error) throw next; return next; };
+  const waits = [];
+  const onWait = (tries) => waits.push(tries);
+  assert.equal(await untilAnswer(answers(failure(502), new TypeError('Load failed'), 'here'), { onWait, firstMs: 1 }), 'here');
+  assert.deepEqual(waits, [1, 2]);
+  await assert.rejects(untilAnswer(answers(failure(502), failure(403), 'here'), { firstMs: 1 }), { status: 403 });
+  await assert.rejects(untilAnswer(answers(new RangeError('a fault of the page'), 'here'), { firstMs: 1 }), RangeError);
+  let open = true;
+  assert.equal(await untilAnswer(answers(failure(502), 'here'), { firstMs: 1, goesOn: () => open, onWait: () => { open = false; } }), null);
 });

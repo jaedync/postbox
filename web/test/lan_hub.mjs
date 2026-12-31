@@ -60,8 +60,8 @@ export async function startServer(t, ...flags) {
   return { origin, topic, post };
 }
 
-/** Opens the server in a new browser that has no cookie. The page records each sign-in screen that it draws. */
-export async function freshBrowser(t, server, profile, { path = '/', prepare, ...options } = {}) {
+/** Opens Mail, or the page at the path, in a new browser that has no cookie. The page records each sign-in screen that it draws. */
+export async function freshBrowser(t, server, profile, { path = '/mail', prepare, ...options } = {}) {
   const context = await browser.newContext({ ...profiles[profile], serviceWorkers: 'block', ...options });
   await webFromDisk(context);
   const page = await context.newPage();

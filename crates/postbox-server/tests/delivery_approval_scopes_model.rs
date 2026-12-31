@@ -294,6 +294,10 @@ impl Lab {
             "publish" => self.publish(index(pick(st, "pubId"))).await,
             "claim" => self.command("claim").await,
             "ask" => self.command("ask_human").await,
+            "words" => {
+                let path = format!("/api/threads/{}/messages", self.thread);
+                self.post(0, &path, json!({"kind":"message", "body":"Yes"}), 201).await;
+            }
             "answer" => self.answer(prev, st, false).await,
             "reject" => self.answer(prev, st, true).await,
             "changeTrash" => {
@@ -500,6 +504,12 @@ fn witness(name: &str, prev: &Value, st: &Value) -> bool {
         "witnessRetry" => result == "Same" && tag(&v["stage"]) == "PickedUp",
         "witnessAutomaticStale" => result == "Ignored" && tag(pick(st, "automatic")) == "OldAnswer",
         "witnessInspect" => result == "Observed",
+        "witnessWords" => {
+            result == "Worded" && prev["s"]["gate"]["pending"] == true && g["pending"] == false && !approved
+        }
+        "witnessWordsFormWaits" => {
+            st["mbt::actionTaken"] == "words" && g["pending"] == true && tag(&v["stage"]) == "WaitingHuman" && id != 0
+        }
         "witnessBackfill" => result == "Skipped",
         "witnessLegacyDecline" => migrated && tag(&s["data"]) == "Rejected",
         "witnessLegacyLater" => migrated && tag(&s["request"]) == "Later" && tag(&s["data"]) == "Accepted",
@@ -562,6 +572,7 @@ async fn replay_quint() {
         "publish",
         "claim",
         "ask",
+        "words",
         "answer",
         "reject",
         "changeTrash",

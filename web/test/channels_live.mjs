@@ -2,113 +2,8 @@
 // A real hub, two agents and a person in WebKit with touch. The person answers a form in its channel, writes in a
 // thread, and a post goes to all agents of its channel or to the named one. POSTBOX_WEB_DIR tests the scripts of a folder on that hub.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { join, resolve } from 'node:path';
-import { after, before, test } from 'node:test';
-import { webFromDisk } from './web_dir.mjs';
-
-const target = resolve(process.env.CARGO_TARGET_DIR || join(import.meta.dirname, '../../target'));
-const binary = resolve(process.env.POSTBOX_BIN || join(target, 'debug/postbox'));
-let pw;
-let browser;
-
-before(async () => {
-  assert.ok(existsSync(binary), 'Build postbox or set POSTBOX_BIN before running this test');
-  mkdirSync(target, { recursive: true });
-  pw = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
-  pw = pw.default || pw;
-  browser = await pw.webkit.launch({ executablePath: process.env.WEBKIT_LAUNCHER });
-});
-after(() => browser?.close());
-
-async function hub(t) {
-  const dir = mkdtempSync(join(target, 'channels-live-'));
-  const password = randomBytes(24).toString('hex');
-  const env = { HOME: dir, POSTBOX_ADMIN_PASSWORD: password };
-  let child;
-  t.after(async () => {
-    if (child?.pid && child.exitCode === null && child.signalCode === null) {
-      const exited = once(child, 'exit');
-      child.kill();
-      await exited;
-    }
-    rmSync(dir, { recursive: true, force: true });
-  });
-  const boot = spawnSync(binary, ['--data-dir', dir, 'token', 'bootstrap', '--principal', 'owner', '--label', 'live'], { env, encoding: 'utf8' });
-  assert.equal(boot.status, 0, 'Failed to bootstrap the isolated hub');
-  const human = JSON.parse(boot.stdout).token;
-  const socket = createServer().listen(0, '127.0.0.1');
-  await once(socket, 'listening');
-  const addr = '127.0.0.1:' + socket.address().port;
-  await new Promise((done, fail) => socket.close((error) => (error ? fail(error) : done())));
-  const origin = 'http://' + addr;
-  child = spawn(binary, ['serve', '--mode', 'hub', '--addr', addr, '--data-dir', dir], { env, stdio: ['ignore', 'pipe', 'ignore'] });
-  await once(child.stdout, 'data', { signal: AbortSignal.timeout(20_000) });
-
-  async function call(method, path, body, token, peer) {
-    const answer = await fetch(origin + path, {
-      method, redirect: 'error', signal: AbortSignal.timeout(10_000), body: body && JSON.stringify(body),
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...(peer ? { 'X-Postbox-Peer': peer, 'X-Postbox-Name': peer.split('@')[0] } : {}) },
-    });
-    assert.ok(answer.ok, `${method} ${path} returned ${answer.status} ${answer.ok ? '' : await answer.text()}`);
-    return answer.status === 204 ? null : answer.json();
-  }
-  const { token } = await call('POST', '/api/tokens', { scope: 'agent', label: 'agents' }, human);
-  async function agent(name) {
-    const peer = name + '@box';
-    const run = (method, path, body) => call(method, path, body, token, peer);
-    await run('POST', '/api/peers/register', { peer, display_name: name, forum_listening: true, forum_receipts: true, agent_wakes: true });
-    return {
-      peer, run,
-      work: (note, done, total, channel) => run('PUT', '/api/me/work', { state: 'working', note, channel, done, total }),
-      say: (id, body, kind = 'message') => run('POST', `/api/threads/${id}/messages`, { kind, body }),
-      async post(title, body, channel) {
-        const made = await run('POST', '/api/threads', { title, slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-') });
-        await run('PUT', `/api/threads/${made.id}/channel`, { channel });
-        await run('POST', `/api/threads/${made.id}/messages`, { kind: 'message', body });
-        return made.id;
-      },
-      async ask(title, channel, fields = [{ id: 'go', type: 'choice', label: 'Go ahead?', required: true, options: ['Yes', 'No'] }], thread = null) {
-        const made = await run('POST', '/api/artifacts', { title, kind: 'form', ...(thread ? { thread_id: thread } : { create_thread: true, initial_phase: 'inbox' }), payload: { fields } });
-        const id = made.thread_id ?? made.artifact?.thread_id;
-        await run('PUT', `/api/threads/${id}/channel`, { channel });
-        return { id, artifact: made.id ?? made.artifact?.id };
-      },
-    };
-  }
-  return { origin, password, agent, person: (method, path, body) => call(method, path, body, human) };
-}
-
-async function assertSoon(check, message) {
-  const end = Date.now() + 8000;
-  while (Date.now() < end) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  assert.fail(message);
-}
-
-async function open(t, h, profile, path = '/channels') {
-  const context = await browser.newContext({ ...pw.devices[profile], serviceWorkers: 'block' });
-  t.after(() => context.close());
-  await webFromDisk(context);
-  assert.equal((await context.request.post(h.origin + '/api/auth/login', { data: { password: h.password } })).status(), 200);
-  const page = await context.newPage();
-  page.setDefaultTimeout(12_000);
-  const faults = [];
-  // WebKit reports the second one for each request that a change of page stops. All requests go to the origin of the page.
-  // The third one is a script of Playwright 1.63 (`serviceWorkers: 'block'`) in the sandboxed frame of a file.
-  const noise = ['interactive-widget', 'due to access control checks', 'Service Worker is disabled because the context is sandboxed'];
-  const fault = (text) => { if (!noise.some((part) => text.includes(part))) faults.push(text); };
-  page.on('pageerror', (error) => fault(String(error)));
-  page.on('console', (message) => { if (message.type() === 'error') fault(message.text()); });
-  await page.goto(h.origin + path);
-  return { page, faults };
-}
+import { test } from 'node:test';
+import { assertSoon, hub, layoutOk, open } from './live_hub.mjs';
 
 for (const profile of ['iPhone 15', 'iPad Pro 11']) {
   test(profile + ': a person and two agents talk in a channel', async (t) => {
@@ -131,6 +26,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await post.getByText('Yes', { exact: true }).tap();
     await post.getByRole('button', { name: 'Submit' }).tap();
     await post.getByText('You answered').waitFor();
+    await layoutOk(page, 'an answered form in its channel');
     const { answers } = await builder.run('GET', `/api/artifacts/${asked.artifact}/answers`);
     assert.deepEqual([answers.at(-1).via, answers.at(-1).answers.go], ['human', 'Yes']);
 
@@ -153,6 +49,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await checker.say(asked.id, 'The first copy is complete.');
     await page.locator('.pane').getByText('The first copy is complete.').waitFor();
     assert.equal(await page.locator('.pane .live').count(), 0, 'a post ends the progress line');
+    await layoutOk(page, 'a thread with replies');
 
     // A new post in the channel goes to all its agents, and it becomes a thread. Each agent has its own receipt.
     await checker.work('Check the copies', 1, 3, 'infra');
@@ -161,6 +58,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     await goesTo.getByText('builder, checker').waitFor();
     await goesTo.tap();
     assert.deepEqual((await page.getByRole('menuitemradio').or(page.getByRole('menuitem')).allInnerTexts()).map((text) => text.split('\n')[0]), ['All 2 agents', 'builder', 'checker', 'Nobody']);
+    await layoutOk(page, 'the menu of the agents that get the post');
     await page.keyboard.press('Escape');
     await page.locator('.dock .composer-input').first().fill('What is next?');
     await page.locator('#dock').getByRole('button', { name: 'Send' }).tap();
@@ -180,6 +78,7 @@ for (const profile of ['iPhone 15', 'iPad Pro 11']) {
     const later = await checker.ask('Delete the old copy', 'infra', undefined, held);
     await checker.run('POST', '/api/artifacts', { title: 'Copies', kind: 'markdown', thread_id: held, body: '# Copies' });
     await page.locator(`.post[data-thread="${held}"]`).getByText('Waits for you').waitFor();
+    await layoutOk(page, 'a question below a report');
     await page.locator(`.post[data-thread="${held}"]`).getByText('No', { exact: true }).tap();
     await page.locator(`.post[data-thread="${held}"]`).getByRole('button', { name: 'Submit' }).tap();
     await assertSoon(async () => (await checker.run('GET', `/api/artifacts/${later.artifact}/answers`)).answers.at(-1)?.answers.go === 'No', 'the answer went to the question');
@@ -201,7 +100,7 @@ test('iPhone 15: the person sees which agent woke which one', async (t) => {
   const [builder, checker] = [await h.agent('builder'), await h.agent('checker')];
   await h.person('POST', '/api/channels', { name: 'infra' });
   const thread = await builder.post('Backup job', 'I moved the backup job.', 'infra');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/infra/t/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/c/infra/t/' + thread);
   const pane = page.locator('.pane');
   await pane.getByText('I moved the backup job.').waitFor();
   const path = '/api/threads/' + thread;
@@ -220,7 +119,7 @@ test('iPhone 15: new content takes no focus, no place and no mark from the reade
   const names = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf', 'Hotel'];
   for (const name of names) await builder.post('Report ' + name, 'Line of a report.\n\n'.repeat(4), 'infra');
   const { page, faults } = await open(t, h, 'iPhone 15');
-  await page.goto(h.origin + '/channels#/c/infra');
+  await page.goto(h.origin + '/#/c/infra');
   await page.getByText('Report Hotel').waitFor();
 
   // A question out of view has a way to it, and the way goes when the question is in view.
@@ -249,7 +148,7 @@ test('iPhone 15: new content takes no focus, no place and no mark from the reade
   const long = await builder.post('Long thread', 'Start', 'infra');
   await h.person('POST', `/api/threads/${long}/messages`, { kind: 'comment', body: 'Tell me all.' });
   await builder.say(long, 'A long answer.\n\n'.repeat(60));
-  await page.goto(h.origin + `/channels#/c/infra/t/${long}`);
+  await page.goto(h.origin + `/#/c/infra/t/${long}`);
   await page.locator('.pane').getByText('Show more').waitFor();
   await page.locator('.pane').getByText('Show more').tap();
   const body = page.locator('.pane-body');
@@ -275,7 +174,7 @@ test('iPhone 15: new content takes no focus, no place and no mark from the reade
   await assertSoon(() => page.locator('.pane-body').evaluate((node) => node.textContent.includes('That is all, thanks.') && node.scrollHeight - node.scrollTop - node.clientHeight < 5), 'the pane goes to the new reply');
 
   // A post that the hub refuses stays in its box, and the second try makes no second thread.
-  await page.goto(h.origin + '/channels#/c/infra');
+  await page.goto(h.origin + '/#/c/infra');
   let refuse = true;
   await page.route('**/api/threads/*/messages', (route) => {
     if (!refuse || route.request().method() !== 'POST') return route.continue();
@@ -316,7 +215,7 @@ test('iPad Pro 11: an address of an older file shows that file, and Back goes to
   const { page, faults } = await open(t, h, 'iPad Pro 11');
   const files = Promise.withResolvers();
   await page.route('**/api/artifacts?*', async (route) => { await files.promise; await route.continue(); });
-  await page.goto(h.origin + `/channels#/c/infra/t/${first.id}/file/${first.artifact}`);
+  await page.goto(h.origin + `/#/c/infra/t/${first.id}/file/${first.artifact}`);
   const pane = page.locator('.pane');
   await pane.getByText('Loading').waitFor();
   assert.equal(await pane.getByText('Second question').count(), 0);
@@ -394,7 +293,7 @@ test('iPhone 15: a post or a version that did not load stays new', async (t) => 
   const unread = async () => { const all = await h.person('GET', '/api/threads'); return (all.threads ?? all).find((entry) => entry.id === thread).artifact_unread; };
   let broken = true;
   const fail = (route) => (broken ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"down"}' }) : route.continue());
-  await page.goto(h.origin + `/channels#/c/infra/t/${thread}/file`);
+  await page.goto(h.origin + `/#/c/infra/t/${thread}/file`);
   await page.locator('.pane').getByText('First version').waitFor();
   await assertSoon(async () => (await unread()) === false, 'the version in view is read');
   await page.route(`**/api/artifacts/${file}*`, fail);
@@ -403,7 +302,7 @@ test('iPhone 15: a post or a version that did not load stays new', async (t) => 
   await page.waitForTimeout(1500);
   assert.equal(await unread(), true, 'the pane still shows the first version');
   await page.route(`**/api/threads/${words}/timeline`, fail);
-  await page.goto(h.origin + '/channels#/c/site');
+  await page.goto(h.origin + '/#/c/site');
   await page.reload();
   await page.getByText('Read me').first().waitFor();
   await page.waitForTimeout(1500);
@@ -418,7 +317,7 @@ test('iPhone 15: a post to an agent that goes offline wakes no other agent, and 
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const [mira, otto] = [await h.agent('mira'), await h.agent('otto'), await h.agent('nils')];
   for (const agent of [mira, otto]) await agent.work('Ready', undefined, undefined, 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/c/atlas');
   const target = page.locator('#dock .goes-to');
   const send = page.locator('#dock .composer-send');
   await page.locator('#dock .composer-input').fill('@mira delete the old backups');
@@ -436,7 +335,7 @@ test('iPhone 15: a post to an agent that goes offline wakes no other agent, and 
   await target.getByText('otto').waitFor();
   await send.tap();
   await page.locator('.post').getByText('Check the disk').waitFor();
-  await page.goto(h.origin + '/channels#/c/atlas/t/' + await idOf('Check the disk'));
+  await page.goto(h.origin + '/#/c/atlas/t/' + await idOf('Check the disk'));
   await page.locator('#pane-dock .goes-to').getByText('otto').waitFor();
   await page.locator('#pane-dock .composer-input').fill('Also the second one');
   await page.locator('#pane-dock .composer-send').tap();
@@ -448,10 +347,12 @@ test('iPhone 15: a post to an agent that goes offline wakes no other agent, and 
 test('iPhone 15: a post and a reply go out one time when the answer of the hub gets lost', async (t) => {
   const h = await hub(t);
   await h.person('POST', '/api/channels', { name: 'atlas' });
-  const { page } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const { page } = await open(t, h, 'iPhone 15', '/#/c/atlas');
   let lose = [];
+  const faults = [];
   await page.route(/\/api\/threads\/[^/]+\/(messages|timeline)$/, async (route) => {
-    const fault = lose.shift();
+    if (route.request().method() === 'POST') faults.push(...lose.splice(0)); // Not in a load of the page before my text.
+    const fault = faults.shift();
     if (fault === 'answer') await route.fetch(); // The hub has the text, and its answer gets lost.
     return fault ? route.abort('connectionreset') : route.continue();
   });
@@ -466,7 +367,7 @@ test('iPhone 15: a post and a reply go out one time when the answer of the hub g
   await page.locator('.post').getByText('Restart the backup job').waitFor();
   const threads = (await h.person('GET', '/api/threads')).filter((thread) => thread.title === 'Restart the backup job');
   assert.deepEqual(threads.map((thread) => thread.message_count), [1]);
-  await page.goto(h.origin + '/channels#/c/atlas/t/' + threads[0].id + '/replies');
+  await page.goto(h.origin + '/#/c/atlas/t/' + threads[0].id + '/replies');
   await page.reload();
   const reply = page.locator('#pane-dock .composer-input');
   await reply.fill('Now');
@@ -482,20 +383,20 @@ test('iPhone 15: text that I did not send stays, in Mail and in the channels, wh
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const mira = await h.agent('mira');
   const { artifact } = await mira.ask('Which index?', 'atlas', [{ id: 'why', type: 'text', label: 'Which one?', required: true }]);
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/artifact/' + artifact);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/artifact/' + artifact);
   const answer = page.locator('textarea').first();
   await answer.fill('An answer that I did not send yet');
-  await page.goto(h.origin + '/channels#/c/atlas');
+  await page.goto(h.origin + '/#/c/atlas');
   await page.locator('#dock .composer-input').fill('Half a post');
   await assertSoon(async () => (await page.locator('.form-card textarea').first().inputValue()) === 'An answer that I did not send yet', 'the answer comes along');
-  await page.goto(h.origin + '/#/artifact/' + artifact);
+  await page.goto(h.origin + '/mail#/artifact/' + artifact);
   await assertSoon(async () => (await answer.inputValue()) === 'An answer that I did not send yet', 'the answer is back in Mail');
-  await page.goto(h.origin + '/channels#/c/atlas');
+  await page.goto(h.origin + '/#/c/atlas');
   await assertSoon(async () => (await page.locator('#dock .composer-input').inputValue()) === 'Half a post', 'the post is back in its box');
   assert.deepEqual(faults, []);
 
   // A sign-out in Mail leaves no text in the tab.
-  await page.goto(h.origin + '/#/settings');
+  await page.goto(h.origin + '/mail#/settings');
   assert.ok(await page.evaluate(() => sessionStorage.getItem('postbox.channel_boxes.v1')?.includes('Half a post')));
   await page.getByRole('button', { name: 'Sign out' }).tap();
   await assertSoon(() => page.evaluate(() => !Object.keys(sessionStorage).some((key) => /drafts|boxes/.test(key))), 'the texts are gone');
@@ -506,7 +407,7 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   const box = page.locator('.forum-composer textarea');
   let hold = 'answer';
   await page.route('**/api/threads/*/messages', async (route) => {
@@ -523,9 +424,9 @@ test('iPhone 15: a reply that I sent in Mail does not come back as unsent when I
     await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).tap();
     await assertSoon(() => sent.includes(text), 'the reply left the page');
     if (hold === 'answer') await assertSoon(async () => (await bodies()).includes(text), 'the hub has the reply');
-    await page.goto(h.origin + '/channels');
+    await page.goto(h.origin + '/');
     await page.locator('.tab-bar').waitFor();
-    await page.goto(h.origin + '/#/thread/' + thread);
+    await page.goto(h.origin + '/mail#/thread/' + thread);
     await box.waitFor();
   };
   await leave('Delete it');
@@ -544,14 +445,14 @@ test('iPhone 15: a text that comes back to Mail goes to the agent that listens, 
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   const box = page.locator('.forum-composer textarea');
   await box.fill('Delete it');
-  await page.goto(h.origin + '/channels');
+  await page.goto(h.origin + '/');
   await page.locator('.tab-bar').waitFor();
   const roster = Promise.withResolvers();
   await page.route('**/api/peers', async (route) => { await roster.promise; await route.continue(); });
-  await page.goto(h.origin + '/#/thread/' + thread);
+  await page.goto(h.origin + '/mail#/thread/' + thread);
   await assertSoon(async () => (await box.inputValue()) === 'Delete it', 'the text is back');
   roster.resolve();
   const recipient = page.locator('.forum-composer .forum-recipient');
@@ -566,9 +467,9 @@ test('iPhone 15: a text that comes back to Mail goes to the agent that listens, 
   await assertSoon(async () => (await box.inputValue()) === '', 'the box is empty again');
   await box.fill('No hurry');
   await recipient.selectOption('post');
-  await page.goto(h.origin + '/channels');
+  await page.goto(h.origin + '/');
   await page.locator('.tab-bar').waitFor();
-  await page.goto(h.origin + '/#/thread/' + thread);
+  await page.goto(h.origin + '/mail#/thread/' + thread);
   await assertSoon(async () => (await box.inputValue()) === 'No hurry', 'the second text is back');
   await assertSoon(async () => (await recipient.locator('option', { hasText: 'Notify mira' }).count()) === 1, 'the list of agents is there');
   assert.equal(await recipient.inputValue(), 'post');
@@ -580,7 +481,7 @@ test('iPhone 15: the box in Mail follows what its thread shows after a lost requ
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'Shall I go on?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   let fault = null; // 'request' stops it before the hub, 'answer' lets the hub take it and stops the answer when the test says so.
   const answer = Promise.withResolvers();
   await page.route('**/api/threads/*/messages', async (route) => {
@@ -641,10 +542,10 @@ test('iPhone 15: a thread that I open after a new file counts as read, so that i
   await h.person('POST', `/api/threads/${thread}/read`, {});
   const file = await mira.run('POST', '/api/artifacts', { title: 'List', kind: 'markdown', body: 'Two old copies.', thread_id: thread, create_thread: false });
   await assertSoon(() => Date.now() / 1000 >= file.artifact.created_at + 1, 'the hub compares whole seconds');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/you');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/you');
   const marks = [];
   page.on('request', (request) => { if (request.method() === 'POST' && request.url().endsWith(`/threads/${thread}/read`)) marks.push(request); });
-  await page.goto(h.origin + '/channels#/c/atlas/t/' + thread);
+  await page.goto(h.origin + '/#/c/atlas/t/' + thread);
   await assertSoon(() => marks.length === 1, 'the hub hears that I came after the file');
   await mira.run('POST', '/api/peers/heartbeat', { peer: mira.peer });
   await page.waitForTimeout(1500);
@@ -652,9 +553,9 @@ test('iPhone 15: a thread that I open after a new file counts as read, so that i
   // A thread that `postbox_publish` made has no messages.
   const { artifact } = await mira.run('POST', '/api/artifacts', { title: 'Photos', kind: 'markdown', body: 'Three photos.', create_thread: true });
   await h.person('PUT', `/api/threads/${artifact.thread_id}/channel`, { channel: 'atlas' });
-  await page.goto(h.origin + '/channels#/you');
+  await page.goto(h.origin + '/#/you');
   const opened = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith(`/threads/${artifact.thread_id}/read`));
-  await page.goto(h.origin + '/channels#/c/atlas/t/' + artifact.thread_id);
+  await page.goto(h.origin + '/#/c/atlas/t/' + artifact.thread_id);
   await opened;
   assert.deepEqual(faults, []);
 });
@@ -669,7 +570,7 @@ test('iPad Pro 11: the thread of a swarm shows its workers and its step, and my 
   await worker('critic', 'run7:2', 'One test waits for a fixed time.');
   await worker('critic', 'run7:2', 'One test waits for a fixed time.');
   await mira.say(thread, '5/7 Check the fix', 'progress');
-  const { page, faults } = await open(t, h, 'iPad Pro 11', '/channels#/c/atlas/t/' + thread);
+  const { page, faults } = await open(t, h, 'iPad Pro 11', '/#/c/atlas/t/' + thread);
   const pane = page.locator('#pane');
   await pane.getByText('One test waits for a fixed time.').waitFor();
   if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + '/swarm.png' });
@@ -686,7 +587,7 @@ test('iPhone 15: a channel has its own push choice, and one switch in Settings e
   const h = await hub(t);
   await h.person('POST', '/api/channels', { name: 'atlas' });
   await (await h.agent('mira')).post('Old backups', 'I deleted the old one.', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/c/atlas');
   const view = () => page.evaluate(async () => {
     const { views } = await (await fetch('/api/channels')).json();
     const { push, muted } = views.find((one) => one.channel === 'atlas') ?? {};
@@ -699,7 +600,7 @@ test('iPhone 15: a channel has its own push choice, and one switch in Settings e
     await assertSoon(async () => (await view()) === result, name + ' gives ' + result);
   };
   await choose('menuitemradio', 'Push all posts', 'all');
-  await page.getByText('This device gets no push. Turn it on in the Settings of Mail.').waitFor();
+  await page.getByText('Push notifications are off on this device').waitFor();
   await menu();
   assert.equal(await page.getByRole('menuitemradio', { checked: true }).innerText(), 'Push all posts');
   await page.waitForTimeout(800);
@@ -724,7 +625,7 @@ test('iPhone 15: a page that the browser kept takes only the texts of now, and a
   const mira = await h.agent('mira');
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const thread = await mira.post('Old backups', 'May I delete the old one?', 'atlas');
-  const { page, faults } = await open(t, h, 'iPhone 15', '/#/thread/' + thread);
+  const { page, faults } = await open(t, h, 'iPhone 15', '/mail#/thread/' + thread);
   /** The reader leaves the page and comes back to it. `meanwhile` changes the texts that the tab keeps. */
   const back = (meanwhile) => page.evaluate((key) => {
     dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
@@ -765,7 +666,7 @@ test('iPhone 15: a page that the browser kept takes only the texts of now, and a
   await reply.fill('One more');
   await assertSoon(async () => !(await page.locator('.forum-composer').getByRole('button', { name: 'Reply' }).isDisabled()), 'the new box works');
 
-  await page.goto(h.origin + '/channels#/c/atlas');
+  await page.goto(h.origin + '/#/c/atlas');
   const box = page.locator('#dock .composer-input');
   await box.fill('Half a post');
   const loads = () => page.evaluate(() => performance.timeOrigin);
@@ -786,8 +687,9 @@ test('iPhone 15: a new release waits for my text and for a quiet minute, and the
   const mira = await h.agent('mira');
   const { artifact: { thread_id: file } } = await mira.run('POST', '/api/artifacts', { title: 'Tool', kind: 'html', create_thread: true, body: '<!doctype html><title>Tool</title><input aria-label="Words">' });
   await mira.run('PUT', '/api/threads/' + file + '/channel', { channel: 'atlas' });
-  const { page, faults } = await open(t, h, 'iPhone 15', '/channels#/c/atlas');
+  const { page, faults } = await open(t, h, 'iPhone 15', '/#/c/atlas');
   const box = page.locator('#dock .composer-input');
+  await box.tap();
   await box.fill('Half a post');
   let loads = 0;
   page.on('load', () => { loads += 1; });
@@ -798,10 +700,10 @@ test('iPhone 15: a new release waits for my text and for a quiet minute, and the
   assert.equal((await page.evaluate(() => globalThis.postboxChannels.version.observeServerVersion('another-release'))).reason, 'command_running');
   assert.equal((await minute()).reason, 'unsaved_draft');
   await box.fill('');
-  await page.goto(h.origin + '/channels#/c/atlas/t/' + file + '/file');
+  await page.goto(h.origin + '/#/c/atlas/t/' + file + '/file');
   await page.frameLocator('.pane iframe').getByLabel('Words').tap();
   assert.equal((await minute()).reason, 'command_running', 'the reader types in a page of an agent');
-  await page.goto(h.origin + '/channels#/you');
+  await page.goto(h.origin + '/#/you');
   await page.locator('.tab-bar').getByRole('link', { name: 'Channels' }).tap();
   await page.getByRole('button', { name: 'New channel' }).filter({ visible: true }).tap();
   const name = page.getByLabel('Name', { exact: true });
@@ -820,7 +722,7 @@ test('iPhone 15: the work reports of agents load no list again in Mail and no th
   await h.person('POST', '/api/channels', { name: 'atlas' });
   const mira = await h.agent('mira');
   await mira.ask('Which index?', 'atlas');
-  for (const [path, reads] of [['/', []], ['/channels', ['/api/channels']]]) {
+  for (const [path, reads] of [['/mail', []], ['/', ['/api/channels']]]) {
     const { page, faults } = await open(t, h, 'iPhone 15', path);
     await page.getByText('Which index?').first().waitFor();
     await page.waitForTimeout(1500);
@@ -890,4 +792,40 @@ test('iPhone 15: rows that come, go and move keep their order, and the row with 
   });
   assert.deepEqual(result, []);
   assert.deepEqual(faults, []);
+});
+
+test('iPad Pro 11: a form in a channel takes one answer while the first one is on its way', async (t) => {
+  const h = await hub(t);
+  await h.person('POST', '/api/channels', { name: 'infra' });
+  const mira = await h.agent('mira');
+  const ask = await mira.ask('Cache', 'infra', [{ id: 'go', type: 'choice', label: 'Which way?', required: true, options: ['Keep it', 'Clear it'] }]);
+  const { page, faults } = await open(t, h, 'iPad Pro 11', '/#/c/infra');
+  let release;
+  const held = new Promise((done) => { release = done; });
+  let sent = 0;
+  await page.route('**/api/artifacts/*/answers', async (route) => { if (route.request().method() === 'POST') { sent += 1; await held; } await route.continue(); });
+  const form = page.locator('#flow-list .form-card form');
+  await form.getByText('Keep it').tap();
+  await form.locator('.form-actions [type=submit]').tap();
+  await page.waitForTimeout(800);
+  assert.equal(await form.locator('.form-actions [type=submit]').isDisabled(), true, 'the form says that it sends');
+  assert.equal(sent, 1);
+  release();
+  await page.locator('#flow-list').getByText('You answered').waitFor();
+  assert.equal((await h.person('GET', `/api/artifacts/${ask.artifact}/answers`)).answers.length, 1);
+  assert.deepEqual(faults, []);
+});
+
+test('iPhone 15: a file that I open from Artifacts is not new any more', async (t) => {
+  const h = await hub(t);
+  const mira = await h.agent('mira');
+  await mira.run('POST', '/api/artifacts', { title: 'Disk report', kind: 'markdown', create_thread: true, body: '# Disk\n\nAll is well.' });
+  const { page } = await open(t, h, 'iPhone 15', '/#/artifacts');
+  const card = page.locator('.library .card', { hasText: 'Disk report' });
+  await card.waitFor();
+  const unread = async () => (await h.person('GET', '/api/threads')).some((thread) => thread.artifact_unread === true);
+  assert.equal(await unread(), true);
+  await card.tap();
+  await page.locator('#pane').getByText('All is well.').waitFor();
+  await assertSoon(async () => !(await unread()), 'the hub knows that I read it');
 });

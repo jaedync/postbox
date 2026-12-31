@@ -9,8 +9,6 @@ import {
 import { hashOf } from './channel-route.js';
 import { el, icon } from './viewers.js';
 
-/** Each row loads its thread, so a long list starts with the newest ones. */
-const MAX_NEWS = 30;
 const minutes = (ctx, at) => ago(Math.max(0, ctx.now() - at));
 const link = (view, cls, ...children) => {
   const node = el('a', cls, ...children);
@@ -114,42 +112,7 @@ export function threadRow(ctx, thread, { note = null } = {}) {
   return node;
 }
 
-const section = (key, title, extra = null) => ({ key: 'h-' + key, sig: title + (extra ?? ''), build: () => el('h2', 'list-title', title, extra ? el('span', 'list-count', extra) : null) });
-
-/** All that needs the reader, from every channel, and one line that says how the agents do. */
-export function youRows(ctx) {
-  const waits = ctx.threads.filter((thread) => asksMe(thread)).sort((a, b) => b.created_at - a.created_at);
-  const options = { showChannel: true, short: ctx.phone() && waits.length > 1 }; // One question can fill a phone, and then the next one is out of sight.
-  const news = ctx.threads.filter((thread) => !asksMe(thread) && replyCount(thread) > 0 && [ATTENTION.news, ATTENTION.needs].includes(levelOf(ctx, thread))).sort((a, b) => b.updated_at - a.updated_at);
-  const later = ctx.threads.filter((thread) => thread.record?.state?.phase === 'snoozed').sort((a, b) => a.record.state.wake_at - b.record.state.wake_at);
-  const working = ctx.agents.filter((agent) => agent.state === 'Working');
-  const silent = ctx.agents.filter((agent) => agent.state === 'Silent');
-  const brief = waits.length > 0;
-  const now = { key: 'now', sig: JSON.stringify([brief, ...working.concat(silent).map((agent) => (brief ? agent.handle : [agent.handle, agent.note, agent.steps, minutes(ctx, agent.since)]))]), build: () => nowCard(ctx, working, silent, brief) };
-  const rows = brief ? [] : [now];
-  if (waits.length) rows.push(section('waits', 'Questions for you', String(waits.length)));
-  rows.push(...waits.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, options), build: () => renderPost(ctx, thread, options) })));
-  if (news.length) rows.push(section('news', 'New replies'));
-  const all = ctx.ui.expanded.has('you-news');
-  rows.push(...(all ? news : news.slice(0, MAX_NEWS)).map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, 'row'), build: () => threadRow(ctx, thread) })));
-  if (!all && news.length > MAX_NEWS) rows.push({ key: '~news', sig: String(news.length), build: () => { const text = `Show older replies (${news.length - MAX_NEWS})`; return button('fold', text, () => { ctx.ui.expanded.add('you-news'); ctx.redraw(); }, text); } });
-  if (later.length) rows.push(section('later', 'Reminders'));
-  rows.push(...later.map((thread) => ({ key: thread.id, sig: postSig(ctx, thread, 'later'), build: () => threadRow(ctx, thread, { note: wakeText(thread.record.state.wake_at, ctx.now()) }) })));
-  if (brief) rows.push(now);
-  if (!waits.length && !news.length) rows.splice(1, 0, { key: 'clear', sig: '', build: () => el('div', 'empty', el('h2', null, 'Nothing waits for you'), el('p', null, 'New posts are in the channels with a bold name.')) });
-  return rows;
-}
-
-/** What the agents do now. It is one line while something waits for the reader, so the question stays on top. */
-function nowCard(ctx, working, silent, brief) {
-  const card = el('section', 'now');
-  card.setAttribute('aria-label', 'Agents now');
-  const head = link({ place: { tag: 'Agents' } }, 'now-head', brief && working.length ? el('span', 'faces', ...working.slice(0, 4).map((agent) => face(agent, 24))) : null, el('span', null, working.length ? `${working.length} ${working.length === 1 ? 'agent' : 'agents'} at work` : 'No agent is at work'), silent.length ? el('span', 'now-silent', `${silent.length} silent`) : null);
-  card.append(head);
-  if (brief) return card;
-  for (const agent of [...working.slice(0, 4), ...silent.slice(0, 2)]) card.append(agentLine(ctx, agent));
-  return card;
-}
+export const section = (key, title, extra = null) => ({ key: 'h-' + key, sig: title + (extra ?? ''), build: () => el('h2', 'list-title', title, extra ? el('span', 'list-count', extra) : null) });
 
 /** One agent: a tap opens the thread that it works on, and the button starts a message to it. */
 function agentLine(ctx, agent) {
@@ -191,6 +154,7 @@ export function repliesRows(ctx, thread) {
     const label = dayLabel(at, ctx.now());
     if (day !== label && (day !== null || label !== dayLabel(thread.created_at, ctx.now()))) rows.push({ key: 'day-' + label, sig: label, build: () => renderDay(label) });
     day = label;
+    if (row.type === 'fold' && ctx.ui.goal?.tag === 'Post' && row.messages.some((message) => message.id === ctx.ui.goal.id)) ctx.ui.expanded.add(row.key); // A link names a reply in it.
     if (row.type === 'fold' && ctx.ui.expanded.has(row.key)) {
       rows.push(...row.messages.map((message) => replyRow(ctx, thread, message, false)));
     } else if (row.type === 'fold') {
