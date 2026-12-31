@@ -110,6 +110,7 @@ export async function startHub(t) {
     /**
      * A proxy before the hub. `fault(method, path)` chooses what a request gets: nothing for the answer of the hub, a
      * status in place of it, `{ late: status }` when the hub does the work before that, or "lost" when no answer arrives.
+     * `drop()` ends the connections that are open.
      */
     async proxy() {
       const way = { fault: () => null };
@@ -132,7 +133,7 @@ export async function startHub(t) {
       }).listen(0, "127.0.0.1");
       await once(server, "listening");
       t.after(() => { server.close(); server.closeAllConnections(); });
-      return Object.assign(way, { url: `http://127.0.0.1:${server.address().port}` });
+      return Object.assign(way, { url: `http://127.0.0.1:${server.address().port}`, drop: () => server.closeAllConnections() });
     },
 
     /** A window of the session in `file`. The hub gives it an address. */

@@ -280,6 +280,35 @@ test("a claim waits until the window that goes on with the work of its address h
   assert.equal(world.has(b, "one answer"), 1);
 });
 
+test("a window hears the answer to a question that it asked after another window took the ones before", async (t) => {
+  const world = await setup(t);
+  const way = await world.hub.proxy();
+  const [a, b] = [await world.open({ url: way.url }), await world.open()];
+  const { peer } = a.client;
+  const first = await world.ask(a, "First");
+  // Its stream and its heartbeats do not reach the hub, and its other requests do.
+  way.fault = (_method, url) => /^\/api\/(events|peers)/.test(url) ? 503 : null;
+  way.drop();
+  await until("b has the first question", () => b.watches().length === 1);
+  const second = await world.ask(a, "Second");
+  assert.equal(second.error, false, second.text);
+  way.fault = () => null;
+  await until("a is back", () => a.listens());
+  assert.equal(a.client.peer, peer);
+  await world.answer(first, "answer to the first");
+  await world.answer(second, "answer to the second");
+  await until("both answers", () => world.has(b, "answer to the first") && world.has(a, "answer to the second"));
+  await world.once([a, b], "answer to the first", "answer to the second");
+
+  await a.stop();
+  await b.stop();
+  await world.answer(first, "last to the first");
+  await world.answer(second, "last to the second");
+  const c = await world.open();
+  await until("both answers", () => world.has(c, "last to the first") && world.has(c, "last to the second"));
+  await world.once([c], "answer to the first", "answer to the second", "last to the first", "last to the second");
+});
+
 test("a window that slept gets another address, and its watches stay with the window that has them now", async (t) => {
   const world = await setup(t);
   const wire = await world.hub.wire();

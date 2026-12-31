@@ -310,9 +310,9 @@ function allLedgerWakes(state) {
 /**
  * Pure durable ledger transition. Never mutates volatile runtime fields so folding
  * persisted entries with `restoreSubscriptionLedger` always yields the exact durable
- * projection of live state.
+ * projection of live state. `kept` has the watches that stand after this record in the file, when they are in the state already.
  */
-function transitionLedger(state, d) {
+function transitionLedger(state, d, kept = new Set()) {
   const { active, pending, archived, delivered, skipped, cancelled } = state;
   const key = nonEmptyString(d.key);
   const seq = validSeq(d.seq);
@@ -334,10 +334,11 @@ function transitionLedger(state, d) {
     case "take": {
       // The window at `at` goes on with the watches of the address `from`, whose window ended.
       if (d.from === state.address) {
-        for (const watch of [...active.keys()]) if (!isInboxKey(watch)) active.delete(watch);
+        const goes = (watch) => !isInboxKey(watch) && !kept.has(watch);
+        for (const watch of [...active.keys()]) if (goes(watch)) active.delete(watch);
         for (const wakes of [pending, archived]) {
           for (const [id, wake] of wakes) {
-            for (const watch of wake.keys) if (!isInboxKey(watch)) wake.keys.delete(watch);
+            for (const watch of wake.keys) if (goes(watch)) wake.keys.delete(watch);
             if (!wake.keys.size) wakes.delete(id);
           }
         }
@@ -1618,7 +1619,7 @@ export default function registerPostboxExtension(pi, options = {}) {
     if (next === address) {
       // Another window can have had this address while this one slept: what that one delivered or took is done.
       had = new Set(allLedgerWakes(ledger).map(({ id }) => id));
-      if (own) for (const { data } of recordsOf(own, news)) transitionLedger(ledger, data);
+      if (own) for (const record of recordsOf(own, news)) transitionLedger(ledger, record.data, addedAfter(record, own));
     } else {
       address = next;
       held.clear();
@@ -1630,6 +1631,10 @@ export default function registerPostboxExtension(pi, options = {}) {
     for (const from of left) if (from !== own) takeWatches(from, hold, head);
     saved.push(...allLedgerWakes(ledger).filter((wake) => !wake.forum && !had.has(wake.id)));
   };
+
+  /** This window can save a watch before it knows that another one took its watches. In the file, the watch comes after that. */
+  const addedAfter = (record, at) => new Set(records.slice(records.indexOf(record) + 1)
+    .filter(({ data }) => data.op === "add" && data.at === at).map(({ data }) => data.key));
 
   const recordsOf = (at, from = records) => from.filter(({ data }) => data.at === at || (data.op === "take" && data.from === at));
 
