@@ -26,10 +26,10 @@ const changes = [
   ["one-end-closes-all", WATCH, 65, "*count > 1", "*count > 9"],
   ["no-grace", WATCH, 66, "now + NEXT_REQUEST_SECS", "now"],
   ["watch-shows-all", PI, 1391, " || (!rec?.auto && ownDeliveryComes(ledger, ev))", ""],
-  ["ignore-start", PI, 262, "inbox.since === null", "true"],
-  ["forget-had", PI, 262, " || ledger.pending.has(seq) || ledger.delivered.has(seq) || ledger.skipped.has(seq)", ""],
-  ["wrong-place", PI, 261, "at - here", "at"],
-  ["inbox-only", PI, 260, "return false", "return true"],
+  ["ignore-start", PI, 269, "inbox.since === null", "true"],
+  ["forget-had", PI, 269, " || ledger.pending.has(seq) || ledger.delivered.has(seq) || ledger.skipped.has(seq)", ""],
+  ["wrong-place", PI, 268, "at - here", "at"],
+  ["inbox-only", PI, 267, "return false", "return true"],
 ];
 const names = new Set(changes.map(([name]) => name));
 assert.equal(names.size, changes.length);
