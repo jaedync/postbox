@@ -2,7 +2,7 @@
 // Usage: node formal/session-address/code_mutants.mjs [folder for the copy]
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +46,11 @@ function replay(work, name, control = false) {
   console.log(`${name}: ${control ? "pass" : mismatch.slice(0, 130)}`);
 }
 
+function replaceSource(path, source) {
+  writeFileSync(path + ".tmp", source, { flag: "wx" });
+  renameSync(path + ".tmp", path);
+}
+
 const parent = process.argv[2] ?? tmpdir();
 mkdirSync(parent, { recursive: true });
 const work = mkdtempSync(join(parent, "session-address-mutants-"));
@@ -57,10 +62,10 @@ try {
   const clean = readFileSync(path, "utf8");
   for (const [name, from, to] of changes) {
     assert.equal(clean.split(from).length, 2, `${name}: read the changed code in ${BOOK}`);
-    writeFileSync(path, clean.replace(from, () => to));
+    replaceSource(path, clean.replace(from, () => to));
     replay(work, name);
   }
-  writeFileSync(path, clean);
+  replaceSource(path, clean);
   replay(work, "control", true);
   if (!process.exitCode) console.log(`${changes.length} of ${changes.length} changes caught`);
 } finally {

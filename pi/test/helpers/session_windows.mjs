@@ -96,7 +96,12 @@ export async function startWorld(t, { realPi = false, bin = BIN } = {}) {
       children.add(hub);
       await until(async () => {
         assert.ok(!exited(hub), "the hub stopped at its start");
-        return (await fetch(`${baseUrl}/healthz`).catch(() => null))?.ok;
+        try {
+          return (await fetch(`${baseUrl}/healthz`)).ok;
+        } catch (err) {
+          if (err instanceof TypeError) return false; // It does not listen yet.
+          throw err;
+        }
       }, "hub start");
     },
     stopHub: (signal = "SIGKILL") => end(hub, signal),
