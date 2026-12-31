@@ -1895,7 +1895,7 @@ impl Store {
                  updated_at = CASE WHEN ?5 THEN updated_at ELSE ?3 END WHERE id = ?4",
             params![next_json, next_phase, now as i64, thread_id, quiet_tick, next_due],
         )?;
-        let detail = serde_json::to_string(cmd)?;
+        let detail = questions::audit_detail(tx, thread_id, cmd)?;
         let actor_id = match actor {
             Principal::Human { id } | Principal::Agent { id } => id.as_str(),
             Principal::Public => "public",

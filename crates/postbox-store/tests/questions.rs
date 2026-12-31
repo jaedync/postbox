@@ -1,6 +1,6 @@
 //! The hub before this version kept a question in words open after the reply of a person. The next start closes it.
 use postbox_core::{Command, Config, Principal, ThreadState};
-use postbox_store::{Store, ThreadSummary};
+use postbox_store::{Store, ThreadSummary, workers::WorkerPost};
 
 const ASKED: u64 = 100;
 
@@ -35,6 +35,39 @@ fn after_reminder(posts: &[(&str, &str, u64)], wake_at: Option<u64>) -> ThreadSu
     let after = Store::open(&path, Config::default()).unwrap().get_thread(&id).unwrap();
     assert_eq!(after.updated_at, before.updated_at, "the thread keeps its place in the list");
     after
+}
+
+#[test]
+fn a_question_names_the_last_text_that_its_agent_wrote_before_it() {
+    let mut store = Store::open_in_memory(Config::default()).unwrap();
+    let id = store.create_thread("topic", "Topic", Store::target_any(), [], 1).unwrap().id;
+    let other = Principal::Agent { id: "jon".into() };
+    let person = Principal::Human { id: "owner".into() };
+    let ask = |store: &mut Store, at| {
+        store.answer_in_words(&id, &person, at).unwrap();
+        for command in [Command::AgentClaim { agent: "mira".into() }, Command::AgentAskHuman { agent: "mira".into() }] {
+            store.apply_command(&id, &command, &agent(), at).unwrap();
+        }
+        store.get_thread(&id).unwrap().question.unwrap()
+    };
+    assert_eq!(ask(&mut store, 90).text_id, None, "the agent wrote nothing");
+    let say = |store: &mut Store, who: &Principal, kind, at| store.append_message(&id, who, kind, "Text", at).unwrap().id;
+    say(&mut store, &agent(), "message", 99);
+    let asked = say(&mut store, &agent(), "message", ASKED);
+    say(&mut store, &agent(), "progress", ASKED);
+    say(&mut store, &other, "message", ASKED);
+    // A post of a worker has the agent as its author, and it is not the question.
+    let found = store.append_message(&id, &agent(), "message", "Found 3 files", ASKED).unwrap();
+    store.name_post(&found, &WorkerPost::parse(Some("scout"), None).unwrap()).unwrap();
+    let question = ask(&mut store, ASKED + 1);
+    assert_eq!(question.text_id.as_deref(), Some(asked.as_str()));
+    // The clock has seconds, so this text has the time of the request.
+    let later = say(&mut store, &agent(), "message", ASKED + 1);
+    assert_eq!(store.get_thread(&id).unwrap().question.unwrap(), question);
+    assert_eq!(store.list_threads(None).unwrap()[0].question, Some(question));
+    let record = store.list_thread_audit(&id).unwrap().pop().unwrap().detail;
+    assert!(record.starts_with(r#"{"cmd":"agent_ask_human""#), "{record}");
+    assert_eq!(ask(&mut store, ASKED + 1).text_id, Some(later), "the next question names the text before it");
 }
 
 #[test]

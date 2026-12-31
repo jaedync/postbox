@@ -13,16 +13,46 @@ pub struct OpenQuestion {
     /// The agent that asks. Its texts have the same author.
     pub author: String,
     pub asked_at: u64,
+    /// The last text of the agent itself before it asked, and not of its workers. None when it wrote nothing, or when an older hub took the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_id: Option<String>,
+}
+
+/// The record of a request. Its command comes first, because other queries look at the start of the record (push.rs).
+#[derive(Serialize)]
+struct Request<'a> {
+    #[serde(flatten)]
+    command: &'a Command,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_id: Option<String>,
+}
+
+/// The record of a command. A request also names the last text of its agent: the clock has seconds, so the time cannot
+/// tell that text from one that came after the request. It is in the record and not in a column, because an older hub
+/// after a rollback would leave the text of the last question in a column.
+pub(crate) fn audit_detail(conn: &Connection, thread_id: &str, cmd: &Command) -> Result<String, StoreError> {
+    let Command::AgentAskHuman { agent } = cmd else { return Ok(serde_json::to_string(cmd)?) };
+    let text_id = conn
+        .prepare_cached(
+            "SELECT id FROM messages m
+             WHERE thread_id = ?1 AND via = 'agent' AND author = ?2
+               AND kind NOT IN ('progress', 'form', 'form_answer', 'file')
+               AND NOT EXISTS (SELECT 1 FROM worker_posts w WHERE w.message_id = m.id AND w.worker IS NOT NULL)
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )?
+        .query_row([thread_id, agent], |row| row.get(0))
+        .optional()?;
+    Ok(serde_json::to_string(&Request { command: cmd, text_id })?)
 }
 
 /// The last request of an agent. The caller knows that the thread waits for a person and that no form waits.
 pub(crate) fn last_request(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<OpenQuestion>> {
     conn.prepare_cached(
-        "SELECT id, actor, at FROM audit
+        "SELECT id, actor, at, json_extract(detail, '$.text_id') FROM audit
          WHERE thread_id = ?1 AND action = 'command' AND detail LIKE '%\"agent_ask_human\"%'
          ORDER BY at DESC, id DESC LIMIT 1",
     )?
-    .query_row([thread_id], |row| Ok(OpenQuestion { id: row.get(0)?, author: row.get(1)?, asked_at: row.get(2)? }))
+    .query_row([thread_id], |row| Ok(OpenQuestion { id: row.get(0)?, author: row.get(1)?, asked_at: row.get(2)?, text_id: row.get(3)? }))
     .optional()
 }
 

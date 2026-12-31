@@ -292,7 +292,7 @@ Lists durable threads ordered by `updated_at DESC`.
 Each thread with posts includes `contributors`. It lists distinct message authors by their most recent post.
 Each entry has a `handle` and `via`. The separate `participants` list also includes readers and other actors.
 `artifact_author` has the `handle` and `via` of the session that published the linked artifact.
-While a question in words waits, summaries (also `GET /api/threads/{id}`, restore) include `question` (`{id,author,asked_at}`), omitted otherwise.
+While a question in words waits, summaries (also `GET /api/threads/{id}`, restore) include `question` (`{id,author,asked_at,text_id?}`; `text_id`: its message).
 Optional query parameter: `phase` (`inbox`, `working`, `waiting_agent`, `snoozed`, `settled`).
 
 ### `POST /api/threads/{id}/follow`

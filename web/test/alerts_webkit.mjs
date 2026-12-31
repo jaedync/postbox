@@ -243,6 +243,26 @@ test('news of another agent does not take the place of the question on its card'
   assert.deepEqual(await texts(), ['May I delete ALL the backups?', 'They use 40 GB.']);
 });
 
+test('a text in the second of the question does not take the place of the question', async (t) => {
+  const { h, page, mira, first } = await ready(t);
+  const command = (action) => mira.run('POST', `/api/threads/${first}/command`, { action });
+  // The clock of the hub has seconds. The question gets the one after its text, and the last text comes in the same second.
+  const nextSecond = () => new Promise((resolve) => setTimeout(resolve, 1020 - (Date.now() % 1000)));
+  await command('claim');
+  await nextSecond();
+  await mira.say(first, 'May I delete ALL the backups?');
+  await nextSecond();
+  await command('ask_human');
+  await mira.say(first, 'They use 40 GB.');
+  const [{ question }, { messages }] = [await h.person('GET', '/api/threads/' + first), await h.person('GET', `/api/threads/${first}/timeline`)];
+  const [before, after] = messages.slice(-2).map((message) => question.asked_at - message.created_at);
+  assert.ok(before > 0, 'the text is older than its question');
+  if (after !== 0) t.diagnostic('The machine is slow: the last text came in a later second. channel-model.test.mjs has each order.');
+  const card = cards(page).first();
+  await card.locator('.post-body').getByText('They use 40 GB.').waitFor();
+  assert.deepEqual(await card.locator('.post-body').allTextContents(), ['May I delete ALL the backups?', 'They use 40 GB.']);
+});
+
 test('a link asks again after one refusal that the session survives', async (t) => {
   const { page, first } = await ready(t, 'iPhone 15', '/#/settings');
   await page.waitForTimeout(800); // The lists of the start are here. A refusal of one of them opens the sign-in.

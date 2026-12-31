@@ -383,6 +383,15 @@ test('a question in words shows the text of its agent, and not the news of anoth
   assert.deepEqual(texts([...start, ...more]), ['May I delete the backups?', 'They use 40 GB.']);
   const second = ['I look.', 'May I?', 'It is old.'];
   assert.deepEqual(texts([said('mira', 'Hello.', 50), ...second.map((body) => said('mira', body, 100))]), second, 'the clock has seconds');
+  // The hub names the last text before the question. No order of the texts and the question hides the question.
+  const at = (time, body) => said('mira', body, time, { id: body });
+  const question = (text_id) => ({ id: 7, author: 'mira', asked_at: 100, text_id });
+  assert.deepEqual(texts([at(99, 'May I?'), at(100, 'It is old.')], question('May I?')), ['May I?', 'It is old.']);
+  assert.deepEqual(texts([at(90, 'Hello.'), at(99, 'May I?'), at(110, 'It is old.')], question('May I?')), ['May I?', 'It is old.']);
+  assert.deepEqual(texts([at(90, 'Hello.'), at(100, 'May I?'), at(100, 'It is old.')], question('It is old.')), ['May I?', 'It is old.'], 'two texts, and then the question');
+  assert.deepEqual(texts([at(90, 'Hello.'), at(100, 'May I?'), at(110, 'It is old.')], question('Hello.')), ['Hello.', 'May I?', 'It is old.'], 'first the question, and then its text');
+  // The hub names a text of the agent itself. A worker of the agent, with the same author, can write the question too.
+  assert.deepEqual(texts([at(50, 'Hello.'), at(99, 'May scout delete it?'), at(110, 'It is old.')], question('Hello.')), ['Hello.', 'May scout delete it?', 'It is old.']);
   assert.deepEqual(texts([said('jon', 'Look at this.', 90)]), ['Look at this.'], 'the agent that asks wrote nothing');
   assert.deepEqual(texts(start, undefined), ['May I delete the backups?']);
   assert.deepEqual(texts([]), []);

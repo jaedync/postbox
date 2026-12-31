@@ -52,15 +52,16 @@ const isText = ({ via, kind }) => via === 'agent' && !['progress', 'form', 'form
 
 /**
  * The texts of a question in words: what its agent wrote as it asked, and the newest text that it wrote after it. The
- * news of another agent is not the question. `question` comes from the hub (questions.rs). Its clock has seconds, so
- * each text of the second of the question can be the question.
+ * news of another agent is not the question. `question` comes from the hub (questions.rs) and names the last text of
+ * the agent itself before it. A worker of the agent can write one after that. The clock has seconds, and an agent can
+ * also ask first and then write, so each text of that second can be the question too. An older hub names no text.
  */
 export function wordsOf(messages, question) {
   const texts = messages.filter(isText);
   const own = texts.filter(({ author }) => author === question?.author);
   if (!own.length) return texts.slice(-1);
-  const asked = own.filter(({ created_at: at }) => at === question.asked_at);
-  if (!asked.length) asked.push(own.findLast(({ created_at: at }) => at < question.asked_at) ?? own[0]);
+  const before = own.findLast(({ created_at: at }) => at <= question.asked_at) ?? own[0];
+  const asked = own.filter((text) => text === before || text.created_at === question.asked_at || (question.text_id && text.id === question.text_id));
   return [...new Set([...asked, own.at(-1)])];
 }
 
