@@ -25,9 +25,9 @@ The [Pi probe](live.mjs), the [hub probe](hub.mjs), and the [mutation runner](co
 7. Submit a new human note 1 on the same topic.
 8. Reload the session.
 
-At `2ab352a`, `retain_topic` scanned only `pending` (`index.mjs:503-515,1333-1336`).
+At `2ab352a`, `retain_topic` scanned only `pending` (`index.mjs:503-515,1335-1338`).
 At step 7, the archived batch stayed `Interrupted` instead of `Retained`. Archived batches did not block the new window.
-At step 8, reload cleared both overlays and started recovery for the retained batch even without a reset (`index.mjs:1484-1495,1785-1786`).
+At step 8, reload cleared both overlays and started recovery for the retained batch even without a reset (`index.mjs:1487-1498,1807-1808`).
 The Pi probe recorded one extra send with the same batch ID in both cases, while context filtering kept one visible copy.
 
 ### 2. A failed send leaves a queued batch without a retry
@@ -38,7 +38,7 @@ The Pi probe recorded one extra send with the same batch ID in both cases, while
 4. Submit a fresh note on the same topic.
 5. Advance the clock by another 5,000 ms.
 
-At `2ab352a`, `deliverHeld` cleared `held` before dispatch and left the overlay at `Queued` (`index.mjs:1138-1158,1244-1248`).
+At `2ab352a`, `deliverHeld` cleared `held` before dispatch and left the overlay at `Queued` (`index.mjs:1140-1160,1246-1250`).
 The first durable batch stayed `Ready`, and the fresh note stayed `Waiting`.
 The injected exception produced one send attempt and zero history messages at idle and at a busy turn boundary.
 Pi 1.12.0 also reported a rejected `_prepareRun` through `send_message`, outside the catch block of the extension, which caused the same stall.
@@ -72,7 +72,7 @@ The second page ended HTTP replay early (`replay.mjs:76-91`), and SSE supplied e
 6. Advance the clock by 60 seconds.
 
 At step 4, the first batch still had the `Queued` overlay. The extension could not yet retain it.
-At step 5, settlement changed the first batch to `Interrupted` after the schedule check (`index.mjs:535-548,1286-1300`), and the new window stayed hidden (`forum.mjs:60-77`).
+At step 5, settlement changed the first batch to `Interrupted` after the schedule check (`index.mjs:535-548,1288-1302`), and the new window stayed hidden (`forum.mjs:60-77`).
 The Pi probe recorded one pickup and one send without a new turn.
 When step 4 ran after settlement, the probe recorded two pickups and the second send started a turn.
 
@@ -82,12 +82,12 @@ The 398 non-daemon tests and the 8 separate daemon tests passed on Node.js 26.13
 The [Pi probe](live.mjs) and the [hub probe](hub.mjs) verified the runtime behavior against Pi 1.12.0 and a prebuilt Postbox CLI:
 
 1. **Archive retention and reload.**
-   `retain_topic` scans both `pending` and `archived` (`index.mjs:522-540`) and records `supersededBy` on the branch (`index.mjs:366-378,1378-1381`; `forum.mjs:42`).
+   `retain_topic` scans both `pending` and `archived` (`index.mjs:522-540`) and records `supersededBy` on the branch (`index.mjs:366-378,1380-1383`; `forum.mjs:42`).
    The probe checked five reset points (`Quiet`, `Start`, `Request`, `Abort`, `Settle`) and a run without reset.
    Each run showed one visible copy and zero repeat sends.
 2. **Send failure recovery.**
-   `sendWake`, `retrySend`, and `watchForIdle` hold a refused or rejected wake, clear its `Queued` overlay, and schedule a retry (`index.mjs:518-521,1174-1270`).
-   `turn_end` requests a continuation only after a successful append (`index.mjs:1512-1520`).
+   `sendWake`, `retrySend`, and `watchForIdle` hold a refused or rejected wake, clear its `Queued` overlay, and schedule a retry (`index.mjs:518-521,1176-1272`).
+   `turn_end` requests a continuation only after a successful append (`index.mjs:1515-1523`).
    In [live.mjs](live.mjs), idle throws, busy throws, and a rejected `_prepareRun` after a `void` call each took two attempts for the first post.
    At the busy boundary, the extension did not request an empty continuation, and Pi did not grant one.
    All three cases completed both wake IDs.
@@ -102,7 +102,7 @@ The [Pi probe](live.mjs) and the [hub probe](hub.mjs) verified the runtime behav
    After overflow, the watcher retries each error from the last verified cursor with a delay (`client.mjs:1259-1274,1296-1339`).
 4. **Esc settlement gap.**
    After an abort, `turn_end` records fresh posts in `afterAbort`, and `forumSchedule` skips them until settlement (`index.mjs:524-527,558`; `forum.mjs:61`).
-   At settlement, `agent_settled` runs `retainTopic` and `flushForum` after `set_aside` (`index.mjs:573-575,1399-1404`).
+   At settlement, `agent_settled` runs `retainTopic` and `flushForum` after `set_aside` (`index.mjs:573-575,1401-1407`).
    In [live.mjs](live.mjs), both Esc arrival orders produced 2 pickups, `[false, true]` triggers, and completion of IDs `[1, 2]`.
 5. **Hub contract.**
    [hub.mjs](hub.mjs) passed against a prebuilt Postbox binary for competing pickups, saved recovery results, and three batched snapshot pages.
@@ -124,21 +124,21 @@ The last column gives the source line at `980fc5e`.
 | --- | --- | --- | --- |
 | `NoLostOrDuplicateDelivery` | Each accepted ID stays pending or archived until its single completion. | `discard-archive` | `index.mjs:435` drops the evacuation write. |
 | `EpochArchiveConsistency` | A fresh post retains each interrupted batch on its topic across resets and reloads. | `omit-retain` | `index.mjs:535` omits the retention transition. |
-| `NoRevivedBatch` | Reload starts recovery for an unfinished batch unless a later post supersedes it. | `skip-archive` | `index.mjs:1356` skips every archived recovery. |
+| `NoRevivedBatch` | Reload starts recovery for an unfinished batch unless a later post supersedes it. | `skip-archive` | `index.mjs:1358` skips every archived recovery. |
 | `ResetIsolation` | Reset increments the epoch and rebases the cursor before sequence reuse. | `reuse-epoch` | `index.mjs:426` reuses the old epoch. |
 | `CompletionCache` | The delivered cache contains only completed sequences from the current epoch. | `forget-delivered` | `index.mjs:359` drops the delivered sequence. |
-| `BusyDeliveryLivenessSafety` | Pi or the held queue accounts for each queued batch. A failed batch stays in the queue. | `drop-queued` | `index.mjs:1340` marks the batch and does not schedule it. |
-| `HeldOwnership` | Held wakes remain outstanding and separate from sent wakes. Idle sessions keep a timer. | `no-idle-watch` | `index.mjs:1276` skips the idle watch during compaction. |
-| `ExactTurn` | A request matches the outstanding IDs in its history across both maps. | `current-only` | `index.mjs:1467` rejects archived context matches. |
-| `BoundaryContinuation` | A successful append requests a continuation. A failed append alone cannot request one. | `no-continuation` | `index.mjs:1517` omits the continuation request. |
+| `BusyDeliveryLivenessSafety` | Pi or the held queue accounts for each queued batch. A failed batch stays in the queue. | `drop-queued` | `index.mjs:1342` marks the batch and does not schedule it. |
+| `HeldOwnership` | Held wakes remain outstanding and separate from sent wakes. Idle sessions keep a timer. | `no-idle-watch` | `index.mjs:1278` skips the idle watch during compaction. |
+| `ExactTurn` | A request matches the outstanding IDs in its history across both maps. | `current-only` | `index.mjs:1470` rejects archived context matches. |
+| `BoundaryContinuation` | A successful append requests a continuation. A failed append alone cannot request one. | `no-continuation` | `index.mjs:1520` omits the continuation request. |
 | `Interruption` | Abort changes an included queued batch to interrupted. | `ignore-abort` | `index.mjs:554` keeps a stopped request queued. |
-| `QueueOnce` | Pi accepts each ID once per runtime, with one possible recovery copy after reload. | `double-send` | `index.mjs:1210` submits the same message twice. |
-| `DeferredStart` | An idle timer covers preparation and a deferred start. An earlier turn must not cause a duplicate. | `no-start-watch` | `index.mjs:1180` omits the deferred start watchdog. |
+| `QueueOnce` | Pi accepts each ID once per runtime, with one possible recovery copy after reload. | `double-send` | `index.mjs:1212` submits the same message twice. |
+| `DeferredStart` | An idle timer covers preparation and a deferred start. An earlier turn must not cause a duplicate. | `no-start-watch` | `index.mjs:1182` omits the deferred start watchdog. |
 | `SingleOwnerForumPickup` | Only the winning batch can deliver. A negative recovery result also binds a late request. | `ignore-owner` | `index.mjs:413` also dispatches rejected notifications. |
 | `ReceiptValidation` | A receipt with a foreign ID requires a retry. | `foreign-id` | `forum.mjs:20` allows an ID outside the request. |
-| `StaleReceipt` | A receipt from the old epoch adds no pickup entry. | `late-receipt` | `index.mjs:1293` ignores the epoch after the pickup await. |
-| `RecoveryAddress` | After a peer rename, pickup recovery includes the previous peer address. | `old-address` | `index.mjs:1291` omits the previous peer address. |
-| `PickupResult` | Each valid response records one decision, including empty acceptance. | `omit-pickup` | `index.mjs:1295` skips the pickup entry. |
+| `StaleReceipt` | A receipt from the old epoch adds no pickup entry. | `late-receipt` | `index.mjs:1295` ignores the epoch after the pickup await. |
+| `RecoveryAddress` | After a peer rename, pickup recovery includes the previous peer address. | `old-address` | `index.mjs:1293` omits the previous peer address. |
+| `PickupResult` | Each valid response records one decision, including empty acceptance. | `omit-pickup` | `index.mjs:1297` skips the pickup entry. |
 | `ReplaySpillCompleteness` | Replay stays active until a complete snapshot covers the spill. | `no-spill-flag` | `replay.mjs:54` drops the spill flag on overflow. |
 | `BufferBound` | The queue stays within the cap and preserves the outstanding spill boundary. | `over-cap` | `replay.mjs:52` allows one extra pending frame. |
 | `ReplayOrder` | An intermediate page advances to its last match and returns the expected ordered interval. | `old-after` | `replay.mjs:104` leaves the cursor before the page. |
@@ -146,13 +146,13 @@ The last column gives the source line at `980fc5e`.
 | `RebaseClearsQueue` | A stream rebase clears buffered frames from the previous sequence space. | `ignore-rebase` | `replay.mjs:35` ignores the reset boundary. |
 | `ClosedIsFinal` | After cancellation closes replay, replay stays closed and never enters the live state. | `live-close` | `replay.mjs:33` switches to live on cancellation. |
 | `VerifiedOnly` | An identity for a different peer cannot enable handoff replay. | `wrong-peer` | `index.mjs:704` accepts a mismatched identity. |
-| `InboxContinuity` | Recovery keeps direct and forum wakes while it rewinds handoffs to registration. | `skip-rewind` | `index.mjs:1103` resumes at the latest message instead of registration. |
+| `InboxContinuity` | Recovery keeps direct and forum wakes while it rewinds handoffs to registration. | `skip-rewind` | `index.mjs:1105` resumes at the latest message instead of registration. |
 | `SuppressSelf` | The connection checks the canonical actor and drops self-authored wakes. | `self-wake` | `connection.mjs:93` ignores the canonical actor. |
 | `WakeFilter` | The connection wake filter admits wake traffic and drops digest events. | `allow-digest` | `connection.mjs:104` accepts digest traffic. |
 | `ResumeCursor` | Every frame advances the cursor, including a suppressed frame. | `stale-cursor` | `connection.mjs:202` keeps the previous cursor. |
 | `RetryDeadline` | Retries respect their deadlines. A repeated refusal produces one warning. | `early-retry` | `connection.mjs:246` opens the transport before the deadline. |
-| `OneContextCopy` | A request includes one copy per ID, even after recovery. | `duplicate-context` | `index.mjs:1455` keeps both copies. |
-| `RequestRescue` | Before settlement, unread text requests another model call. | `omit-rescue` | `index.mjs:1375` skips that request. |
+| `OneContextCopy` | A request includes one copy per ID, even after recovery. | `duplicate-context` | `index.mjs:1458` keeps both copies. |
+| `RequestRescue` | Before settlement, unread text requests another model call. | `omit-rescue` | `index.mjs:1377` skips that request. |
 | `FreshTopicProgress` | A fresh post after abort has a visible window or starts pickup after settlement. | `block-retained` | `forum.mjs:61` blocks a retained topic. |
 | `MatchAdvances` | The subscription cursor reaches the end of each output interval. | `drop-matches` | `client.mjs:877` skips every match. |
 
@@ -164,21 +164,21 @@ The 17 additional mutants cover the four defects and the follow-up checks. Each 
 | --- | --- | --- | --- |
 | 1 | `pending-only` | `index.mjs:529` skips interrupted batches in the archive. | `EpochArchiveConsistency` |
 | 1 | `forget-retention` | `forum.mjs:42` ignores the saved post ID on reload. | `NoRevivedBatch` |
-| 2 | `drop-refused` | `index.mjs:1190` drops a refused wake instead of holding it. | `BusyDeliveryLivenessSafety` |
-| 2 | `drop-rejected` | `index.mjs:1263` skips the retry when preparation returns to idle. | `BusyDeliveryLivenessSafety` |
-| 2 | `drop-promise` | `index.mjs:1219` reports a rejected promise without a retry. | `BusyDeliveryLivenessSafety` |
-| 2 | `empty-continuation` | `index.mjs:1515` requests a continuation even if all appends fail. | `BoundaryContinuation` |
-| 2 | `no-deferred-retry` | `index.mjs:1215` drops a deferred direct wake after preparation fails. | `BusyDeliveryLivenessSafety` |
-| 2 | `other-trigger` | `index.mjs:1955` skips recovery when another extension starts a turn. | `BusyDeliveryLivenessSafety` |
-| 2 | `premature-retry` | `index.mjs:1960` retries before Pi runs its deferred action. | `DeferredStart` |
-| 2 | `flat-backoff` | `index.mjs:1254` retries every 250 ms. | `RetryDeadline` |
-| 2 | `repeat-warning` | `index.mjs:1194` reports the same failure again. | `RetryDeadline` |
+| 2 | `drop-refused` | `index.mjs:1192` drops a refused wake instead of holding it. | `BusyDeliveryLivenessSafety` |
+| 2 | `drop-rejected` | `index.mjs:1265` skips the retry when preparation returns to idle. | `BusyDeliveryLivenessSafety` |
+| 2 | `drop-promise` | `index.mjs:1221` reports a rejected promise without a retry. | `BusyDeliveryLivenessSafety` |
+| 2 | `empty-continuation` | `index.mjs:1518` requests a continuation even if all appends fail. | `BoundaryContinuation` |
+| 2 | `no-deferred-retry` | `index.mjs:1217` drops a deferred direct wake after preparation fails. | `BusyDeliveryLivenessSafety` |
+| 2 | `other-trigger` | `index.mjs:1980` skips recovery when another extension starts a turn. | `BusyDeliveryLivenessSafety` |
+| 2 | `premature-retry` | `index.mjs:1985` retries before Pi runs its deferred action. | `DeferredStart` |
+| 2 | `flat-backoff` | `index.mjs:1256` retries every 250 ms. | `RetryDeadline` |
+| 2 | `repeat-warning` | `index.mjs:1196` reports the same failure again. | `RetryDeadline` |
 | 3 | `spill-overlap` | `replay.mjs:94` finishes an incomplete spill on overlap. | `ReplaySpillCompleteness` |
 | 3 | `stale-drain` | `replay.mjs:73` clears the spill flag on a stale timeout. | `SnapshotFence` |
 | 3 | `stale-batch` | `replay.mjs:96` clears the spill flag on a stale final page. | `SnapshotFence` |
 | 3 | `rewind-drain` | `replay.mjs:71` rewinds the verified cursor on a stale response. | `ReplayOrder` |
 | 3 | `rewind-batch` | `replay.mjs:91` rewinds the verified cursor on a stale response. | `ReplayOrder` |
-| 4 | `skip-gap` | `index.mjs:1399` leaves posts after Esc blocked at settlement. | `FreshTopicProgress` |
+| 4 | `skip-gap` | `index.mjs:1401` leaves posts after Esc blocked at settlement. | `FreshTopicProgress` |
 
 ## Scope and bounds
 
