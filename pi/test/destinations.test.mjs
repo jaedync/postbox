@@ -74,14 +74,14 @@ function textsFor({ hub, threads, page, addresses, listed, asks }) {
 }
 
 /** Every place that has the text of a message: its token is in no other message. */
-async function findTokens({ hub, threads, asks }, inboxes) {
+async function findTokens({ hub, asks }, inboxes) {
   const found = new Map();
   const add = (text, place) => { for (const token of text?.match(/token-\d+-/g) ?? []) found.set(token, [...(found.get(token) ?? []), place]); };
   for (const address of inboxes) for (const text of await (await hub.peer(address)).inbox()) add(text, `inbox ${address}`);
   const { placements } = await hub.owner.httpJson("GET", "/api/channels");
   for (const thread of await hub.owner.listThreads()) {
-    const old = threads.some(({ id }) => id === thread.id);
-    for (const { body } of await hub.owner.listMessages(thread.id)) add(body, old ? `thread ${thread.id}` : `channel ${placements[thread.id] ?? "general"}`);
+    // A text to a channel starts a thread with that text as its title. Each other message was sent to the thread.
+    for (const { body } of await hub.owner.listMessages(thread.id)) add(body, body === thread.title ? `channel ${placements[thread.id] ?? "general"}` : `thread ${thread.id}`);
   }
   for (const [id, answer] of asks) add(await Promise.race([answer, new Promise((done) => setImmediate(done, ""))]), `ask ${id}`);
   return found;
@@ -91,9 +91,9 @@ for (const seed of [1, 2, 3, 4]) {
   test(`each text names one place, and a message is there or nowhere (seed ${seed})`, async (t) => {
     const world = await makeWorld(t, seed);
     const sent = [];
-    const send = async (to, offered = false) => {
+    const send = async (to, { threads = world.threads, offered = false } = {}) => {
       const token = `token-${sent.length}-`;
-      const place = placeOf(to, world);
+      const place = placeOf(to, { ...world, threads });
       const { error, text } = await world.session.message(to, token);
       sent.push({ to, token, place, error, text, offered });
       return { error, text };
@@ -104,7 +104,10 @@ for (const seed of [1, 2, 3, 4]) {
       if (error) for (const [, list] of text.matchAll(/(?:Names near it|the address of one): (.*?)\.(?: |$)/g)) for (const entry of list.split("; ")) offered.add(entry.split(" ")[0]);
     }
     assert.ok(offered.size > 5, "errors offer names");
-    for (const to of offered) await send(to, true);
+    // An error can offer a thread that a text to a channel started: its slug ends in random letters.
+    const threads = await world.hub.owner.listThreads();
+    offered.add(threads.find(({ id }) => !world.threads.some((thread) => thread.id === id)).id);
+    for (const to of offered) await send(to, { threads, offered: true });
 
     const inboxes = new Set([...world.addresses, "asker@desk", ...sent.flatMap(({ place }) => (place?.startsWith("inbox ") ? [place.slice(6)] : []))]);
     const found = await findTokens(world, inboxes);
