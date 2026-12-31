@@ -103,12 +103,16 @@ export function layoutFaults(doc = document) {
       if (free.x && scrolls(y) && (free.y || node.clientHeight > high(screen) / 2) && !node.matches(SIDE)) add('sideways', node, { ...frame, right: frame.left + node.scrollWidth }, frame);
       if (x !== 'visible' || y !== 'visible') {
         // What scrolls away in a direction is not cut in that direction, also not by the boxes around.
-        const kept = here.clips.map((clip) => ({ ...clip, x: clip.x && !free.x, y: clip.y && !free.y }));
-        const clip = { node, box: frame, x: !scrolls(x) && x !== 'visible' && style.textOverflow !== 'ellipsis' && !faded, y: !scrolls(y) && y !== 'visible' && !(Number(style.webkitLineClamp) > 0) && !faded };
+        const kept = here.clips.map((clip) => ({ ...clip, x: clip.x && !free.x, y: clip.y && !free.y, isPast: clip.isPast || free.y }));
+        const clip = { node, box: frame, x: !scrolls(x) && x !== 'visible' && style.textOverflow !== 'ellipsis' && !faded, y: !scrolls(y) && y !== 'visible' && !(Number(style.webkitLineClamp) > 0) && !faded, isPast: free.y };
         Object.assign(inside, { seen: meet(here.seen, frame), clips: [...kept, clip], free: { x: here.free.x || free.x, y: here.free.y || free.y } });
       }
     }
-    if (!flat && !isControl && (rect.bottom < here.seen.top || rect.top > here.seen.bottom) && inside.free.y) return rect; // Not in view.
+    if (!flat && !isControl && (rect.bottom < here.seen.top || rect.top > here.seen.bottom) && inside.free.y) {
+      // Not in view. What scrolled away still belongs to its row, and what a box folds does not.
+      const by = here.clips.findLast(({ box }) => rect.bottom < box.top || rect.top > box.bottom);
+      return !by || by.isPast ? rect : null;
+    }
 
     const lines = [];
     for (const line of hidden ? [] : linesOf(node, style)) {
@@ -116,7 +120,11 @@ export function layoutFaults(doc = document) {
       for (const clip of inside.clips.toReversed()) {
         const part = meet(rest, clip.box);
         const isGone = wide(part) <= 0 || high(part) <= 0; // Folded or moved away on purpose.
-        const { box, x, y } = clip;
+        const { box, x, y, isPast } = clip;
+        if (isPast && wide(part) > 0 && high(part) <= 0) { // It scrolled out of view, and its row still has it.
+          rest = { ...rest, left: part.left, right: part.right };
+          continue;
+        }
         if (!isGone && ((x && (rest.left < box.left - SLACK || rest.right > box.right + SLACK)) || (y && (rest.top < box.top - SLACK || rest.bottom > box.bottom + SLACK)))) add('cut', node, line, box, clip.node);
         else if (!isGone) { rest = part; continue; }
         rest = null;
@@ -133,7 +141,9 @@ export function layoutFaults(doc = document) {
       parts.push({ child, ink: seen });
       ink = ink ? join(ink, seen) : seen;
     }
-    if (!hidden && node.matches('input, textarea, select') || isPainted(style)) ink = rect;
+    const own = inside.clips.at(-1);
+    const isScroller = own?.node === node && own.isPast; // Its text is longer than the part that a reader sees.
+    if (!hidden && node.matches('input, textarea, select') || isPainted(style) || (ink && isScroller)) ink = rect;
     if (hidden) return ink;
     const shown = lines.map((line) => meet(line, inside.seen)).filter((line) => wide(line) > 0 && high(line) > 0);
     if (isControl && ink) {
