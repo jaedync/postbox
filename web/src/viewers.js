@@ -274,6 +274,37 @@ export function clock(seconds) {
   return parts.map((part, index) => (index ? String(part).padStart(2, '0') : part)).join(':');
 }
 
+/** The pixels that a finger moves in a tap. */
+const TAP_SLOP = 10;
+export const NO_DRAG = Object.freeze({ phase: 'idle' });
+
+/**
+ * A pointer on the wave of a sound: 'idle', 'undecided' or 'seeking'. A finger or a pen that lands there can start a swipe
+ * of the page, so it seeks only when it moves more to the side than up or down, or leaves in the place where it landed.
+ * The browser sends pointercancel when it takes the swipe, and lostpointercapture also for a release that got lost.
+ */
+export function nextDrag(drag, { type, pointerId, pointerType, button, clientX, clientY }) {
+  const mine = drag.phase !== 'idle' && drag.id === pointerId;
+  if (type === 'pointerdown') {
+    if (button || (drag.phase !== 'idle' && !mine)) return { drag, seeks: false };
+    const phase = pointerType === 'mouse' ? 'seeking' : 'undecided';
+    return { drag: { phase, id: pointerId, x: clientX, y: clientY }, seeks: phase === 'seeking' };
+  }
+  if (!mine) return { drag, seeks: false };
+  const aside = Math.abs(clientX - drag.x);
+  const along = Math.abs(clientY - drag.y);
+  switch (type) {
+    case 'pointermove': {
+      const phase = drag.phase === 'undecided' && aside > Math.max(TAP_SLOP, along) ? 'seeking' : drag.phase;
+      return { drag: { ...drag, phase }, seeks: phase === 'seeking' };
+    }
+    case 'pointerup': return { drag: NO_DRAG, seeks: drag.phase === 'seeking' || along <= TAP_SLOP };
+    case 'pointercancel':
+    case 'lostpointercapture': return { drag: NO_DRAG, seeks: false };
+    default: throw new Error('Unknown pointer event ' + type);
+  }
+}
+
 // The waveform is also the slider, so one control shows the sound, the position and the way to seek.
 function audioViewer(href, file, context) {
   const audio = el('audio');
@@ -330,8 +361,15 @@ function audioViewer(href, file, context) {
   audio.addEventListener('loadedmetadata', () => { if (context.startAt) audio.currentTime = context.startAt; total.textContent = clock(audio.duration); canvas.setAttribute('aria-valuemax', String(Math.round(audio.duration))); later(); });
   audio.addEventListener('error', () => { if (audio.getAttribute('src')) void elementFailure(node, audio, href, context, 'This browser cannot play this audio format.'); });
   const point = (event) => seek(((event.clientX - canvas.getBoundingClientRect().left) / canvas.clientWidth) * audio.duration);
-  canvas.addEventListener('pointerdown', (event) => { if (!event.button) { canvas.setPointerCapture(event.pointerId); point(event); } });
-  canvas.addEventListener('pointermove', (event) => { if (canvas.hasPointerCapture(event.pointerId)) point(event); });
+  let drag = NO_DRAG;
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) {
+    canvas.addEventListener(type, (event) => {
+      const next = nextDrag(drag, event);
+      if (type === 'pointerdown' && next.drag !== drag) canvas.setPointerCapture(event.pointerId);
+      drag = next.drag;
+      if (next.seeks) point(event);
+    });
+  }
   canvas.addEventListener('keydown', (event) => {
     const step = { ArrowLeft: -5, ArrowRight: 5, ArrowDown: -5, ArrowUp: 5 }[event.key];
     if (step) seek(audio.currentTime + step); else if (event.key === 'Home') seek(0); else if (event.key === 'End') seek(audio.duration); else if (event.key === ' ') toggle(); else return;
@@ -340,6 +378,10 @@ function audioViewer(href, file, context) {
   });
   const observer = new ResizeObserver(later);
   observer.observe(canvas);
+  // A window that moves to a screen with other pixels keeps its size, so the observer does not see it.
+  const watchPixels = () => matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`)
+    .addEventListener('change', () => { later(); watchPixels(); }, { once: true, signal: stop.signal });
+  watchPixels();
   sync();
   if (file.size <= WAVE_LIMIT) {
     (async () => {

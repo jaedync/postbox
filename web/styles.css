@@ -915,7 +915,7 @@ h4.md-heading { font-size: 17px; letter-spacing: -0.01em; }
 .audio-play .icon { width: 34px; height: 34px; stroke-width: 2.2; }
 .audio-play:not(.is-playing) .icon { fill: currentColor; stroke-width: 1; }
 .audio-track { flex: 1; min-width: 0; }
-.wave { display: block; width: 100%; height: 148px; border-radius: var(--r-sm); cursor: pointer; touch-action: none; }
+.wave { display: block; width: 100%; height: 148px; border-radius: var(--r-sm); cursor: pointer; touch-action: pan-y; }
 .audio-times { display: flex; justify-content: space-between; margin-top: 10px; color: var(--fg-2); font-size: 14px; line-height: 20px; font-variant-numeric: tabular-nums; }
 @media (max-width: 640px) { .audio-card { flex-direction: column-reverse; gap: 32px; } .audio-track { flex: none; width: 100%; } }
 

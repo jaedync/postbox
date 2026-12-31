@@ -251,3 +251,56 @@ test('a phone keeps the actions of a thread in reach while the thread scrolls', 
   await page.locator('#mobile-back-btn').tap();
   assert.equal(await page.locator('#topbar-right .thread-more-btn').count(), 0, 'the list shows no actions of a thread');
 });
+
+/** The wave is a slider in a page that scrolls when the phone is on its side. Playwright has no swipe, so the events come from here. */
+if (process.env.WEBKIT_MEDIA) test('iPhone: a swipe on the wave of a sound scrolls the page, and a tap or a drag to the side seeks', async (t) => {
+  const { page, errors } = await signedIn(t, 'iPhone');
+  await page.setViewportSize({ width: 734, height: 343 });
+  await page.addInitScript(() => {
+    window.queries = [];
+    const { matchMedia } = window;
+    window.matchMedia = (text) => { const query = matchMedia.call(window, text); if (text.includes('resolution')) window.queries.push(query); return query; };
+  });
+  await page.goto(`${hub.origin}/a/${publish('tone', { 'tone.wav': wav(3) }).id}`);
+  await page.locator('.audio-times', { hasText: '0:03' }).waitFor();
+  const wave = page.locator('.wave');
+  assert.equal(await wave.evaluate((n) => getComputedStyle(n).touchAction), 'pan-y');
+  const position = () => page.locator('audio').evaluate((n) => Number(n.currentTime.toFixed(1)));
+  const touch = (...steps) => wave.evaluate((n, steps) => {
+    // The browser captures a touch by itself, and it knows no pointer of a script.
+    n.setPointerCapture = () => {};
+    const box = n.getBoundingClientRect();
+    for (const [type, x, y] of steps) n.dispatchEvent(new PointerEvent(type, { pointerId: 7, pointerType: 'touch', isPrimary: true, bubbles: true, clientX: box.left + x * box.width, clientY: box.top + y }));
+  }, steps);
+  await touch(['pointerdown', 0.5, 100], ['pointermove', 0.501, 90], ['pointercancel', 0.501, 80]);
+  assert.equal(await position(), 0, 'a swipe up does not seek');
+  await touch(['pointerdown', 0.1, 70], ['pointermove', 0.5, 72]);
+  assert.equal(await position(), 1.5, 'a drag seeks while the finger is down');
+  await touch(['pointerup', 0.8, 72], ['pointermove', 0.2, 72]);
+  assert.equal(await position(), 2.4, 'and ends where the finger leaves');
+  for (const end of ['pointercancel', 'lostpointercapture']) {
+    await touch(['pointerdown', 0.1, 70], ['pointermove', 0.5, 72], [end, 0.5, 72], ['pointermove', 0.9, 72]);
+    assert.equal(await position(), 1.5, end + ' ends the drag');
+  }
+  await wave.scrollIntoViewIfNeeded();
+  const { width, height } = await wave.boundingBox();
+  await wave.tap({ position: { x: width / 3, y: height / 2 } });
+  await page.waitForFunction(() => Math.abs(document.querySelector('audio').currentTime - 1) < 0.05);
+
+  // A window that moves to a screen with other pixels keeps its size, so only this query tells the page.
+  // Each event of the sound draws the wave too. So none arrives from here on, and the frame that waits is drawn first.
+  await page.evaluate(async () => {
+    for (const type of ['timeupdate', 'seeked']) window.addEventListener(type, (event) => event.stopImmediatePropagation(), true);
+    for (let frame = 0; frame < 2; frame += 1) await new Promise(requestAnimationFrame);
+  });
+  const pixels = await wave.evaluate((n) => n.width);
+  for (const ratio of [2, 1]) {
+    await page.evaluate((value) => { Object.defineProperty(window, 'devicePixelRatio', { value, configurable: true }); for (const query of window.queries.splice(0)) query.dispatchEvent(new Event('change')); }, ratio);
+    await page.waitForFunction((width) => document.querySelector('.wave').width === width, Math.floor(pixels / 3 * ratio), { timeout: 4000 });
+  }
+  const left = await page.evaluateHandle(() => window.queries.splice(0));
+  await page.evaluate(() => { location.hash = '#/you'; });
+  await wave.waitFor({ state: 'detached' });
+  assert.equal(await left.evaluate((queries) => { for (const query of queries) query.dispatchEvent(new Event('change')); return window.queries.length; }), 0, 'a closed viewer asks for no screen');
+  assert.deepEqual(errors, []);
+});

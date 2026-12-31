@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as viewers from '../src/viewers.js';
-const { clock, columnWidths, imageView, wavePeaks } = viewers;
+const { NO_DRAG, clock, columnWidths, imageView, nextDrag, wavePeaks } = viewers;
 
 test('a zoom keeps the point under the pointer still while the image is larger than its box', () => {
   const model = imageView({ width: 4000, height: 3000 }, { width: 800, height: 600 });
@@ -242,4 +242,51 @@ test('textViewer Copy all handles rejected clipboard writes and missing navigato
   }
   assert.deepEqual(unhandled, [], 'no unhandled promise rejection on clipboard failure');
   assert.equal(warn.mock.callCount(), 2);
+});
+
+const on = (type, clientX = 0, clientY = 0, more = {}) => ({ type, clientX, clientY, pointerId: 1, pointerType: 'touch', button: type === 'pointermove' ? -1 : 0, ...more });
+/** Which of the events move the sound, and the phase at the end. */
+const play = (...events) => {
+  let drag = NO_DRAG;
+  const seeks = events.map((event) => { const next = nextDrag(drag, event); drag = next.drag; return next.seeks; });
+  return [seeks, drag.phase];
+};
+
+test('a finger on the wave of a sound seeks with a tap or a drag to the side, and not with a swipe', () => {
+  assert.deepEqual(play(on('pointerdown'), on('pointerup', 3, 3)), [[false, true], 'idle'], 'a tap');
+  assert.deepEqual(play(on('pointerdown'), on('pointermove', 20, 5), on('pointermove', 30, 90), on('pointerup', 40, 90)), [[false, true, true, true], 'idle'], 'a drag that turns up later');
+  for (const degrees of [0, 15, 25, 30, 40]) {
+    const at = (length) => [length * Math.sin(degrees * Math.PI / 180), -length * Math.cos(degrees * Math.PI / 180)];
+    assert.deepEqual(play(on('pointerdown'), on('pointermove', ...at(12)), on('pointermove', ...at(30)), on('pointercancel', ...at(30))), [[false, false, false, false], 'idle'], degrees + ' degrees');
+  }
+  assert.deepEqual(play(on('pointerdown'), on('pointermove', 2, 60), on('pointerup', 2, 80)), [[false, false, false], 'idle'], 'a swipe in a page that cannot scroll');
+  const pen = { pointerType: 'pen' };
+  assert.deepEqual(play(on('pointerdown', 0, 0, pen), on('pointermove', 2, 60, pen), on('pointercancel', 2, 60, pen)), [[false, false, false], 'idle'], 'a pen scrolls too');
+});
+
+test('a mouse on the wave seeks at the press, and a lost release ends the drag', () => {
+  const mouse = { pointerType: 'mouse' };
+  assert.deepEqual(play(on('pointerdown', 0, 0, mouse), on('pointermove', 1, 0, mouse), on('pointerup', 1, 0, mouse), on('pointermove', 9, 0, mouse)), [[true, true, true, false], 'idle']);
+  assert.deepEqual(play(on('pointerdown', 0, 0, mouse), on('lostpointercapture', 0, 0, mouse), on('pointermove', 50, 0, mouse)), [[true, false, false], 'idle']);
+  assert.deepEqual(play(on('pointerdown', 0, 0, { ...mouse, button: 2 }), on('pointermove', 50, 0, mouse)), [[false, false], 'idle'], 'a right click');
+  assert.deepEqual(play(on('pointerdown', 0, 0, mouse), on('pointerdown', 40, 0, mouse)), [[true, true], 'seeking'], 'a new press of the same mouse starts again');
+});
+
+test('in each order of events only the pointer that is down moves the sound', () => {
+  let seed = 7;
+  const pick = (list) => list[(seed = (seed * 48271) % 2147483647) % list.length];
+  for (let run = 0; run < 2000; run += 1) {
+    let drag = NO_DRAG;
+    let holder = null; // The pointer that is down first, as a reader sees it.
+    for (let step = 0; step < 12; step += 1) {
+      const event = on(pick(['pointerdown', 'pointermove', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']), pick([0, 5, 40, 90]), pick([0, 5, 40, 90]), { pointerId: pick([1, 2]), pointerType: pick(['mouse', 'touch', 'pen']) });
+      const next = nextDrag(drag, event);
+      if (event.type === 'pointerdown') holder ??= event.pointerId;
+      if (next.seeks) assert.equal(event.pointerId, holder, JSON.stringify([drag, event]));
+      if (['pointercancel', 'lostpointercapture'].includes(event.type)) assert.equal(next.seeks, false);
+      if (/up$|cancel$|capture$/.test(event.type) && event.pointerId === holder) holder = null;
+      assert.equal(next.drag.phase === 'idle', holder === null);
+      drag = next.drag;
+    }
+  }
 });
