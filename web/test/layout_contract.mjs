@@ -2,7 +2,12 @@
 // can move the number while the button and every surrounding landmark stay put.
 import assert from 'node:assert/strict';
 
+/** A pressed control is smaller, and it comes back in 80 ms. A box that is measured in that time is not its place. */
+const pressesEnded = (view) => view.waitForFunction(() => document.getAnimations()
+  .every((a) => a.playState !== 'running' || !a.effect.target?.closest('.nav-item, .mail-filter-pill')));
+
 async function sidebarPositions(view) {
+  await pressesEnded(view);
   return view.evaluate(async () => {
     await document.fonts.ready;
     const result = {};
@@ -76,6 +81,7 @@ export async function checkFilterPositions(view) {
       await view.locator('[data-mobile-tab="mail"]').click();
       continue;
     }
+    await pressesEnded(view);
     frames.push(await pills.evaluateAll(items => items.map(item => {
       const box = item.getBoundingClientRect();
       return [box.x, box.width, box.height];

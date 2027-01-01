@@ -743,7 +743,9 @@ async function runDesktopSuite(browser, baseUrl) {
   // 4. Settings sets, updates and removes the password; verify shortcut list removes e & /
   await page.locator("#nav-settings-btn").click();
   const passwordStatus = page.locator("#settings-pw-status");
-  assert.equal(await passwordStatus.innerText(), "No password set (open on LAN)");
+  // The status comes from a request.
+  const noPassword = passwordStatus.filter({ hasText: /^No password set \(open on LAN\)$/ });
+  await noPassword.waitFor();
   assert.equal(await page.locator("#pw-current-input").isVisible(), false);
   assert.equal(await page.locator("#pw-remove-btn").isVisible(), false);
   const shortcutKeys = await page.locator(".shortcut-list dt").allTextContents();
@@ -764,7 +766,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.fill("#pw-current-input", "personal-pass-2027");
   await page.locator("#pw-remove-btn").click();
   await page.locator("#settings-pw-ok").getByText("Password removed.").waitFor();
-  assert.equal(await passwordStatus.innerText(), "No password set (open on LAN)");
+  await noPassword.waitFor();
   assert.equal(await page.locator("#pw-current-input").isVisible(), false);
   await auditLayoutAndTouch(page, "desktop-settings-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
@@ -1086,7 +1088,8 @@ async function runLiveAuthAndDeliverySuite(browser) {
     await page.locator(".form-media-image .md-figure-img").first().click();
     await page.waitForSelector("dialog.lightbox");
     await page.keyboard.press("Escape");
-    assert.equal(await page.locator("dialog.lightbox").count(), 0, "Lightbox must close on Escape");
+    // The browser closes the dialog, and the app removes it at the close event that follows.
+    await page.locator("dialog.lightbox").waitFor({ state: "detached" });
 
     // Capture Dark Desktop (scrolled to show diagram + image + form controls), iPad Pro touch, and iPhone touch
     await page.emulateMedia({ colorScheme: "dark" });
