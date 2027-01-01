@@ -593,11 +593,6 @@ async function runDesktopSuite(browser, baseUrl) {
     "Live Fleet Strip must show only the 3 online demo agents (excluding stale/offline)",
   );
   assert.equal(
-    await page.locator('[data-carousel-clone="true"]').count(),
-    0,
-    "Overflow-only carousel must NOT render fake clones when all 3 live agents fit on desktop",
-  );
-  assert.equal(
     await page.locator(".agents-workspace .agent-status-dot").count(),
     0,
     "Agent cards must use contrast attenuation, zero sloppy green status dots",
@@ -651,6 +646,12 @@ async function runDesktopSuite(browser, baseUrl) {
     layoutAfter.chipWidths,
     layoutBefore.chipWidths,
     "Live activity counter tick must cause zero card width reflow",
+  );
+  // The strip measures its width, and makes its clones, one frame after it is on the page.
+  assert.equal(
+    await page.locator('[data-carousel-clone="true"]').count(),
+    0,
+    "Overflow-only carousel must NOT render fake clones when all 3 live agents fit on desktop",
   );
   assert.equal(
     new Set(layoutAfter.chipWidths).size,
@@ -732,7 +733,9 @@ async function runDesktopSuite(browser, baseUrl) {
   })), true, "The profile must leave every filter and mode control reachable");
   await page.locator('[data-carousel-primary] [data-agent-handle="crucible-soak"]').click();
   await page.waitForSelector(".agents-clear-filter-btn");
-  assert.equal(await page.locator('[data-carousel-primary] .agent-chip.is-active').count(), 1);
+  const chosen = page.locator('[data-carousel-primary] .agent-chip.is-active');
+  await chosen.and(page.locator('[data-agent-handle="crucible-soak"]')).waitFor();
+  assert.equal(await chosen.count(), 1);
   await page.locator('[data-agents-mode="feed"]').click();
   await page.waitForSelector(".agents-feed-wrap");
   await auditLayoutAndTouch(page, "desktop-agents-feed-light");
@@ -743,9 +746,7 @@ async function runDesktopSuite(browser, baseUrl) {
   // 4. Settings sets, updates and removes the password; verify shortcut list removes e & /
   await page.locator("#nav-settings-btn").click();
   const passwordStatus = page.locator("#settings-pw-status");
-  // The status comes from a request.
-  const noPassword = passwordStatus.filter({ hasText: /^No password set \(open on LAN\)$/ });
-  await noPassword.waitFor();
+  assert.equal(await passwordStatus.innerText(), "No password set (open on LAN)");
   assert.equal(await page.locator("#pw-current-input").isVisible(), false);
   assert.equal(await page.locator("#pw-remove-btn").isVisible(), false);
   const shortcutKeys = await page.locator(".shortcut-list dt").allTextContents();
@@ -766,7 +767,7 @@ async function runDesktopSuite(browser, baseUrl) {
   await page.fill("#pw-current-input", "personal-pass-2027");
   await page.locator("#pw-remove-btn").click();
   await page.locator("#settings-pw-ok").getByText("Password removed.").waitFor();
-  await noPassword.waitFor();
+  assert.equal(await passwordStatus.innerText(), "No password set (open on LAN)");
   assert.equal(await page.locator("#pw-current-input").isVisible(), false);
   await auditLayoutAndTouch(page, "desktop-settings-light");
   await page.screenshot({ path: path.join(SHOTS_DIR, "04-settings-desktop-light.png") });
