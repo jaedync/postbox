@@ -281,8 +281,20 @@
     {
       "name": "replay",
       "base": "at-sync",
-      "why": "All windows and strangers together, with the answers. It is too large for TLC, so it only makes the traces.",
+      "why": "All windows and strangers together, with the answers. It is too large for TLC, so it only makes the traces. A die makes the end of a process, a hub start and a tick rare. Without it, almost every random run has them before a window opens a stream.",
       "replace": [
+        {
+          "from": "action step = any {",
+          "to": "action step = { nondet die = 1.to(10).oneOf() any {"
+        },
+        {
+          "from": "kill(w), quit(w), asks(w)",
+          "to": "all { die == 1, any { kill(w), quit(w) } }, asks(w)"
+        },
+        {
+          "from": "    hubStarts(newDatabase),\n    tick,\n  }",
+          "to": "    all { die == 1, hubStarts(newDatabase) },\n    all { die <= 3, tick },\n  } }"
+        },
         {
           "from": "WINDOWS = Set(\"w1\", \"w2\")",
           "to": "WINDOWS = Set(\"w1\", \"w2\", \"w3\", \"other\")"
@@ -704,7 +716,14 @@
       "witnessNameTaken",
       "witnessOldBack",
       "witnessUpgrade",
-      "witnessWaitBoot"
+      "witnessWaitBoot",
+      "witnessCurrent",
+      "witnessSlept",
+      "witnessOlderIdle",
+      "witnessOlderUnknown",
+      "witnessHubStop",
+      "witnessUnseen",
+      "witnessOtherWork"
     ]
   }
 }

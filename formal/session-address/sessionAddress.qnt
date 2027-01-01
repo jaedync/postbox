@@ -599,4 +599,48 @@ module sessionAddress {
   val witnessOldBack = not(old == Known and windows.get("w1").address == "a")
   val witnessUpgrade = not(old == Gone and windows.get("w1").address == "a" and order == ["a"] and saved.keys().contains(("file", "a")))
   val witnessWaitBoot = not(outages == 1 and match answer { | Wait(left) => left == back | _ => false })
+
+  // One witness for each rule that random runs show rarely or never. Each trace ends with the step that shows the rule.
+  /// The session file has this address, and it is not the latest one there.
+  def older(a: str): bool = files.get("file").member(a) and files.get("file").nth(files.get("file").length() - 1) != a
+  /// The new database has a record for an address that nobody had since then. hand_over() wrote it.
+  def unseen(a: str): bool = records.keys().contains(a) and epoch == 1 and not(used.indices().exists(i => used.nth(i).contains(a)))
+  /// After a new database, a window has its address again at once. A start with this file has to wait, and it would get
+  /// the latest address.
+  val witnessCurrent = not(epoch == 1 and back > 0 and match answer {
+    | Granted(got) => records.keys() == Set(got) and older(got)
+    | _ => false
+  })
+  /// An older client had the address of a window that slept. The window waits, because another one is in doubt. A claim
+  /// without a grant changes nothing in the hub, so decide() gives the same answer after it.
+  val witnessSlept = not(back == 0 and match answer {
+    | Wait(_) => WINDOWS.exists(w => {
+        val a = windows.get(w).address
+        a != "" and not(records.keys().contains(a)) and not(taken(a, "p")) and
+          WINDOWS.forall(v => v == w or windows.get(v).life != Up or decide(v, "").answer != answer)
+      })
+    | _ => false
+  })
+  /// A start does not get the address of an older client that is not the latest one in the file.
+  val witnessOlderIdle = not(answer == NameTaken and
+    owners.keys().exists(a => older(a) and not(records.keys().contains(a)) and not(taken(a, "p"))))
+  /// After a new database, a start waits for an address that is not the latest one in the file.
+  val witnessOlderUnknown = not(windows.get("other").life != Up and match answer {
+    | Wait(_) => records.keys().forall(a => phase(a) == Connected) and
+        WINDOWS.forall(w => windows.get(w).address == "" or records.keys().contains(windows.get(w).address)) and
+        records.keys().exists(a => files.get("file").member(a) and not(older(a)))
+    | _ => false
+  })
+  /// Two windows ran until the hub stopped, and a third address was in use before.
+  val witnessHubStop = not(outages == 1 and epoch == 0 and used.indices().exists(i =>
+    i == used.length() - 1 and used.nth(i).size() == 2 and order.length() == 3))
+  /// The granted address comes after the idle one, which was in use before each address with a record.
+  val witnessUnseen = not(order == ["b", "a"] and unseen("b"))
+  /// A window that runs has the questions of an idle address. Another window does not take them.
+  val witnessOtherWork = not(match answer {
+    | Granted(got) => records.keys().exists(b => not(records.get(b).held) and records.get(b).id == records.get(got).id and
+        records.get(b).window != records.get(got).window and
+        records.keys().exists(a => records.get(a).held and records.get(a).window == records.get(b).window and phase(a) != Free))
+    | _ => false
+  })
 }

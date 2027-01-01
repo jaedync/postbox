@@ -191,11 +191,29 @@ In a fixture without an older client, each address with an owner has a record. S
 | TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
 | Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. Last run at `9c21854`. |
 | TLC, 27 model mutants | 25 violate their named properties. `late-close` and `free-before-current` are open: no violation in 25 minutes each, in 3,571,959 and 2,140,481 distinct states. |
-| Rust replay | 311 traces and 9,216 steps match. |
-| [Rust mutation runner](code_mutants.mjs) | The replay detects 24 of 32 changes at `087fb04`. Both clean controls pass. The traces miss `any-older`, `none-older`, `current-before-doubt`, `current-waits`, `hub-stop-is-no-use`, `idle-comes-last`, `idle-from-running` and `idle-without-record`. |
+| Rust replay | 318 traces and 9,378 steps match. |
+| [Rust mutation runner](code_mutants.mjs) | The replay detects 32 of 32 changes at `8dc3c77`. Both clean controls pass. |
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.
 It is too large for TLC, so it only makes traces.
+
+In the first corpus, most runs came to an end too early: 1,120 starts of a window gave only 81 streams.
+No hub start had an open stream or more than one address in the database. So the replay missed eight changes.
+Now a die in the fixture makes a hub start, the end of a process and a tick rare.
+The die is not in the other fixtures, so their results stay the same.
+
+Random runs still show some rules rarely, and three of them not at all: those of `current-before-doubt`, `none-older` and `idle-from-running`.
+Seven witnesses add a trace for each of these rules. Each trace ends with the step that shows the rule:
+
+| Witness | Step | Changes that it detects |
+| --- | --- | --- |
+| `witnessCurrent` | After a new database, a window claims the address that it has, and another one is the latest in the file. | `current-waits` |
+| `witnessSlept` | A window slept, and an older client had its address. It claims while another window is in doubt. | `current-before-doubt` |
+| `witnessOlderIdle` | A start finds the address of an older client in the file, but not as the latest one. | `any-older` |
+| `witnessOlderUnknown` | As before, but the new database never saw the address. | `none-older` |
+| `witnessHubStop` | The hub starts again. Two windows ran until the stop, and a third address was in use before. | `hub-stop-is-no-use` |
+| `witnessUnseen` | A window gets its address, and the hub writes a record for another one that its new database never saw. | `idle-without-record`, `idle-comes-last` |
+| `witnessOtherWork` | A window claims. Another window that runs went on with the work of a third address. | `idle-from-running` |
 
 ## Run the checks
 
