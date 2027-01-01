@@ -217,7 +217,7 @@ A wake requires a matching request before completion, because a send attempt alo
 | TLC, `at-sync` | All 33 properties hold. TLC checked 3,298 distinct states to depth 18. |
 | TLC, 50 model mutants | Each mutant violated its named property. |
 | [Node conformance test](../../pi/test/pi_wake_ledger_conformance.test.mjs) | 310 traces, 6,219 steps and 67 event kinds match. |
-| [JavaScript mutation runner](code_mutants.mjs) | The replay detects all 59 changes. Both clean controls pass. Last run at `4cd2076`. |
+| [JavaScript mutation runner](code_mutants.mjs) | The replay detects all 59 changes. Both clean controls pass. Last run at `2fbb3bc`. |
 | [Pi 1.12.0 probe](live.mjs) | All four regression checks pass. Last run at `4cd2076`. |
 | [Hub probe](hub.mjs) | One winner per notification, stable receipts and 201 ordered matches in three pages. Last run at `4cd2076`. |
 

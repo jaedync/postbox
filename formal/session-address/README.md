@@ -174,7 +174,7 @@ The [process test](../../pi/test/session_address.test.mjs) runs real hubs and re
 
 The rules for the address of an older client changed in `1f0059a`.
 In a fixture without an older client, each address with an owner has a record. So the rules change nothing there, and a result from before them still counts.
-`at-sync`, `other-session` and `older-client-takes` have an older client, so they need a run on this version.
+`at-sync`, `other-session` and `older-client-takes` have an older client, so they ran again on this version.
 
 | Check | Result |
 | --- | --- |
@@ -185,14 +185,14 @@ In a fixture without an older client, each address with an owner has a record. S
 | TLC, `older-client-steady-hub` | All properties hold: 991,514 distinct states, depth 75. |
 | TLC, `older-client-takes` | All properties hold: 3,805,392 distinct states, depth 76. |
 | TLC, `shared-old-address` | All properties hold: 491,145 distinct states, depth 33. |
-| TLC, `other-session` | Open on this version. All properties held before the change: 3,692,354 distinct states, depth 25. `NoSpareAddress` leaves out another login after a new database, which is a known limit. |
+| TLC, `other-session` | All properties hold: 3,692,354 distinct states, depth 26. `NoSpareAddress` leaves out another login after a new database, which is a known limit. |
 | TLC, `three-windows` | Open. No violation in 6,349,051 distinct states up to depth 23. |
 | TLC, `hub-start-order-full` | Open. No violation in 9,665,578 distinct states up to depth 26. |
 | TLC, `two-messages-full` | Open. No violation in 9,560,781 distinct states up to depth 23. |
 | Random runs | 5,000 runs of up to 40 steps found no violation in `at-sync` and `shared-old-address`. Last run at `9c21854`. |
-| TLC, 27 model mutants | `no-wait`, `no-wait-older`, `beat-ends-doubt`, `claim-keeps-stream`, `current-before-doubt` and `older-takes-questions` violated their named properties. Random runs broke `record-for-owned` and `any-older`. The other 19 are open. |
+| TLC, 27 model mutants | 25 violate their named properties. `late-close` and `free-before-current` are open: no violation in 25 minutes each, in 3,571,959 and 2,140,481 distinct states. |
 | Rust replay | 311 traces and 9,216 steps match. |
-| [Rust mutation runner](code_mutants.mjs) | Open. The runner has 32 changes and has not run on this version yet. |
+| [Rust mutation runner](code_mutants.mjs) | The replay detects 24 of 32 changes at `087fb04`. Both clean controls pass. The traces miss `any-older`, `none-older`, `current-before-doubt`, `current-waits`, `hub-stop-is-no-use`, `idle-comes-last`, `idle-from-running` and `idle-without-record`. |
 
 The [corpus](traces.itf.jsonl.gz) comes from the fixture `replay`, which has all windows and clients together.
 It is too large for TLC, so it only makes traces.

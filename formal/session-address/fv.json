@@ -1,7 +1,7 @@
 {
   "spec": "sessionAddress.qnt",
   "quint": "0.33.1",
-  "syncCommit": "49b1f555ea03c2a22883f0f26dd864a529066acb",
+  "syncCommit": "8dc3c774ad6689122b35501478b06a431eeb8819",
   "covers": [
     {
       "path": "crates/postbox-core/src/address.rs",
