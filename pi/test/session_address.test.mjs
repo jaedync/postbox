@@ -187,6 +187,22 @@ check("a window that ends while the hub is away, and one that starts before the 
   await world.got(second, waited, await world.send(first.peer));
 });
 
+check("a hub with a new database: a copy whose first start ended after one record keeps its address", async (world) => {
+  const file = world.session();
+  await (await world.open(file)).kill();
+  const copy = world.copy(file);
+  const first = await world.open(copy);
+  await first.kill();
+  const lines = fs.readFileSync(copy, "utf8").split("\n");
+  fs.writeFileSync(copy, lines.slice(0, lines.findIndex((line) => line.includes('"left"')) + 1).join("\n") + "\n");
+  await world.stopHub();
+  world.newDatabase();
+  await world.startHub();
+  const next = await world.open(copy);
+  assert.equal(next.peer, first.peer);
+  await world.got(next, await world.send(first.peer));
+});
+
 check("a hub with a new database: running windows and a later start keep their addresses", async (world) => {
   const file = world.session();
   const [a, b] = [await world.open(file), await world.open(file)];

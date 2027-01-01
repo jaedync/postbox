@@ -44,7 +44,7 @@ export function identify(records, sessionId, file) {
   const whereIs = (key) => records.findLast(({ data }) => data.op === "place" && data.session === key)?.data ?? { place: key, file: null };
   /** The records of a client from before the session keys do not say whose address they name. */
   const leaves = (key, isSame) => {
-    const address = records.findLast(({ data }) => isInbox(data) && data.session === key)?.data.target.peer;
+    const address = records.map(({ data }) => data.session === key && addressIn(data)).findLast(Boolean);
     return address ? { address, isSame } : null;
   };
   const was = whereIs(last);
@@ -113,6 +113,9 @@ export function savedEntries(file, known, type) {
 
 const isInbox = (d) => d.op === "add" && d.auto === true && typeof d.target?.peer === "string";
 
+/** The address that a record gives its session. After a left address, the "place" comes first and can be the only record. */
+const addressIn = (d) => (isInbox(d) ? d.target.peer : d.left && d.at);
+
 /**
  * The saved records of a session, each with the address `at` that it belongs to: two windows of a session
  * write in one file. Before that rule, the records of a branch belonged to the last address on it.
@@ -139,6 +142,6 @@ export function olderAddress(records) {
 
 /** The addresses that this session had, the latest first. */
 export function savedAddresses(records, key) {
-  const had = records.map((e) => e.data).filter((d) => isInbox(d) && (d.session ?? key) === key);
-  return [...new Set(had.map((d) => d.target.peer).reverse())];
+  const had = records.map((e) => e.data).filter((d) => (d.session ?? key) === key).map(addressIn);
+  return [...new Set(had.filter(Boolean).reverse())];
 }
