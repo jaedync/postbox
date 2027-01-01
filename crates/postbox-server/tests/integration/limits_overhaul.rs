@@ -314,6 +314,17 @@ async fn inbox_holds_4096_and_returns_429_backpressure_without_dropping_oldest()
         assert_eq!(st, StatusCode::OK, "send #{i} failed: {body}");
     }
 
+    // On a busy machine the sends above can take longer than the time after which a silent peer is stale.
+    let (st, _) = hub
+        .call(
+            "POST",
+            "/api/peers/heartbeat",
+            &hub.agent_b,
+            Some(json!({"peer": "beta@m1"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
     // 4097th send MUST fail with 429 Too Many Requests instead of silently dropping msg-0.
     let (st, err_send) = hub
         .call(
