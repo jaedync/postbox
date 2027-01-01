@@ -40,7 +40,10 @@ async function setup(t) {
 }
 
 test("an older address stays with its session", { concurrency: true }, async (all) => {
-  for (const order of ["A first", "B first"]) all.test(`of two sessions with one address, ${order}`, async (t) => {
+  const cases = [];
+  /** Node 22 cancels a subtest that still runs when its parent ends. */
+  const check = (name, run) => cases.push(all.test(name, run));
+  for (const order of ["A first", "B first"]) check(`of two sessions with one address, ${order}`, async (t) => {
     const { hub, file, older, reads } = await setup(t);
     for (const address of [X, Y]) await (await older(address)).disconnect();
     await hub.owner.send({ to: X, text: "for B" });
@@ -57,7 +60,7 @@ test("an older address stays with its session", { concurrency: true }, async (al
     assert.deepEqual(ofA.map((window) => window.texts()), [[], []]);
   });
 
-  all.test("of a file and a copy of it", async (t) => {
+  check("of a file and a copy of it", async (t) => {
     const { hub, file, older, reads } = await setup(t);
     const client = await older(X);
     const [original, copy] = [file("original.jsonl", had(X)), file("copy.jsonl", had(X))];
@@ -74,7 +77,7 @@ test("an older address stays with its session", { concurrency: true }, async (al
   });
 
   // Such a file has nothing that tells a move from a copy.
-  all.test("in a file that moved, with its questions, and a copy of it goes on with the questions too", async (t) => {
+  check("in a file that moved, with its questions, and a copy of it goes on with the questions too", async (t) => {
     const { hub, file, older, reads } = await setup(t);
     const publisher = await hub.session("publisher@desk", { principal: "team" });
     const page = await publisher.call("publish", { title: "Plan", fields: [{ label: "Go?", type: "confirm" }] });
@@ -106,7 +109,7 @@ test("an older address stays with its session", { concurrency: true }, async (al
   });
 
   // This version ran, then the older one again, and now this one.
-  all.test("with the watch that an older client saved after a window of this version", async (t) => {
+  check("with the watch that an older client saved after a window of this version", async (t) => {
     const { hub, file, older } = await setup(t);
     const publisher = await hub.session("publisher@desk", { principal: "team" });
     const page = await publisher.call("publish", { title: "Plan", fields: [{ label: "Go?", type: "confirm" }] });
@@ -117,4 +120,5 @@ test("an older address stays with its session", { concurrency: true }, async (al
     assert.notEqual(window.client.peer, X, "the older client has it");
     assert.deepEqual(window.watches().map(({ artifact_id }) => artifact_id), [id]);
   });
+  await Promise.all(cases);
 });
